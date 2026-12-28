@@ -71,6 +71,7 @@ from ignition.preparation.collectives import CollectivePreparation, create_roce_
 from ignition.preparation.execution import GraphSignature
 from ignition.preparation.frontend import prepare_frontend
 from ignition.preparation.model import PreparedModel
+from ignition.preparation.persistent import persistent_copy
 from ignition.preparation.rank_group import minimum_across_ranks
 from ignition.preparation.rebuild_manifest import declare_weights
 from ignition.preparation.scratch import ScratchArena
@@ -510,15 +511,26 @@ def _init_collectives_and_dcp(
         else 0
     )
 
+    dcp_subgroup_remote = False
     if world_size > 1:
         coordinator = CollectivePreparation(group)
+        if dcp_size > 1:
+            hosts = getattr(coordinator, "hosts", None)
+            if hosts is not None and len(hosts) == world_size:
+                # If any DCP subgroup spans hosts, every rank routes DCP gathers
+                # synchronously over the single world RoCE transport (a rank
+                # exports at most one RoCE transport).
+                dcp_subgroup_remote = any(
+                    len({hosts[r] for r in range(start, start + dcp_size)}) > 1
+                    for start in range(0, world_size, dcp_size)
+                )
+            else:
+                dcp_subgroup_remote = bool(coordinator.spans_hosts)
         if coordinator.spans_hosts:
             vocab_gather_bytes = sample_rows * local_vocab * 2
-            # When DCP spans the full TP world on RoCE, reuse the TP RoCE runtime for
-            # DCP gathers instead of allocating a second transport (glm53 pattern).
             gather_bytes = (
                 max(vocab_gather_bytes, dcp_gather_bytes)
-                if dcp_size == world_size
+                if dcp_subgroup_remote
                 else vocab_gather_bytes
             )
             collective = prefill_collective = vocabulary_collective = (
@@ -570,57 +582,51 @@ def _init_collectives_and_dcp(
 
     if dcp_size > 1:
         dcp_group = group
-        dcp_rank = rank
+        dcp_rank = rank % dcp_size if dcp_size < world_size else rank
         dcp_ipc = peer_ipc
         dcp_start = (rank // dcp_size) * dcp_size
-        dcp_ranks = tuple(range(dcp_start, dcp_start + dcp_size))
-        if dcp_size < world_size:
-            # Create contiguous DCP subgroups in identical order across every rank (kimi3 pattern).
-            backend = dist.get_backend(group)
-            dcp_groups = tuple(
-                dist.new_group(
-                    ranks=list(range(start, start + dcp_size)),
-                    backend=backend,
-                )
-                for start in range(0, world_size, dcp_size)
-            )
-            for start, subgroup in zip(
-                range(0, world_size, dcp_size), dcp_groups, strict=True
-            ):
-                assert coordinator is not None
-                coordinator.register_group(
-                    tuple(range(start, start + dcp_size)), subgroup
-                )
-            dcp_group = dcp_groups[rank // dcp_size]
-            dcp_rank = rank % dcp_size
-            if dcp_ipc is not None:
-                dcp_ipc = dcp_ipc.for_group(dcp_group)
-
-        hosts = getattr(coordinator, "hosts", None)
-        if hosts is not None and len(hosts) == world_size:
-            remote = len({hosts[r] for r in dcp_ranks}) > 1
-        else:
-            remote = bool(coordinator is not None and coordinator.spans_hosts)
+        remote = dcp_subgroup_remote
+        subgroup_ranks = None
         if remote:
-            if dcp_size == world_size and collective is not None:
-                dcp_roce = collective
-            else:
-                # Separate multi-host DCP subgroup uses gather-only transport; size
-                # reduction staging minimally (16 B pipe, 2 MiB one-shot floor).
-                dcp_roce = create_roce_runtime(
-                    dcp_group,
-                    device,
-                    max_tokens=1,
-                    pipe_tokens=1,
-                    hidden_size=8,
-                    gather_bytes=dcp_gather_bytes,
-                    ring=config.roce_ring,
-                    ring_open=config.roce_chain,
-                    core_storage=core_storage,
+            if collective is None:
+                raise RuntimeError(
+                    "multi-host DCP requires an active world RoCE transport"
                 )
+            # Route all multi-host DCP gathers (both full-world and subgroup)
+            # over the single world RoCE transport.
+            dcp_roce = collective
             dcp_heads = dcp_roce
             dcp_candidates = dcp_roce
+            if dcp_size < world_size:
+                subgroup_ranks = persistent_copy(
+                    torch.arange(
+                        dcp_start,
+                        dcp_start + dcp_size,
+                        dtype=torch.int64,
+                        device=device,
+                    )
+                )
         else:
+            if dcp_size < world_size:
+                # Create contiguous intra-host DCP subgroups in identical order across every rank.
+                backend = dist.get_backend(group)
+                dcp_groups = tuple(
+                    dist.new_group(
+                        ranks=list(range(start, start + dcp_size)),
+                        backend=backend,
+                    )
+                    for start in range(0, world_size, dcp_size)
+                )
+                for start, subgroup in zip(
+                    range(0, world_size, dcp_size), dcp_groups, strict=True
+                ):
+                    assert coordinator is not None
+                    coordinator.register_group(
+                        tuple(range(start, start + dcp_size)), subgroup
+                    )
+                dcp_group = dcp_groups[rank // dcp_size]
+                if dcp_ipc is not None:
+                    dcp_ipc = dcp_ipc.for_group(dcp_group)
             dcp_heads = create_head_exchange(
                 dcp_group,
                 device,
@@ -643,6 +649,7 @@ def _init_collectives_and_dcp(
             candidates=dcp_candidates,
             coordinator=coordinator,
             remote=remote,
+            subgroup_ranks=subgroup_ranks,
         )
 
     return _RankCollectives(

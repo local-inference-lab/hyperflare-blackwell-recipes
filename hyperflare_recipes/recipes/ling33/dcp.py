@@ -152,11 +152,15 @@ class ContextShards:
 class ContextParallel:
     """Live FLARE/b12x DCP collectives shared across all 9 CSA Sparse MLA layers.
 
-    ``heads`` is a ``b12x.comm.pcie.DcpAllToAll`` (or RoCE collective) created
-    by ``hyperflare_recipes.components.head_exchange.create_head_exchange`` for
-    query head all-gather and ``PreparedLseReduceScatter``. ``candidates`` is a
-    ``PreparedAllGather``-compatible runtime carrying packed FP32
-    ``(score, global_pool_id)`` pairs across DCP ranks.
+    ``heads`` is a ``b12x.comm.pcie.DcpAllToAll`` (or world RoCE collective)
+    created by ``hyperflare_recipes.components.head_exchange.create_head_exchange``
+    for query head all-gather and ``PreparedLseReduceScatter``. ``candidates`` is
+    a ``PreparedAllGather``-compatible runtime carrying packed FP32
+    ``(score, global_pool_id)`` pairs across DCP ranks. When a multi-host DCP
+    subgroup routes gathers over the single world RoCE transport
+    (``shards.world < runtime.world_size``), ``subgroup_ranks`` holds this
+    rank's persistent 1D ``int64`` global rank indices ``[dcp_start, ..., dcp_start + W - 1]``
+    so traced forwards slice out the subgroup rank-invariantly.
     """
 
     shards: ContextShards
@@ -164,6 +168,7 @@ class ContextParallel:
     candidates: object
     coordinator: object
     remote: bool = False
+    subgroup_ranks: torch.Tensor | None = None
 
 
 def pack_candidates(

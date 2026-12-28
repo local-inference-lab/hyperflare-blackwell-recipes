@@ -343,11 +343,34 @@ class PreparedLingMLA:
 
         self.gather_heads = None
         self.combine_heads = None
+        self._head_transport_world = dcp_world
+        self._head_subgroup_ranks = None
         if uses_dcp_collectives:
             assert dcp is not None
+            transport_world = getattr(dcp.heads, "world_size", dcp_world)
+            if dcp.remote and transport_world > dcp_world:
+                if (
+                    dcp.subgroup_ranks is None
+                    or dcp.subgroup_ranks.shape != (dcp_world,)
+                    or dcp.subgroup_ranks.dtype != torch.int64
+                ):
+                    raise ValueError(
+                        "multi-host subgroup DCP requires a 1D int64 subgroup_ranks tensor"
+                    )
+                self._head_transport_world = int(transport_world)
+                self._head_subgroup_ranks = dcp.subgroup_ranks
+                gather_out_decl = shared_decl(
+                    session,
+                    "mla.10.world",
+                    (rows, self._head_transport_world * local_heads * q_dim),
+                    torch.bfloat16,
+                    device,
+                )
+            else:
+                gather_out_decl = q_abs_decl.view(rows, -1)
             self.gather_heads = PreparedAllGather(
                 q_local_decl.view(rows, -1),
-                q_abs_decl.view(rows, -1),
+                gather_out_decl,
                 runtime=dcp.heads,
                 session=session,
                 coordinator=dcp.coordinator,
@@ -372,12 +395,15 @@ class PreparedLingMLA:
                         shared_decl(
                             session,
                             "mla.17",
-                            (rows, dcp_world * pw),
+                            (rows, self._head_transport_world * pw),
                             torch.bfloat16,
                             device,
                         ),
                     ),
                 }
+                if self._head_subgroup_ranks is not None:
+                    remote_kwargs["group_world"] = dcp_world
+                    remote_kwargs["subgroup_ranks"] = self._head_subgroup_ranks
             self.combine_heads = PreparedLseReduceScatter(
                 attn_out_decl,
                 lse_decl,
@@ -432,9 +458,27 @@ class PreparedLingMLA:
         q_absorbed = torch.einsum("thd,hdr->thr", q_nope, self.weights.w_kc)
         query = torch.cat((q_absorbed, q_rope), dim=-1).contiguous()
         if self.gather_heads is not None:
-            query = self.gather_heads(query.view(rows, -1)).view(
-                rows, self.attn_heads, self.kv_lora_rank + self.qk_rope_head_dim
-            )
+            gathered_q = self.gather_heads(query.view(rows, -1))
+            if self._head_subgroup_ranks is not None:
+                gathered_q = (
+                    gathered_q.view(
+                        rows,
+                        self._head_transport_world,
+                        self.heads,
+                        self.kv_lora_rank + self.qk_rope_head_dim,
+                    )
+                    .index_select(1, self._head_subgroup_ranks)
+                    .reshape(
+                        rows,
+                        self.attn_heads,
+                        self.kv_lora_rank + self.qk_rope_head_dim,
+                    )
+                )
+            else:
+                gathered_q = gathered_q.view(
+                    rows, self.attn_heads, self.kv_lora_rank + self.qk_rope_head_dim
+                )
+            query = gathered_q
 
         local_lengths = self.shards.local_tokens(
             (metadata.positions + 1).clamp_min(0)

@@ -1058,7 +1058,7 @@ def test_init_collectives_and_dcp_pcie_and_roce_wiring(monkeypatch):
     assert res_intra.dcp_ctx.candidates == "ag:8192"
     assert len([c for c in calls if c[0] == "roce"]) == 1
 
-    # Case 4: Multi-host TP=8 with cross-host subgroup DCP=4 -> minimal gather-only RoCE runtime.
+    # Case 4: Multi-host TP=8 with cross-host subgroup DCP=4 -> routes over single world RoCE transport.
     calls.clear()
 
     class _FakeRoceSplitCoord(_FakeCoord):
@@ -1081,19 +1081,18 @@ def test_init_collectives_and_dcp_pcie_and_roce_wiring(monkeypatch):
     )
     assert res_roce.dcp_ctx is not None
     assert res_roce.dcp_ctx.remote is True
-    assert res_roce.dcp_ctx.heads == "roce:sub:4-7"
-    assert res_roce.dcp_ctx.candidates == "roce:sub:4-7"
+    assert res_roce.dcp_ctx.heads == "roce:WORLD"
+    assert res_roce.dcp_ctx.candidates == "roce:WORLD"
+    assert res_roce.dcp_ctx.subgroup_ranks is not None
+    assert res_roce.dcp_ctx.subgroup_ranks.tolist() == [4, 5, 6, 7]
     roce_calls = [(a, kw) for name, a, kw in calls if name == "roce"]
-    assert len(roce_calls) == 2
+    assert len(roce_calls) == 1
     for _, kw in roce_calls:
         for req in ("pipe_tokens", "gather_bytes", "ring", "ring_open", "core_storage"):
             assert req in kw
-    assert roce_calls[1][1]["max_tokens"] == 1
-    assert roce_calls[1][1]["pipe_tokens"] == 1
-    assert roce_calls[1][1]["hidden_size"] == 8
     expected_dcp_row_bytes = pack_width(4, (64 // 8) * 4, 512) * 2
     assert (
-        roce_calls[1][1]["gather_bytes"]
+        roce_calls[0][1]["gather_bytes"]
         >= prep_pcie.token_capacity * expected_dcp_row_bytes
     )
 
@@ -1747,3 +1746,245 @@ def test_adjust_weights_bytes_accounts_for_68_replicated_fp32_moe_routers():
             abs(adjusted - (sharded_stored // world_size + rec._REPLICATED_TEXT_BYTES))
             <= 1
         )
+
+
+@pytest.mark.parametrize(
+    ("world_size", "dcp_size", "hosts", "expect_remote"),
+    [
+        # 4 single-GPU hosts (TP=4, DCP=2): both subgroups span hosts -> route over single world RoCE.
+        (4, 2, ("h0", "h1", "h2", "h3"), True),
+        # Heterogeneous placement: subgroup (0,1) intra-host, subgroup (2,3) inter-host -> all ranks route uniformly over world RoCE.
+        (4, 2, ("h0", "h0", "h1", "h2"), True),
+        # 2x4-GPU hosts (TP=8, DCP=4): each DCP subgroup lives on one host -> single world RoCE for TP, local PCIe for DCP.
+        (8, 4, ("h0", "h0", "h0", "h0", "h1", "h1", "h1", "h1"), False),
+        # Full-world multi-host DCP (TP=4, DCP=4): single world RoCE with no subgroup slicing.
+        (4, 4, ("h0", "h1", "h2", "h3"), True),
+    ],
+)
+def test_ling33_init_collectives_routes_multihost_subgroup_dcp_over_single_roce_transport(
+    monkeypatch, world_size, dcp_size, hosts, expect_remote
+):
+    from types import SimpleNamespace
+
+    from ignition.preparation.core_storage import CoreStorage, _SingleTransportList
+
+    from hyperflare_recipes.components.head_exchange import pack_width
+    from hyperflare_recipes.recipes.ling33 import bootstrap
+    from hyperflare_recipes.recipes.ling33.config import Ling33Config
+
+    cfg = Ling33Config.from_dict(_sample_ling33_raw_config())
+    config = SimpleNamespace(
+        request_capacity=16,
+        token_capacity=64,
+        prefill_chunk_size=64,
+        prefill_capacities=(64,),
+        prompt_logprobs=False,
+        roce_ring=False,
+        roce_chain=False,
+    )
+
+    roce_calls = []
+    pcie_head_calls = []
+    pcie_cand_calls = []
+    registered_subgroups = []
+
+    class _FakeCoordinator:
+        def __init__(self, group):
+            self.group = group
+            self.hosts = hosts
+            self.spans_hosts = len(set(hosts)) > 1
+
+        def register_group(self, ranks, subgroup):
+            registered_subgroups.append((ranks, subgroup))
+
+    class _FakePeerStorage:
+        def for_group(self, subgroup):
+            return SimpleNamespace(group=subgroup)
+
+    def _fake_create_roce(group, device, **kwargs):
+        storage = kwargs.get("core_storage")
+        rt = SimpleNamespace(group=group, world_size=world_size, **kwargs)
+        if storage is not None:
+            storage.register_transport(rt)
+        roce_calls.append(kwargs)
+        return rt
+
+    monkeypatch.setattr(bootstrap, "CollectivePreparation", _FakeCoordinator)
+    monkeypatch.setattr(bootstrap, "create_roce_runtime", _fake_create_roce)
+    monkeypatch.setattr(
+        bootstrap,
+        "create_head_exchange",
+        lambda group, device, **kw: pcie_head_calls.append(kw) or SimpleNamespace(kind="pcie_head", **kw),
+    )
+    monkeypatch.setattr(
+        bootstrap,
+        "create_all_gather_runtime",
+        lambda group, device, **kw: pcie_cand_calls.append(kw) or SimpleNamespace(kind="pcie_cand", **kw),
+    )
+    monkeypatch.setattr(bootstrap.dist, "get_backend", lambda group: "gloo")
+    monkeypatch.setattr(
+        bootstrap.dist,
+        "new_group",
+        lambda *, ranks, backend: SimpleNamespace(ranks=tuple(ranks), backend=backend),
+    )
+
+    for rank in range(world_size):
+        roce_calls.clear()
+        pcie_head_calls.clear()
+        pcie_cand_calls.clear()
+        registered_subgroups.clear()
+
+        storage = object.__new__(CoreStorage)
+        storage.transports = _SingleTransportList()
+        storage.peer_storage = _FakePeerStorage()
+
+        result = bootstrap._init_collectives_and_dcp(
+            cfg,
+            config,
+            rank=rank,
+            world_size=world_size,
+            dcp_size=dcp_size,
+            local_vocab=cfg.vocab_size // world_size,
+            group=SimpleNamespace(name="world"),
+            device=torch.device("cpu"),
+            core_storage=storage,
+        )
+
+        # Exactly one RoCE transport per rank is ever created and registered on CoreStorage.
+        assert len(roce_calls) == 1
+        assert len(storage.transports) == 1
+        assert storage.transports[0] is result.collective
+
+        assert result.dcp_ctx is not None
+        assert result.dcp_ctx.remote is expect_remote
+        assert result.dcp_ctx.shards.world == dcp_size
+        assert result.dcp_ctx.shards.rank == rank % dcp_size
+
+        h_local = cfg.num_attention_heads // world_size
+        q_abs_dim = cfg.kv_lora_rank + cfg.qk_rope_head_dim
+        pool_topk = cfg.index_topk // cfg.index_compress_ratio
+        expected_dcp_gather = config.token_capacity * max(
+            h_local * q_abs_dim * 2,
+            pool_topk * 4 * 2,
+            pack_width(dcp_size, h_local * dcp_size, cfg.kv_lora_rank) * 2,
+        )
+
+        if expect_remote:
+            assert result.dcp_roce is result.collective
+            assert result.dcp_heads is result.collective
+            assert result.dcp_candidates is result.collective
+            assert roce_calls[0]["gather_bytes"] >= expected_dcp_gather
+            assert pcie_head_calls == []
+            assert pcie_cand_calls == []
+            assert registered_subgroups == []
+            if dcp_size < world_size:
+                dcp_start = (rank // dcp_size) * dcp_size
+                assert result.dcp_ctx.subgroup_ranks is not None
+                assert result.dcp_ctx.subgroup_ranks.dtype == torch.int64
+                assert result.dcp_ctx.subgroup_ranks.tolist() == list(
+                    range(dcp_start, dcp_start + dcp_size)
+                )
+            else:
+                assert result.dcp_ctx.subgroup_ranks is None
+        else:
+            assert result.dcp_roce is None
+            assert result.dcp_ctx.subgroup_ranks is None
+            assert len(pcie_head_calls) == 1
+            assert len(pcie_cand_calls) == 1
+            assert len(registered_subgroups) == world_size // dcp_size
+
+
+def test_prepared_lse_reduce_scatter_roce_subgroup_validation_and_slice(monkeypatch):
+    from types import SimpleNamespace
+
+    from ignition.components import roce
+
+    from hyperflare_recipes.components import head_exchange
+
+    world_rt = object.__new__(roce.AllReduce)
+    world_rt.world_size = 4
+    world_rt.rank = 2
+    world_rt._group = object()
+    world_rt.max_gather_bytes = 1 << 20
+
+    rows, dcp_world, local_heads, dim = 2, 2, 4, 16
+    heads = local_heads * dcp_world
+    pw = head_exchange.pack_width(dcp_world, heads, dim)
+    partial = torch.randn(rows, heads, dim, dtype=torch.bfloat16)
+    lse = torch.randn(rows, heads, dtype=torch.float32)
+    out = torch.empty(rows, local_heads, dim, dtype=torch.bfloat16)
+    send = torch.empty(rows, pw, dtype=torch.bfloat16)
+    world_recv = torch.empty(rows, 4 * pw, dtype=torch.bfloat16)
+    rank_t = torch.tensor([0], dtype=torch.int64)
+    subgroup_ranks = torch.tensor([2, 3], dtype=torch.int64)
+
+    # Missing subgroup_ranks when group_world < runtime.world_size fails eagerly.
+    with pytest.raises(ValueError, match="subgroup_ranks"):
+        head_exchange.PreparedLseReduceScatter(
+            partial,
+            lse,
+            out,
+            runtime=world_rt,
+            session=None,
+            coordinator=SimpleNamespace(hosts=("h0", "h1", "h2", "h3")),
+            name="test.combine",
+            staging=(send, world_recv),
+            rank=rank_t,
+            group_world=dcp_world,
+        )
+
+    # Mock PreparedAllGather and pack/merge to verify world gather + subgroup index_select slicing.
+    captured_gather = {}
+    captured_merge = {}
+
+    class _FakeAllGather:
+        def __init__(self, s, r, **kwargs):
+            captured_gather["send_shape"] = tuple(s.shape)
+            captured_gather["recv_shape"] = tuple(r.shape)
+
+        def functional(self, *, session):
+            return self
+
+        def __call__(self, s):
+            # Populate each world rank r in [0..3] with distinct marker values r + 1.
+            gathered = torch.zeros(rows, 4, pw, dtype=torch.bfloat16)
+            for r in range(4):
+                gathered[:, r, :] = float(r + 1)
+            return gathered.reshape(rows, 4 * pw)
+
+    monkeypatch.setattr(
+        "hyperflare_recipes.components.collectives.PreparedAllGather",
+        _FakeAllGather,
+    )
+    monkeypatch.setattr(head_exchange, "pack", lambda *a, **kw: None)
+    monkeypatch.setattr(
+        head_exchange,
+        "merge",
+        lambda received, p, l, o, r, w: captured_merge.update(
+            received=received.clone(), world=w
+        ),
+    )
+
+    op = head_exchange.PreparedLseReduceScatter(
+        partial,
+        lse,
+        out,
+        runtime=world_rt,
+        session=None,
+        coordinator=SimpleNamespace(hosts=("h0", "h1", "h2", "h3")),
+        name="test.combine",
+        staging=(send, world_recv),
+        rank=rank_t,
+        group_world=dcp_world,
+        subgroup_ranks=subgroup_ranks,
+    ).functional(session=None)
+
+    assert captured_gather == {
+        "send_shape": (rows, pw),
+        "recv_shape": (rows, 4 * pw),
+    }
+    op(partial, lse)
+    assert captured_merge["world"] == dcp_world
+    sliced = captured_merge["received"].view(rows, dcp_world, pw)
+    assert torch.all(sliced[:, 0, :] == 3.0)  # global rank 2
+    assert torch.all(sliced[:, 1, :] == 4.0)  # global rank 3

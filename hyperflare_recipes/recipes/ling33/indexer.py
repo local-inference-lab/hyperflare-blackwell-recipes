@@ -244,14 +244,28 @@ class PreparedLingCSAIndexer:
         )
 
         self.candidate_gather = None
+        self._candidate_transport_world = shards.world
+        self._candidate_subgroup_ranks = None
         if dcp is not None and shards.world > 1 and dcp.candidates is not None:
+            transport_world = getattr(dcp.candidates, "world_size", shards.world)
+            if dcp.remote and transport_world > shards.world:
+                if (
+                    dcp.subgroup_ranks is None
+                    or dcp.subgroup_ranks.shape != (shards.world,)
+                    or dcp.subgroup_ranks.dtype != torch.int64
+                ):
+                    raise ValueError(
+                        "multi-host subgroup DCP indexer requires a 1D int64 subgroup_ranks tensor"
+                    )
+                self._candidate_transport_world = int(transport_world)
+                self._candidate_subgroup_ranks = dcp.subgroup_ranks
             send_decl = shared_decl(
                 session, "indexer.8", (rows, self.pool_topk * 2), torch.float32, device
             )
             recv_decl = shared_decl(
                 session,
                 "indexer.9",
-                (rows, shards.world * self.pool_topk * 2),
+                (rows, self._candidate_transport_world * self.pool_topk * 2),
                 torch.float32,
                 device,
             )
@@ -487,6 +501,12 @@ class PreparedLingCSAIndexer:
                 )
             packed = pack_candidate_words(global_pools, global_scores)
             gathered = self.candidate_gather(packed)
+            if self._candidate_subgroup_ranks is not None:
+                gathered = (
+                    gathered.view(rows, self._candidate_transport_world, self.pool_topk * 2)
+                    .index_select(1, self._candidate_subgroup_ranks)
+                    .reshape(rows, self.shards.world * self.pool_topk * 2)
+                )
             all_pools, all_scores = unpack_candidate_words(
                 gathered, dcp_world=self.shards.world, pool_topk=self.pool_topk
             )

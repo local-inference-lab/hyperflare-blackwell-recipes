@@ -306,18 +306,15 @@ def _is_roce_fused_mhc_runtime(runtime) -> bool:
     if getattr(runtime, "_proxy", None) is None:
         return False
     try:
+        from b12x.comm.roce import intrinsics as _roce_intrinsics
         from ignition.components import roce
-        from ignition.components.roce import (
-            _cute_intrinsics as _roce_cute_intrinsics,
-            _oneshot_cute as _roce_oneshot_cute,
-        )
     except ImportError:
         return False
     if not isinstance(runtime, roce.AllReduce):
         return False
-    host_sleep = getattr(_roce_oneshot_cute, "HOST_POLL_SLEEP_NS", None)
-    gpu_sleep = getattr(_roce_oneshot_cute, "GPU_WAKE_SLEEP_NS", None)
-    pack_bytes = getattr(_roce_oneshot_cute, "PACK_BYTES", None)
+    host_sleep = getattr(_roce_intrinsics, "HOST_POLL_SLEEP_NS", None)
+    gpu_sleep = getattr(_roce_intrinsics, "GPU_WAKE_SLEEP_NS", None)
+    pack_bytes = getattr(_roce_intrinsics, "PACK_BYTES", None)
     if (
         type(host_sleep) is not int
         or host_sleep < 0
@@ -328,10 +325,10 @@ def _is_roce_fused_mhc_runtime(runtime) -> bool:
     ):
         return False
     for name in _ROCE_REQUIRED_INTRINSICS:
-        if not callable(getattr(_roce_cute_intrinsics, name, None)):
+        if not callable(getattr(_roce_intrinsics, name, None)):
             return False
     for spin_name in ("spin_until_eq_acquire_sys_u64", "spin_until_eq_acquire_gpu_u64"):
-        spin_fn = getattr(_roce_cute_intrinsics, spin_name, None)
+        spin_fn = getattr(_roce_intrinsics, spin_name, None)
         if not _callable_has_param(spin_fn, "sleep_ns", _FUNC_SLEEP_NS_CACHE):
             return False
     layout = getattr(runtime, "_layout", None)

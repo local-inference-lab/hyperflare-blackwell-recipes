@@ -14,8 +14,8 @@ from types import SimpleNamespace
 import pytest
 import torch
 
+from b12x.comm.roce.roce_oneshot import DEFAULT_BLOCKS, RoceOneshotAllReduce
 from ignition.components.roce._proxy import Layout
-from ignition.components.roce.roce_oneshot import DEFAULT_BLOCKS, RoceOneshotAllReduce
 
 from hyperflare_recipes.components._roce_mhc_post_y_norm_cute import (
     _mhc_grid_blocks,

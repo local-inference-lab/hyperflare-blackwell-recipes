@@ -1775,9 +1775,9 @@ def _make_live_roce_runtime(
 ):
     import threading
 
+    from b12x.comm.roce.roce_oneshot import default_pipe_threshold
     from ignition.components import roce
     from ignition.components.roce._proxy import Layout
-    from ignition.components.roce.roce_oneshot import default_pipe_threshold
 
     rt = object.__new__(roce.AllReduce)
     rt.world_size = world_size
@@ -1861,8 +1861,8 @@ def test_is_roce_fused_mhc_runtime_positive_and_negative(monkeypatch):
     from hyperflare_recipes.components.mhc_overlap import (
         roce_prepare_mhc_post_y_norm,
     )
+    from b12x.comm.roce import intrinsics as _roce_intrinsics
     from ignition.components import roce
-    from ignition.components.roce import _cute_intrinsics, _oneshot_cute
 
     live = _make_live_roce_runtime()
     assert _is_roce_fused_mhc_runtime(live) is True
@@ -1883,11 +1883,11 @@ def test_is_roce_fused_mhc_runtime_positive_and_negative(monkeypatch):
 
     for attr in ("HOST_POLL_SLEEP_NS", "GPU_WAKE_SLEEP_NS", "PACK_BYTES"):
         with monkeypatch.context() as patch:
-            patch.delattr(_oneshot_cute, attr)
+            patch.delattr(_roce_intrinsics, attr)
             assert _is_roce_fused_mhc_runtime(live) is False
 
     with monkeypatch.context() as patch:
-        patch.setattr(_oneshot_cute, "PACK_BYTES", 8)
+        patch.setattr(_roce_intrinsics, "PACK_BYTES", 8)
         assert _is_roce_fused_mhc_runtime(live) is False
 
     # Malformed runtime identity fields raise ValueError (not AttributeError) in prepare.
@@ -1909,13 +1909,13 @@ def test_is_roce_fused_mhc_runtime_positive_and_negative(monkeypatch):
         "ld_relaxed_sys_v4_u32",
     ):
         with monkeypatch.context() as patch:
-            patch.delattr(_cute_intrinsics, intr)
+            patch.delattr(_roce_intrinsics, intr)
             assert _is_roce_fused_mhc_runtime(live) is False
 
     # Spin intrinsics lacking sleep_ns parameter fail capability check cleanly.
     for spin_name in ("spin_until_eq_acquire_sys_u64", "spin_until_eq_acquire_gpu_u64"):
         with monkeypatch.context() as patch:
-            patch.setattr(_cute_intrinsics, spin_name, lambda addr, expected, limit=0: 0)
+            patch.setattr(_roce_intrinsics, spin_name, lambda addr, expected, limit=0: 0)
             assert _is_roce_fused_mhc_runtime(live) is False
 
     for field, bad_value in (

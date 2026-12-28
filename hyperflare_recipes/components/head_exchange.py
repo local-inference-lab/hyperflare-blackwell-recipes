@@ -189,7 +189,8 @@ class PreparedLseReduceScatter:
     """
 
     def __init__(self, partial, lse, output, *, runtime, session, coordinator, name, staging=None, rank=None,
-                 threads=None, block_limit=None, is_lse_base_on_e: bool = True):
+                 threads=None, block_limit=None, is_lse_base_on_e: bool = True,
+                 group_world: int | None = None, subgroup_ranks: torch.Tensor | None = None):
         import torch.distributed as dist
         from b12x.comm import pcie
         from b12x.preparation import CollectiveRequirement, PreparedCall
@@ -203,20 +204,40 @@ class PreparedLseReduceScatter:
             if not self.is_lse_base_on_e:
                 raise ValueError("RoCE head combination requires natural-log LSE (is_lse_base_on_e=True)")
             heads, dim = partial.shape[1:]
-            world = runtime.world_size
+            transport_world = runtime.world_size
+            world = transport_world if group_world is None else int(group_world)
+            if not 2 <= world <= transport_world or transport_world % world != 0:
+                raise ValueError("RoCE head combination group_world must divide the transport world size")
+            if world < transport_world:
+                if (
+                    subgroup_ranks is None
+                    or subgroup_ranks.shape != (world,)
+                    or subgroup_ranks.dtype != torch.int64
+                    or subgroup_ranks.device != partial.device
+                ):
+                    raise ValueError(
+                        "RoCE subgroup head combination requires a 1D int64 subgroup_ranks tensor on partial's device"
+                    )
+            else:
+                subgroup_ranks = None
             width = pack_width(world, heads, dim)
             send, received = (None, None) if staging is None else staging
             if (rank is None or send is None or heads % world or partial.dtype != torch.bfloat16
                     or lse.shape != (rows, heads) or lse.dtype != torch.float32
                     or output.shape != (rows, heads // world, dim) or output.dtype != torch.bfloat16
-                    or send.shape[1:] != (width,) or received.shape[1:] != (world * width,)
+                    or send.shape[1:] != (width,) or received.shape[1:] != (transport_world * width,)
                     or min(send.shape[0], received.shape[0]) < rows):
                 raise ValueError("RoCE head combination requires BF16 partials, FP32 LSE, staging and the rank")
             self.output, self.rank, self.world = output, rank, world
+            self.transport_world = transport_world
+            self.width = width
+            self.subgroup_ranks = subgroup_ranks
             self.send, self.received = send[:rows], received[:rows]
             self.gather = PreparedAllGather(self.send, self.received, runtime=runtime, session=session,
                                             coordinator=coordinator, name=f"{name}.gather")
             return
+        if group_world is not None or subgroup_ranks is not None:
+            raise ValueError("group_world and subgroup_ranks apply only to RoCE head combination")
         # Partials and outputs have the channel's value width, which a latent query may exceed.
         if (partial.shape != (rows, runtime.total_heads, runtime.head_dim) or partial.dtype != torch.bfloat16
                 or lse.shape != (rows, runtime.total_heads) or lse.dtype != torch.float32
@@ -262,6 +283,13 @@ class PreparedLseReduceScatter:
                 send = torch.zeros(self.send_layout[0], dtype=self.send_layout[1], device=partial.device)
             pack(partial, lse, send, self.rank, self.world)
             received = self.gather(send)
+            if self.subgroup_ranks is not None:
+                rows = partial.shape[0]
+                received = (
+                    received.view(rows, self.transport_world, self.width)
+                    .index_select(1, self.subgroup_ranks)
+                    .reshape(rows, self.world * self.width)
+                )
             merge(received, partial, lse, output, self.rank, self.world)
             return output
         _lse_reduce_scatter(partial, lse, output, self.handle)

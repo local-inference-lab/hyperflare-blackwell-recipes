@@ -497,8 +497,8 @@ def test_roce_reduce_scatter_addend_capability_gating(patched_roce, case, expect
 def test_roce_supports_reduce_scatter_addend_matches_live_b12x_contract(
     world_size, ring, ring_open, ring_rs_ag, shape, expect_fused
 ):
-    from ignition.components.roce import _preparation as roce_prep
-    from ignition.components.roce.roce_oneshot import RoceOneshotAllReduce
+    from b12x.comm.roce import _preparation as roce_prep
+    from b12x.comm.roce.roce_oneshot import RoceOneshotAllReduce
 
     runtime = object.__new__(RoceOneshotAllReduce)
     runtime.world_size = world_size
