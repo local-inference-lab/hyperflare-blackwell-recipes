@@ -44,6 +44,7 @@ from .gdp import (
     GDPScratch,
     MixedGDPPartitions,
     PreparedGDP,
+    gdp_uses_fused_short_conv,
     run_gdp_multi_layer_commit,
 )
 from .mlp import PreparedUngatedMLP, UngatedMLPScratch, UngatedMLPWeights
@@ -469,6 +470,7 @@ class DecoderScratch:
         allocate_w2_mx: bool = False,
         allocate_intermediate: bool | None = None,
         gather_logits: bool = True,
+        include_gdp_convolved_qkv: bool = True,
         include_mxfp8_gdp_gated: bool = False,
         include_bf16_gdp_gated: bool = True,
         include_mxfp8_indexer_q: bool = False,
@@ -536,6 +538,7 @@ class DecoderScratch:
         probe = _OverlayPool(None)
         GDPScratch.allocate(
             tokens, dim, config.gdp, device, world_size=world_size, buffers=probe,
+            include_convolved_qkv=include_gdp_convolved_qkv,
             include_mxfp8_gated=include_mxfp8_gdp_gated, include_bf16_gated=include_bf16_gdp_gated,
         )
         probe.reset(0)
@@ -556,6 +559,7 @@ class DecoderScratch:
         pool = _OverlayPool(slab)
         gdp = GDPScratch.allocate(
             tokens, dim, config.gdp, device, world_size=world_size, buffers=pool,
+            include_convolved_qkv=include_gdp_convolved_qkv,
             include_mxfp8_gated=include_mxfp8_gdp_gated, include_bf16_gated=include_bf16_gdp_gated,
         )
         pool.reset(0)
@@ -667,6 +671,7 @@ class DecoderScratch:
         config: Mistral5Config,
         *,
         world_size: int,
+        include_gdp_convolved_qkv: bool = True,
         include_mxfp8_gdp_gated: bool,
         include_bf16_gdp_gated: bool,
         allocate_w2_mx: bool,
@@ -690,6 +695,7 @@ class DecoderScratch:
         probe = _OverlaySlabPool(None)
         GDPScratch.allocate(
             half, dim, config.gdp, device, world_size=world_size, buffers=probe,
+            include_convolved_qkv=include_gdp_convolved_qkv,
             include_mxfp8_gated=include_mxfp8_gdp_gated, include_bf16_gated=include_bf16_gdp_gated,
         )
         probe.reset(0)
@@ -717,6 +723,7 @@ class DecoderScratch:
             ffn_mx_i = None if self.ffn_mx is None else self.ffn_mx.slice_rows(s, e)
             gdp_i = GDPScratch.allocate(
                 half, dim, config.gdp, device, world_size=world_size, buffers=pool_i,
+                include_convolved_qkv=include_gdp_convolved_qkv,
                 include_mxfp8_gated=include_mxfp8_gdp_gated, include_bf16_gated=include_bf16_gdp_gated,
             )
             pool_i.reset(0)
@@ -1206,6 +1213,7 @@ class PreparedMistral5Decoder:
                 remote=False if context is None else context.remote,
                 allocate_w2_mx=allocate_w2_mx,
                 gather_logits=self.gather_logits,
+                include_gdp_convolved_qkv=not gdp_uses_fused_short_conv(config.gdp, mode),
                 include_mxfp8_gdp_gated=use_mxfp8_gdp_wo,
                 include_bf16_gdp_gated=not all_gdp_wo_mxfp8,
                 include_mxfp8_indexer_q=use_mxfp8_idx_q,
@@ -1377,6 +1385,7 @@ class PreparedMistral5Decoder:
             dual_halves = self.scratch.split_two_halves(
                 config,
                 world_size=self.world_size,
+                include_gdp_convolved_qkv=(self.scratch.gdp.convolved_qkv is not None),
                 include_mxfp8_gdp_gated=(self.scratch.gdp.gated_mx is not None),
                 include_bf16_gdp_gated=(self.scratch.gdp.gated is not None),
                 allocate_w2_mx=(self.scratch.dense_ffn.w2_mx is not None),
