@@ -684,6 +684,60 @@ def test_ovis_ocr3_megakernel_torch_compile_fullgraph(is_mxfp8: bool, kv_fp8: bo
             assert torch.equal(v_comp[fi], v_eager_0[fi])
 
 
+@pytest.mark.parametrize("kv_fp8", [False, True], ids=["bf16_kv", "fp8_kv"])
+def test_ovis_ocr3_megakernel_sentinel_and_oob_page_table_guards(kv_fp8: bool):
+    """Verify sentinel -1, OOB phys_pg, OOB pg_idx, and OOB write slots do not fault."""
+    device = torch.device("cuda", 0)
+    batch_size = 2
+    problem = _make_synthetic_problem(
+        device,
+        batch_size=batch_size,
+        is_mxfp8=False,
+        kv_fp8=kv_fp8,
+        history_lens=(16, 16),
+        fresh_flags=(False, False),
+        seed=8021,
+    )
+    num_pages = problem["k_caches"][0].shape[0]
+    pt_cols = problem["page_table"].shape[1]
+    page_table = torch.full((batch_size, pt_cols), -1, dtype=torch.int32, device=device)
+    page_table[0, 0] = -1
+    page_table[0, 1] = num_pages + 5
+    lengths = torch.tensor([pt_cols * ovis_mg.PAGE_TOKENS + 19, 999_999], dtype=torch.int32, device=device)
+    slots = torch.tensor([num_pages * ovis_mg.PAGE_TOKENS + 3, -1], dtype=torch.int64, device=device)
+    live_counts = torch.tensor([1, 1], dtype=torch.int32, device=device)
+    k_orig = tuple(k.clone() for k in problem["k_caches"])
+    v_orig = tuple(v.clone() for v in problem["v_caches"])
+    res = problem["residual"].clone()
+    state_buf = problem["pool"].backing.clone()
+    scratch = torch.zeros(ovis_mg.megakernel_scratch_layout(batch_size)["total_bytes"], dtype=torch.uint8, device=device)
+
+    ovis_mg.cute_decode_megakernel_24l(
+        res,
+        problem["rope_pos"],
+        slots,
+        page_table,
+        lengths,
+        problem["query_start_loc"],
+        problem["state_rows"],
+        problem["is_fresh"],
+        live_counts,
+        problem["inv_freq"],
+        state_buf,
+        problem["gdn_offsets"],
+        int(problem["pool"].layout.row_bytes),
+        problem["stacked"],
+        scratch,
+        problem["k_caches"],
+        problem["v_caches"],
+    )
+    torch.cuda.synchronize(device)
+    assert torch.isfinite(res).all()
+    for li in range(ovis_mg.NUM_FULL_LAYERS):
+        assert torch.equal(problem["k_caches"][li].view(torch.uint8), k_orig[li].view(torch.uint8))
+        assert torch.equal(problem["v_caches"][li].view(torch.uint8), v_orig[li].view(torch.uint8))
+
+
 def test_ovis_ocr3_vision_sm120_fp8_attn():
     """Verify 2D RoPE split (BF16 & FP8) + SM120 FP8-TMA ViT ragged attention with FP32 cos/sin."""
     device = torch.device("cuda", 0)

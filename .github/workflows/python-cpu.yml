@@ -367,6 +367,7 @@ jobs:
             tests/recipes/test_qwen38_exact_checkpoints.py \
             tests/recipes/test_qwen38_weights.py \
             tests/recipes/test_qwen38_state.py \
+            tests/recipes/test_sentinel_oob_bounds.py \
             tests/recipes/test_ovis_ocr3.py \
             tests/recipes/test_step5.py \
             tests/recipes/test_step5_minimax_muse_weights_batch.py \

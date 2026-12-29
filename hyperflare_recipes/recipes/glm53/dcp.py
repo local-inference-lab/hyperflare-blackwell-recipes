@@ -59,9 +59,11 @@ class ContextShards:
         """
         owner = (positions // GROUP) % self.world
         local = (positions // (GROUP * self.world)) * GROUP + positions % GROUP
-        column = (local // PAGE_RECORDS).clamp(0, tables.shape[-1] - 1)
+        raw_column = torch.div(local, PAGE_RECORDS, rounding_mode="floor")
+        col_valid = (raw_column >= 0) & (raw_column < tables.shape[-1])
+        column = raw_column.clamp(0, tables.shape[-1] - 1)
         page = tables.gather(-1, column[..., None].long()).squeeze(-1).long()
-        live = (positions >= 0) & (owner == self.owner) & (page >= 0)
+        live = (positions >= 0) & col_valid & (owner == self.owner) & (page >= 0)
         return torch.where(live, page * PAGE_RECORDS + local % PAGE_RECORDS, -1)
 
     def local_tokens(self, lengths):

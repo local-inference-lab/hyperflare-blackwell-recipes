@@ -46,7 +46,6 @@ from b12x._lib.intrinsics.memory import (
     ld_global_nc_f32,
     ld_global_nc_u8,
     ld_global_nc_v4_u32,
-    ld_global_u32,
     st_global_f32,
     st_global_u8,
     st_global_u16,
@@ -117,6 +116,40 @@ def _ld_global_acquire_i32(addr: Int64, *, loc=None, ip=None) -> Int32:
             T.i32(),
             [Int64(addr).ir_value(loc=loc, ip=ip)],
             "ld.global.acquire.gpu.s32 $0, [$1];",
+            "=r,l",
+            has_side_effects=True,
+            is_align_stack=False,
+            asm_dialect=llvm.AsmDialect.AD_ATT,
+            loc=loc,
+            ip=ip,
+        )
+    )
+
+
+@dsl_user_op
+def _ld_global_i32(addr: Int64, *, loc=None, ip=None) -> Int32:
+    return Int32(
+        llvm.inline_asm(
+            T.i32(),
+            [Int64(addr).ir_value(loc=loc, ip=ip)],
+            "ld.global.s32 $0, [$1];",
+            "=r,l",
+            has_side_effects=True,
+            is_align_stack=False,
+            asm_dialect=llvm.AsmDialect.AD_ATT,
+            loc=loc,
+            ip=ip,
+        )
+    )
+
+
+@dsl_user_op
+def _ld_global_nc_i32(addr: Int64, *, loc=None, ip=None) -> Int32:
+    return Int32(
+        llvm.inline_asm(
+            T.i32(),
+            [Int64(addr).ir_value(loc=loc, ip=ip)],
+            "ld.global.nc.s32 $0, [$1];",
             "=r,l",
             has_side_effects=True,
             is_align_stack=False,
@@ -560,6 +593,10 @@ class _PersistentDotsDecodeMegakernel:
         v16: cute.Pointer, v17: cute.Pointer, v18: cute.Pointer, v19: cute.Pointer,
         v20: cute.Pointer, v21: cute.Pointer, v22: cute.Pointer, v23: cute.Pointer,
         v24: cute.Pointer, v25: cute.Pointer, v26: cute.Pointer, v27: cute.Pointer,
+        live_counts: cute.Pointer,
+        use_live_counts: Int32,
+        page_table_cols: Int32,
+        num_pages: Int32,
         num_ctas: Int32,
         stream: cuda.CUstream,
     ):
@@ -571,6 +608,10 @@ class _PersistentDotsDecodeMegakernel:
             k14, k15, k16, k17, k18, k19, k20, k21, k22, k23, k24, k25, k26, k27,
             v0, v1, v2, v3, v4, v5, v6, v7, v8, v9, v10, v11, v12, v13,
             v14, v15, v16, v17, v18, v19, v20, v21, v22, v23, v24, v25, v26, v27,
+            live_counts,
+            use_live_counts,
+            page_table_cols,
+            num_pages,
         ).launch(
             grid=(num_ctas, 1, 1),
             block=(MEGAKERNEL_THREADS, 1, 1),
@@ -615,6 +656,10 @@ class _PersistentDotsDecodeMegakernel:
         v16: cute.Pointer, v17: cute.Pointer, v18: cute.Pointer, v19: cute.Pointer,
         v20: cute.Pointer, v21: cute.Pointer, v22: cute.Pointer, v23: cute.Pointer,
         v24: cute.Pointer, v25: cute.Pointer, v26: cute.Pointer, v27: cute.Pointer,
+        live_counts: cute.Pointer,
+        use_live_counts: Int32,
+        page_table_cols: Int32,
+        num_pages: Int32,
     ):
         cute.arch.griddepcontrol_wait()
         bid_x, _, _ = cute.arch.block_idx()
@@ -654,6 +699,10 @@ class _PersistentDotsDecodeMegakernel:
         cos_base = Int64(cos_table.toint())
         sin_base = Int64(sin_table.toint())
         pt_base = Int64(page_table.toint())
+        live_seqs = Int32(self.batch_size)
+        if use_live_counts != Int32(0):
+            live_seqs = _ld_global_nc_i32(Int64(live_counts.toint()) + Int64(4))
+        total_kv_slots = Int64(num_pages) * Int64(PAGE_TOKENS)
 
         scr_base = Int64(scratch.toint())
         xnorm_base = scr_base + Int64(self.layout["x_norm"])
@@ -803,7 +852,7 @@ class _PersistentDotsDecodeMegakernel:
                                         st_global_u16(dst_q + Int64((d_lo + Int32(64)) * 2), _f32_to_bf16_bits(rot_b))
                                     else:
                                         sl = slots[Int64(tok)]
-                                        if sl >= Int64(0):
+                                        if (sl >= Int64(0)) & (sl < total_kv_slots):
                                             kv_h = head - Int32(12)
                                             if cutlass.const_expr(self.kv_fp8):
                                                 dst_k = k_cache_ptr + (sl * Int64(KV_HEADS) + Int64(kv_h)) * Int64(HEAD_DIM)
@@ -815,7 +864,7 @@ class _PersistentDotsDecodeMegakernel:
                                                 st_global_u16(dst_k + Int64((d_lo + Int32(64)) * 2), _f32_to_bf16_bits(rot_b))
                                 else:
                                     sl = slots[Int64(tok)]
-                                    if sl >= Int64(0):
+                                    if (sl >= Int64(0)) & (sl < total_kv_slots):
                                         kv_h = head - Int32(14)
                                         if cutlass.const_expr(self.kv_fp8):
                                             dst_v = v_cache_ptr + (sl * Int64(KV_HEADS) + Int64(kv_h)) * Int64(HEAD_DIM)
@@ -843,10 +892,12 @@ class _PersistentDotsDecodeMegakernel:
                 kv_h = grp_id % Int32(KV_HEADS)
                 b_idx = grp_id // Int32(KV_HEADS)
 
-                seq_len = Int32(lengths[Int64(b_idx)])
+                seq_len = Int32(0)
+                if b_idx < live_seqs:
+                    seq_len = Int32(lengths[Int64(b_idx)])
                 act_splits = cutlass.min(Int32(self.splits), cutlass.max(Int32(1), (seq_len + Int32(31)) // Int32(32)))
 
-                if s_id < act_splits:
+                if (b_idx < live_seqs) & (s_id < act_splits):
                     q_h = kv_h * Int32(6) + warp
                     q_addr = qbuf_base + (Int64(b_idx) * Int64(Q_HEADS) + Int64(q_h)) * Int64(HEAD_DIM * 2) + Int64(lane * 8)
                     q_u0, q_u1 = _ld_global_cg_v2_u32(q_addr)
@@ -868,7 +919,7 @@ class _PersistentDotsDecodeMegakernel:
                         tps = (seq_len + act_splits - Int32(1)) // act_splits
                         t_start = s_id * tps
                         t_end = cutlass.min(seq_len, t_start + tps)
-                        pt_row = pt_base + Int64(b_idx) * Int64(self.page_table_stride * 4)
+                        pt_row = pt_base + Int64(b_idx) * Int64(self.page_table_stride) * Int64(4)
 
                         t_cur = t_start
                         while t_cur < t_end:
@@ -880,43 +931,50 @@ class _PersistentDotsDecodeMegakernel:
                                     t_pos = t_cur + ti
                                     pg_idx = t_pos // Int32(PAGE_TOKENS)
                                     pg_off = t_pos % Int32(PAGE_TOKENS)
-                                    phys_pg = Int64(ld_global_u32(pt_row + Int64(pg_idx) * Int64(4)))
-                                    sl_idx = phys_pg * Int64(PAGE_TOKENS) + Int64(pg_off)
                                     sm_off = ti * Int32(64) + ch * Int32(8)
-                                    if cutlass.const_expr(self.kv_fp8):
-                                        kv_b = (sl_idx * Int64(KV_HEADS) + Int64(kv_h)) * Int64(HEAD_DIM) + Int64(ch * 16)
-                                        kp0, kp1, kp2, kp3 = ld_global_cg_v4_u32(k_cache_ptr + kv_b)
-                                        vp0, vp1, vp2, vp3 = ld_global_cg_v4_u32(v_cache_ptr + kv_b)
-                                        k_smem[sm_off + Int32(0)], k_smem[sm_off + Int32(1)] = _e4m3x4_to_bf16x2x2(kp0)
-                                        k_smem[sm_off + Int32(2)], k_smem[sm_off + Int32(3)] = _e4m3x4_to_bf16x2x2(kp1)
-                                        k_smem[sm_off + Int32(4)], k_smem[sm_off + Int32(5)] = _e4m3x4_to_bf16x2x2(kp2)
-                                        k_smem[sm_off + Int32(6)], k_smem[sm_off + Int32(7)] = _e4m3x4_to_bf16x2x2(kp3)
-                                        v_smem[sm_off + Int32(0)], v_smem[sm_off + Int32(1)] = _e4m3x4_to_bf16x2x2(vp0)
-                                        v_smem[sm_off + Int32(2)], v_smem[sm_off + Int32(3)] = _e4m3x4_to_bf16x2x2(vp1)
-                                        v_smem[sm_off + Int32(4)], v_smem[sm_off + Int32(5)] = _e4m3x4_to_bf16x2x2(vp2)
-                                        v_smem[sm_off + Int32(6)], v_smem[sm_off + Int32(7)] = _e4m3x4_to_bf16x2x2(vp3)
+                                    phys_pg = Int64(-1)
+                                    if (pg_idx >= Int32(0)) & (pg_idx < page_table_cols):
+                                        phys_pg = Int64(_ld_global_i32(pt_row + Int64(pg_idx) * Int64(4)))
+                                    if (phys_pg >= Int64(0)) & (phys_pg < Int64(num_pages)):
+                                        sl_idx = phys_pg * Int64(PAGE_TOKENS) + Int64(pg_off)
+                                        if cutlass.const_expr(self.kv_fp8):
+                                            kv_b = (sl_idx * Int64(KV_HEADS) + Int64(kv_h)) * Int64(HEAD_DIM) + Int64(ch * 16)
+                                            kp0, kp1, kp2, kp3 = ld_global_cg_v4_u32(k_cache_ptr + kv_b)
+                                            vp0, vp1, vp2, vp3 = ld_global_cg_v4_u32(v_cache_ptr + kv_b)
+                                            k_smem[sm_off + Int32(0)], k_smem[sm_off + Int32(1)] = _e4m3x4_to_bf16x2x2(kp0)
+                                            k_smem[sm_off + Int32(2)], k_smem[sm_off + Int32(3)] = _e4m3x4_to_bf16x2x2(kp1)
+                                            k_smem[sm_off + Int32(4)], k_smem[sm_off + Int32(5)] = _e4m3x4_to_bf16x2x2(kp2)
+                                            k_smem[sm_off + Int32(6)], k_smem[sm_off + Int32(7)] = _e4m3x4_to_bf16x2x2(kp3)
+                                            v_smem[sm_off + Int32(0)], v_smem[sm_off + Int32(1)] = _e4m3x4_to_bf16x2x2(vp0)
+                                            v_smem[sm_off + Int32(2)], v_smem[sm_off + Int32(3)] = _e4m3x4_to_bf16x2x2(vp1)
+                                            v_smem[sm_off + Int32(4)], v_smem[sm_off + Int32(5)] = _e4m3x4_to_bf16x2x2(vp2)
+                                            v_smem[sm_off + Int32(6)], v_smem[sm_off + Int32(7)] = _e4m3x4_to_bf16x2x2(vp3)
+                                        else:
+                                            kv_b = (sl_idx * Int64(KV_HEADS) + Int64(kv_h)) * Int64(HEAD_DIM * 2) + Int64(ch * 32)
+                                            ka0, ka1, ka2, ka3 = ld_global_cg_v4_u32(k_cache_ptr + kv_b)
+                                            kb0, kb1, kb2, kb3 = ld_global_cg_v4_u32(k_cache_ptr + kv_b + Int64(16))
+                                            va0, va1, va2, va3 = ld_global_cg_v4_u32(v_cache_ptr + kv_b)
+                                            vb0, vb1, vb2, vb3 = ld_global_cg_v4_u32(v_cache_ptr + kv_b + Int64(16))
+                                            k_smem[sm_off + Int32(0)] = ka0
+                                            k_smem[sm_off + Int32(1)] = ka1
+                                            k_smem[sm_off + Int32(2)] = ka2
+                                            k_smem[sm_off + Int32(3)] = ka3
+                                            k_smem[sm_off + Int32(4)] = kb0
+                                            k_smem[sm_off + Int32(5)] = kb1
+                                            k_smem[sm_off + Int32(6)] = kb2
+                                            k_smem[sm_off + Int32(7)] = kb3
+                                            v_smem[sm_off + Int32(0)] = va0
+                                            v_smem[sm_off + Int32(1)] = va1
+                                            v_smem[sm_off + Int32(2)] = va2
+                                            v_smem[sm_off + Int32(3)] = va3
+                                            v_smem[sm_off + Int32(4)] = vb0
+                                            v_smem[sm_off + Int32(5)] = vb1
+                                            v_smem[sm_off + Int32(6)] = vb2
+                                            v_smem[sm_off + Int32(7)] = vb3
                                     else:
-                                        kv_b = (sl_idx * Int64(KV_HEADS) + Int64(kv_h)) * Int64(HEAD_DIM * 2) + Int64(ch * 32)
-                                        ka0, ka1, ka2, ka3 = ld_global_cg_v4_u32(k_cache_ptr + kv_b)
-                                        kb0, kb1, kb2, kb3 = ld_global_cg_v4_u32(k_cache_ptr + kv_b + Int64(16))
-                                        va0, va1, va2, va3 = ld_global_cg_v4_u32(v_cache_ptr + kv_b)
-                                        vb0, vb1, vb2, vb3 = ld_global_cg_v4_u32(v_cache_ptr + kv_b + Int64(16))
-                                        k_smem[sm_off + Int32(0)] = ka0
-                                        k_smem[sm_off + Int32(1)] = ka1
-                                        k_smem[sm_off + Int32(2)] = ka2
-                                        k_smem[sm_off + Int32(3)] = ka3
-                                        k_smem[sm_off + Int32(4)] = kb0
-                                        k_smem[sm_off + Int32(5)] = kb1
-                                        k_smem[sm_off + Int32(6)] = kb2
-                                        k_smem[sm_off + Int32(7)] = kb3
-                                        v_smem[sm_off + Int32(0)] = va0
-                                        v_smem[sm_off + Int32(1)] = va1
-                                        v_smem[sm_off + Int32(2)] = va2
-                                        v_smem[sm_off + Int32(3)] = va3
-                                        v_smem[sm_off + Int32(4)] = vb0
-                                        v_smem[sm_off + Int32(5)] = vb1
-                                        v_smem[sm_off + Int32(6)] = vb2
-                                        v_smem[sm_off + Int32(7)] = vb3
+                                        for z_i in cutlass.range_constexpr(8):
+                                            k_smem[sm_off + Int32(z_i)] = Uint32(0)
+                                            v_smem[sm_off + Int32(z_i)] = Uint32(0)
                             cute.arch.sync_threads()
 
                             if tile_n == Int32(16):
@@ -993,6 +1051,10 @@ class _PersistentDotsDecodeMegakernel:
                             sml_dst = sml_base + s_idx * Int64(8)
                             st_global_f32(sml_dst, m_val)
                             st_global_f32(sml_dst + Int64(4), l_val)
+                elif (b_idx >= live_seqs) & (s_id == Int32(0)):
+                    q_h = kv_h * Int32(6) + warp
+                    dst_a = attn_base + (Int64(b_idx) * Int64(Q_HEADS) + Int64(q_h)) * Int64(HEAD_DIM * 2) + Int64(lane * 8)
+                    st_global_v2_u32(dst_a, Uint32(0), Uint32(0))
                 task_id = task_id + gdim
 
             bar_slot = self._grid_barrier(bar_addr, bar_slot, bid, tid, gdim)
@@ -1002,7 +1064,9 @@ class _PersistentDotsDecodeMegakernel:
                 while red_id < Int32(self.batch_size * KV_HEADS):
                     b_idx = red_id // Int32(KV_HEADS)
                     kv_h = red_id % Int32(KV_HEADS)
-                    seq_len = Int32(lengths[Int64(b_idx)])
+                    seq_len = Int32(0)
+                    if b_idx < live_seqs:
+                        seq_len = Int32(lengths[Int64(b_idx)])
                     act_splits = cutlass.min(Int32(self.splits), cutlass.max(Int32(1), (seq_len + Int32(31)) // Int32(32)))
                     if act_splits > Int32(1):
                         q_h = kv_h * Int32(6) + warp
@@ -1507,13 +1571,17 @@ def get_compiled_megakernel(
                 _dummy_ptr(Uint8, 256),
             ]
             dummy_args.extend(_dummy_ptr(kv_ctype, 16) for _ in range(56))
+            dummy_args.append(_dummy_ptr(Int32, 4))
+            dummy_args.append(Int32(0))
+            dummy_args.append(Int32(page_table_stride))
+            dummy_args.append(Int32(1))
             dummy_args.append(Int32(MEGAKERNEL_MIN_CTAS))
             dummy_args.append(current_cuda_stream())
             with torch.cuda.device(device):
                 compiled = b12x_compile(
                     entry,
                     *dummy_args,
-                    compile_spec=KernelCompileSpec.from_key("dots.decode_megakernel", 1, key),
+                    compile_spec=KernelCompileSpec.from_key("dots.decode_megakernel", 2, key),
                 )
             _CACHE[key] = compiled
     resolved_ctas = (
@@ -1552,6 +1620,7 @@ def _op_decode_megakernel(
     v_caches: list[torch.Tensor],
     kv_fp8: bool,
     num_ctas: int,
+    live_counts: torch.Tensor | None = None,
 ) -> None:
     requested_ctas = None if int(num_ctas) == 0 else int(num_ctas)
     if requested_ctas is not None and requested_ctas < MEGAKERNEL_MIN_CTAS:
@@ -1559,8 +1628,21 @@ def _op_decode_megakernel(
             f"dots_ocr decode megakernel requires at least {MEGAKERNEL_MIN_CTAS} CTAs, got {requested_ctas}"
         )
     batch_size = int(residual.shape[0])
+    if (
+        page_table.ndim != 2
+        or page_table.dtype != torch.int32
+        or page_table.shape[0] < batch_size
+        or page_table.stride(1) != 1
+    ):
+        raise ValueError(
+            "dots_ocr decode megakernel requires 2D int32 page_table with contiguous columns "
+            f"and at least {batch_size} rows, got shape={tuple(page_table.shape)} "
+            f"dtype={page_table.dtype} stride={tuple(page_table.stride())}"
+        )
     max_pos = int(cos_table.shape[0])
     pt_stride = int(page_table.stride(0))
+    pt_cols = int(page_table.shape[1])
+    num_pages = min(int(t.shape[0]) for t in (*k_caches, *v_caches))
     compiled, resolved_ctas = get_compiled_megakernel(
         residual.device, batch_size, kv_fp8, max_pos, pt_stride, num_ctas=requested_ctas
     )
@@ -1593,6 +1675,14 @@ def _op_decode_megakernel(
     ]
     args.extend(_ptr(t, kv_ctype, 16) for t in k_caches)
     args.extend(_ptr(t, kv_ctype, 16) for t in v_caches)
+    if live_counts is not None:
+        args.append(_ptr(live_counts, Int32, 4))
+        args.append(Int32(1))
+    else:
+        args.append(_ptr(lengths, Int32, 4))
+        args.append(Int32(0))
+    args.append(Int32(pt_cols))
+    args.append(Int32(num_pages))
     args.append(Int32(resolved_ctas))
     args.append(stream)
     with torch.cuda.device(residual.device):
@@ -1605,7 +1695,7 @@ def _fake_decode_megakernel(
     residual, positions, slots, page_table, lengths, cos_table, sin_table,
     norm1_all, norm2_all, w_qkv_all, s_qkv_all, b_qkv_all, w_o_all, s_o_all,
     w_gu_all, s_gu_all, w_down_all, s_down_all, scratch, k_caches, v_caches,
-    kv_fp8, num_ctas,
+    kv_fp8, num_ctas, live_counts=None,
 ) -> None:
     pass
 
@@ -1624,6 +1714,7 @@ def cute_decode_megakernel_28l(
     v_caches: list[torch.Tensor],
     *,
     num_ctas: int | None = None,
+    live_counts: torch.Tensor | None = None,
 ) -> None:
     kv_fp8 = k_caches[0].dtype == torch.float8_e4m3fn
     if num_ctas is None:
@@ -1658,4 +1749,5 @@ def cute_decode_megakernel_28l(
         list(v_caches),
         kv_fp8,
         launch_ctas,
+        live_counts,
     )

@@ -46,7 +46,6 @@ from b12x._lib.intrinsics.memory import (
     ld_global_nc_evict_v8_u32,
     ld_global_nc_u8,
     ld_global_nc_v4_u32,
-    ld_global_u32,
     st_global_f32,
     st_global_u8,
     st_global_u16,
@@ -287,6 +286,23 @@ def _ld_global_nc_u16_to_f32(addr: Int64, *, loc=None, ip=None) -> Float32:
             "{ .reg .u16 h; .reg .u32 u; ld.global.nc.u16 h, [$1]; cvt.u32.u16 u, h; shl.b32 u, u, 16; mov.b32 $0, u; }",
             "=f,l",
             has_side_effects=False,
+            is_align_stack=False,
+            asm_dialect=llvm.AsmDialect.AD_ATT,
+            loc=loc,
+            ip=ip,
+        )
+    )
+
+
+@dsl_user_op
+def _ld_global_i32(addr: Int64, *, loc=None, ip=None) -> Int32:
+    return Int32(
+        llvm.inline_asm(
+            T.i32(),
+            [Int64(addr).ir_value(loc=loc, ip=ip)],
+            "ld.global.s32 $0, [$1];",
+            "=r,l",
+            has_side_effects=True,
             is_align_stack=False,
             asm_dialect=llvm.AsmDialect.AD_ATT,
             loc=loc,
@@ -962,6 +978,8 @@ class _PersistentNemotronDecodeMegakernel10L:
         k5: cute.Pointer, k6: cute.Pointer, k7: cute.Pointer, k8: cute.Pointer, k9: cute.Pointer,
         v0: cute.Pointer, v1: cute.Pointer, v2: cute.Pointer, v3: cute.Pointer, v4: cute.Pointer,
         v5: cute.Pointer, v6: cute.Pointer, v7: cute.Pointer, v8: cute.Pointer, v9: cute.Pointer,
+        page_table_cols: Int32,
+        num_pages: Int32,
         num_ctas: Int32,
         stream: cuda.CUstream,
     ):
@@ -976,6 +994,8 @@ class _PersistentNemotronDecodeMegakernel10L:
             scratch,
             k0, k1, k2, k3, k4, k5, k6, k7, k8, k9,
             v0, v1, v2, v3, v4, v5, v6, v7, v8, v9,
+            page_table_cols,
+            num_pages,
         ).launch(grid=(num_ctas, 1, 1), block=(128, 1, 1), stream=stream, cooperative=True, use_pdl=True)
 
     @cute.kernel
@@ -1015,6 +1035,8 @@ class _PersistentNemotronDecodeMegakernel10L:
         k5: cute.Pointer, k6: cute.Pointer, k7: cute.Pointer, k8: cute.Pointer, k9: cute.Pointer,
         v0: cute.Pointer, v1: cute.Pointer, v2: cute.Pointer, v3: cute.Pointer, v4: cute.Pointer,
         v5: cute.Pointer, v6: cute.Pointer, v7: cute.Pointer, v8: cute.Pointer, v9: cute.Pointer,
+        page_table_cols: Int32,
+        num_pages: Int32,
     ):
         cute.arch.griddepcontrol_wait()
         bid, _, _ = cute.arch.block_idx()
@@ -1053,6 +1075,7 @@ class _PersistentNemotronDecodeMegakernel10L:
 
         live_tokens = _ld_global_nc_i32(Int64(live_counts.toint()))
         live_seqs = _ld_global_nc_i32(Int64(live_counts.toint()) + Int64(4))
+        total_kv_slots = Int64(num_pages) * Int64(PAGE_TOKENS)
 
         scr_base = Int64(scratch.toint())
         bar_addr = scr_base + Int64(self.layout["barrier"])
@@ -1135,7 +1158,7 @@ class _PersistentNemotronDecodeMegakernel10L:
                                 st_global_u16(dst_q + Int64(row_b * 2), _f32_to_bf16_bits(vb))
                             else:
                                 sl = _ld_global_nc_i64(slots_base + Int64(tok * 8))
-                                if sl >= Int64(0):
+                                if (sl >= Int64(0)) & (sl < total_kv_slots):
                                     if t_q < Int32(96):
                                         # K: rows 1024..1535 -> k_cache[slot, kh, d]
                                         ka = row_a - Int32(1024)
@@ -1209,7 +1232,7 @@ class _PersistentNemotronDecodeMegakernel10L:
                         tps = (seq_len + act_splits - Int32(1)) // act_splits
                         t_start = s_id * tps
                         t_end = cutlass.min(seq_len, t_start + tps)
-                        pt_row = pt_base + Int64(seq) * Int64(self.page_table_stride * 4)
+                        pt_row = pt_base + Int64(seq) * Int64(self.page_table_stride) * Int64(4)
 
                         t_cur = t_start
                         while t_cur < t_end:
@@ -1221,29 +1244,36 @@ class _PersistentNemotronDecodeMegakernel10L:
                                 t_pos = t_cur + ti
                                 pg_idx = t_pos // Int32(PAGE_TOKENS)
                                 pg_off = t_pos % Int32(PAGE_TOKENS)
-                                phys_pg = Int64(ld_global_u32(pt_row + Int64(pg_idx * 4)))
-                                sl_idx = phys_pg * Int64(PAGE_TOKENS) + Int64(pg_off)
                                 sm_off = ti * Int32(32) + ch * Int32(4)
-                                if cutlass.const_expr(self.kv_fp8):
-                                    kv_b = (sl_idx * Int64(KV_HEADS) + Int64(kv_h)) * Int64(HEAD_DIM) + Int64(ch * 8)
-                                    kp0, kp1 = ld_global_cg_v2_u32(k_cache_ptr + kv_b)
-                                    vp0, vp1 = ld_global_cg_v2_u32(v_cache_ptr + kv_b)
-                                    k_smem[sm_off + Int32(0)], k_smem[sm_off + Int32(1)] = _e4m3x4_to_bf16x2x2(kp0)
-                                    k_smem[sm_off + Int32(2)], k_smem[sm_off + Int32(3)] = _e4m3x4_to_bf16x2x2(kp1)
-                                    v_smem[sm_off + Int32(0)], v_smem[sm_off + Int32(1)] = _e4m3x4_to_bf16x2x2(vp0)
-                                    v_smem[sm_off + Int32(2)], v_smem[sm_off + Int32(3)] = _e4m3x4_to_bf16x2x2(vp1)
+                                phys_pg = Int64(-1)
+                                if (pg_idx >= Int32(0)) & (pg_idx < page_table_cols):
+                                    phys_pg = Int64(_ld_global_i32(pt_row + Int64(pg_idx) * Int64(4)))
+                                if (phys_pg >= Int64(0)) & (phys_pg < Int64(num_pages)):
+                                    sl_idx = phys_pg * Int64(PAGE_TOKENS) + Int64(pg_off)
+                                    if cutlass.const_expr(self.kv_fp8):
+                                        kv_b = (sl_idx * Int64(KV_HEADS) + Int64(kv_h)) * Int64(HEAD_DIM) + Int64(ch * 8)
+                                        kp0, kp1 = ld_global_cg_v2_u32(k_cache_ptr + kv_b)
+                                        vp0, vp1 = ld_global_cg_v2_u32(v_cache_ptr + kv_b)
+                                        k_smem[sm_off + Int32(0)], k_smem[sm_off + Int32(1)] = _e4m3x4_to_bf16x2x2(kp0)
+                                        k_smem[sm_off + Int32(2)], k_smem[sm_off + Int32(3)] = _e4m3x4_to_bf16x2x2(kp1)
+                                        v_smem[sm_off + Int32(0)], v_smem[sm_off + Int32(1)] = _e4m3x4_to_bf16x2x2(vp0)
+                                        v_smem[sm_off + Int32(2)], v_smem[sm_off + Int32(3)] = _e4m3x4_to_bf16x2x2(vp1)
+                                    else:
+                                        kv_b = (sl_idx * Int64(KV_HEADS) + Int64(kv_h)) * Int64(HEAD_DIM * 2) + Int64(ch * 16)
+                                        ka0, ka1, ka2, ka3 = ld_global_cg_v4_u32(k_cache_ptr + kv_b)
+                                        va0, va1, va2, va3 = ld_global_cg_v4_u32(v_cache_ptr + kv_b)
+                                        k_smem[sm_off + Int32(0)] = ka0
+                                        k_smem[sm_off + Int32(1)] = ka1
+                                        k_smem[sm_off + Int32(2)] = ka2
+                                        k_smem[sm_off + Int32(3)] = ka3
+                                        v_smem[sm_off + Int32(0)] = va0
+                                        v_smem[sm_off + Int32(1)] = va1
+                                        v_smem[sm_off + Int32(2)] = va2
+                                        v_smem[sm_off + Int32(3)] = va3
                                 else:
-                                    kv_b = (sl_idx * Int64(KV_HEADS) + Int64(kv_h)) * Int64(HEAD_DIM * 2) + Int64(ch * 16)
-                                    ka0, ka1, ka2, ka3 = ld_global_cg_v4_u32(k_cache_ptr + kv_b)
-                                    va0, va1, va2, va3 = ld_global_cg_v4_u32(v_cache_ptr + kv_b)
-                                    k_smem[sm_off + Int32(0)] = ka0
-                                    k_smem[sm_off + Int32(1)] = ka1
-                                    k_smem[sm_off + Int32(2)] = ka2
-                                    k_smem[sm_off + Int32(3)] = ka3
-                                    v_smem[sm_off + Int32(0)] = va0
-                                    v_smem[sm_off + Int32(1)] = va1
-                                    v_smem[sm_off + Int32(2)] = va2
-                                    v_smem[sm_off + Int32(3)] = va3
+                                    for z_i in cutlass.range_constexpr(4):
+                                        k_smem[sm_off + Int32(z_i)] = Uint32(0)
+                                        v_smem[sm_off + Int32(z_i)] = Uint32(0)
                             cute.arch.sync_threads()
 
                             if w_active:
@@ -1569,9 +1599,11 @@ def get_compiled_megakernel(
                     _dummy_ptr(BFloat16, 16),  # b_fc2_all
                     _dummy_ptr(Uint8, 16),     # scratch
                     *[_dummy_ptr(kv_t, 16) for _ in range(20)],
+                    Int32(page_table_stride),  # page_table_cols
+                    Int32(1),                  # num_pages
                     Int32(1),                  # runtime cooperative grid_x
                     current_cuda_stream(),
-                    compile_spec=KernelCompileSpec.from_key("nemotron_parse.decode_megakernel_10l", 2, key),
+                    compile_spec=KernelCompileSpec.from_key("nemotron_parse.decode_megakernel_10l", 3, key),
                 )
             _CACHE[key] = compiled
         return compiled
@@ -1629,7 +1661,23 @@ def _op_decode_megakernel_10l(
 ) -> None:
     if num_ctas < 0:
         raise ValueError(f"num_ctas must be nonnegative (0 = auto), got {num_ctas}")
+    if (
+        page_table.ndim != 2
+        or page_table.dtype != torch.int32
+        or page_table.shape[0] < batch_size
+        or page_table.stride(1) != 1
+    ):
+        raise ValueError(
+            "Nemotron-Parse decode megakernel requires 2D int32 page_table with contiguous columns "
+            f"and at least {batch_size} rows, got shape={tuple(page_table.shape)} "
+            f"dtype={page_table.dtype} stride={tuple(page_table.stride())}"
+        )
     pt_stride = int(page_table.stride(0))
+    pt_cols = int(page_table.shape[1])
+    num_pages = min(
+        int(t.shape[0])
+        for t in (k0, k1, k2, k3, k4, k5, k6, k7, k8, k9, v0, v1, v2, v3, v4, v5, v6, v7, v8, v9)
+    )
     compiled = get_compiled_megakernel(out_hidden.device, batch_size, width, is_mxfp8, kv_fp8, pt_stride)
     if num_ctas == 0:
         dev_idx = out_hidden.device.index if out_hidden.device.index is not None else torch.cuda.current_device()
@@ -1685,6 +1733,8 @@ def _op_decode_megakernel_10l(
                 _ptr(k5, kv_t, 16), _ptr(k6, kv_t, 16), _ptr(k7, kv_t, 16), _ptr(k8, kv_t, 16), _ptr(k9, kv_t, 16),
                 _ptr(v0, kv_t, 16), _ptr(v1, kv_t, 16), _ptr(v2, kv_t, 16), _ptr(v3, kv_t, 16), _ptr(v4, kv_t, 16),
                 _ptr(v5, kv_t, 16), _ptr(v6, kv_t, 16), _ptr(v7, kv_t, 16), _ptr(v8, kv_t, 16), _ptr(v9, kv_t, 16),
+                Int32(pt_cols),
+                Int32(num_pages),
                 Int32(launch_ctas),
                 current_cuda_stream(),
             ),

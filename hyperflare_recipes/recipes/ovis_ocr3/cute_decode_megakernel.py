@@ -48,7 +48,6 @@ from b12x._lib.intrinsics.memory import (
     ld_global_nc_u8,
     ld_global_nc_v2_u32,
     ld_global_nc_v4_u32,
-    ld_global_u32,
     ld_global_v2_u32,
     ld_global_v4_f32,
     st_global_f32,
@@ -208,6 +207,23 @@ def _ld_global_nc_i64(addr: Int64, *, loc=None, ip=None) -> Int64:
             "ld.global.nc.s64 $0, [$1];",
             "=l,l",
             has_side_effects=False,
+            is_align_stack=False,
+            asm_dialect=llvm.AsmDialect.AD_ATT,
+            loc=loc,
+            ip=ip,
+        )
+    )
+
+
+@dsl_user_op
+def _ld_global_i32(addr: Int64, *, loc=None, ip=None) -> Int32:
+    return Int32(
+        llvm.inline_asm(
+            T.i32(),
+            [Int64(addr).ir_value(loc=loc, ip=ip)],
+            "ld.global.s32 $0, [$1];",
+            "=r,l",
+            has_side_effects=True,
             is_align_stack=False,
             asm_dialect=llvm.AsmDialect.AD_ATT,
             loc=loc,
@@ -781,6 +797,8 @@ class _PersistentOvis3DecodeMegakernel24L:
         scratch: cute.Pointer,
         k0: cute.Pointer, k1: cute.Pointer, k2: cute.Pointer, k3: cute.Pointer, k4: cute.Pointer, k5: cute.Pointer,
         v0: cute.Pointer, v1: cute.Pointer, v2: cute.Pointer, v3: cute.Pointer, v4: cute.Pointer, v5: cute.Pointer,
+        page_table_cols: Int32,
+        num_pages: Int32,
         num_ctas: Int32,
         stream: cuda.CUstream,
     ):
@@ -793,6 +811,8 @@ class _PersistentOvis3DecodeMegakernel24L:
             w_full_qgkv_all, s_full_qgkv_all, w_full_o_all, s_full_o_all, full_q_norm_all, full_k_norm_all,
             scratch,
             k0, k1, k2, k3, k4, k5, v0, v1, v2, v3, v4, v5,
+            page_table_cols,
+            num_pages,
         ).launch(grid=(num_ctas, 1, 1), block=(128, 1, 1), stream=stream, cooperative=True, use_pdl=True)
 
     @cute.kernel
@@ -835,6 +855,8 @@ class _PersistentOvis3DecodeMegakernel24L:
         scratch: cute.Pointer,
         k0: cute.Pointer, k1: cute.Pointer, k2: cute.Pointer, k3: cute.Pointer, k4: cute.Pointer, k5: cute.Pointer,
         v0: cute.Pointer, v1: cute.Pointer, v2: cute.Pointer, v3: cute.Pointer, v4: cute.Pointer, v5: cute.Pointer,
+        page_table_cols: Int32,
+        num_pages: Int32,
     ):
         cute.arch.griddepcontrol_wait()
         bid, _, _ = cute.arch.block_idx()
@@ -879,6 +901,7 @@ class _PersistentOvis3DecodeMegakernel24L:
 
         live_tokens = _ld_global_nc_i32(Int64(live_counts.toint()))
         live_seqs = _ld_global_nc_i32(Int64(live_counts.toint()) + Int64(4))
+        total_kv_slots = Int64(num_pages) * Int64(PAGE_TOKENS)
 
         scr_base = Int64(scratch.toint())
         bar_addr = scr_base + Int64(self.layout["barrier"])
@@ -1392,7 +1415,7 @@ class _PersistentOvis3DecodeMegakernel24L:
                             _pack_f32x2_to_bf16x2_exact(vals[4], vals[5]),
                             _pack_f32x2_to_bf16x2_exact(vals[6], vals[7]),
                         )
-                    elif sl >= Int64(0):
+                    elif (sl >= Int64(0)) & (sl < total_kv_slots):
                         kh = wh - Int32(8)
                         v_src = qgkv_row + Int64((4608 + kh * 256) * 2 + lane * 16)
                         v0_u, v1_u, v2_u, v3_u = ld_global_cg_v4_u32(v_src)
@@ -1453,7 +1476,7 @@ class _PersistentOvis3DecodeMegakernel24L:
                             tps = (seq_len + act_splits - Int32(1)) // act_splits
                             t_start = s_id * tps
                             t_end = cutlass.min(seq_len, t_start + tps)
-                            pt_row = pt_base + Int64(seq) * Int64(self.page_table_stride * 4)
+                            pt_row = pt_base + Int64(seq) * Int64(self.page_table_stride) * Int64(4)
 
                             t_cur = t_start
                             while t_cur < t_end:
@@ -1464,43 +1487,50 @@ class _PersistentOvis3DecodeMegakernel24L:
                                     t_pos = t_cur + ti
                                     pg_idx = t_pos // Int32(PAGE_TOKENS)
                                     pg_off = t_pos % Int32(PAGE_TOKENS)
-                                    phys_pg = Int64(ld_global_u32(pt_row + Int64(pg_idx * 4)))
-                                    sl_idx = phys_pg * Int64(PAGE_TOKENS) + Int64(pg_off)
                                     sm_off = ti * Int32(128) + ch * Int32(8)
-                                    if cutlass.const_expr(self.kv_fp8):
-                                        kv_b = (sl_idx * Int64(KV_HEADS) + Int64(kv_h)) * Int64(HEAD_DIM) + Int64(ch * 16)
-                                        kp0, kp1, kp2, kp3 = ld_global_cg_v4_u32(k_cache_ptr + kv_b)
-                                        vp0, vp1, vp2, vp3 = ld_global_cg_v4_u32(v_cache_ptr + kv_b)
-                                        k_smem[sm_off + Int32(0)], k_smem[sm_off + Int32(1)] = _e4m3x4_to_bf16x2x2(kp0)
-                                        k_smem[sm_off + Int32(2)], k_smem[sm_off + Int32(3)] = _e4m3x4_to_bf16x2x2(kp1)
-                                        k_smem[sm_off + Int32(4)], k_smem[sm_off + Int32(5)] = _e4m3x4_to_bf16x2x2(kp2)
-                                        k_smem[sm_off + Int32(6)], k_smem[sm_off + Int32(7)] = _e4m3x4_to_bf16x2x2(kp3)
-                                        v_smem[sm_off + Int32(0)], v_smem[sm_off + Int32(1)] = _e4m3x4_to_bf16x2x2(vp0)
-                                        v_smem[sm_off + Int32(2)], v_smem[sm_off + Int32(3)] = _e4m3x4_to_bf16x2x2(vp1)
-                                        v_smem[sm_off + Int32(4)], v_smem[sm_off + Int32(5)] = _e4m3x4_to_bf16x2x2(vp2)
-                                        v_smem[sm_off + Int32(6)], v_smem[sm_off + Int32(7)] = _e4m3x4_to_bf16x2x2(vp3)
+                                    phys_pg = Int64(-1)
+                                    if (pg_idx >= Int32(0)) & (pg_idx < page_table_cols):
+                                        phys_pg = Int64(_ld_global_i32(pt_row + Int64(pg_idx) * Int64(4)))
+                                    if (phys_pg >= Int64(0)) & (phys_pg < Int64(num_pages)):
+                                        sl_idx = phys_pg * Int64(PAGE_TOKENS) + Int64(pg_off)
+                                        if cutlass.const_expr(self.kv_fp8):
+                                            kv_b = (sl_idx * Int64(KV_HEADS) + Int64(kv_h)) * Int64(HEAD_DIM) + Int64(ch * 16)
+                                            kp0, kp1, kp2, kp3 = ld_global_cg_v4_u32(k_cache_ptr + kv_b)
+                                            vp0, vp1, vp2, vp3 = ld_global_cg_v4_u32(v_cache_ptr + kv_b)
+                                            k_smem[sm_off + Int32(0)], k_smem[sm_off + Int32(1)] = _e4m3x4_to_bf16x2x2(kp0)
+                                            k_smem[sm_off + Int32(2)], k_smem[sm_off + Int32(3)] = _e4m3x4_to_bf16x2x2(kp1)
+                                            k_smem[sm_off + Int32(4)], k_smem[sm_off + Int32(5)] = _e4m3x4_to_bf16x2x2(kp2)
+                                            k_smem[sm_off + Int32(6)], k_smem[sm_off + Int32(7)] = _e4m3x4_to_bf16x2x2(kp3)
+                                            v_smem[sm_off + Int32(0)], v_smem[sm_off + Int32(1)] = _e4m3x4_to_bf16x2x2(vp0)
+                                            v_smem[sm_off + Int32(2)], v_smem[sm_off + Int32(3)] = _e4m3x4_to_bf16x2x2(vp1)
+                                            v_smem[sm_off + Int32(4)], v_smem[sm_off + Int32(5)] = _e4m3x4_to_bf16x2x2(vp2)
+                                            v_smem[sm_off + Int32(6)], v_smem[sm_off + Int32(7)] = _e4m3x4_to_bf16x2x2(vp3)
+                                        else:
+                                            kv_b = (sl_idx * Int64(KV_HEADS) + Int64(kv_h)) * Int64(HEAD_DIM * 2) + Int64(ch * 32)
+                                            ka0, ka1, ka2, ka3 = ld_global_cg_v4_u32(k_cache_ptr + kv_b)
+                                            kb0, kb1, kb2, kb3 = ld_global_cg_v4_u32(k_cache_ptr + kv_b + Int64(16))
+                                            va0, va1, va2, va3 = ld_global_cg_v4_u32(v_cache_ptr + kv_b)
+                                            vb0, vb1, vb2, vb3 = ld_global_cg_v4_u32(v_cache_ptr + kv_b + Int64(16))
+                                            k_smem[sm_off + Int32(0)] = ka0
+                                            k_smem[sm_off + Int32(1)] = ka1
+                                            k_smem[sm_off + Int32(2)] = ka2
+                                            k_smem[sm_off + Int32(3)] = ka3
+                                            k_smem[sm_off + Int32(4)] = kb0
+                                            k_smem[sm_off + Int32(5)] = kb1
+                                            k_smem[sm_off + Int32(6)] = kb2
+                                            k_smem[sm_off + Int32(7)] = kb3
+                                            v_smem[sm_off + Int32(0)] = va0
+                                            v_smem[sm_off + Int32(1)] = va1
+                                            v_smem[sm_off + Int32(2)] = va2
+                                            v_smem[sm_off + Int32(3)] = va3
+                                            v_smem[sm_off + Int32(4)] = vb0
+                                            v_smem[sm_off + Int32(5)] = vb1
+                                            v_smem[sm_off + Int32(6)] = vb2
+                                            v_smem[sm_off + Int32(7)] = vb3
                                     else:
-                                        kv_b = (sl_idx * Int64(KV_HEADS) + Int64(kv_h)) * Int64(HEAD_DIM * 2) + Int64(ch * 32)
-                                        ka0, ka1, ka2, ka3 = ld_global_cg_v4_u32(k_cache_ptr + kv_b)
-                                        kb0, kb1, kb2, kb3 = ld_global_cg_v4_u32(k_cache_ptr + kv_b + Int64(16))
-                                        va0, va1, va2, va3 = ld_global_cg_v4_u32(v_cache_ptr + kv_b)
-                                        vb0, vb1, vb2, vb3 = ld_global_cg_v4_u32(v_cache_ptr + kv_b + Int64(16))
-                                        k_smem[sm_off + Int32(0)] = ka0
-                                        k_smem[sm_off + Int32(1)] = ka1
-                                        k_smem[sm_off + Int32(2)] = ka2
-                                        k_smem[sm_off + Int32(3)] = ka3
-                                        k_smem[sm_off + Int32(4)] = kb0
-                                        k_smem[sm_off + Int32(5)] = kb1
-                                        k_smem[sm_off + Int32(6)] = kb2
-                                        k_smem[sm_off + Int32(7)] = kb3
-                                        v_smem[sm_off + Int32(0)] = va0
-                                        v_smem[sm_off + Int32(1)] = va1
-                                        v_smem[sm_off + Int32(2)] = va2
-                                        v_smem[sm_off + Int32(3)] = va3
-                                        v_smem[sm_off + Int32(4)] = vb0
-                                        v_smem[sm_off + Int32(5)] = vb1
-                                        v_smem[sm_off + Int32(6)] = vb2
-                                        v_smem[sm_off + Int32(7)] = vb3
+                                        for z_i in cutlass.range_constexpr(8):
+                                            k_smem[sm_off + Int32(z_i)] = Uint32(0)
+                                            v_smem[sm_off + Int32(z_i)] = Uint32(0)
                                 cute.arch.sync_threads()
 
                                 if tile_n == Int32(8):
@@ -1927,6 +1957,8 @@ def get_compiled_megakernel(
                     _dummy_ptr(BFloat16, 16),  # full_k_norm_all
                     _dummy_ptr(Uint8, 16),     # scratch
                     *[_dummy_ptr(kv_t, 16) for _ in range(12)],
+                    Int32(page_table_stride),  # page_table_cols
+                    Int32(1),                  # num_pages
                     Int32(1),                  # runtime cooperative grid_x
                     current_cuda_stream(),
                     compile_spec=KernelCompileSpec.from_key("ovis3.decode_megakernel_24l", 3, key),
@@ -2003,6 +2035,10 @@ def _op_decode_megakernel_24l(
             f"got shape={tuple(page_table.shape)} dtype={page_table.dtype} stride={tuple(page_table.stride())}"
         )
     pt_stride = int(page_table.stride(0))
+    pt_cols = int(page_table.shape[1])
+    num_pages = min(
+        int(t.shape[0]) for t in (k0, k1, k2, k3, k4, k5, v0, v1, v2, v3, v4, v5)
+    )
     compiled = get_compiled_megakernel(residual.device, batch_size, is_mxfp8, kv_fp8, pt_stride)
     launch_ctas = optimal_num_ctas(residual.device, batch_size, compiled) if num_ctas == 0 else int(num_ctas)
     _record_megakernel_cooperative_capture(
@@ -2055,6 +2091,8 @@ def _op_decode_megakernel_24l(
                 _ptr(k3, kv_t, 16), _ptr(k4, kv_t, 16), _ptr(k5, kv_t, 16),
                 _ptr(v0, kv_t, 16), _ptr(v1, kv_t, 16), _ptr(v2, kv_t, 16),
                 _ptr(v3, kv_t, 16), _ptr(v4, kv_t, 16), _ptr(v5, kv_t, 16),
+                Int32(pt_cols),
+                Int32(num_pages),
                 Int32(launch_ctas),
                 current_cuda_stream(),
             ),

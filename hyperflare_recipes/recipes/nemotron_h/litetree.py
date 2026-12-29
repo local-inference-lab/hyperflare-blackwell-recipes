@@ -1067,7 +1067,7 @@ def _commit_tree_convolution_kernel(
     layer = tl.program_id(0)
     row = tl.program_id(1)
     tile = tl.program_id(2)
-    count = tl.load(Counts + row)
+    count = tl.minimum(tl.load(Counts + row), W)
     state = tl.load(Rows + row).to(tl.int64)
     ch = tile * BLOCK + tl.arange(0, BLOCK)
     live = (count > 1) & (state > 0) & (ch < CHANNELS)
@@ -1102,28 +1102,38 @@ def _compact_paged_kv_bytes_kernel(
     Cache, PageTable, Starts, Counts, TreePath,
     page_stride, tok_stride, pt_stride,
     BYTES_PER_TOK: tl.constexpr, PAGE_TOKENS: tl.constexpr,
+    NUM_PAGES: tl.constexpr, PT_COLS: tl.constexpr,
     W: tl.constexpr, BLOCK: tl.constexpr,
 ):
     """In-place ascending compaction of accepted tree KV tokens from P+path[r] -> P+r."""
     b = tl.program_id(0)
     tile = tl.program_id(1)
-    count = tl.load(Counts + b)
+    count = tl.minimum(tl.load(Counts + b), W)
     if count <= 1:
         return
-    start = tl.load(Starts + b)
-    offs = tile * BLOCK + tl.arange(0, BLOCK)
+    start = tl.load(Starts + b).to(tl.int64)
+    if start < 0:
+        return
+    b_i64 = b.to(tl.int64)
+    pt_row = PageTable + b_i64 * tl.cast(pt_stride, tl.int64)
+    page_stride_i64 = tl.cast(page_stride, tl.int64)
+    tok_stride_i64 = tl.cast(tok_stride, tl.int64)
+    offs = (tile * BLOCK + tl.arange(0, BLOCK)).to(tl.int64)
     om = offs < BYTES_PER_TOK
     for r in range(1, W):
         if r < count:
-            node = tl.load(TreePath + b * W + r)
-            if node != r:
+            node = tl.load(TreePath + b_i64 * W + r).to(tl.int64)
+            if (node >= 0) & (node != r):
                 src_pos = start + node
                 dst_pos = start + r
-                src_pg = tl.load(PageTable + b * pt_stride + src_pos // PAGE_TOKENS).to(tl.int64)
-                dst_pg = tl.load(PageTable + b * pt_stride + dst_pos // PAGE_TOKENS).to(tl.int64)
-                if (src_pg >= 0) & (dst_pg >= 0):
-                    src_ptr = Cache + src_pg * page_stride + (src_pos % PAGE_TOKENS) * tok_stride + offs
-                    dst_ptr = Cache + dst_pg * page_stride + (dst_pos % PAGE_TOKENS) * tok_stride + offs
+                src_col = src_pos // PAGE_TOKENS
+                dst_col = dst_pos // PAGE_TOKENS
+                cols_ok = (src_pos >= 0) & (dst_pos >= 0) & (src_col < PT_COLS) & (dst_col < PT_COLS)
+                src_pg = tl.load(pt_row + src_col, mask=cols_ok, other=-1).to(tl.int64)
+                dst_pg = tl.load(pt_row + dst_col, mask=cols_ok, other=-1).to(tl.int64)
+                if cols_ok & (src_pg >= 0) & (src_pg < NUM_PAGES) & (dst_pg >= 0) & (dst_pg < NUM_PAGES):
+                    src_ptr = Cache + src_pg * page_stride_i64 + (src_pos % PAGE_TOKENS) * tok_stride_i64 + offs
+                    dst_ptr = Cache + dst_pg * page_stride_i64 + (dst_pos % PAGE_TOKENS) * tok_stride_i64 + offs
                     tl.store(dst_ptr, tl.load(src_ptr, mask=om, other=0), mask=om)
 
 
@@ -1139,12 +1149,19 @@ def compact_paged_kv_layer(
     flat = cache_u8.view(torch.uint8).view(cache_u8.shape[0], page_tokens, -1)
     bytes_per_tok = flat.shape[2]
     batch, width = tree_path.shape
+    if page_table.ndim != 2 or page_table.shape[0] < batch or page_table.stride(1) != 1:
+        raise ValueError(
+            "compact_paged_kv_layer requires a 2D page_table with contiguous columns "
+            f"and at least {batch} rows, got shape={tuple(page_table.shape)} stride={tuple(page_table.stride())}"
+        )
     block = min(512, max(64, triton.next_power_of_2(bytes_per_tok)))
     grid = (batch, triton.cdiv(bytes_per_tok, block))
     torch.library.wrap_triton(_compact_paged_kv_bytes_kernel)[grid](
         flat, page_table, starts, counts, tree_path,
         flat.stride(0), flat.stride(1), page_table.stride(0),
-        BYTES_PER_TOK=bytes_per_tok, PAGE_TOKENS=page_tokens, W=width, BLOCK=block,
+        BYTES_PER_TOK=bytes_per_tok, PAGE_TOKENS=page_tokens,
+        NUM_PAGES=flat.shape[0], PT_COLS=page_table.shape[1],
+        W=width, BLOCK=block,
         num_warps=4,
     )
 

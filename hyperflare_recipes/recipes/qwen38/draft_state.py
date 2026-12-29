@@ -37,38 +37,43 @@ def _pack_draft_metadata(Slots, Lengths, Starts, TokenIds, token_stride, Hidden,
     row_table = tl.minimum(tl.maximum(row_slot, 0), table_rows - 1).to(tl.int64) * table_stride
 
     columns = chunk * CHUNK + tl.arange(0, CHUNK)
-    hidden = tl.load(Hidden + source * hidden_stride + columns, columns < HIDDEN, other=0.)
-    tl.store(OutHidden + token * HIDDEN + columns, tl.where(active, hidden, 0.), columns < HIDDEN)
+    hidden = tl.load(Hidden + source.to(tl.int64) * hidden_stride + columns, columns < HIDDEN, other=0.)
+    tl.store(OutHidden + token.to(tl.int64) * HIDDEN + columns, tl.where(active, hidden, 0.), columns < HIDDEN)
 
     if token < ROWS:
         own_slot = tl.load(Slots + token)
+        own_slot_valid = (own_slot >= 0) & (own_slot < table_rows)
         own_table = tl.minimum(tl.maximum(own_slot, 0), table_rows - 1).to(tl.int64) * table_stride
         pages = chunk * PAGE_BLOCK + tl.arange(0, PAGE_BLOCK)
-        entries = tl.load(Tables + own_table + pages, pages < PAGES)
-        tl.store(MainTable + token * PAGES + pages, entries, pages < PAGES)
-        tl.store(CompressedTable + token * PAGES + pages, entries, pages < PAGES)
+        entries = tl.load(Tables + own_table + pages, (pages < PAGES) & own_slot_valid, other=-1)
+        tl.store(MainTable + token.to(tl.int64) * PAGES + pages, entries, pages < PAGES)
+        tl.store(CompressedTable + token.to(tl.int64) * PAGES + pages, entries, pages < PAGES)
 
     if chunk == 0:
         logical = tl.load(Starts + row) + local
-        tl.store(OutTokens + token, tl.load(TokenIds + source * token_stride))
+        tl.store(OutTokens + token, tl.load(TokenIds + source.to(tl.int64) * token_stride))
         tl.store(RequestIds + token, tl.where(active, row, -1).to(tl.int64))
         tl.store(QueryPositions + token, tl.where(active, logical, -1))
         axes = tl.arange(0, 4)
-        rope = tl.load(Rope + source * rope_row_stride + axes * rope_column_stride, axes < 3)
-        tl.store(RopePositions + token * 3 + axes, tl.where(active, rope, -1), axes < 3)
-        page_index = tl.where(logical < 0, -((63 - logical) // 64), logical // 64)
-        page_index = tl.minimum(tl.maximum(page_index, 0), PAGES - 1)
-        page = tl.load(Tables + row_table + page_index).to(tl.int64)
-        offset = logical - (logical // 64) * 64
-        offset = tl.where(offset < 0, offset + 64, offset)
-        tl.store(SlotMapping + token, tl.where(active, page * 64 + offset, -1))
+        rope = tl.load(Rope + source.to(tl.int64) * rope_row_stride + axes * rope_column_stride, axes < 3)
+        tl.store(RopePositions + token.to(tl.int64) * 3 + axes, tl.where(active, rope, -1), axes < 3)
+        raw_page_index = tl.where(logical < 0, -((63 - logical) // 64), logical // 64)
+        row_slot_valid = (row_slot >= 0) & (row_slot < table_rows)
+        page_valid = active & row_slot_valid & (logical >= 0) & (raw_page_index < PAGES)
+        safe_page_index = tl.minimum(tl.maximum(raw_page_index, 0), PAGES - 1).to(tl.int64)
+        page = tl.load(Tables + row_table + safe_page_index, mask=page_valid, other=-1).to(tl.int64)
+        slot_valid = page_valid & (page >= 0)
+        offset = logical - raw_page_index * 64
+        tl.store(SlotMapping + token, tl.where(slot_valid, page * 64 + offset, -1))
         if token < ROWS:
             own_length = tl.load(Lengths + token)
             own_end = tl.sum(tl.where(rows == token, ends, 0), 0)
             tl.store(QueryStartLoc + token + 1, own_end.to(tl.int32))
             if token == 0:
                 tl.store(QueryStartLoc, 0)
-            tl.store(RawSlots + token, tl.where(own_length > 0, tl.load(Slots + token).to(tl.int64) + 1, -1))
+            own_slot = tl.load(Slots + token)
+            own_slot_valid = (own_slot >= 0) & (own_slot < table_rows)
+            tl.store(RawSlots + token, tl.where((own_length > 0) & own_slot_valid, own_slot.to(tl.int64) + 1, -1))
             tl.store(SequenceLengths + token,
                      tl.where(own_length > 0, tl.load(Starts + token) + own_length, 0).to(tl.int32))
             tl.store(NumAccepted + token, 1)
@@ -121,15 +126,21 @@ class DraftMetadata:
         m.query_positions.copy_(torch.where(active, logical, -1))
         m.rope_positions.copy_(rope.reshape(-1, 3)[source])
         m.rope_positions.masked_fill_(~active[:, None], -1)
-        m.raw_state_slot_ids.copy_(torch.where(lengths > 0, slots.long() + 1, -1))
+        own_slot_valid = (slots >= 0) & (slots < tables.shape[0])
+        m.raw_state_slot_ids.copy_(torch.where((lengths > 0) & own_slot_valid, slots.long() + 1, -1))
         m.sequence_lengths.copy_(torch.where(lengths > 0, starts + lengths, 0))
         m.num_accepted_tokens.fill_(1)
         m.is_prefilling.fill_(True)
         safe_slots = slots.long().clamp(0, tables.shape[0] - 1)
-        m.main_block_table.copy_(tables[safe_slots])
+        m.main_block_table.copy_(torch.where(own_slot_valid[:, None], tables[safe_slots], -1))
         m.compressed_block_table.copy_(m.main_block_table)
-        page = m.main_block_table[row, (logical // 64).clamp(0, tables.shape[1] - 1)]
-        m.slot_mapping.copy_(torch.where(active, page.long() * 64 + logical % 64, -1))
+        row_slot = slots[row]
+        row_slot_valid = (row_slot >= 0) & (row_slot < tables.shape[0])
+        raw_page_index = torch.div(logical, 64, rounding_mode="floor")
+        page_valid = active & row_slot_valid & (logical >= 0) & (raw_page_index < tables.shape[1])
+        page = m.main_block_table[row, raw_page_index.clamp(0, tables.shape[1] - 1)]
+        slot_valid = page_valid & (page >= 0)
+        m.slot_mapping.copy_(torch.where(slot_valid, page.long() * 64 + logical.remainder(64), -1))
         self.output_indices.copy_((ends - 1).clamp_min(0))
 
     def set(self, slots, lengths, starts, token_ids, hidden, rope, tables, *, capacity):

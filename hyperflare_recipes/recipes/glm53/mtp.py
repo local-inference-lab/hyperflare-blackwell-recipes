@@ -104,10 +104,15 @@ def _draft_metadata(Lengths, Starts, Slots, Tokens, Hidden, Tables, StateRows, R
         tl.store(Positions + program, tl.where(active, position, -1))
         owner = (position // 4) % WORLD
         index = (position // (4 * WORLD)) * 4 + position % 4
-        column = tl.minimum(tl.maximum(index // 256, 0), blocks - 1)
-        slot_row = tl.minimum(tl.maximum(tl.load(Slots + row), 0), table_rows - 1)
-        page = tl.load(Tables + slot_row * blocks + column).to(tl.int64)
-        live = active & (position >= 0) & (page >= 0)
+        raw_column = index // 256
+        raw_slot = tl.load(Slots + row)
+        slot_valid = (raw_slot >= 0) & (raw_slot < table_rows)
+        col_valid = (position >= 0) & (raw_column >= 0) & (raw_column < blocks)
+        page_mask = active & slot_valid & col_valid
+        slot_row = tl.minimum(tl.maximum(raw_slot, 0), table_rows - 1).to(tl.int64)
+        safe_column = tl.minimum(tl.maximum(raw_column, 0), blocks - 1).to(tl.int64)
+        page = tl.load(Tables + slot_row * tl.cast(blocks, tl.int64) + safe_column, mask=page_mask, other=-1).to(tl.int64)
+        live = page_mask & (page >= 0)
         if WORLD > 1:
             live &= owner == tl.load(Rank)
         tl.store(TokenSlots + program, tl.where(live, page * 256 + index % 256, -1))
@@ -116,18 +121,21 @@ def _draft_metadata(Lengths, Starts, Slots, Tokens, Hidden, Tables, StateRows, R
         length = tl.sum(tl.where(request == r, lengths, 0), 0)
         end = tl.sum(tl.where(request == r, ends, 0), 0)
         tl.store(Output + r, tl.minimum(tl.maximum(end - 1, 0), ROWS - 1))
-        slot_row = tl.minimum(tl.maximum(tl.load(Slots + r), 0), table_rows - 1)
-        state = tl.load(StateRows + slot_row * state_stride)
-        tl.store(StateSlots + r, tl.where(length > 0, state, -1))
+        raw_slot = tl.load(Slots + r)
+        slot_valid = (raw_slot >= 0) & (raw_slot < table_rows)
+        slot_row = tl.minimum(tl.maximum(raw_slot, 0), table_rows - 1).to(tl.int64)
+        state = tl.load(StateRows + slot_row * tl.cast(state_stride, tl.int64), mask=slot_valid, other=-1)
+        tl.store(StateSlots + r, tl.where((length > 0) & slot_valid, state, -1))
         tl.store(QueryStart + 1 + r, end.to(tl.int32))
         if r == 0:
             tl.store(QueryStart, 0)
             tl.store(NumTokens, total.to(tl.int32))
+        blocks_i64 = tl.cast(blocks, tl.int64)
         for start in tl.range(0, blocks, COLUMN_BLOCK):
             offsets = start + tl.arange(0, COLUMN_BLOCK)
             inside = offsets < blocks
-            values = tl.load(Tables + slot_row * blocks + offsets, mask=inside)
-            tl.store(BlockTable + r * blocks + offsets, values, mask=inside)
+            values = tl.load(Tables + slot_row * blocks_i64 + offsets, mask=inside & slot_valid, other=-1)
+            tl.store(BlockTable + r.to(tl.int64) * blocks_i64 + offsets, values, mask=inside)
 
 
 @dataclass(init=False)
@@ -199,12 +207,14 @@ class DraftMetadata:
         self.num_tokens.copy_(ends[-1:])
         m.query_start_loc[0].zero_()
         m.query_start_loc[1:].copy_(ends)
-        m.state_slots.copy_(torch.where(lengths > 0, state_rows[slots.long().clamp(0, tables.shape[0] - 1), 0], -1))
+        slot_valid = (slots >= 0) & (slots < tables.shape[0])
+        safe_slots = slots.long().clamp(0, tables.shape[0] - 1)
+        m.state_slots.copy_(torch.where((lengths > 0) & slot_valid, state_rows[safe_slots, 0], -1))
         m.requests.copy_(torch.where(active, row, 0))
         position = starts[row] + local
         m.positions.copy_(torch.where(active, position, -1))
-        m.block_table.copy_(tables[slots.long().clamp(0, tables.shape[0] - 1)])
-        m.token_slots.copy_(torch.where(active, self.shards.token_slots(position, m.block_table[row]), -1))
+        m.block_table.copy_(torch.where(slot_valid[:, None], tables[safe_slots], -1))
+        m.token_slots.copy_(torch.where(active & slot_valid[row], self.shards.token_slots(position, m.block_table[row]), -1))
 
 
 @triton.jit

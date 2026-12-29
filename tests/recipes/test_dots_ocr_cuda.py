@@ -516,6 +516,64 @@ def test_decode_megakernel_torch_compile_fullgraph_no_breaks():
     assert torch.isfinite(res_c).all()
 
 
+@pytest.mark.parametrize("kv_fp8", [False, True], ids=["bf16_kv", "fp8_kv"])
+def test_decode_megakernel_sentinel_and_oob_page_table_guards(kv_fp8: bool):
+    """Verify sentinel -1, OOB phys_pg, OOB pg_idx, OOB slots, and live_seqs=0 do not fault."""
+    device = torch.device("cuda", 0)
+    torch.cuda.set_device(device)
+    max_pos = 512
+    num_pages = 2
+    stacked, _ = _build_synthetic_28l_weights(device, seed=991)
+    cos_table, sin_table = build_rope_tables(max_pos, mg.HEAD_DIM, 1_000_000.0, device)
+    gen = torch.Generator(device=device).manual_seed(992)
+    kv_dtype = torch.float8_e4m3fn if kv_fp8 else torch.bfloat16
+    residual_init = (0.2 * torch.randn((1, mg.HIDDEN), generator=gen, device=device)).to(torch.bfloat16)
+    k_caches = [
+        (0.1 * torch.randn((num_pages, mg.PAGE_TOKENS, mg.KV_HEADS, mg.HEAD_DIM), generator=gen, device=device)).to(
+            kv_dtype
+        )
+        for _ in range(mg.NUM_LAYERS)
+    ]
+    v_caches = [
+        (0.1 * torch.randn((num_pages, mg.PAGE_TOKENS, mg.KV_HEADS, mg.HEAD_DIM), generator=gen, device=device)).to(
+            kv_dtype
+        )
+        for _ in range(mg.NUM_LAYERS)
+    ]
+    k_orig = [t.clone() for t in k_caches]
+    v_orig = [t.clone() for t in v_caches]
+    scratch = torch.zeros(mg.megakernel_scratch_layout(1)["total_bytes"], dtype=torch.uint8, device=device)
+
+    # Case 1: Active row with sentinel -1 page, OOB phys_pg=99, OOB length > cols*PAGE_TOKENS, and OOB write slot.
+    res = residual_init.clone()
+    positions = torch.tensor([10], dtype=torch.int64, device=device)
+    slots = torch.tensor([num_pages * mg.PAGE_TOKENS + 5], dtype=torch.int64, device=device)
+    page_table = torch.tensor([[-1, 99]], dtype=torch.int32, device=device)
+    lengths = torch.tensor([3 * mg.PAGE_TOKENS + 7], dtype=torch.int32, device=device)
+    live_counts = torch.tensor([1, 1], dtype=torch.int32, device=device)
+    mg.cute_decode_megakernel_28l(
+        res, positions, slots, page_table, lengths, cos_table, sin_table,
+        stacked, scratch, k_caches, v_caches, live_counts=live_counts,
+    )
+    torch.cuda.synchronize(device)
+    assert torch.isfinite(res).all()
+    for li in range(mg.NUM_LAYERS):
+        assert torch.equal(k_caches[li].view(torch.uint8), k_orig[li].view(torch.uint8))
+        assert torch.equal(v_caches[li].view(torch.uint8), v_orig[li].view(torch.uint8))
+
+    # Case 2: Inactive row (live_seqs == 0) with poisoned page_table and huge length.
+    res2 = residual_init.clone()
+    live_zero = torch.tensor([0, 0], dtype=torch.int32, device=device)
+    huge_lengths = torch.tensor([1_000_000], dtype=torch.int32, device=device)
+    neg_slots = torch.tensor([-1], dtype=torch.int64, device=device)
+    mg.cute_decode_megakernel_28l(
+        res2, positions, neg_slots, page_table, huge_lengths, cos_table, sin_table,
+        stacked, scratch, k_caches, v_caches, live_counts=live_zero,
+    )
+    torch.cuda.synchronize(device)
+    assert torch.isfinite(res2).all()
+
+
 @pytest.mark.parametrize("patches", [64, 20 * 24, PATCH_CAPACITIES[0]])
 def test_dots_ocr_auxiliary_cute_kernels_parity(patches: int):
     device = torch.device("cuda", 0)

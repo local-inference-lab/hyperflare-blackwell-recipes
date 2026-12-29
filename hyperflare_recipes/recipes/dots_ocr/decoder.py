@@ -402,6 +402,7 @@ class PreparedDecoder:
                 self.megakernel_scratch,
                 self._k_caches,
                 self._v_caches,
+                live_counts=metadata.live_counts,
             )
         else:
             schedule_storage = self.schedules(lengths, metadata.query_start_loc)

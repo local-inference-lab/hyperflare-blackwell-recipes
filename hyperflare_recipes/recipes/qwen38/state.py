@@ -597,8 +597,9 @@ def _checkpoint_raw(Pointers, Backing, Sources, Destinations, Operations, Expect
     snapshot = (operation == 0) & (tl.load(RawSlots + command) < 0)
     restore = (operation == 0) & (tl.load(RawSlots + command) >= 0)
     reset = operation == 1
-    slot = tl.load(Requests + command) + 1
-    active &= snapshot | restore | reset
+    request = tl.load(Requests + command).to(tl.int64)
+    slot = request + 1
+    active &= (request >= 0) & (request < LIVE) & (snapshot | (restore & (source > 0)) | reset)
     dtype = tl.bfloat16 if FIELD == 0 else tl.int64
     pointer = tl.load(Pointers + layer * 3).to(tl.pointer_type(dtype))
     offset = tl.load(Pointers + layer * 3 + 1)
@@ -635,7 +636,8 @@ def _checkpoint_pages(Pointers, Backing, Tables, Sources, Destinations, Operatio
     snapshot = tl.load(RawSlots + command) < 0
     restore = tl.load(RawSlots + command) >= 0
     active = (command < tl.load(Count)) & (tl.load(Errors + command) == 0)
-    active &= (tl.load(Operations + command) == 0) & (snapshot | restore) & (endpoint > 0)
+    active &= (tl.load(Operations + command) == 0) & (endpoint > 0)
+    active &= (snapshot & (destination > 0)) | (restore & (source > 0))
     logical = endpoint // 64
     if DRAFT_PART < 0:
         active &= endpoint % 64 != 0
@@ -644,7 +646,8 @@ def _checkpoint_pages(Pointers, Backing, Tables, Sources, Destinations, Operatio
         active &= (endpoint > 1) & (logical >= 0)
         if DRAFT_PART == 1:
             active &= endpoint % 64 >= 2
-    slot = tl.load(Requests + command)
+    slot = tl.load(Requests + command).to(tl.int64)
+    active &= (slot >= 0) & (slot < LIVE) & (logical >= 0) & (logical < TABLE_WIDTH)
     page = tl.load(Tables + slot * TABLE_WIDTH + logical, active, other=-1).to(tl.int64)
     active &= page >= 0
     pointer = tl.load(Pointers + layer * 2).to(tl.pointer_type(tl.uint8))
@@ -653,10 +656,10 @@ def _checkpoint_pages(Pointers, Backing, Tables, Sources, Destinations, Operatio
     mask = active & (index < ELEMENTS)
     if snapshot:
         value = tl.load(pointer + page * ELEMENTS + index, mask, other=0)
-        saved = Backing + destination * ROW_BYTES + offset
+        saved = Backing + destination.to(tl.int64) * ROW_BYTES + offset
         tl.store(saved + index, value, mask)
     elif restore:
-        saved = Backing + source * ROW_BYTES + offset
+        saved = Backing + source.to(tl.int64) * ROW_BYTES + offset
         value = tl.load(saved + index, mask, other=0)
         tl.store(pointer + page * ELEMENTS + index, value, mask)
 

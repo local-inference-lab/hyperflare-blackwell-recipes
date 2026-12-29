@@ -493,6 +493,57 @@ def test_nemotron_parse_megakernel_torch_compile_fullgraph():
     torch.testing.assert_close(out_compiled.float(), out_eager.float(), atol=4e-2, rtol=3e-2)
 
 
+@pytest.mark.parametrize("kv_fp8", [False, True], ids=["bf16_kv", "fp8_kv"])
+def test_nemotron_parse_megakernel_sentinel_and_oob_page_table_guards(kv_fp8: bool):
+    """Verify sentinel -1, OOB phys_pg, OOB pg_idx, and OOB write slots do not fault."""
+    device = torch.device("cuda", 0)
+    batch_size, width = 2, 1
+    problem = _make_synthetic_problem(
+        device,
+        batch_size=batch_size,
+        width=width,
+        is_mxfp8=False,
+        kv_fp8=kv_fp8,
+        history_lens=(16, 16),
+        seed=6011,
+    )
+    num_pages = problem["k_caches"][0].shape[0]
+    pt_cols = problem["page_table"].shape[1]
+    page_table = torch.full((batch_size, pt_cols), -1, dtype=torch.int32, device=device)
+    page_table[0, 0] = -1
+    page_table[0, 1] = num_pages + 7
+    lengths = torch.tensor([pt_cols * np_mg.PAGE_TOKENS + 17, 999_999], dtype=torch.int32, device=device)
+    slots = torch.tensor([num_pages * np_mg.PAGE_TOKENS + 3, -1], dtype=torch.int64, device=device)
+    live_counts = torch.tensor([1, 1], dtype=torch.int32, device=device)
+    k_orig = tuple(k.clone() for k in problem["k_caches"])
+    v_orig = tuple(v.clone() for v in problem["v_caches"])
+    out = torch.empty((batch_size * width, np_mg.HIDDEN), dtype=torch.bfloat16, device=device)
+    scratch = torch.zeros(np_mg.megakernel_scratch_layout(batch_size, width)["total_bytes"], dtype=torch.uint8, device=device)
+
+    np_mg.cute_decode_megakernel_10l(
+        problem["token_ids"],
+        problem["sample_indices"],
+        out,
+        slots,
+        page_table,
+        lengths,
+        problem["query_start_loc"],
+        live_counts,
+        problem["embed_w"],
+        problem["stacked"],
+        scratch,
+        problem["k_caches"],
+        problem["v_caches"],
+        batch_size=batch_size,
+        width=width,
+    )
+    torch.cuda.synchronize(device)
+    assert torch.isfinite(out).all()
+    for li in range(np_mg.NUM_LAYERS):
+        assert torch.equal(problem["k_caches"][li].view(torch.uint8), k_orig[li].view(torch.uint8))
+        assert torch.equal(problem["v_caches"][li].view(torch.uint8), v_orig[li].view(torch.uint8))
+
+
 def test_nemotron_parse_radio_sm120_fp8_attn():
     """Verify SM120 FP8-TMA ViT ragged attention via flashinfer.cute_dsl.attention.fmha.sm120."""
     from hyperflare_recipes.recipes.nemotron_parse.cute_kernels import (
