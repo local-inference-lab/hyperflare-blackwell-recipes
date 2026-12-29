@@ -971,6 +971,11 @@
     Close once each remaining configuration passes core export and native
     serving parity checks.
 
+[ ] Qualify Mistral 5 Nano DFlash2-v12 (`--speculative-method dflash2`) across
+    SM120 (TP1/TP2/TP4), SM103, and cross-node SM121 RoCE TP2 with isolated
+    `flare run CORE` serving, mixed-workload tail-latency checks, and full
+    quality benchmarks (`docs/models/mistral.md`).
+
 [ ] Qualify `--bpe-shadow-guard` (`hyperflare_recipes/components/bpe_shadow_guard.py`)
     with full Layer-3 `ignition export` and live `flare run CORE` multi-GPU TP
     serving on `kimi3` / `kimi31` (both enabled and omitted, including

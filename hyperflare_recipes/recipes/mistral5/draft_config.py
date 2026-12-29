@@ -16,6 +16,7 @@ from .config import blocks_of_sublayers
 
 DRAFT_DIRECTORY = "dflash2"
 REPOSITORY = "andginja/NemoChonk-Nano-95B-A7B-DFlash2-v12"
+REVISION = "4afc550a34ad3ccc8af2ae3c1f937b8ce724abbf"
 WEIGHT_BYTES = 1_119_685_920
 
 EXPECTED: dict[str, Any] = {
@@ -124,33 +125,77 @@ def resolve_draft_snapshot(
     *,
     draft_model: Path | str | None = None,
     cache_dir: Path | str | None = None,
+    rank: int = 0,
+    hosts: tuple[str, ...] | None = None,
+    draft_snapshot: Path | str | None = None,
+    expect_local_subdir: bool = False,
+    allow_sharded: bool = False,
 ) -> Path:
-    """Resolve a Mistral 5 DFlash2 draft snapshot from an explicit path/repo, colocated subdir, or Hub."""
+    """Resolve a pinned Mistral 5 DFlash2 draft snapshot using the shared multi-host resolver."""
+    from hyperflare_recipes.components.draft_snapshot import (
+        SINGLE_FILE_DRAFT_ALLOW_PATTERNS,
+        has_draft_checkpoint_files,
+    )
+    from hyperflare_recipes.components.draft_snapshot import (
+        resolve_draft_snapshot as resolve_shared,
+    )
+
+    repository = REPOSITORY
+    revision = REVISION
+    local_subdir = None if snapshot is None else Path(snapshot).expanduser().resolve() / DRAFT_DIRECTORY
     if draft_model is not None:
         candidate = Path(draft_model).expanduser()
-        if candidate.is_dir() and (candidate / "config.json").is_file():
-            return candidate.resolve()
+        if candidate.is_dir() and has_draft_checkpoint_files(candidate, allow_sharded=allow_sharded):
+            return resolve_shared(
+                candidate.resolve(),
+                repository=repository,
+                revision=revision,
+                rank=rank,
+                hosts=hosts,
+                cache_dir=cache_dir,
+                allow_patterns=SINGLE_FILE_DRAFT_ALLOW_PATTERNS,
+                allow_sharded=allow_sharded,
+                local_subdir=candidate.resolve(),
+                expect_local_subdir=True,
+            )
+        repository = str(draft_model)
+    if rank == 0 and local_subdir is not None and has_draft_checkpoint_files(local_subdir, allow_sharded=allow_sharded):
+        return local_subdir
+    if draft_model is None and rank == 0:
         from huggingface_hub import snapshot_download
 
-        return Path(
+        initial = Path(
             snapshot_download(
-                str(draft_model),
+                repository,
+                revision=revision,
                 cache_dir=None if cache_dir is None else str(cache_dir),
-                allow_patterns=("config.json", "*.safetensors", "*.safetensors.index.json"),
+                allow_patterns=SINGLE_FILE_DRAFT_ALLOW_PATTERNS,
             )
         )
-    if snapshot is not None:
-        colocated = Path(snapshot).expanduser().resolve() / DRAFT_DIRECTORY
-        if (colocated / "config.json").is_file():
-            return colocated
-    from huggingface_hub import snapshot_download
+    elif rank == 0:
+        from huggingface_hub import snapshot_download
 
-    return Path(
-        snapshot_download(
-            REPOSITORY,
-            cache_dir=None if cache_dir is None else str(cache_dir),
-            allow_patterns=("config.json", "*.safetensors", "*.safetensors.index.json"),
+        initial = Path(
+            snapshot_download(
+                repository,
+                revision=revision if repository == REPOSITORY else None,
+                cache_dir=None if cache_dir is None else str(cache_dir),
+                allow_patterns=SINGLE_FILE_DRAFT_ALLOW_PATTERNS,
+            )
         )
+    else:
+        initial = Path(draft_snapshot) if draft_snapshot is not None else (Path(snapshot) if snapshot is not None else Path("."))
+    return resolve_shared(
+        initial,
+        repository=repository,
+        revision=revision,
+        rank=rank,
+        hosts=hosts,
+        cache_dir=cache_dir,
+        allow_patterns=SINGLE_FILE_DRAFT_ALLOW_PATTERNS,
+        allow_sharded=allow_sharded,
+        local_subdir=local_subdir,
+        expect_local_subdir=expect_local_subdir,
     )
 
 
@@ -174,6 +219,7 @@ __all__ = [
     "DRAFT_DIRECTORY",
     "EXPECTED",
     "REPOSITORY",
+    "REVISION",
     "WEIGHT_BYTES",
     "load",
     "normalize_dflash2_config",

@@ -394,6 +394,15 @@ default checkpoint preparation.
   cross-node RoCE TP, and SM103/SM121 execution are `implemented` but
   unqualified (tracked in [`docs/TODO.txt`](../TODO.txt)).
 
+## DFlash2 speculative decoding (`nemochonk-nano`)
+
+Opt-in block-parallel DFlash2-v12 speculative decoding (`andginja/NemoChonk-Nano-95B-A7B-DFlash2-v12`, pinned revision `4afc550a34ad3ccc8af2ae3c1f937b8ce724abbf`) is declared on `nemochonk-nano` via `--speculative-method dflash2` (with optional `--draft-model PATH_OR_REPO`). The default speculative method remains `mtp`.
+
+- **Draft KV rings:** Allocates FP8 (`float8_e4m3fn`) context KV rings per continuation slot (mutually exclusive with paged MTP state).
+- **Width ceiling:** Supports speculative widths up to `8` (`--mtp-draft-tokens <= 7`).
+- **Mutual exclusions:** Nano-only; cannot accompany `--mtp-overlay`, `--mtp-local-window`, `--mixed-prefill`, or `--packed-prefill`.
+- **Qualification status:** `implemented, unqualified` (pending isolated `flare run` qualification across SM120, SM103, and SM121 topologies; tracked in [`docs/TODO.txt`](../TODO.txt)).
+
 ## Runtime steering
 
 `--steering-sidecar PATH` loads a safetensors steering sidecar

@@ -304,3 +304,141 @@ def test_draft_weights_load_accepts_online_mxfp8() -> None:
     sig = inspect.signature(DraftWeights.load)
     assert "online_mxfp8" in sig.parameters
     assert sig.parameters["online_mxfp8"].default is False
+
+
+def test_draft_config_revision_is_pinned() -> None:
+    from hyperflare_recipes.recipes.mistral5.draft_config import REVISION
+
+    assert isinstance(REVISION, str) and len(REVISION) == 40
+    assert all(ch in "0123456789abcdef" for ch in REVISION)
+
+
+def test_context_absorption_delegates_through_generation_forward() -> None:
+    from hyperflare_recipes.recipes.mistral5.dflash import (
+        PreparedMistral5ContextAbsorption,
+    )
+
+    calls: list[str] = []
+    meta = SimpleNamespace(
+        gdp=SimpleNamespace(
+            num_tokens=torch.tensor([5], dtype=torch.int32),
+            final_state_indices=torch.tensor([1], dtype=torch.int64),
+            query_start_loc=torch.tensor([0, 5], dtype=torch.int32),
+        ),
+        sparse_mqa=SimpleNamespace(
+            positions=torch.arange(5, dtype=torch.int32),
+            request_ids=torch.zeros(5, dtype=torch.int32),
+        ),
+    )
+
+    class _FakeGen:
+        def __init__(self) -> None:
+            self.batch = SimpleNamespace(metadata=meta, tokens=8)
+
+        def forward(self, *, capture_context=None):
+            calls.append("forward")
+            assert capture_context is not None
+            cap = capture_context(torch.tensor([0], dtype=torch.int64))
+            aux = torch.zeros((5, 16), dtype=torch.bfloat16)
+            return None, None, None, None, aux, cap
+
+    class _FakeCtx:
+        def functional(self):
+            return self
+
+        def __call__(self, auxiliary, lengths, capture) -> None:
+            calls.append(f"context:{int(lengths.item())}")
+            assert auxiliary.shape == (5, 16)
+            assert int(capture.starts.item()) == 0
+
+    abs_op = PreparedMistral5ContextAbsorption(_FakeGen(), _FakeCtx())
+    abs_op()
+    assert calls == ["forward", "context:5"]
+
+
+def test_conv_state_for_batch_honors_default_verification_width() -> None:
+    from unittest.mock import patch
+
+    from hyperflare_recipes.recipes.mistral5.dflash import SpeculativePreparation
+
+    prep = SpeculativePreparation.__new__(SpeculativePreparation)
+    prep.conv_states_by_batch = {}
+    prep.max_width = 4  # default draft_tokens=3 -> width 4 (conv_width=6 < 10)
+    prep.target_weights = SimpleNamespace(
+        config=SimpleNamespace(num_gdp_blocks=32, gdp=SimpleNamespace(conv_dim=8448)),
+        shard=SimpleNamespace(world_size=1),
+    )
+    prep.pool = SimpleNamespace(backing=torch.empty(0))
+    prep._gdp_conv_views = ()
+    prep.shared_conv_snapshot = torch.zeros((32, 4, 3, 8448), dtype=torch.bfloat16)
+
+    seen: dict[str, object] = {}
+
+    class _FakeConv:
+        def __init__(self, **kwargs) -> None:
+            seen.update(kwargs)
+
+        def bind_conv_states(self, views, *, index_dtype=None) -> None:
+            seen["index_dtype"] = index_dtype
+
+    with patch("hyperflare_recipes.recipes.mistral5.dflash.ConvSpeculativeState", _FakeConv):
+        prep.conv_state_for_batch(2, 4)
+    assert seen["max_width"] == 4
+    assert seen["index_dtype"] is torch.int64
+    assert seen["snapshot"].shape == (32, 2, 3, 8448)
+
+
+def test_dflash2_offload_and_identities_and_all_reduce_tokens() -> None:
+    from hyperflare_recipes.recipes.mistral5.bootstrap import (
+        PreparationConfig,
+        _one_shot_all_reduce_tokens,
+        _preparation_identities,
+    )
+    from hyperflare_recipes.recipes.mistral5.recipe import (
+        _NANO_BACKBONE_OFFLOADED_EXPERT_BYTES,
+        _NANO_OFFLOADED_EXPERT_BYTES,
+    )
+
+    nano = next(c for c in RECIPE.checkpoints if c.alias == "nemochonk-nano")
+    gb10 = (
+        SimpleNamespace(name="NVIDIA GB10", total_bytes=128 << 30, capability=(12, 1), integrated=True),
+        SimpleNamespace(name="NVIDIA GB10", total_bytes=128 << 30, capability=(12, 1), integrated=True),
+    )
+    mtp_spec = RECIPE.parameters.speculation.__class__(
+        draft_tokens=7, max_draft_tokens=7, token_capacity=128, method="mtp", supported_methods=("mtp", "dflash2")
+    )
+    dflash_spec = RECIPE.parameters.speculation.__class__(
+        draft_tokens=7, max_draft_tokens=7, token_capacity=128, method="dflash2", supported_methods=("mtp", "dflash2")
+    )
+    mtp_params = Mistral5Parameters(
+        speculation=mtp_spec,
+        max_concurrency=64,
+        prefill_chunk=256,
+        vision=RECIPE.parameters.vision,
+    )
+    dflash_params = Mistral5Parameters(
+        speculation=dflash_spec,
+        max_concurrency=64,
+        prefill_chunk=256,
+        vision=RECIPE.parameters.vision,
+    )
+
+    ctx_mtp = ParameterContext(recipe=RECIPE, checkpoint=nano, gpus=gb10, world_size=2, root=mtp_params)
+    ctx_dflash = ParameterContext(recipe=RECIPE, checkpoint=nano, gpus=gb10, world_size=2, root=dflash_params)
+    offload_cls = dflash_params.tiered_moe_offload.__class__
+    offload_on = offload_cls(enabled=True)
+    base_bytes = 50 << 30
+    assert offload_on.adjust_weights_bytes(base_bytes, ctx_mtp) == base_bytes - _NANO_OFFLOADED_EXPERT_BYTES // 2
+    assert (
+        offload_on.adjust_weights_bytes(base_bytes, ctx_dflash)
+        == base_bytes - _NANO_BACKBONE_OFFLOADED_EXPERT_BYTES // 2
+    )
+
+    cfg_mtp = PreparationConfig(parameters=mtp_params, devices=(0, 1))
+    cfg_dflash = PreparationConfig(parameters=dflash_params, devices=(0, 1))
+    assert _one_shot_all_reduce_tokens(cfg_dflash, 64, uses_prefill_dma=False) >= 64 * 16
+
+    id_mtp = _preparation_identities({"dim": 3072}, ["h0"], cfg_mtp, 2)
+    id_dflash = _preparation_identities({"dim": 3072}, ["h0"], cfg_dflash, 2)
+    assert id_mtp[0] != id_dflash[0]
+    assert id_mtp[2] != id_dflash[2]

@@ -116,8 +116,10 @@ class PreparedTarget:
             context=owner.context,
             gather_logits=not owner.vocabulary_parallel,
         )
-        self.decoder.capture_context(metadata, owner.weights.config.draft)
+        self.decoder.capture_context(metadata, owner.weights.config.draft, examples=owner.examples)
         self.auxiliary = self.decoder.auxiliary
+        self.decoder.auxiliary = None
+        self._populated_in_forward = False
         self.scratch = SimpleNamespace(
             logits=self.decoder.scratch.logits,
             hidden=self.decoder.scratch.final_hidden,
@@ -190,6 +192,7 @@ class PreparedTarget:
 
     def __call__(self, metadata):
         self._populate_target_metadata(metadata)
+        self._populated_in_forward = True
         if self.conv_state is not None:
             self.conv_state.snapshot_history(
                 self.target_meta.gdp.initial_state_indices,
@@ -207,8 +210,9 @@ class PreparedTarget:
     def commit(self, counts, records=None, metadata=None) -> None:
         if self.conv_state is None:
             return
-        if metadata is not None:
+        if metadata is not None and not self._populated_in_forward:
             self._populate_target_metadata(metadata)
+        self._populated_in_forward = False
         emitted = counts.to(torch.int32)
         self.decoder.commit_gdp_speculation(
             source_state_indices=self.target_meta.gdp.initial_state_indices,
@@ -237,34 +241,22 @@ class PreparedMistral5ContextAbsorption:
         return None
 
     def __call__(self) -> None:
-        g = self.generation
-        b = g.batch
+        b = self.generation.batch
         meta = b.metadata
-        slot = b.inputs.row_slot_ids[:1].long().clamp(0, b.capacity - 1)
-        before = b.requests.consumed_tokens[slot].clone()
-        validation_input, present = b.validate()
-        totals = g.validation(validation_input)
-        active, _start_positions, _safe_slots = b.begin(totals, present)
-        lengths = meta.gdp.num_tokens.to(torch.int32).clamp(0, b.tokens)
-        capture = CaptureMetadata(
-            positions=meta.sparse_mqa.positions,
-            starts=before,
-            lengths=lengths,
-            requests=meta.sparse_mqa.request_ids.long(),
-            state_rows=meta.gdp.final_state_indices,
-            query_start_loc=meta.gdp.query_start_loc,
-        )
-        embed_out = g.decoder.embedding()
-        if g.vision_state is not None:
-            g.vision_state.inject(meta, embed_out)
-        logits, _final_hidden, auxiliary = g.decoder.forward_embeddings(
-            embed_out,
-            compute_logits=g.sample,
-            capture_metadata=capture,
-            return_auxiliary=True,
-        )
-        g._finish_generation(logits, active)
-        self.context(auxiliary, lengths, capture)
+
+        def _build_capture(before: torch.Tensor) -> CaptureMetadata:
+            lengths = meta.gdp.num_tokens.to(torch.int32).clamp(0, b.tokens)
+            return CaptureMetadata(
+                positions=meta.sparse_mqa.positions,
+                starts=before,
+                lengths=lengths,
+                requests=meta.sparse_mqa.request_ids.long(),
+                state_rows=meta.gdp.final_state_indices,
+                query_start_loc=meta.gdp.query_start_loc,
+            )
+
+        *_rest, auxiliary, capture = self.generation.forward(capture_context=_build_capture)
+        self.context(auxiliary, capture.lengths, capture)
 
 
 class SpeculativePreparation(DFlash2Preparation):
@@ -305,6 +297,13 @@ class SpeculativePreparation(DFlash2Preparation):
         examples=None,
     ) -> None:
         self.target_weights = weights
+        self.shortlist_runtime = shortlist_runtime
+        self.max_width = int(verification_width)
+        if pool.speculative_tokens < self.max_width - 1:
+            raise ValueError(
+                f"DFlash2 verification_width={self.max_width} requires pool.speculative_tokens "
+                f">= {self.max_width - 1}, got {pool.speculative_tokens}"
+            )
         self.moe_workspace = workspace if moe_workspace is None else moe_workspace
         self.stream_overlap = bool(stream_overlap)
         self.vocabulary_parallel = bool(vocabulary_parallel)
@@ -392,7 +391,7 @@ class SpeculativePreparation(DFlash2Preparation):
             max_seqs=batch,
             conv_dim=conv_dim,
             device=self.pool.backing.device,
-            max_width=max(max_width, 8),
+            max_width=max(max_width, self.max_width),
             null_state_index=0,
             allocate_verify_inputs=False,
             snapshot=self.shared_conv_snapshot[:, :batch],
@@ -412,10 +411,17 @@ class SpeculativePreparation(DFlash2Preparation):
             state_rows=metadata.gdp.final_state_indices,
             query_start_loc=metadata.gdp.query_start_loc,
         )
-        decoder.capture_context(capture_meta, self.weights.config.draft, compact_prefill=True)
+        decoder.capture_context(
+            capture_meta,
+            self.weights.config.draft,
+            compact_prefill=True,
+            examples=self.examples,
+        )
+        template = decoder.auxiliary
+        decoder.auxiliary = None
         return PreparedContext(
             self.weights,
-            decoder.auxiliary,
+            template,
             capture_meta,
             self.pool,
             session=self.session,
@@ -435,7 +441,6 @@ class SpeculativePreparation(DFlash2Preparation):
     def release_examples(self) -> None:
         super().release_examples()
         self.shared_gdp_records = None
-        self.shared_conv_snapshot = None
 
 
 __all__ = [

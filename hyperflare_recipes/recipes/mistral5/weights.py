@@ -2616,6 +2616,17 @@ def annotate_mistral5_weights(
         elif block.ffn is not None:
             annotate_tree(block.ffn, opaque)
 
+    def _annotate_draft_head(draft_head) -> None:
+        # MXFP8 draft heads use row-local 32-element scales; NVFP4 draft heads derive a
+        # shard-local global_scale from the rank's vocabulary slice and stay Opaque.
+        if is_mxfp8_linear(draft_head):
+            draft_ok = unpadded_vocab and int(draft_head.weight.values.shape[0]) * world == vocab_size
+            annotate_mxfp8_dim0(
+                draft_head, lcm_shards, my_shards, unpadded=draft_ok, full_m=vocab_size, validate_scale_mma=True,
+            )
+        else:
+            annotate_tree(draft_head, opaque)
+
     if weights.mtp is not None:
         mtp = weights.mtp
         if mtp.norm_e is not None:
@@ -2641,17 +2652,12 @@ def annotate_mistral5_weights(
         else:
             _annotate_ungated_mlp(mtp.ffn, full_inter=cfg.hidden_dim)
         if mtp.draft_head is not None:
-            # MXFP8 draft heads use row-local 32-element scales; NVFP4 draft heads derive a
-            # shard-local global_scale from the rank's vocabulary slice and stay Opaque.
-            if is_mxfp8_linear(mtp.draft_head):
-                draft_ok = unpadded_vocab and int(mtp.draft_head.weight.values.shape[0]) * world == vocab_size
-                annotate_mxfp8_dim0(
-                    mtp.draft_head, lcm_shards, my_shards, unpadded=draft_ok, full_m=vocab_size, validate_scale_mma=True,
-                )
-            else:
-                annotate_tree(mtp.draft_head, opaque)
+            _annotate_draft_head(mtp.draft_head)
         if mtp.global_kv_tap is not None:
             annotate_tree(mtp.global_kv_tap, replicated)
+
+    if weights.draft_head is not None:
+        _annotate_draft_head(weights.draft_head)
 
     if weights.steering is not None:
         annotate_tree(weights.steering, replicated)

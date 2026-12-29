@@ -713,8 +713,18 @@ class LocalSparkParameters(ParameterGroup):
             entries.append(("mistral5.mtp_overlay_sha256", ParameterScope.DRAFT_WEIGHT, digest))
         if self.mtp_local_window is not None:
             entries.append(("mtp_local_window", ParameterScope.DRAFT_WEIGHT, int(self.mtp_local_window)))
+        spec_method = (
+            "mtp"
+            if (context.root is None or context.root.speculation is None)
+            else (getattr(context.root.speculation, "method", None) or "mtp")
+        )
         if self.draft_model is not None:
             entries.append(("mistral5.draft_model", ParameterScope.DRAFT_WEIGHT, str(self.draft_model)))
+        elif spec_method == "dflash2":
+            from .draft_config import REPOSITORY, REVISION
+
+            entries.append(("mistral5.draft_model", ParameterScope.DRAFT_WEIGHT, REPOSITORY))
+            entries.append(("mistral5.draft_revision", ParameterScope.DRAFT_WEIGHT, REVISION))
         return entries
 
     def reproduction_args(self, context: ParameterContext) -> list[str]:
@@ -755,7 +765,9 @@ class _Mistral5OffloadParameters(TieredMoeOffloadParameters):
 
     def adjust_weights_bytes(self, weights_bytes: int, context: ParameterContext) -> int:
         has_mtp = context.root is None or (
-            context.root.speculation is not None and context.root.speculation.draft_tokens > 0
+            context.root.speculation is not None
+            and context.root.speculation.draft_tokens > 0
+            and (getattr(context.root.speculation, "method", None) or "mtp") == "mtp"
         )
         if _is_flash_checkpoint(context.checkpoint):
             offloaded = _FLASH_OFFLOADED_EXPERT_BYTES if has_mtp else _FLASH_BACKBONE_OFFLOADED_EXPERT_BYTES
@@ -1089,8 +1101,6 @@ class Mistral5Parameters(RecipeParameters):
                 raise UsageError("--mtp-overlay cannot accompany --speculative-method dflash2")
             if self.localspark.mtp_local_window is not None:
                 raise UsageError("--mtp-local-window cannot accompany --speculative-method dflash2")
-            if self.mixed_prefill.enabled:
-                raise UsageError("--mixed-prefill cannot accompany --speculative-method dflash2")
             if self.packed_prefill.enabled:
                 raise UsageError("--packed-prefill cannot accompany --speculative-method dflash2")
 
@@ -1144,13 +1154,14 @@ class Mistral5Parameters(RecipeParameters):
             and context.world_size is not None
             and _dense_mxfp8_supported(context.world_size, context.checkpoint)
         ):
+            spec_method = "mtp" if self.speculation is None else (getattr(self.speculation, "method", None) or "mtp")
             weights_bytes = max(
                 0,
                 weights_bytes
                 - _mxfp8_dense_weight_savings(
                     context.world_size,
                     context.checkpoint,
-                    include_mtp=spec_active,
+                    include_mtp=bool(spec_active and spec_method == "mtp"),
                     include_mtp_indexer=(self.localspark.mtp_local_window is None),
                 ),
             )
@@ -1302,6 +1313,7 @@ def prepare(
             snapshot,
             draft_model=plan.parameters.localspark.draft_model,
             cache_dir=plan.hub_cache,
+            rank=0,
         )
     config = PreparationConfig(
         **prep_kwargs,

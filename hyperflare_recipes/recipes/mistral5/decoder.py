@@ -2303,9 +2303,17 @@ class PreparedMistral5Decoder:
                 gather=gather,
             )
 
-    def capture_context(self, metadata, draft_config, *, compact_prefill: bool = False) -> None:
+    def capture_context(
+        self,
+        metadata,
+        draft_config,
+        *,
+        compact_prefill: bool = False,
+        examples=None,
+    ) -> None:
         """Configure target hidden-state capture for DFlash2 context injection."""
         from hyperflare_recipes.components.dflash2 import PreparedContextCapture
+        from ignition.preparation.examples import declaration_tensor
 
         from .draft_config import resolve_dflash2_taps
 
@@ -2321,11 +2329,20 @@ class PreparedMistral5Decoder:
             draft_config.attention.window,
             compact_prefill=compact_prefill,
         )
-        self.auxiliary = torch.empty(
-            self.context_capture.shape,
-            dtype=torch.bfloat16,
-            device=self.context_capture.device,
-        )
+        if examples is not None:
+            self.auxiliary = declaration_tensor(
+                examples,
+                "dflash.decoder.auxiliary",
+                self.context_capture.shape,
+                torch.bfloat16,
+                self.context_capture.device,
+            )
+        else:
+            self.auxiliary = torch.empty(
+                self.context_capture.shape,
+                dtype=torch.bfloat16,
+                device=self.context_capture.device,
+            )
 
     def commit_gdp_speculation(
         self,
