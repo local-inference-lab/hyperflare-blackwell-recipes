@@ -114,7 +114,7 @@ SPDX-License-Identifier: Apache-2.0 #}
             {%- endfor -%}
             {%- set ns.next_message = loop.index0 + run.items | length -%}
             {%- set ordered = run.items | sort(attribute='position') if run.matched else run.items -%}
-            {%- for item in ordered -%}{{- message(item.message, item.name if run.matched else none) -}}{%- mark ns.segments | length -%}{%- endfor -%}
+            {%- for item in ordered -%}{{- message(item.message, item.name) -}}{%- mark ns.segments | length -%}{%- endfor -%}
         {%- else -%}{{- message(m) -}}{%- mark ns.segments | length -%}{%- endif -%}
     {%- endif -%}
 {%- endfor -%}
