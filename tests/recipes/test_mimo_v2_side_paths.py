@@ -48,6 +48,7 @@ class RecordingPublication:
 
 class FakeEncoder:
     def __init__(self, capacity, features):
+        self.capacity = capacity
         self.inputs = SimpleNamespace(
             vision_slot=torch.zeros(1, dtype=torch.int32),
             vision_num_patches=torch.tensor((capacity,)),
@@ -55,23 +56,16 @@ class FakeEncoder:
             vision_feature_offset=torch.zeros(1, dtype=torch.int32),
             vision_generation=torch.zeros(1, dtype=torch.int64),
             vision_cu_seqlens=torch.tensor((0, capacity), dtype=torch.int32),
-            vision_column_indices=torch.arange(features),
-            vision_row_indices=torch.arange(features),
+            vision_column_indices=torch.arange(features, dtype=torch.int32),
+            vision_row_indices=torch.arange(features, dtype=torch.int32),
             vision_pixel_values=torch.randn((capacity, 1536)),
             vision_position_ids=torch.arange(capacity)[:, None].repeat(1, 2))
-        self.scratch = SimpleNamespace(patches=torch.zeros((capacity, 1536)))
-        self.positions = torch.zeros((capacity, 2), dtype=torch.int64)
-        self.columns = torch.zeros(features, dtype=torch.int64)
-        self.rows = torch.zeros(features, dtype=torch.int64)
-        self.cu = torch.zeros(2, dtype=torch.int32)
-        self.num_patches = torch.zeros(1, dtype=torch.int32)
-        self.num_features = torch.zeros(1, dtype=torch.int32)
-        self.calls = 0
+        self.received = []
 
-    def __call__(self):
-        self.calls += 1
+    def __call__(self, patches, positions, columns, rows, cu):
+        self.received.append((patches, positions, columns, rows, cu))
         # The encoder emits one feature row per four patches.
-        return torch.zeros((self.scratch.patches.shape[0] // 4, FEATURES))
+        return torch.zeros((patches.shape[0] // 4, FEATURES))
 
 
 def vision_generation(monkeypatch, *, features=2, capacity=8):
@@ -90,17 +84,22 @@ def vision_generation(monkeypatch, *, features=2, capacity=8):
 
 
 def test_vision_generation_validates_uploads_copies_them_and_publishes(monkeypatch):
-    """Valid uploads reach the encoder unchanged and publish with a clear error flag."""
+    """Valid uploads reach the functional encoder per call and publish without retained buffers."""
     wrapper, encoder, state = vision_generation(monkeypatch)
+    assert not hasattr(wrapper, "errors")
     wrapper()
-    assert encoder.calls == 1 and not wrapper.publish.calls[0][2].any()
-    assert torch.equal(encoder.scratch.patches, encoder.inputs.vision_pixel_values)
-    assert torch.equal(encoder.positions, encoder.inputs.vision_position_ids)
-    assert torch.equal(encoder.cu, encoder.inputs.vision_cu_seqlens)
-    assert encoder.num_features.item() == 2
-    # The publication receives the encoder output, the feature count, and the errors.
+    assert len(encoder.received) == 1 and not wrapper.publish.calls[0][2].any()
+    patches, positions, columns, rows, cu = encoder.received[0]
+    assert patches.dtype == torch.bfloat16
+    assert torch.equal(patches, encoder.inputs.vision_pixel_values.to(torch.bfloat16))
+    assert torch.equal(positions, encoder.inputs.vision_position_ids)
+    assert torch.equal(columns, encoder.inputs.vision_column_indices)
+    assert torch.equal(rows, encoder.inputs.vision_row_indices)
+    assert torch.equal(cu, encoder.inputs.vision_cu_seqlens)
+    # The publication receives invocation-local output, feature count, and error flag.
     output, num_features, errors = wrapper.publish.calls[0]
-    assert output.shape == (2, FEATURES) and num_features is encoder.num_features and errors is wrapper.errors
+    assert output.shape == (2, FEATURES)
+    assert num_features.item() == 2 and errors.item() == 0 and errors.dtype == torch.int32
 
 
 def test_vision_generation_flags_inconsistent_upload_counts(monkeypatch):
@@ -108,7 +107,9 @@ def test_vision_generation_flags_inconsistent_upload_counts(monkeypatch):
     wrapper, encoder, state = vision_generation(monkeypatch, features=2)
     encoder.inputs.vision_num_features.fill_(3)
     wrapper()
-    assert encoder.calls == 1
-    assert wrapper.publish.calls[0][2].item() == 1
-    # The encoder receives no patches and no feature count for the invalid upload.
-    assert not encoder.scratch.patches.any() and encoder.num_features.item() == 0
+    assert len(encoder.received) == 1
+    patches, positions, _, _, cu = encoder.received[0]
+    output, num_features, errors = wrapper.publish.calls[0]
+    assert errors.item() == 1
+    # The encoder receives zeroed patches/positions/cu and zero feature count for the invalid upload.
+    assert not patches.any() and not positions.any() and not cu.any() and num_features.item() == 0

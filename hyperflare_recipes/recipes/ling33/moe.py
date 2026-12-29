@@ -7,6 +7,7 @@
 from __future__ import annotations
 
 from dataclasses import dataclass
+import importlib
 import weakref
 
 import torch
@@ -228,6 +229,17 @@ def _sm12x_moe_scratch_shapes(
     return tuple(shape13), tuple(shape2), q1_shape, sf1_shape
 
 
+def _supports_predicated_fc2_scatter() -> bool:
+    """True when FlashInfer SM12x FP8 FC2 finalize predicates scatter on local < m_valid."""
+    try:
+        mod = importlib.import_module(
+            "flashinfer.fused_moe.cute_dsl.blackwell_sm12x.moe_fp8_fc2_finalize"
+        )
+    except ImportError:
+        return False
+    return bool(getattr(mod, "SUPPORTS_PREDICATED_FC2_SCATTER", False))
+
+
 @torch.library.custom_op(
     "flare::ling33_sm12x_block_fp8_moe",
     mutates_args=("output", "workspace13", "workspace2", "q1", "sf1"),
@@ -270,7 +282,12 @@ def _sm12x_block_fp8_moe_op(
         workspace13=workspace13,
         workspace2=workspace2,
     )
-    q1.zero_()
+    # FC1 writes every routed row (< m_boundary) in q1. Skip q1.zero_() when
+    # FlashInfer advertises predicated FC2 scatter (local < m_valid), and fall
+    # back to zeroing q1 on older installs so unwritten tail rows stay harmless.
+    # sf1 and output still require zeroing for padded scale columns and atomic scatter.
+    if not _supports_predicated_fc2_scatter():
+        q1.zero_()
     sf1.zero_()
     cute_dsl_sm12x_fc1_act_q1_fp8(
         a_q,

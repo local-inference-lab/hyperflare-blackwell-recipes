@@ -540,19 +540,6 @@ class PreparationConfig(BasePreparationConfig):
         return self.parameters.localspark.mtp_local_window
 
     @property
-    def speculative_widths(self) -> tuple[int, ...]:
-        base = super().speculative_widths
-        if (
-            self.parameters.speculation is not None
-            and self.parameters.speculation.adaptive
-            and self.parameters.speculation.draft_tokens == 3
-            and self.tiered_moe_offload.enabled
-            and 3 not in base
-        ):
-            return tuple(sorted((*base, 3)))
-        return base
-
-    @property
     def lm_head_quantization(self) -> str | None:
         return self.parameters.lm_head_quantization.lm_head_quantization
 
@@ -2923,6 +2910,13 @@ def _configure_tiered_moe(
     """Configure tiered MoE offload or shared extents with MTP expert overlay isolation."""
     model_cfg: Mistral5Config = manifest.config
     include_mtp_moe = bool(config.mtp and model_cfg.mtp is not None and model_cfg.mtp.is_moe)
+    if (config.tiered_moe_offload.enabled or config.tiered_moe_offload.extents_dir is not None) and bool(
+        model_cfg.pruned_expert_hidden_dims
+    ):
+        raise ValueError(
+            "Tiered MoE offload (--enable-offload / --offload-extents-dir) does not support "
+            "pruned heterogeneous-width Mistral 5 checkpoints"
+        )
     num_moe_layers = sum(1 for block in model_cfg.blocks if block.is_moe) + (1 if include_mtp_moe else 0)
     max_decode_tokens = max(
         max(config.batch_capacities, default=1),

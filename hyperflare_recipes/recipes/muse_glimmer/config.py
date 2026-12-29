@@ -5,12 +5,11 @@
 
 from __future__ import annotations
 
+from collections.abc import Mapping
 from dataclasses import dataclass
 import json
 import math
 from pathlib import Path
-
-from ignition.preparation.quantization import quantized_layers
 
 from .draft_config import DraftConfig
 
@@ -39,12 +38,71 @@ class AttentionGeometry:
         return self.heads // shard.world_size, last - first
 
 
+def glimmer_quantized_layers(config: Mapping) -> tuple[dict, str | None]:
+    """Validate ModelOpt MIXED_PRECISION metadata for Muse-Glimmer, allowing optional FP8 KV."""
+    quant = config.get("quantization_config")
+    if (
+        not isinstance(quant, Mapping)
+        or quant.get("quant_method") not in ("modelopt", "modelopt_mixed")
+        or quant.get("quant_algo") != "MIXED_PRECISION"
+    ):
+        raise ValueError("expected modelopt MIXED_PRECISION quantization_config")
+    kv_algo = quant.get("kv_cache_quant_algo")
+    if kv_algo not in (None, "FP8"):
+        raise ValueError(f"Muse-Glimmer supports unquantized or FP8 kv_cache_quant_algo, got {kv_algo!r}")
+    layers = quant.get("quantized_layers")
+    if not isinstance(layers, Mapping):
+        raise ValueError("missing quantized_layers mapping")
+    return dict(layers), kv_algo
+
+
+def _is_nvfp4_entry(entry: object, algo: str) -> bool:
+    return (
+        isinstance(entry, Mapping)
+        and entry.get("quant_algo") == algo
+        and entry.get("group_size") == 16
+        and entry.get("weight_scale_encoding") is None
+        and entry.get("weight_block_size") in (None, [1, 16])
+    )
+
+
+def _is_mxfp8_entry(entry: object) -> bool:
+    if not isinstance(entry, Mapping) or entry.get("quant_algo") != "MXFP8":
+        return False
+    if entry.get("weight_scale_encoding") is not None:
+        return False
+    group = entry.get("group_size")
+    block = entry.get("weight_block_size")
+    if block is not None and block != [1, 32]:
+        return False
+    return group == 32 or (group is None and block == [1, 32])
+
+
+def _is_tensor_fp8_entry(entry: object) -> bool:
+    return (
+        isinstance(entry, Mapping)
+        and entry.get("quant_algo") == "FP8"
+        and entry.get("group_size") is None
+        and entry.get("weight_scale_encoding") is None
+        and entry.get("weight_block_size") is None
+    )
+
+
+def _layer_format_tag(entry: object) -> str | None:
+    if _is_nvfp4_entry(entry, "W4A16_NVFP4"):
+        return "w4a16_nvfp4"
+    if _is_mxfp8_entry(entry):
+        return "mxfp8"
+    return None
+
+
 @dataclass(frozen=True)
 class ModelConfig:
     text: dict
     quantization: dict
     vision: dict | None = None
     draft: DraftConfig | None = None
+    kv_cache_quant_algo: str | None = None
 
     @classmethod
     def load(cls, snapshot: str | Path) -> ModelConfig:
@@ -91,17 +149,41 @@ class ModelConfig:
             if isinstance(val, bool) or not isinstance(val, (int, float)) or not math.isfinite(val) or val <= 0:
                 raise ValueError(f"Muse-Glimmer requires positive finite {scalar}, got {val!r}")
 
-        quant = quantized_layers(config)
-        expected = {PREFIX + ".embed_tokens": "W4A16_NVFP4", "lm_head": "W4A16_NVFP4"}
+        quant, kv_algo = glimmer_quantized_layers(config)
+        embed_name = PREFIX + ".embed_tokens"
+        if embed_name in quant and not (
+            _is_nvfp4_entry(quant[embed_name], "W4A16_NVFP4")
+            or _is_nvfp4_entry(quant[embed_name], "NVFP4")
+        ):
+            raise ValueError(
+                f"{embed_name} requires ModelOpt W4A16_NVFP4 or NVFP4 (group size 16) or unquantized BF16"
+            )
+        if (
+            "lm_head" in quant
+            and _layer_format_tag(quant["lm_head"]) is None
+            and not _is_tensor_fp8_entry(quant["lm_head"])
+        ):
+            raise ValueError(
+                "lm_head requires ModelOpt W4A16_NVFP4 (group size 16), MXFP8 (group size 32), per-tensor FP8, or BF16"
+            )
         for layer in range(c["num_hidden_layers"]):
             base = f"{PREFIX}.layers.{layer}"
-            for name in ("q", "k", "v", "gate", "o"):
-                expected[f"{base}.self_attn.{name}_proj"] = "W4A16_NVFP4"
+            qkvg_tags = []
+            for name in ("q", "k", "v", "gate"):
+                qname = f"{base}.self_attn.{name}_proj"
+                tag = _layer_format_tag(quant.get(qname))
+                if tag is None:
+                    raise ValueError(f"{qname} requires ModelOpt W4A16_NVFP4 (group size 16) or MXFP8 (group size 32)")
+                qkvg_tags.append(tag)
+            if len(set(qkvg_tags)) != 1:
+                raise ValueError(f"{base}.self_attn q/k/v/gate projections must share one quantization format")
+            oname = f"{base}.self_attn.o_proj"
+            if _layer_format_tag(quant.get(oname)) is None:
+                raise ValueError(f"{oname} requires ModelOpt W4A16_NVFP4 (group size 16) or MXFP8 (group size 32)")
             for name in ("gate", "up", "down"):
-                expected[f"{base}.mlp.{name}_proj"] = "NVFP4"
-        for name, algo in expected.items():
-            if quant.get(name) != {"quant_algo": algo, "group_size": 16}:
-                raise ValueError(f"{name} requires ModelOpt {algo} with group size 16")
+                mname = f"{base}.mlp.{name}_proj"
+                if not _is_nvfp4_entry(quant.get(mname), "NVFP4"):
+                    raise ValueError(f"{mname} requires ModelOpt NVFP4 with group size 16")
 
         vision = config.get("vision_config")
         if vision is not None:
@@ -146,18 +228,16 @@ class ModelConfig:
                 raise ValueError("Muse-Glimmer vision requires positive rope_parameters.rope_theta")
             for layer in range(vision["num_hidden_layers"]):
                 vbase = f"model.vision_tower.layers.{layer}"
-                for role, algo, gsize in (
-                    ("attn.q_proj", "MXFP8", 32),
-                    ("attn.k_proj", "MXFP8", 32),
-                    ("attn.v_proj", "MXFP8", 32),
-                    ("attn.proj", "MXFP8", 32),
-                    ("mlp.fc1", "W4A16_NVFP4", 16),
-                    ("mlp.fc2", "MXFP8", 32),
-                ):
+                for role in ("attn.q_proj", "attn.k_proj", "attn.v_proj", "attn.proj", "mlp.fc2"):
                     qname = f"{vbase}.{role}"
-                    if qname in quant and quant[qname] != {"quant_algo": algo, "group_size": gsize}:
-                        raise ValueError(f"{qname} requires ModelOpt {algo} with group size {gsize}")
-        return cls(text=c, quantization=quant, vision=vision)
+                    if qname in quant and not _is_mxfp8_entry(quant[qname]):
+                        raise ValueError(f"{qname} requires ModelOpt MXFP8 with group size 32")
+                fc1_name = f"{vbase}.mlp.fc1"
+                if fc1_name in quant and _layer_format_tag(quant[fc1_name]) is None:
+                    raise ValueError(
+                        f"{fc1_name} requires ModelOpt W4A16_NVFP4 (group size 16) or MXFP8 (group size 32)"
+                    )
+        return cls(text=c, quantization=quant, vision=vision, kv_cache_quant_algo=kv_algo)
 
     @property
     def layers(self) -> int:

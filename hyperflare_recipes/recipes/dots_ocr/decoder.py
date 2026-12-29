@@ -213,7 +213,19 @@ class PreparedDecoderLayer:
         ).functional(session=session)
         self.q_shape = tuple(s.query.shape)
 
-    def __call__(self, residual, prev_mlp, *, metadata, slots, lengths, cos_table, sin_table, schedule_storage):
+    def __call__(
+        self,
+        residual,
+        prev_mlp,
+        *,
+        metadata,
+        slots,
+        lengths,
+        cos_table,
+        sin_table,
+        schedule_storage,
+        kv_only: bool = False,
+    ):
         dev = residual.device
         if self._fused_mxfp8:
             q_act = torch.empty(self._enc_v_sh, dtype=torch.float8_e4m3fn, device=dev)
@@ -238,6 +250,8 @@ class PreparedDecoderLayer:
             self.key_cache,
             self.value_cache,
         )
+        if kv_only:
+            return None
         attended = self.attention(
             query,
             page_table=metadata.page_table,
@@ -395,7 +409,8 @@ class PreparedDecoder:
                 self.vision.inject(metadata, residual)
 
             mlp_out = None
-            for layer in self.layers:
+            last_index = len(self.layers) - 1
+            for index, layer in enumerate(self.layers):
                 mlp_out = layer(
                     residual,
                     mlp_out,
@@ -405,8 +420,11 @@ class PreparedDecoder:
                     cos_table=self.cos_table,
                     sin_table=self.sin_table,
                     schedule_storage=schedule_storage,
+                    kv_only=not self.sample and index == last_index,
                 )
-            residual.add_(mlp_out)
+            if self.sample:
+                assert mlp_out is not None
+                residual.add_(mlp_out)
 
         if not self.sample:
             return None, None, None, None

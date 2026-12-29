@@ -389,8 +389,6 @@ class PreparedQwenMoe:
             raise ValueError(f"Qwen router weight must have geometry [{num_experts}, {hidden_size}]")
         if source.ndim != 2 or source.shape[1] != hidden_size or source.dtype != torch.bfloat16:
             raise ValueError(f"Qwen MoE source must be BF16 [tokens, {hidden_size}]")
-        if shard_source is not None and num_valid_tokens is not None:
-            raise ValueError("sharded MoE routing does not accept full-chunk num_valid_tokens")
         self.hidden_size = hidden_size
         self.top_k = top_k
         self.source = source
@@ -629,9 +627,19 @@ class PreparedQwenMoe:
             return logits, gate
         return self.router_projection(source), None
 
-    def route_shard_runtime(self, shard_source: torch.Tensor, *, include_shared_gate: bool = True):
+    def route_shard_runtime(
+        self,
+        shard_source: torch.Tensor,
+        *,
+        include_shared_gate: bool = True,
+        num_valid_tokens: torch.Tensor | None = None,
+    ):
         logits, gate = self._project_router_logits(shard_source, include_shared_gate=include_shared_gate)
-        routes = self.routing(logits)
+        routes = (
+            self.routing(logits)
+            if num_valid_tokens is None
+            else self.routing(logits, num_valid_tokens=num_valid_tokens)
+        )
         if not self._packed_router_gate and include_shared_gate:
             gate = self.shared.gate_projection(shard_source)
         return routes.ids, routes.weights, gate

@@ -6,7 +6,7 @@
 
 from __future__ import annotations
 
-from dataclasses import dataclass, field, replace
+from dataclasses import dataclass, field, fields, replace
 import hashlib
 import json
 from pathlib import Path
@@ -25,10 +25,15 @@ from ignition.parameters import (
 )
 from ignition.preparation.bootstrap import common_preparation_kwargs
 
-from hyperflare_recipes.parameters import KvCacheDtypeParameters, NativeDenseActivationsParameters
+from hyperflare_recipes.parameters import (
+    KvCacheDtypeParameters,
+    NativeDenseActivationsParameters,
+    OnlineMXFP8Parameters,
+)
 from .config import (
     ModelConfig,
     PAGE_TOKENS,
+    PREFIX,
     VISION_FEATURES,
     VISION_MAX_IMAGES,
     VISION_WIDTH,
@@ -43,8 +48,25 @@ _VISION_RANK_BYTES = _VISION_BYTES + _VISION_UPLOAD_BYTES
 # W4A16 assistant and five independently calibrated context KV projections.
 _DRAFT_BYTES = 1_870_207_632 + 5 * (2048 * 6656 * 9 // 16 + 4)
 _EMBEDDING_EXPANSION = 202048 * 6656 * (32 - 9) // 16 - 4
+# Exact byte deltas when switching projections from W4A16_NVFP4 (18/32 B/elem) to checkpoint-native
+# MXFP8 (34/32 B/elem, retaining scale_rows and scale_mma), online MXFP8 (33/32 B/elem with
+# retain_scale_rows=False), per-tensor FP8 (33/32 B/elem for E4M3 values + unit scale_mma plus
+# row-pad and unit block_scale overhead), or BF16 (64/32 B/elem).
+_HEAD_ELEMS = 202048 * 6656
+_TENSOR_FP8_HEAD_EXTRA_BYTES = (
+    ((((202048 + 127) // 128) * 128) - 202048) * (6656 // 32)
+    + ((202048 + 127) // 128) * (6656 // 128) * 4
+)
+_VISION_FC1_LAYER_ELEMS = 8960 * 1536
+_BF16_TO_MXFP8_HEAD_SAVINGS = _HEAD_ELEMS * (64 - 33) // 32
 # One image slot stores VISION_FEATURES x VISION_WIDTH BF16 embeddings in the VisionState arena.
 _IMAGE_SLOT_BYTES = VISION_FEATURES * VISION_WIDTH * 2
+
+
+@dataclass(frozen=True)
+class MuseGlimmerCheckpoint(Checkpoint):
+    bf16_lm_head: bool = False
+    online_quantized_device_bytes: MappingProxyType = MappingProxyType({})
 
 # FP8 default costs (13 global KV layers x 128 tokens x local KV heads x 128 dim x 2 planes x 1 B).
 _FP8_RANKS = MappingProxyType({
@@ -95,6 +117,7 @@ class MuseGlimmerParameters(RecipeParameters):
         supported_dtypes=("fp8", "bf16"),
         bf16_rank_costs_fn=_glimmer_bf16_rank_costs,
     )
+    online_mxfp8: OnlineMXFP8Parameters = OnlineMXFP8Parameters(inherit_dflash2_draft_body=False)
     native_dense_activations: NativeDenseActivationsParameters = NativeDenseActivationsParameters()
     vision: VisionParameters = VisionParameters(separable_encoder=True)
     steering_sidecar: str | None = param(
@@ -130,6 +153,10 @@ class MuseGlimmerParameters(RecipeParameters):
 
     def validate(self, context: ParameterContext) -> None:
         super().validate(context)
+        if self.online_mxfp8.enabled and not getattr(context.checkpoint, "bf16_lm_head", False):
+            raise UsageError(
+                "--online-mxfp8 requires a Muse-Glimmer checkpoint with an unquantized BF16 lm_head"
+            )
         if self.steering_sidecar is not None:
             sidecar_path = Path(self.steering_sidecar).expanduser()
             if not sidecar_path.is_file():
@@ -163,6 +190,43 @@ class MuseGlimmerParameters(RecipeParameters):
         return entries
 
 
+def _estimated_device_bytes(cfg: ModelConfig) -> tuple[int, int, int, bool]:
+    quant = cfg.quantization
+    embed_bf16 = (PREFIX + ".embed_tokens") not in quant
+    expansion_bytes = 0 if embed_bf16 else _EMBEDDING_EXPANSION
+    text_bytes = _TEXT_BYTES + (_EMBEDDING_EXPANSION if embed_bf16 else 0)
+    head_entry = quant.get("lm_head")
+    bf16_lm_head = head_entry is None
+    if bf16_lm_head:
+        text_bytes += _HEAD_ELEMS * (64 - 18) // 32
+    elif head_entry.get("quant_algo") == "MXFP8":
+        text_bytes += _HEAD_ELEMS * (34 - 18) // 32
+    elif head_entry.get("quant_algo") == "FP8":
+        text_bytes += _HEAD_ELEMS * (33 - 18) // 32 + _TENSOR_FP8_HEAD_EXTRA_BYTES
+    for layer in range(cfg.layers):
+        base = f"{PREFIX}.layers.{layer}.self_attn"
+        if quant[f"{base}.q_proj"].get("quant_algo") == "MXFP8":
+            text_bytes += (32 * 128 * 2 + 2 * 128 * 2) * 6656 * (34 - 18) // 32
+        if quant[f"{base}.o_proj"].get("quant_algo") == "MXFP8":
+            text_bytes += (32 * 128) * 6656 * (34 - 18) // 32
+    vision_delta = 0
+    if cfg.vision is not None:
+        for layer in range(cfg.vision["num_hidden_layers"]):
+            fc1 = quant.get(f"model.vision_tower.layers.{layer}.mlp.fc1")
+            if fc1 is not None and fc1.get("quant_algo") == "MXFP8":
+                vision_delta += _VISION_FC1_LAYER_ELEMS * (34 - 18) // 32
+    return text_bytes + _DRAFT_BYTES, expansion_bytes, vision_delta, bf16_lm_head
+
+
+def _ranks_with_vision_delta(ranks, delta: int):
+    if delta == 0:
+        return ranks
+    return MappingProxyType({
+        world: replace(costs, vision_bytes=costs.vision_bytes + delta)
+        for world, costs in ranks.items()
+    })
+
+
 def inspect_replacement(metadata, replacement):
     raw = json.loads((metadata / "config.json").read_text())
     if not isinstance(raw.get("text_config"), dict):
@@ -172,14 +236,23 @@ def inspect_replacement(metadata, replacement):
     except ValueError as exc:
         raise UsageError(str(exc)) from exc
     has_vision = cfg.vision is not None
-    return replace(
-        replacement,
-        device_bytes=_TEXT_BYTES + _DRAFT_BYTES,
+    device_bytes, expansion_bytes, vision_delta, bf16_lm_head = _estimated_device_bytes(cfg)
+    ranks = _ranks_with_vision_delta(_FP8_RANKS, vision_delta) if has_vision else _FP8_TEXT_ONLY_RANKS
+    plain_ranks = _ranks_with_vision_delta(_FP8_PLAIN_RANKS, vision_delta) if has_vision else _FP8_TEXT_ONLY_PLAIN_RANKS
+    base = {f.name: getattr(replacement, f.name) for f in fields(Checkpoint)}
+    base.update(
         draft_bytes=_DRAFT_BYTES,
-        expansion_bytes=_EMBEDDING_EXPANSION,
-        ranks=_FP8_RANKS if has_vision else _FP8_TEXT_ONLY_RANKS,
-        plain_ranks=_FP8_PLAIN_RANKS if has_vision else _FP8_TEXT_ONLY_PLAIN_RANKS,
+        device_bytes=device_bytes,
+        expansion_bytes=expansion_bytes,
+        ranks=ranks,
+        plain_ranks=plain_ranks,
+        online_quantized_device_bytes=(
+            MappingProxyType({"all": device_bytes - _BF16_TO_MXFP8_HEAD_SAVINGS})
+            if bf16_lm_head
+            else MappingProxyType({})
+        ),
     )
+    return MuseGlimmerCheckpoint(**base, bf16_lm_head=bf16_lm_head)
 
 
 def prepare(

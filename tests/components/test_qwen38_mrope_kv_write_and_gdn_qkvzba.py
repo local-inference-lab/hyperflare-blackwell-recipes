@@ -13,7 +13,9 @@ from hyperflare_recipes.components.gated_delta import (
     GDNScratch,
     PreparedGDN,
     QKVZBA_ROW_ALIGNMENT,
+    _PREFILL_SPLIT_QKVZBA_MIN_TOKENS,
     _aligned_qkvzba_dim,
+    _slice_mxfp8_weight_rows,
 )
 from hyperflare_recipes.components.head_norm_rope import (
     k_head_norm_mrope,
@@ -466,6 +468,83 @@ def test_gdn_scratch_and_mixed_scratch_padded_pack_ba(geometry, world_size, expe
     assert a.shape == (2, local_v)
     assert torch.equal(qkvz, packed_out[:, :qkvz_dim])
     assert torch.equal(ba, packed_out[:, qkvz_dim : qkvz_dim + ba_dim])
+
+
+@pytest.mark.parametrize(
+    ("geometry", "world_size"),
+    [
+        (QWEN38_GEOMETRY, 1),
+        (QWEN38_GEOMETRY, 2),
+        (QWEN38_GEOMETRY, 4),
+        (QWEN4_35B_GEOMETRY, 1),
+        (QWEN4_35B_GEOMETRY, 2),
+        (QWEN4_35B_GEOMETRY, 4),
+    ],
+)
+def test_gdn_scratch_contiguous_qkvz_ba_zero_copy_and_validation(geometry, world_size):
+    tokens = 7
+    scratch = GDNScratch.allocate(
+        tokens,
+        torch.device("cpu"),
+        world_size=world_size,
+        hidden_size=geometry.hidden_size,
+        key_heads=geometry.linear_num_key_heads,
+        value_heads=geometry.linear_num_value_heads,
+        pack_ba=True,
+    )
+    local_k = geometry.linear_num_key_heads // world_size
+    local_v = geometry.linear_num_value_heads // world_size
+    conv_dim = (2 * local_k + local_v) * 128
+    qkvz_dim = (2 * local_k + 2 * local_v) * 128
+    ba_dim = 2 * local_v
+    packed_stride = _aligned_qkvzba_dim(qkvz_dim, ba_dim)
+
+    for candidate, rows in ((scratch, tokens), (scratch.rows(3), 3)):
+        split = candidate.contiguous_qkvz_ba()
+        assert split.projected_qkvz.shape == (rows, qkvz_dim)
+        assert split.projected_qkvz.stride() == (qkvz_dim, 1)
+        assert split.projected_ba.shape == (rows, ba_dim)
+        assert split.projected_ba.stride() == (ba_dim, 1)
+        assert split.projected_qkv.shape == (rows, conv_dim)
+        assert split.projected_qkv.stride() == (qkvz_dim, 1)
+        assert split.z.shape == (rows, local_v * 128)
+        assert split.z.stride() == (qkvz_dim, 1)
+        assert split.b.shape == (rows, local_v)
+        assert split.a.shape == (rows, local_v)
+        assert split.projected_qkvz.data_ptr() == candidate.projected_qkvz.data_ptr()
+        assert split.projected_ba.data_ptr() % 16 == 0
+        qkvz_end = split.projected_qkvz.data_ptr() + rows * qkvz_dim * 2
+        ba_end = split.projected_ba.data_ptr() + rows * ba_dim * 2
+        backing_end = candidate.projected_qkvz.data_ptr() + rows * packed_stride * 2
+        assert qkvz_end <= split.projected_ba.data_ptr()
+        assert ba_end <= backing_end
+
+        # Distinct writes into QKV/Z and B/A must not alias each other.
+        split.projected_qkvz.fill_(1.5)
+        split.projected_ba.fill_(-2.5)
+        assert torch.all(split.projected_qkvz == 1.5)
+        assert torch.all(split.projected_ba == -2.5)
+        # Idempotent on already contiguous scratch.
+        assert split.contiguous_qkvz_ba() is split
+
+    # Non-adjacent strided views must be rejected cleanly.
+    bad_ba = torch.zeros((tokens, packed_stride), dtype=torch.bfloat16)[:, qkvz_dim : qkvz_dim + ba_dim]
+    bad = GDNScratch(
+        **{
+            **{f.name: getattr(scratch, f.name) for f in scratch.__dataclass_fields__.values()},
+            "projected_ba": bad_ba,
+        }
+    )
+    with pytest.raises(ValueError, match="packed adjacent"):
+        bad.contiguous_qkvz_ba()
+
+
+def test_slice_mxfp8_weight_rows_cpu_validation():
+    assert _PREFILL_SPLIT_QKVZBA_MIN_TOKENS == 4096
+    assert _slice_mxfp8_weight_rows(object(), 0, 128) is None
+    assert _slice_mxfp8_weight_rows(object(), -128, 128) is None
+    assert _slice_mxfp8_weight_rows(object(), 64, 128) is None
+    assert _slice_mxfp8_weight_rows(object(), 128, 128) is None
 
 
 # ---------------------------------------------------------------------------
@@ -1116,3 +1195,304 @@ def test_prepared_gdn_end_to_end_padded_qkvzba_cuda(geometry, world_size, expect
     torch.testing.assert_close(comb_bound, comb_func, atol=1e-2, rtol=1e-2)
     torch.testing.assert_close(comb_conv, sep_conv, atol=5e-2, rtol=5e-2)
     torch.testing.assert_close(comb_rec, sep_rec, atol=5e-2, rtol=5e-2)
+
+
+@CUDA
+@pytest.mark.parametrize(
+    ("hidden", "qkvz_rows", "ba_rows", "padded_rows"),
+    [
+        (2560, 8192, 48, 8256),  # Qwen3.8 TP2
+        (2560, 4096, 24, 4128),  # Qwen3.8 TP4
+        (2048, 3072, 16, 3104),  # Qwen4-35B TP4
+    ],
+)
+def test_slice_mxfp8_weight_rows_zero_copy_and_bit_exact_cuda(hidden, qkvz_rows, ba_rows, padded_rows):
+    from b12x.gemm import blockscaled
+    from b12x.quantization import mxfp8
+
+    device = torch.device("cuda")
+    gen = torch.Generator(device=device).manual_seed(6100 + padded_rows)
+    w_qkvz = (torch.randn((qkvz_rows, hidden), dtype=torch.float32, device=device, generator=gen) * 0.4).to(
+        torch.float8_e4m3fn
+    )
+    s_qkvz = torch.randint(125, 130, (qkvz_rows, hidden // 32), dtype=torch.uint8, device=device, generator=gen)
+    w_ba = (torch.randn((ba_rows, hidden), dtype=torch.float32, device=device, generator=gen) * 0.4).to(
+        torch.float8_e4m3fn
+    )
+    s_ba = torch.randint(125, 130, (ba_rows, hidden // 32), dtype=torch.uint8, device=device, generator=gen)
+
+    w_comb = torch.zeros((padded_rows, hidden), dtype=torch.float8_e4m3fn, device=device)
+    s_comb = torch.full((padded_rows, hidden // 32), 127, dtype=torch.uint8, device=device)
+    real_rows = qkvz_rows + ba_rows
+    w_comb[:qkvz_rows].copy_(w_qkvz)
+    w_comb[qkvz_rows:real_rows].copy_(w_ba)
+    s_comb[:qkvz_rows].copy_(s_qkvz)
+    s_comb[qkvz_rows:real_rows].copy_(s_ba)
+
+    p_comb = blockscaled.pack_weight(w_comb, s_comb, recipe="mxfp8")
+    p_qkvz = blockscaled.pack_weight(w_qkvz, s_qkvz, recipe="mxfp8")
+    p_ba = blockscaled.pack_weight(w_ba, s_ba, recipe="mxfp8")
+
+    qkvz_view = _slice_mxfp8_weight_rows(p_comb, 0, qkvz_rows)
+    ba_view = _slice_mxfp8_weight_rows(p_comb, qkvz_rows, real_rows)
+    assert qkvz_view is not None and ba_view is not None
+    assert qkvz_view.out_features == qkvz_rows
+    assert ba_view.out_features == ba_rows
+    assert qkvz_view.weight.values.data_ptr() == p_comb.weight.values.data_ptr()
+    assert ba_view.weight.values.data_ptr() == p_comb.weight.values.data_ptr() + qkvz_rows * hidden
+    comb_phys = mxfp8.dense_scale_storage(p_comb.weight.scale_mma)
+    qkvz_phys = mxfp8.dense_scale_storage(qkvz_view.weight.scale_mma)
+    ba_phys = mxfp8.dense_scale_storage(ba_view.weight.scale_mma)
+    assert qkvz_phys.data_ptr() == comb_phys.data_ptr()
+    assert ba_phys.data_ptr() == comb_phys.data_ptr() + (qkvz_rows // 128) * comb_phys.stride(1)
+    assert _slice_mxfp8_weight_rows(p_comb, 64, qkvz_rows) is None
+    assert _slice_mxfp8_weight_rows(p_comb, qkvz_rows, padded_rows + 1) is None
+
+    x = torch.randn((4096, hidden), dtype=torch.bfloat16, device=device, generator=gen) * 0.5
+    assert torch.equal(blockscaled.mm(x, qkvz_view), blockscaled.mm(x, p_qkvz))
+    assert torch.equal(blockscaled.mm(x, ba_view), blockscaled.mm(x, p_ba))
+
+
+@CUDA
+@pytest.mark.parametrize("world_size", [2, 4])
+def test_prepared_gdn_prefill_splits_qkvzba_zero_copy_and_matches_separate_cuda(world_size):
+    """PreparedGDN splits packed MXFP8 in_proj_qkvzba at prefill M>=4096 with bit-exact parity."""
+    from b12x.quantization import mxfp8
+    from hyperflare_recipes.components.gated_delta import GDNState
+    from hyperflare_recipes.components.recurrent import DeltaMetadata
+    from ignition.preparation.scratch import ScratchArena
+    from ignition.preparation.tuning import RecordedPreparationSession
+
+    geometry = QWEN38_GEOMETRY
+    device = torch.device("cuda")
+    local_k = geometry.linear_num_key_heads // world_size
+    local_v = geometry.linear_num_value_heads // world_size
+    conv_dim = (2 * local_k + local_v) * 128
+    v_dim = local_v * 128
+    qkvz_dim = conv_dim + v_dim
+    ba_dim = 2 * local_v
+    hidden = geometry.hidden_size
+    tokens, seqs, slots = _PREFILL_SPLIT_QKVZBA_MIN_TOKENS, 4, 8
+
+    gen = torch.Generator(device=device).manual_seed(7200 + world_size)
+    conv_weight = torch.randn((conv_dim, 1, 4), dtype=torch.bfloat16, device=device, generator=gen) * 0.1
+    module = SimpleNamespace(
+        num_k_heads=local_k,
+        num_v_heads=local_v,
+        head_k_dim=128,
+        head_v_dim=128,
+        conv_dim=conv_dim,
+        conv_kernel_size=4,
+        hidden_size=hidden,
+        activation="silu",
+        conv1d=SimpleNamespace(weight=conv_weight, bias=None),
+        norm=SimpleNamespace(
+            weight=torch.ones((128,), dtype=torch.bfloat16, device=device),
+            eps=1e-6,
+            variance_epsilon=1e-6,
+            activation="silu",
+        ),
+        A_log=torch.zeros((local_v,), dtype=torch.float32, device=device),
+        dt_bias=torch.zeros((local_v,), dtype=torch.bfloat16, device=device),
+    )
+
+    def rand_mxfp8(rows, cols):
+        w = (torch.randn((rows, cols), dtype=torch.float32, device=device, generator=gen) * 0.25).to(
+            torch.float8_e4m3fn
+        )
+        s = torch.randint(125, 129, (rows, cols // 32), dtype=torch.uint8, device=device, generator=gen)
+        return w, s
+
+    w_qkvz, s_qkvz = rand_mxfp8(qkvz_dim, hidden)
+    w_ba, s_ba = rand_mxfp8(ba_dim, hidden)
+    w_out, s_out = rand_mxfp8(hidden, v_dim)
+    sources = {
+        "qkvz.weight": w_qkvz,
+        "qkvz.weight_scale": s_qkvz,
+        "ba.weight": w_ba,
+        "ba.weight_scale": s_ba,
+        "out.weight": w_out,
+        "out.weight_scale": s_out,
+    }
+    loader = DirectWeightLoader.__new__(DirectWeightLoader)
+    loader.device = device
+    loader.quantization = {}
+    loader._sources = sources
+    loader._session = SimpleNamespace(flush=lambda: None)
+    loader._require_open = lambda: None
+    loader._copy = lambda dst, src: dst.copy_(src)
+    loader.linear_format = lambda prefix: "mxfp8"
+
+    p_comb = loader.load_linear_group(("qkvz", "ba"), row_alignment=32, temporary=True)
+    p_qkvz = loader.load_linear_group(("qkvz",), temporary=True)
+    p_ba = loader.load_linear_group(("ba",), temporary=True)
+    p_out = loader.load_linear_group(("out",), temporary=True)
+
+    # Small prefill chunk (< 4096) and decode must keep the single fused projection.
+    for small_mode, small_tokens in (("prefill", 256), ("decode", 4)):
+        small_scratch = GDNScratch.allocate(
+            small_tokens, device, world_size=world_size, hidden_size=hidden,
+            key_heads=geometry.linear_num_key_heads, value_heads=geometry.linear_num_value_heads,
+            pack_ba=True,
+        )
+        small_state = GDNState.allocate(
+            slots, device, world_size=world_size,
+            key_heads=geometry.linear_num_key_heads, value_heads=geometry.linear_num_value_heads,
+            speculative_tokens=0,
+        )
+        small_meta = DeltaMetadata.allocate(seqs, device, verification_columns=1)
+        small_src = torch.zeros((small_tokens, hidden), dtype=torch.bfloat16, device=device)
+        small_arena = ScratchArena(device)
+        with RecordedPreparationSession(
+            device=device,
+            checkpoint=f"test-gdn-small-{small_mode}-{world_size}",
+            workload_schema="small",
+            numerical_policy="default",
+            autotune_effort="off",
+            compile_workers=1,
+        ) as small_session:
+            small_session.register_scratch(small_arena)
+            small_op = PreparedGDN(
+                module, {"in_proj_qkvzba": p_comb, "out_proj": p_out}, small_src, small_scratch,
+                small_state, small_meta, mode=small_mode, session=small_session,
+                workspace=small_arena, projection_workspace=small_arena,
+                name=f"small_{small_mode}",
+            )
+            assert small_op.split_qkvzba_prefill is False
+            assert small_op.fused_qkvzba is True
+            assert set(small_op.projections) == {"in_proj_qkvzba", "out_proj"}
+
+    x_in = torch.randn((tokens, hidden), dtype=torch.bfloat16, device=device, generator=gen) * 0.25
+    x_enc_bases = tuple(
+        torch.zeros(shape, dtype=dtype, device=device)
+        for shape, dtype in zip(
+            mxfp8.dense_rows_storage_shapes(tokens, hidden),
+            (torch.float8_e4m3fn, torch.uint8, torch.uint8),
+            strict=True,
+        )
+    )
+    x_enc_bases[1].fill_(127)
+    x_enc_bases[2].fill_(127)
+    x_enc = mxfp8.dense_rows_from_bases(*x_enc_bases)
+    mxfp8.quantize_mxfp8_rows_cute(x_in, x_enc.values, x_enc.scale_rows, x_enc.scale_mma)
+
+    def run_prefill(projections, pack_ba: bool):
+        scratch = GDNScratch.allocate(
+            tokens, device, world_size=world_size, hidden_size=hidden,
+            key_heads=geometry.linear_num_key_heads, value_heads=geometry.linear_num_value_heads,
+            pack_ba=pack_ba,
+        )
+        orig_qkvz_ptr = scratch.projected_qkvz.data_ptr()
+        state = GDNState.allocate(
+            slots, device, world_size=world_size,
+            key_heads=geometry.linear_num_key_heads, value_heads=geometry.linear_num_value_heads,
+            speculative_tokens=0,
+        )
+        meta = DeltaMetadata.allocate(seqs, device, verification_columns=1)
+        source_buf = torch.zeros((tokens, hidden), dtype=torch.bfloat16, device=device)
+        arena = ScratchArena(device)
+
+        # Bound path + CUDAGraph capture & replay (session kept alive through execution & replay)
+        with RecordedPreparationSession(
+            device=device,
+            checkpoint=f"test-gdn-prefill-bound-{pack_ba}-{world_size}",
+            workload_schema="prefill-bound",
+            numerical_policy="default",
+            autotune_effort="off",
+            compile_workers=1,
+        ) as prep_session:
+            prep_session.register_scratch(arena)
+            op = PreparedGDN(
+                module, projections, source_buf, scratch, state, meta,
+                mode="prefill", session=prep_session, name=f"prefill_{pack_ba}",
+                workspace=arena, projection_workspace=arena,
+                input_encoded=x_enc,
+            )
+            # Second layer sharing the same base scratch must reuse cached mxfp8_output (0 extra VRAM).
+            op_layer1 = PreparedGDN(
+                module, projections, source_buf, scratch, state, meta,
+                mode="prefill", session=prep_session, name=f"prefill_{pack_ba}_l1",
+                workspace=arena, projection_workspace=arena,
+                input_encoded=x_enc,
+            )
+            assert op.output_encoding is not None and op_layer1.output_encoding is not None
+            assert op.output_encoding.values.data_ptr() == op_layer1.output_encoding.values.data_ptr()
+            prep_session.tune()
+            if pack_ba:
+                assert op.split_qkvzba_prefill is True
+                assert op.fused_qkvzba is False
+                assert op.fused_qkvz is True
+                assert op.accepts_input_encoded is True
+                assert op.all_inputs_encoded is True
+                assert op._input_encoded_keys == frozenset({"in_proj_qkvz", "in_proj_ba"})
+                assert op.scratch.projected_qkvz.data_ptr() == orig_qkvz_ptr
+                assert op.projections["in_proj_qkvz"].weight.weight.values.data_ptr() == p_comb.weight.values.data_ptr()
+                assert (
+                    op.projections["in_proj_ba"].weight.weight.values.data_ptr()
+                    == p_comb.weight.values.data_ptr() + qkvz_dim * hidden
+                )
+
+            meta.query_start_loc.copy_(torch.tensor([0, 1024, 2048, 3072, tokens], dtype=torch.int32, device=device))
+            meta.convolution_slots[:seqs].copy_(torch.arange(seqs, dtype=torch.int64, device=device))
+            meta.initial_state_indices[:seqs].copy_(torch.zeros((seqs,), dtype=torch.int64, device=device))
+            meta.final_state_indices[:seqs].copy_(torch.arange(1, seqs + 1, dtype=torch.int64, device=device))
+            meta.fresh[:seqs].fill_(True)
+            meta.num_seqs.fill_(seqs)
+            meta.num_tokens.fill_(tokens)
+            source_buf.copy_(x_in)
+
+            # Warmup and capture CUDAGraph
+            op(source_buf)
+            torch.cuda.synchronize()
+            state.convolution.zero_()
+            state.recurrent.zero_()
+            graph = torch.cuda.CUDAGraph()
+            with prep_session.capture(), torch.cuda.graph(graph):
+                op(source_buf)
+            state.convolution.zero_()
+            state.recurrent.zero_()
+            graph.replay()
+            torch.cuda.synchronize()
+            graph_out = scratch.output.clone()
+            graph_rec = state.recurrent.clone()
+
+        # Functional path with shared pre-encoded MXFP8 input bases
+        state.convolution.zero_()
+        state.recurrent.zero_()
+        meta.num_seqs.zero_()
+        meta.num_tokens.zero_()
+        func_arena = ScratchArena(device)
+        with RecordedPreparationSession(
+            device=device,
+            checkpoint=f"test-gdn-prefill-func-{pack_ba}-{world_size}",
+            workload_schema="prefill-func",
+            numerical_policy="default",
+            autotune_effort="off",
+            compile_workers=1,
+        ) as func_session:
+            func_session.register_scratch(func_arena)
+            op_func = PreparedGDN(
+                module, projections, source_buf, scratch, state, meta,
+                mode="prefill", session=func_session, name=f"prefill_func_{pack_ba}",
+                workspace=func_arena, projection_workspace=func_arena,
+                input_encoded=x_enc,
+            )
+            op_func.functional(session=func_session)
+            func_session.tune()
+            meta.num_seqs.fill_(seqs)
+            meta.num_tokens.fill_(tokens)
+            func_out = op_func(x_in, input_encoded_bases=x_enc_bases)
+            func_rec = state.recurrent.clone()
+        return graph_out, func_out, graph_rec, func_rec
+
+    comb_graph, comb_func, comb_grec, comb_frec = run_prefill(
+        {"in_proj_qkvzba": p_comb, "out_proj": p_out}, pack_ba=True
+    )
+    sep_graph, sep_func, sep_grec, sep_frec = run_prefill(
+        {"in_proj_qkvz": p_qkvz, "in_proj_ba": p_ba, "out_proj": p_out}, pack_ba=False
+    )
+
+    assert torch.equal(comb_graph, sep_graph)
+    assert torch.equal(comb_func, sep_func)
+    assert torch.equal(comb_grec, sep_grec)
+    assert torch.equal(comb_frec, sep_frec)

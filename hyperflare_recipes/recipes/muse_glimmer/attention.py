@@ -18,6 +18,21 @@ from ignition.preparation.persistent import persistent_copy
 from .config import PAGE_TOKENS
 from .pool import resolve_kv_dtype
 from .model import norm
+from .qk_norm_rope import (
+    can_muse_glimmer_qk_norm_rope,
+    muse_glimmer_qk_norm_rope_kv_scatter,
+    muse_glimmer_qk_norm_rope_qkv,
+    muse_glimmer_qk_norm_rope_window_scatter,
+)
+
+
+def projection_activation_mode(weight) -> str:
+    """Use A16 for uncalibrated W4A16_NVFP4 weights and auto for MXFP8 / calibrated blockscaled weights."""
+    from b12x.gemm.blockscaled import NVFP4LinearWeight
+
+    if isinstance(weight, NVFP4LinearWeight) and weight.activation_global_scale is None:
+        return "a16"
+    return "auto"
 
 
 @dataclass(frozen=True)
@@ -133,7 +148,7 @@ class PreparedAttention(torch.nn.Module):
             session=session,
             name=name + ".qkv_gate",
             workspace=workspace,
-            activation_mode="a16",
+            activation_mode=projection_activation_mode(weights.qkv),
         ).functional(session=session)
         self.output_projection = prepare_projection(
             scratch.gated.flatten(1),
@@ -142,7 +157,7 @@ class PreparedAttention(torch.nn.Module):
             session=session,
             name=name + ".o_proj",
             workspace=workspace,
-            activation_mode="a16",
+            activation_mode=projection_activation_mode(weights.output),
         ).functional(session=session)
         self.reduction = (
             None
@@ -169,10 +184,24 @@ class PreparedAttention(torch.nn.Module):
             if geometry.rotary_dim
             else torch.empty(0, dtype=torch.float32, device=source.device)
         )
-        self.qk_norm = norm("rms", dimension=geometry.key_dim, eps=config.text["rms_norm_eps"], with_scale=False)
+        self.rms_norm_eps = float(config.text["rms_norm_eps"])
+        self.qk_norm = norm("rms", dimension=geometry.key_dim, eps=self.rms_norm_eps, with_scale=False)
         self.query_factor = float(config.text["qk_scale_factor"])
+        self._use_fused_qk_norm_rope = (
+            geometry.key_dim == geometry.value_dim
+            and can_muse_glimmer_qk_norm_rope(
+                scratch.projected,
+                num_q_heads=self.heads,
+                num_kv_heads=self.kv_heads,
+                head_dim=geometry.key_dim,
+                rotary_dim=geometry.rotary_dim,
+            )
+        )
         key_cache = pool.cache(layer, "key")
         value_cache = pool.cache(layer, "value")
+        use_fp8_scales = pool.kv_dtype == torch.float8_e4m3fn
+        self.k_scale = getattr(weights, "k_scale", None) if use_fp8_scales else None
+        self.v_scale = getattr(weights, "v_scale", None) if use_fp8_scales else None
         if mode in ("prefill", "verify") and geometry.window > 0:
             self.key_cache = key_cache
             self.value_cache = value_cache
@@ -197,6 +226,8 @@ class PreparedAttention(torch.nn.Module):
                         key_cache,
                         value_cache,
                         slots_example,
+                        k_scale=self.k_scale,
+                        v_scale=self.v_scale,
                         session=session,
                         name=name + ".commit",
                     ).functional()
@@ -224,14 +255,28 @@ class PreparedAttention(torch.nn.Module):
                 )
         else:
             key, value, pages_example = key_cache, value_cache, metadata.page_table
+        self.scatter_key_cache = None
+        self.scatter_value_cache = None
+        self.scatter_backing = None
+        self.scatter_k_offset = 0
+        self.scatter_v_offset = 0
         self.writer = None
-        if geometry.window < 0 or mode == "decode":
+        if geometry.window < 0:
+            self.scatter_key_cache = key
+            self.scatter_value_cache = value
+        elif mode == "decode":
+            self.scatter_backing = pool.reserved_backing.view(pool.kv_dtype)
+            self.scatter_k_offset = pool.layout.region(f"layer{layer}.key").offset // pool.kv_dtype.itemsize
+            self.scatter_v_offset = pool.layout.region(f"layer{layer}.value").offset // pool.kv_dtype.itemsize
+        if (geometry.window < 0 or mode == "decode") and not self._use_fused_qk_norm_rope:
             self.writer = PreparedPagedKVWriter(
                 scratch.key,
                 scratch.value,
                 key,
                 value,
                 slots_example,
+                k_scale=self.k_scale,
+                v_scale=self.v_scale,
                 session=session,
                 name=name + ".cache_write",
             ).functional()
@@ -254,6 +299,8 @@ class PreparedAttention(torch.nn.Module):
             scratch.attended,
             mode=mode,
             window=window,
+            k_descale=self.k_scale,
+            v_descale=self.v_scale,
             tuning_page_count=tuning_page_count,
             width=1 if mode == "prefill" else metadata.max_query_tokens,
             session=session,
@@ -326,15 +373,15 @@ class PreparedAttention(torch.nn.Module):
         elif self.mode == "prefill":
             k_cache = torch.empty(self.staged_shape, dtype=self.kv_dtype, device=device)
             v_cache = torch.empty(self.staged_shape, dtype=self.kv_dtype, device=device)
-            stage_windows(self.key_cache, k, k_cache, m)
-            stage_windows(self.value_cache, v, v_cache, m)
+            stage_windows(self.key_cache, k, k_cache, m, scale=self.k_scale)
+            stage_windows(self.value_cache, v, v_cache, m, scale=self.v_scale)
             lengths = torch.where(m.lengths > 0, m.starts.clamp(max=a.window) + m.lengths, 0).int()
             pages = self.staged_pages
         else:
             k_cache = torch.empty(self.staged_shape, dtype=self.kv_dtype, device=device)
             v_cache = torch.empty(self.staged_shape, dtype=self.kv_dtype, device=device)
-            stage_windows(self.key_cache, k, k_cache, m)
-            stage_windows(self.value_cache, v, v_cache, m)
+            stage_windows(self.key_cache, k, k_cache, m, scale=self.k_scale)
+            stage_windows(self.value_cache, v, v_cache, m, scale=self.v_scale)
             lengths = torch.where(m.lengths > 0, m.starts.clamp(max=a.window) + m.lengths, 0).int()
             pages = self.staged_pages
             if self._active_records is not None:
@@ -349,8 +396,94 @@ class PreparedAttention(torch.nn.Module):
             cu_seqlens_q=m.query_start_loc,
         )
         if a.window > 0 and self.mode == "prefill":
-            commit_window(self.key_cache, k, m.state_rows[0], m.starts[0], m.lengths[0])
-            commit_window(self.value_cache, v, m.state_rows[0], m.starts[0], m.lengths[0])
+            commit_window(self.key_cache, k, m.state_rows[0], m.starts[0], m.lengths[0], scale=self.k_scale)
+            commit_window(self.value_cache, v, m.state_rows[0], m.starts[0], m.lengths[0], scale=self.v_scale)
+        return attended, gate
+
+    def _attend_from_projected(
+        self,
+        projected: torch.Tensor,
+        tokens: int,
+        device: torch.device,
+    ) -> tuple[torch.Tensor, torch.Tensor]:
+        m = self._active_metadata
+        a = self.geometry
+        q_width = self.heads * a.key_dim
+        gate_offset = q_width + 2 * self.kv_heads * a.key_dim
+        gate = projected[:, gate_offset : gate_offset + q_width]
+        inv_freq = self.inverse if a.rotary_dim else None
+
+        k_cache = v_cache = None
+        if a.window < 0:
+            q = muse_glimmer_qk_norm_rope_kv_scatter(
+                projected,
+                num_q_heads=self.heads,
+                num_kv_heads=self.kv_heads,
+                head_dim=a.key_dim,
+                eps=self.rms_norm_eps,
+                query_factor=self.query_factor,
+                positions=m.positions,
+                inv_freq=inv_freq,
+                k_cache=self.scatter_key_cache,
+                v_cache=self.scatter_value_cache,
+                k_scale=self.k_scale,
+                v_scale=self.v_scale,
+                token_page_table=m.token_page_table,
+            )
+            lengths = torch.where(m.lengths > 0, m.starts + m.lengths, 0).int()
+            pages = m.page_table
+        elif self.mode == "decode":
+            q = muse_glimmer_qk_norm_rope_window_scatter(
+                projected,
+                num_q_heads=self.heads,
+                num_kv_heads=self.kv_heads,
+                head_dim=a.key_dim,
+                eps=self.rms_norm_eps,
+                query_factor=self.query_factor,
+                positions=m.positions,
+                inv_freq=inv_freq,
+                backing=self.scatter_backing,
+                k_elem_offset=self.scatter_k_offset,
+                v_elem_offset=self.scatter_v_offset,
+                k_scale=self.k_scale,
+                v_scale=self.v_scale,
+                requests=m.requests,
+                state_rows=m.state_rows,
+                window=a.window,
+            )
+            pages = (m.state_rows[:, None] * self.window_row_stride + self.window_columns[None]).int()
+            lengths = torch.where(m.lengths > 0, m.starts + m.lengths, 0).clamp(max=a.window).int()
+        else:
+            q, k, v = muse_glimmer_qk_norm_rope_qkv(
+                projected,
+                num_q_heads=self.heads,
+                num_kv_heads=self.kv_heads,
+                head_dim=a.key_dim,
+                eps=self.rms_norm_eps,
+                query_factor=self.query_factor,
+                positions=m.positions,
+                inv_freq=inv_freq,
+            )
+            k_cache = torch.empty(self.staged_shape, dtype=self.kv_dtype, device=device)
+            v_cache = torch.empty(self.staged_shape, dtype=self.kv_dtype, device=device)
+            stage_windows(self.key_cache, k, k_cache, m, scale=self.k_scale)
+            stage_windows(self.value_cache, v, v_cache, m, scale=self.v_scale)
+            lengths = torch.where(m.lengths > 0, m.starts.clamp(max=a.window) + m.lengths, 0).int()
+            pages = self.staged_pages
+            if self.mode != "prefill" and self._active_records is not None:
+                self._active_records.append((k, v))
+
+        attended = self.attention(
+            q,
+            k_cache=k_cache,
+            v_cache=v_cache,
+            cache_seqlens=lengths,
+            page_table=pages,
+            cu_seqlens_q=m.query_start_loc,
+        )
+        if a.window > 0 and self.mode == "prefill":
+            commit_window(self.key_cache, k, m.state_rows[0], m.starts[0], m.lengths[0], scale=self.k_scale)
+            commit_window(self.value_cache, v, m.state_rows[0], m.starts[0], m.lengths[0], scale=self.v_scale)
         return attended, gate
 
     def _forward_gated(self, hidden_states: torch.Tensor) -> torch.Tensor:
@@ -361,16 +494,23 @@ class PreparedAttention(torch.nn.Module):
         flat = hidden_states.reshape(-1, hidden_states.shape[-1])
         tokens = flat.shape[0]
         projected = self.projection(flat)
-        q, k, v, gate = projected.split(
-            (
-                self.heads * a.key_dim,
-                self.kv_heads * a.key_dim,
-                self.kv_heads * a.value_dim,
-                self.heads * a.value_dim,
-            ),
-            -1,
-        )
-        attended, gate = self._attend_from_qkvg(q, k, v, gate, tokens, flat.device)
+        if self._use_fused_qk_norm_rope:
+            attended, gate = self._attend_from_projected(
+                projected if projected.stride(1) == 1 else projected.contiguous(),
+                tokens,
+                flat.device,
+            )
+        else:
+            q, k, v, gate = projected.split(
+                (
+                    self.heads * a.key_dim,
+                    self.kv_heads * a.key_dim,
+                    self.kv_heads * a.value_dim,
+                    self.heads * a.value_dim,
+                ),
+                -1,
+            )
+            attended, gate = self._attend_from_qkvg(q, k, v, gate, tokens, flat.device)
         # Muse-Glimmer applies sigmoid gating directly to attended output (no post-attention head_norm).
         return (attended * torch.sigmoid(gate.view_as(attended))).flatten(1).contiguous()
 

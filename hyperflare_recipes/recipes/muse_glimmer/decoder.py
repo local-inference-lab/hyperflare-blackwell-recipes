@@ -1,24 +1,25 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 Flare community contributors
 # SPDX-License-Identifier: Apache-2.0
 
-"""Prepared Muse-Glimmer dense decoder (52 layers, SwiGLU MLP, W4A16 head + softcap)."""
+"""Prepared Muse-Glimmer dense decoder (52 layers, fused RMSNorm sandwich, PreparedMLP, head + softcap)."""
 
 from __future__ import annotations
 
 from dataclasses import dataclass
 
 import torch
-import torch.nn.functional as F
+
+from ignition.preparation.persistent import persistent_copy
 
 from hyperflare_recipes.components.collectives import PreparedAllReduce
 from hyperflare_recipes.components.embedding import PreparedEmbedding, PreparedShardedEmbedding
-from hyperflare_recipes.components.linear import prepare_projection
+from hyperflare_recipes.components.mlp import MLPWeights, PreparedMLP
 from hyperflare_recipes.components.paged_resume import PreparedResume as _PreparedResume
+from hyperflare_recipes.components.rms_norm import PreparedIndexedRMSNorm, PreparedRMSNorm
 from hyperflare_recipes.components.steering import project_subspace_steering
 from hyperflare_recipes.components.vocabulary import PreparedVocabularyProjection
 
-from .attention import AttentionScratch, PreparedAttention
-from .model import decoder_layer, norm
+from .attention import AttentionScratch, PreparedAttention, projection_activation_mode
 
 
 @dataclass(frozen=True)
@@ -112,7 +113,7 @@ class Scratch:
 
 
 class PreparedFeedForward(torch.nn.Module):
-    """SwiGLU with static checkpoint activation scales on both projections."""
+    """SwiGLU MLP backed by PreparedMLP (fused silu_and_mul + NVFP4 down_proj)."""
 
     def __init__(
         self,
@@ -126,21 +127,15 @@ class PreparedFeedForward(torch.nn.Module):
         workspace,
     ) -> None:
         super().__init__()
-        self.gate_up = prepare_projection(
+        mlp_weights = MLPWeights(weights.mlp_gate_up, weights.mlp_down)
+        self.mlp = PreparedMLP(
             scratch.normalized,
-            weights.mlp_gate_up,
+            mlp_weights,
             scratch.mlp_gate_up,
-            session=session,
-            name=name + ".gate_up",
-            workspace=workspace,
-            activation_mode="quantized",
-        ).functional(session=session)
-        self.down_proj = prepare_projection(
             scratch.mlp_act,
-            weights.mlp_down,
             scratch.mlp_partial,
             session=session,
-            name=name + ".down_proj",
+            name=name,
             workspace=workspace,
             activation_mode="quantized",
         ).functional(session=session)
@@ -159,16 +154,92 @@ class PreparedFeedForward(torch.nn.Module):
 
     def forward(self, hidden_states: torch.Tensor) -> torch.Tensor:
         flat = hidden_states.reshape(-1, hidden_states.shape[-1]).contiguous()
-        projected = self.gate_up(flat)
-        gate, up = projected.chunk(2, dim=-1)
-        act = (F.silu(gate) * up).contiguous()
-        out = self.down_proj(act)
+        out = self.mlp(flat)
         if self.reduction is not None:
             out = self.reduction(out)
         return out.view_as(hidden_states)
 
 
+class PreparedDecoderLayer:
+    """Prepared 4-norm centered sandwich decoder layer with fused residual RMSNorm."""
+
+    def __init__(
+        self,
+        weights,
+        scratch: Scratch,
+        attention: PreparedAttention,
+        mlp: PreparedFeedForward,
+        *,
+        rms_norm_eps: float,
+        post_norm_eps: float,
+        fuse_input_residual: bool,
+        defer_post_mlp_add: bool,
+        session,
+        name: str,
+    ) -> None:
+        self.self_attn = attention
+        self.mlp = mlp
+        self.fuse_input_residual = bool(fuse_input_residual)
+        self.defer_post_mlp_add = bool(defer_post_mlp_add)
+        self.input_norm = PreparedRMSNorm(
+            scratch.embedding,
+            weights.input_norm,
+            scratch.normalized,
+            eps=rms_norm_eps,
+            session=session,
+            name=name + ".input_norm",
+            zero_centered=True,
+            residual=scratch.mlp_output if self.fuse_input_residual else None,
+        ).functional()
+        self.post_attention_norm = PreparedRMSNorm(
+            scratch.attention.output,
+            weights.post_attention_norm,
+            scratch.normalized,
+            eps=post_norm_eps,
+            session=session,
+            name=name + ".post_attention_norm",
+            zero_centered=True,
+        ).functional()
+        self.pre_feedforward_norm = PreparedRMSNorm(
+            scratch.embedding,
+            weights.pre_feedforward_norm,
+            scratch.normalized,
+            eps=rms_norm_eps,
+            session=session,
+            name=name + ".pre_feedforward_norm",
+            zero_centered=True,
+            residual=scratch.attention.output,
+        ).functional()
+        self.post_feedforward_norm = PreparedRMSNorm(
+            scratch.mlp_output,
+            weights.post_feedforward_norm,
+            scratch.normalized,
+            eps=post_norm_eps,
+            session=session,
+            name=name + ".post_feedforward_norm",
+            zero_centered=True,
+        ).functional()
+
+    def __call__(self, hidden: torch.Tensor, incoming_residual: torch.Tensor | None = None):
+        if self.fuse_input_residual:
+            normed = self.input_norm(hidden, incoming_residual)
+        else:
+            normed = self.input_norm(hidden)
+        attn_out, _ = self.self_attn(normed)
+        attn_normed = self.post_attention_norm(attn_out)
+        mlp_in = self.pre_feedforward_norm(hidden, attn_normed)
+        mlp_out = self.mlp(mlp_in)
+        post_mlp = self.post_feedforward_norm(mlp_out)
+        if self.defer_post_mlp_add:
+            return hidden, post_mlp
+        hidden.add_(post_mlp)
+        return hidden, None
+
+
 class PreparedDecoder:
+    compact_logits: bool = False
+    indexed_norm: bool = False
+
     def __init__(
         self,
         weights,
@@ -187,9 +258,11 @@ class PreparedDecoder:
         buffers=None,
         scoring=None,
         vocabulary_parallel: bool = False,
+        compact_logits: bool = False,
         vision=None,
     ) -> None:
         self.vocabulary_parallel = bool(vocabulary_parallel)
+        self.compact_logits = bool(compact_logits and vocabulary_parallel)
         self.weights = weights
         self.scratch = scratch
         self.metadata = metadata
@@ -199,6 +272,8 @@ class PreparedDecoder:
         if weights.steering is not None:
             self._validate_steering_metadata(metadata, scratch.embedding.device)
         c = weights.config.text
+        rms_eps = float(c["rms_norm_eps"])
+        post_eps = float(c["post_norm_eps"])
         if weights.shard.world_size == 1:
             self.embedding = PreparedEmbedding(
                 weights.embedding,
@@ -220,7 +295,25 @@ class PreparedDecoder:
                 name=name + ".embedding",
                 num_rows=metadata.live_counts[:1],
             ).functional(session=session, dynamic_inputs=True)
-        self.embedding_norm = norm("rms", dimension=c["hidden_size"], eps=c["rms_norm_eps"], with_scale=False)
+        unit_weight = persistent_copy(
+            torch.ones((c["hidden_size"],), dtype=torch.bfloat16, device=scratch.embedding.device)
+        )
+        self.embedding_norm = PreparedRMSNorm(
+            scratch.embedding,
+            unit_weight,
+            scratch.normalized,
+            eps=rms_eps,
+            session=session,
+            name=name + ".embedding_norm",
+            zero_centered=False,
+        ).functional()
+        self.layer_steering = tuple(
+            None if weights.steering is None else weights.steering.layers.get(index)
+            for index in range(len(weights.layers))
+        )
+        self.target_layers = () if weights.draft is None else weights.config.draft.target_layers
+        target_layer_set = set(self.target_layers)
+        num_layers = len(weights.layers)
         self.layers = []
         for index, w in enumerate(weights.layers):
             prefix = f"{name}.layer{index}"
@@ -250,13 +343,30 @@ class PreparedDecoder:
                 name=prefix + ".mlp",
                 workspace=workspace,
             )
-            self.layers.append(decoder_layer(weights.config, w, attention, feedforward))
-        self.layer_steering = tuple(
-            None if weights.steering is None else weights.steering.layers.get(index)
-            for index in range(len(self.layers))
-        )
-        self.norm = norm("rms", weights.norm, dimension=c["hidden_size"], eps=c["rms_norm_eps"])
-        self.target_layers = () if weights.draft is None else weights.config.draft.target_layers
+            prev_deferred = (
+                index > 0
+                and self.layer_steering[index - 1] is None
+                and (index - 1) not in target_layer_set
+            )
+            defer_post_mlp = (
+                index < num_layers - 1
+                and self.layer_steering[index] is None
+                and index not in target_layer_set
+            )
+            self.layers.append(
+                PreparedDecoderLayer(
+                    w,
+                    scratch,
+                    attention,
+                    feedforward,
+                    rms_norm_eps=rms_eps,
+                    post_norm_eps=post_eps,
+                    fuse_input_residual=prev_deferred,
+                    defer_post_mlp_add=defer_post_mlp,
+                    session=session,
+                    name=prefix,
+                )
+            )
         self.context_capture = None
         if self.target_layers:
             from hyperflare_recipes.components.dflash2 import PreparedContextCapture
@@ -299,21 +409,56 @@ class PreparedDecoder:
                 )
                 for start, count, projection, reduction in self.scoring.parts
             ]
+        if self.scoring is not None or self.compact_logits:
+            self.indexed_norm = False
+            self.norm = PreparedRMSNorm(
+                scratch.embedding,
+                weights.norm,
+                scratch.normalized,
+                eps=rms_eps,
+                session=session,
+                name=name + ".norm",
+                zero_centered=False,
+            ).functional()
+        else:
+            self.indexed_norm = True
+            self.norm = PreparedIndexedRMSNorm(
+                scratch.embedding,
+                metadata.sample_indices,
+                weights.norm,
+                scratch.hidden,
+                eps=rms_eps,
+                session=session,
+                name=name + ".norm",
+                zero_centered=False,
+            ).functional()
+        tokens = scratch.embedding.shape[0]
+        if self.compact_logits:
+            if tokens > scratch.local_logits.shape[0]:
+                raise ValueError("compact_logits requires local_logits capacity covering token rows")
+            head_source = scratch.normalized
+            head_local = scratch.local_logits[:tokens]
+            head_out = head_local
+        else:
+            head_source = scratch.hidden
+            head_local = scratch.local_logits
+            head_out = scratch.local_logits if self.vocabulary_parallel else scratch.logits
         self.head = PreparedVocabularyProjection(
-            scratch.hidden,
+            head_source,
             weights.head,
-            scratch.local_logits,
-            scratch.local_logits if self.vocabulary_parallel else scratch.logits,
+            head_local,
+            head_out,
             runtime=vocabulary_runtime,
             coordinator=coordinator,
             session=session,
             name=name + ".head",
+            activation_mode=projection_activation_mode(weights.head),
             gather=not self.vocabulary_parallel,
             buffers=buffers,
             workspace=workspace,
         ).functional(session=session)
         self.local_logits = (
-            scratch.local_logits
+            head_local
             if (self.vocabulary_parallel or weights.shard.world_size > 1)
             else scratch.logits
         )
@@ -361,12 +506,16 @@ class PreparedDecoder:
             self.vision.inject(m, hidden)
         capture = None if self.context_capture is None else self.context_capture.begin(m)
         records = [] if self.mode == "verify" else None
+        pending_residual = None
         for index, layer in enumerate(self.layers):
             layer_records = [] if records is not None else None
             layer.self_attn._active_metadata = m
             layer.self_attn._active_records = layer_records
             try:
-                hidden = layer(hidden)
+                if isinstance(layer, PreparedDecoderLayer):
+                    hidden, pending_residual = layer(hidden, pending_residual)
+                else:
+                    hidden = layer(hidden)
             finally:
                 layer.self_attn._active_metadata = None
                 layer.self_attn._active_records = None
@@ -378,11 +527,17 @@ class PreparedDecoder:
             if capture is not None and index in self.target_layers:
                 column = self.target_layers.index(index) * hidden.shape[-1]
                 capture = self.context_capture(capture, hidden, column)
+        if pending_residual is not None:
+            hidden.add_(pending_residual)
         auxiliary = None if capture is None else capture[0]
         if self.scoring is not None:
             normalized = self.norm(hidden)
             self.scoring(normalized)
             sampled = normalized[m.sample_indices].contiguous()
+        elif self.compact_logits:
+            sampled = self.norm(hidden)
+        elif self.indexed_norm:
+            sampled = self.norm(hidden, m.sample_indices)
         else:
             sampled = self.norm(hidden[m.sample_indices]).contiguous()
         logits = self.head(sampled)
@@ -413,6 +568,7 @@ class SoftcappedProjection:
 
 class PreparedResume(_PreparedResume):
     def __init__(self, weights, *args, **kwargs) -> None:
+        kwargs.setdefault("activation_mode", projection_activation_mode(weights.head))
         super().__init__(weights, *args, **kwargs)
         c = weights.config.text
         self.projection = SoftcappedProjection(

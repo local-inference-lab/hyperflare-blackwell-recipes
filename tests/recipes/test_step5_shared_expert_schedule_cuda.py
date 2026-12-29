@@ -79,7 +79,6 @@ def _scratch(rows, device):
 
 def _serial_reference(layer, source, count):
     routed, shared = layer._run_schedule(source, schedule="serial", num_valid_tokens=count)
-    # Every schedule reuses both bound destinations.
     return routed.clone(), shared.clone()
 
 
@@ -91,8 +90,6 @@ def _check_branches(layer, source):
         padded[live:].fill_(float("nan"))
         ref_routed, ref_shared = _serial_reference(layer, padded, count)
         for schedule in BASE_SHARED_EXPERT_SCHEDULES:
-            layer.scratch.experts.fill_(float("nan"))
-            layer.scratch.shared.output.fill_(float("nan"))
             routed, shared = layer._run_schedule(padded, schedule=schedule, num_valid_tokens=count)
             assert routed.dtype == shared.dtype == torch.bfloat16
             for branch in (routed, shared):
@@ -105,11 +102,10 @@ def _check_branches(layer, source):
 
 def _check_graph(session, layer, source, bound, cases):
     device = source.device
-    scratch = layer.scratch
-    output = torch.empty_like(scratch.partial)
+    output = torch.empty((source.shape[0], _HIDDEN), dtype=torch.float32, device=device)
 
     def forward():
-        output.copy_(layer(source))
+        output.copy_(layer(source, num_valid_tokens=bound))
 
     source.copy_(cases[0][0])
     bound.copy_(cases[0][1])
@@ -124,8 +120,6 @@ def _check_graph(session, layer, source, bound, cases):
             source.copy_(values)
             bound.copy_(count)
             output.fill_(float("nan"))
-            scratch.partial.fill_(float("nan"))
-            scratch.normalized.zero_()
             torch.cuda.synchronize(device)
             allocated = torch.cuda.memory_stats(device)["allocation.all.allocated"]
             graph.replay()
@@ -133,8 +127,6 @@ def _check_graph(session, layer, source, bound, cases):
             assert torch.cuda.memory_stats(device)["allocation.all.allocated"] == allocated
             assert output.dtype == torch.float32
             torch.testing.assert_close(output, expected, rtol=0.02, atol=0.02)
-            torch.testing.assert_close(scratch.partial, output, rtol=0, atol=0)
-            torch.testing.assert_close(output, scratch.shared.output.float() + scratch.experts.float(), rtol=0, atol=0)
     finally:
         graph.reset()
 
@@ -168,13 +160,19 @@ def test_step5_schedule_parity_tuning_and_compiled_replay(rows, prefill, tmp_pat
         forced = prepare("forced", False)
         session.tune(show_progress=False)
         assert has_shared_expert_schedule_targets(session)
-        defer = rows <= 2 and first.experts.binding.implementation == "micro"
-        assert first.shared_expert_schedule == ("overlap_deferred" if defer else "overlap_immediate")
+        assert first.experts.binding is None
+        initial_schedule = first.shared_expert_schedule
+        assert initial_schedule in ("overlap_immediate", "overlap_deferred")
         _check_branches(first, source.normal_(std=0.5, generator=generator))
         report, = tune_shared_expert_schedules(session, cache_root=tmp_path)
         assert report["targets"] == 2
         assert report["geometry"]["routed_signature"]["prefill"] is prefill
+        defer = bool(report["geometry"]["routed_signature"]["default_defer"])
+        if rows > 2:
+            assert not defer
+        assert initial_schedule == ("overlap_deferred" if defer else "overlap_immediate")
         assert not has_shared_expert_schedule_targets(session)
+        arena.release_preparation()
         winner = report["implementation"]
         assert winner in BASE_SHARED_EXPERT_SCHEDULES
         for layer in (first, second):

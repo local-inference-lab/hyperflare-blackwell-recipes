@@ -11,8 +11,9 @@ import triton.language as tl
 @triton.jit
 def draft_scores_reference(
     Logits, Histogram, Candidates, Slots, Params, GrammarMask, GrammarEnabled, Scores, BlockMax,
-    hist_stride, mask_stride, candidate_stride, CAPACITY: tl.constexpr, V: tl.constexpr,
-    PREFIX: tl.constexpr, BLOCK: tl.constexpr, BLOCKS: tl.constexpr,
+    hist_stride, mask_stride, candidate_stride, GrammarMaskCount, mask_pos_stride,
+    CAPACITY: tl.constexpr, V: tl.constexpr, PREFIX: tl.constexpr, BLOCK: tl.constexpr,
+    BLOCKS: tl.constexpr, HAS_3D_GRAMMAR: tl.constexpr = False, GRAMMAR_ROWS: tl.constexpr = 0,
 ):
     """Score one vocabulary block unconditionally with IEEE division and NaN-preserving maxima."""
     row, block = tl.program_id(0), tl.program_id(1)
@@ -33,9 +34,21 @@ def draft_scores_reference(
     score = tl.where(count > 0, adjusted, score)
     score = score - (count > 0).to(tl.float32) * presence - count.to(tl.float32) * frequency
     score = tl.math.div_rn(score, tl.where(temperature > 0, temperature, 1.))
-    word = tl.load(GrammarMask + safe * mask_stride + token // 32, mask=inside, other=0)
-    allowed = (((word >> (token % 32)) & 1) != 0) | (tl.load(GrammarEnabled + safe) == 0)
-    score = tl.where(allowed, score, -float("inf"))
+    enabled = tl.load(GrammarEnabled + safe) != 0
+    if HAS_3D_GRAMMAR:
+        cnt = tl.load(GrammarMaskCount + safe)
+        mask_active = (PREFIX < cnt) & (cnt <= GRAMMAR_ROWS)
+        word = tl.load(
+            GrammarMask + safe * mask_stride + tl.full((), PREFIX, dtype=tl.int64) * mask_pos_stride + token // 32,
+            mask=inside & enabled & mask_active,
+            other=0,
+        )
+        allowed = (~enabled) | (((word >> (token % 32)) & 1) != 0)
+        score = tl.where(allowed, score, -float("inf"))
+    else:
+        word = tl.load(GrammarMask + safe * mask_stride + token // 32, mask=inside & enabled, other=0)
+        allowed = (((word >> (token % 32)) & 1) != 0) | (~enabled)
+        score = tl.where(allowed, score, -float("inf"))
     tl.store(Scores + row * V + token, score, mask=inside)
     has_nan = tl.max((inside & (score != score)).to(tl.int32), 0)
     maximum = tl.where(has_nan != 0, float("nan"), tl.max(tl.where(inside, score, -float("inf")), 0))

@@ -262,7 +262,7 @@ class PreparedMTP:
         self.eps = config.rms_norm_eps
         rows, device = metadata.token_ids.numel(), metadata.hidden.device
         self.fused_input_norm = (mode == "decode" and rows <= 8 and device.type == "cuda"
-                                 and torch.cuda.get_device_capability(device) == (12, 0))
+                                 and torch.cuda.get_device_capability(device) in ((12, 0), (12, 1)))
         def buffer(*shape):
             return torch.zeros(shape, dtype=torch.bfloat16, device=device)
         if scratch is None:

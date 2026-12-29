@@ -273,6 +273,16 @@ class PreparedLayer:
             self.shared.functional(session=session)
         else:
             self._overlap_owner.functional(session=session)
+        self.mlp_reduce = PreparedAllReduce(
+            s.mlp_partial,
+            s.mlp_output,
+            runtime=runtime,
+            coordinator=coordinator,
+            session=session,
+            name=name + ".mlp_reduce",
+            has_addend=True,
+        ).functional(session=session)
+        if self._overlap_owner is not None:
             is_offloaded = (
                 getattr(ffn.experts, "_is_offloaded_layer_scales", False)
                 or getattr(self.experts, "_is_offloaded_layer_scales", False)
@@ -299,6 +309,8 @@ class PreparedLayer:
                         "routed_intermediate": int(ffn.experts.intermediate_size),
                         "world_size": int(shard.world_size),
                         "default_defer": bool(default_defer),
+                        "shared_supports_residual": bool(getattr(self.shared, "supports_residual", False)),
+                        "fuse_residual": not getattr(self.mlp_reduce, "fused_addend", False),
                         "swiglu_limit": None if text["swiglu_limit"] is None else float(text["swiglu_limit"]),
                         "experts_format": weight_format_signature(ffn.experts),
                         "shared_gate_up_format": weight_format_signature(getattr(ffn.shared, "gate_up", None)),
@@ -315,15 +327,6 @@ class PreparedLayer:
                     apply_schedule=self.apply_shared_expert_schedule,
                     plan_signature=self._schedule_plan_digest,
                 )
-        self.mlp_reduce = PreparedAllReduce(
-            s.mlp_partial,
-            s.mlp_output,
-            runtime=runtime,
-            coordinator=coordinator,
-            session=session,
-            name=name + ".mlp_reduce",
-            has_addend=True,
-        ).functional(session=session)
         self.post = (
             None
             if defer_post
@@ -347,16 +350,28 @@ class PreparedLayer:
         if num_valid_tokens is None:
             raise ValueError("PreparedLayer._run_schedule requires num_valid_tokens")
 
-    def _run_ffn(self, normalized, *, overlap, launch_order, metadata=None, num_valid_tokens=None):
-        if metadata is None:
+    def _run_ffn(
+        self,
+        normalized,
+        *,
+        overlap,
+        launch_order,
+        metadata=None,
+        num_valid_tokens=None,
+        fuse_residual: bool = False,
+        use_text_router: bool = False,
+    ):
+        if use_text_router:
             self._require_schedule_inputs(num_valid_tokens)
         pending = None if overlap is None else overlap.start(normalized, launch_order=launch_order)
         logits = self.router_projection(normalized)
-        if metadata is not None:
-            routes = self.router(logits, metadata)
-        else:
+        if use_text_router:
             routes = self.router.text(logits, num_valid_tokens=num_valid_tokens)
+        else:
+            routes = self.router(logits, metadata)
         routed = self.experts(normalized, routes.ids, routes.weights)
+        if pending is None and fuse_residual and getattr(self.shared, "supports_residual", False):
+            return self.shared(normalized, residual=routed)
         shared = (
             self.shared(normalized) if pending is None
             else overlap.finish(pending, routed, launch_order=launch_order)
@@ -366,7 +381,14 @@ class PreparedLayer:
     def apply_shared_expert_schedule(self, schedule: str) -> None:
         bind_shared_expert_schedule(self, schedule)
 
-    def _run_schedule(self, source, *, schedule: str, num_valid_tokens: torch.Tensor):
+    def _run_schedule(
+        self,
+        source,
+        *,
+        schedule: str,
+        num_valid_tokens: torch.Tensor,
+        fuse_residual: bool = False,
+    ):
         self._require_schedule_inputs(num_valid_tokens)
         launch_order = schedule_launch_order(schedule)
         overlap = None if launch_order is None else self._overlap_owner
@@ -375,7 +397,12 @@ class PreparedLayer:
                 f"cannot run overlapped shared-expert schedule {schedule!r} without an active overlap owner"
             )
         return self._run_ffn(
-            source, overlap=overlap, launch_order=launch_order, num_valid_tokens=num_valid_tokens
+            source,
+            overlap=overlap,
+            launch_order=launch_order,
+            num_valid_tokens=num_valid_tokens,
+            fuse_residual=fuse_residual,
+            use_text_router=True,
         )
 
     def _schedule_plans(self):
@@ -400,6 +427,7 @@ class PreparedLayer:
             has_num_valid_tokens=True,
             live_arg_name="num_valid_tokens",
             signature_kind="decode",
+            run_kwargs={"fuse_residual": not getattr(self.mlp_reduce, "fused_addend", False)},
         )
 
     def __call__(self, incoming, metadata, indices):
@@ -407,10 +435,18 @@ class PreparedLayer:
         attended, records = self.attention(source, metadata, indices)
         attended = self.attention_reduce(attended)
         residual, post, comb, normalized = self.ffn_hc(attended, residual, post, comb)
-        routed, shared = self._run_ffn(
-            normalized, overlap=self.concurrent_shared, launch_order=None, metadata=metadata
+        ffn_out = self._run_ffn(
+            normalized,
+            overlap=self.concurrent_shared,
+            launch_order=None,
+            metadata=metadata,
+            fuse_residual=not getattr(self.mlp_reduce, "fused_addend", False),
         )
-        output = self.mlp_reduce(routed, addend=shared)
+        if isinstance(ffn_out, tuple):
+            routed, shared = ffn_out
+            output = self.mlp_reduce(routed, addend=shared)
+        else:
+            output = ffn_out if self.mlp_reduce.single else self.mlp_reduce(ffn_out)
         if self.post is None:
             return (output, residual, post, comb), records
         result = self.post(output, residual, post, comb, torch.empty_like(residual))

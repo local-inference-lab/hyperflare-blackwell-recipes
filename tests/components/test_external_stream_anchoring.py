@@ -896,6 +896,8 @@ def test_qwen38_row_shard_dma_actual_caller_prologue_and_ffn1_shared_ordered(mon
     dec.shard_tokens = s_tok
     dec.shard_rows_a = torch.arange(0, s_tok, dtype=torch.int64)
     dec.shard_rows_b = torch.arange(h, h + s_tok, dtype=torch.int64)
+    dec.shard_offset_a = torch.tensor([0], dtype=torch.int64)
+    dec.shard_offset_b = torch.tensor([h], dtype=torch.int64)
     dec.context_layers = ()
     dec.capture_mixed_input = False
     dec.sample = False
@@ -961,7 +963,7 @@ def test_qwen38_row_shard_dma_actual_caller_prologue_and_ffn1_shared_ordered(mon
             return out
 
     class _StubMoE0:
-        def __call__(self, x):
+        def __call__(self, x, *, num_valid_tokens=None):
             out = _alloc(x)
             _main_rw(x, out)
             return out
@@ -969,7 +971,7 @@ def test_qwen38_row_shard_dma_actual_caller_prologue_and_ffn1_shared_ordered(mon
     class _StubMoE1:
         _packed_router_gate = False
 
-        def route_shard_runtime(self, x, include_shared_gate=False):
+        def route_shard_runtime(self, x, include_shared_gate=False, *, num_valid_tokens=None):
             ids = torch.empty((x.shape[0], 2), dtype=torch.int32)
             w = torch.empty((x.shape[0], 2), dtype=torch.bfloat16)
             _main_rw(x, ids)
@@ -986,7 +988,7 @@ def test_qwen38_row_shard_dma_actual_caller_prologue_and_ffn1_shared_ordered(mon
             _local_shared_b_stub(x, out)
             return out
 
-    def _stub_prepare_layer_ffn_shard(layer_index, moe, mixed_shard):
+    def _stub_prepare_layer_ffn_shard(layer_index, moe, mixed_shard, *, num_valid_tokens=None):
         if layer_index == 1:
             send = _alloc(mixed_shard)
             _main_rw(mixed_shard, send)
@@ -1042,7 +1044,11 @@ def test_qwen38_row_shard_dma_actual_caller_prologue_and_ffn1_shared_ordered(mon
     ]
 
     residual = torch.zeros((2 * h, hidden), dtype=torch.bfloat16)
-    runtime = SimpleNamespace(gdn=None, qsa=None, ple=None)
+    runtime = SimpleNamespace(
+        gdn=SimpleNamespace(num_tokens=torch.tensor([2 * h], dtype=torch.int32)),
+        qsa=None,
+        ple=None,
+    )
 
     def forward():
         out_res, _ = dec._run_row_shard_dma(runtime, residual, None)

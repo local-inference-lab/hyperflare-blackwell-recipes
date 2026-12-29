@@ -821,7 +821,7 @@ def _rank(rank, rendezvous, cache_root, compile_decoder):
                 initial_context = PreparedContext(weights, auxiliary, initial, pool, name="initial", **common)
                 commit_context = PreparedContext(weights, feedback, commit, pool, name="commit", **common)
                 single_context = PreparedContext(weights, one_feedback, single, pool, name="single", **common)
-                scratch = DraftScratch.allocate(config, shard, 14, BLOCK, device)
+                scratch = DraftScratch.allocate(config, shard, 14, BLOCK, device, context_size=WORLD)
                 short_scratch = scratch.rows(7, 7)
                 assert scratch.embedding.data_ptr() == short_scratch.embedding.data_ptr()
                 kwargs = dict(block=BLOCK, runtime=reduce, vocabulary_runtime=vocabulary,

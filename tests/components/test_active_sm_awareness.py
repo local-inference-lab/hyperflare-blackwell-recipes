@@ -416,6 +416,8 @@ def test_all_get_active_sm_count_imports_use_public_b12x_preparation() -> None:
         "hyperflare_recipes.components.shortlist_topk",
         "hyperflare_recipes.components.vocabulary_topk",
         "hyperflare_recipes.recipes.dots_ocr.cute_decode_megakernel",
+        "hyperflare_recipes.recipes.ergo_parallax.bootstrap",
+        "hyperflare_recipes.recipes.inkling2_parallax.sm103_blocks",
         "hyperflare_recipes.recipes.mistral5.localspark",
         "hyperflare_recipes.recipes.nemotron_h.overlap_tuning",
         "hyperflare_recipes.recipes.nemotron_parse.cute_decode_megakernel",
@@ -423,3 +425,220 @@ def test_all_get_active_sm_count_imports_use_public_b12x_preparation() -> None:
     ):
         mod = importlib.import_module(mod_name)
         assert mod.get_active_sm_count is public_get_active_sm_count
+
+
+def test_ergo_parallax_configure_deep_gemm_num_sms_uses_get_active_sm_count(monkeypatch) -> None:
+    import sys
+
+    from hyperflare_recipes.recipes.ergo_parallax import bootstrap as ergo_bootstrap
+
+    seen_sms: list[int] = []
+    seen_devs: list[object] = []
+
+    monkeypatch.setattr(torch.cuda, "get_device_properties", _forbid_device_properties)
+    monkeypatch.setattr(
+        ergo_bootstrap,
+        "get_active_sm_count",
+        lambda dev: (seen_devs.append(dev), 40)[1],
+    )
+    monkeypatch.setitem(
+        sys.modules,
+        "deep_gemm",
+        SimpleNamespace(set_num_sms=lambda n: seen_sms.append(n)),
+    )
+
+    dev = torch.device("cuda", 0)
+    assert ergo_bootstrap._configure_deep_gemm_num_sms(SimpleNamespace(dynamic_mover=None), dev) == 0
+    assert seen_devs == [dev]
+    assert seen_sms == [40]
+
+    monkeypatch.setitem(
+        sys.modules,
+        "hyperflare_recipes.components.sm103_expert_mover",
+        SimpleNamespace(query_green_context_compute_sms=lambda dev_idx, worker_sms: (dev_idx, 128 - worker_sms)),
+    )
+    assert (
+        ergo_bootstrap._configure_deep_gemm_num_sms(
+            SimpleNamespace(dynamic_mover=SimpleNamespace(worker_sm_count=16)), dev
+        )
+        == 112
+    )
+    assert seen_sms == [40, 112]
+
+
+def test_inkling2_parallax_sm103_blocks_use_get_active_sm_count(monkeypatch) -> None:
+    from hyperflare_recipes.recipes.inkling2_parallax import sm103_blocks
+
+    seen_devs: list[object] = []
+    seen_split_sms: list[int] = []
+
+    monkeypatch.setattr(torch.cuda, "get_device_properties", _forbid_device_properties)
+    monkeypatch.setattr(
+        sm103_blocks,
+        "get_active_sm_count",
+        lambda dev: (seen_devs.append(dev), 40)[1],
+    )
+    orig_plan = sm103_blocks.plan_decode_splits
+
+    def _spy_plan(*args, **kwargs):
+        seen_split_sms.append(int(args[6]))
+        return orig_plan(*args, **kwargs)
+
+    monkeypatch.setattr(sm103_blocks, "plan_decode_splits", _spy_plan)
+    monkeypatch.setattr(sm103_blocks, "persistent_copy", lambda t: t)
+
+    text = SimpleNamespace(
+        heads=8,
+        kv_heads=2,
+        head_dim=64,
+        window=128,
+        hidden=512,
+        convolution_width=4,
+        local=lambda layer: layer == 0,
+    )
+    scratch = sm103_blocks.allocate_sm103_decoder_scratch(
+        max_tokens=16,
+        max_requests=2,
+        max_query_tokens=16,
+        text=text,
+        device=torch.device("cpu"),
+        compute_sms=None,
+    )
+    assert seen_devs == [torch.device("cpu")]
+    assert seen_split_sms == [40, 40]
+
+    weights = SimpleNamespace(
+        key_convolution=torch.zeros((2, 4), dtype=torch.bfloat16),
+        value_convolution=torch.zeros((2, 4), dtype=torch.bfloat16),
+        output=torch.zeros((512, 512), dtype=torch.bfloat16),
+    )
+    cache = SimpleNamespace(
+        key_history=torch.zeros((2, 2, 3, 64), dtype=torch.bfloat16),
+        value_history=torch.zeros((2, 2, 3, 64), dtype=torch.bfloat16),
+    )
+    meta = SimpleNamespace(lengths=torch.zeros((1,), dtype=torch.int32), max_query_tokens=16)
+    monkeypatch.setattr(sm103_blocks, "PreparedCausalConvolution", lambda *_a, **_kw: SimpleNamespace())
+
+    attn = sm103_blocks.PreparedSm103Attention(
+        0,
+        weights,
+        text,
+        cache,
+        meta,
+        mode="decode",
+        tokens=1,
+        mm_workspace=torch.empty((1,), dtype=torch.uint8),
+        shared_attn_scratch=scratch,
+        compute_sms=None,
+    )
+    assert attn.num_sms == 40
+    assert len(seen_devs) == 2
+
+    draft_cfg = SimpleNamespace(
+        heads=8,
+        kv_heads=2,
+        head_dim=64,
+        block_size=8,
+        window=128,
+        local_layers=(0,),
+        text={"rms_norm_eps": 1e-6, "rope_theta": 10000.0},
+    )
+    monkeypatch.setattr(sm103_blocks, "inverse_frequencies", lambda _d, _dev: torch.ones((32,), dtype=torch.float32))
+    pool = SimpleNamespace(kv_cache=lambda _i, draft=True: torch.zeros((4, 64, 2, 2, 64), dtype=torch.bfloat16))
+    draft_attn = sm103_blocks.Sm103DraftAttention(
+        0,
+        SimpleNamespace(qkv=torch.zeros((1,), dtype=torch.bfloat16)),
+        SimpleNamespace(draft=draft_cfg),
+        meta,
+        pool,
+        mm_ws=torch.empty((1,), dtype=torch.uint8),
+        compute_sms=None,
+    )
+    assert draft_attn.splits == orig_plan(True, 1, 8, 8, 2, 136, 40)
+    assert seen_split_sms[-1] == 40
+    assert len(seen_devs) == 3
+
+
+def test_w1_attn_cu_cap_sms_honors_override_and_per_device_sm_count(tmp_path) -> None:
+    import shutil
+    import subprocess
+
+    compiler = shutil.which("c++") or shutil.which("g++")
+    if compiler is None:
+        pytest.skip("C++ compiler unavailable for w1_attn.cu host SM-cap test")
+
+    w1_path = (
+        Path(__file__).resolve().parents[2]
+        / "hyperflare_recipes/components/mega_attention_kernel/csrc/w1_attn.cu"
+    )
+    src = w1_path.read_text(encoding="utf-8")
+    start = src.index("std::atomic<int> g_num_sms_override{0};")
+    end = src.index("constexpr uint32_t kSmemPar", start)
+    snippet = src[start:end]
+
+    harness = f"""
+#include <algorithm>
+#include <atomic>
+#include <cassert>
+#include <cstdint>
+
+enum cudaError_t {{ cudaSuccess = 0, cudaErrorInvalidValue = 1 }};
+enum cudaDeviceAttr {{ cudaDevAttrMultiProcessorCount = 16 }};
+
+static int g_mock_dev = 0;
+static int g_mock_sms[4] = {{160, 48, 84, 188}};
+
+static cudaError_t cudaGetDevice(int* dev) {{
+    *dev = g_mock_dev;
+    return cudaSuccess;
+}}
+
+static cudaError_t cudaDeviceGetAttribute(int* value, cudaDeviceAttr attr, int dev) {{
+    if (attr != cudaDevAttrMultiProcessorCount || dev < 0 || dev >= 4) return cudaErrorInvalidValue;
+    *value = g_mock_sms[dev];
+    return cudaSuccess;
+}}
+
+#define TORCH_CHECK(cond, ...) do {{ assert(cond); }} while (0)
+
+{snippet}
+
+int main() {{
+    g_mock_dev = 0;
+    assert(device_num_sms() == 160);
+    assert(num_sms() == 160);
+    assert(cap_sms(0) == 160);
+    assert(cap_sms(120) == 120);
+
+    // Switching devices must not return device 0's cached SM count.
+    g_mock_dev = 1;
+    assert(device_num_sms() == 48);
+    assert(num_sms() == 48);
+    assert(cap_sms(120) == 48);
+
+    // cap_sms(max_ctas) must clamp against num_sms() when set_num_sms() is active.
+    set_num_sms(32);
+    assert(get_num_sms() == 32);
+    assert(cap_sms(0) == 32);
+    assert(cap_sms(120) == 32);
+    assert(cap_sms(16) == 16);
+
+    g_mock_dev = 0;
+    assert(get_num_sms() == 32);
+    assert(cap_sms(144) == 32);
+
+    // Clearing override restores per-device SM count.
+    set_num_sms(0);
+    assert(get_num_sms() == 160);
+    assert(cap_sms(144) == 144);
+    g_mock_dev = 1;
+    assert(get_num_sms() == 48);
+    assert(cap_sms(144) == 48);
+    return 0;
+}}
+"""
+    cpp_file = tmp_path / "test_w1_attn_sms.cpp"
+    exe_file = tmp_path / "test_w1_attn_sms"
+    cpp_file.write_text(harness, encoding="utf-8")
+    subprocess.run([compiler, "-std=c++20", "-O2", str(cpp_file), "-o", str(exe_file)], check=True)
+    subprocess.run([str(exe_file)], check=True)

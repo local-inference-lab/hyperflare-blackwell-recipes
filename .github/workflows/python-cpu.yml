@@ -163,35 +163,44 @@ jobs:
           HF_HUB_OFFLINE: "1"
         run: |
           .venv/bin/python -m pytest -q -ra \
+            tests/components/test_bpe_shadow_guard.py \
+            tests/recipes/test_kimi3_bpe_shadow_guard.py \
             tests/components/test_megamoe_contracts.py \
+            tests/recipes/test_minimax_m3_nvfp4.py \
             tests/components/test_sm103_decode_components_contracts.py \
             tests/components/test_active_sm_awareness.py \
             tests/components/test_gdn_functional.py \
             tests/components/test_cooperative_sm_contract.py \
+            tests/components/test_fp8_indexer.py \
             tests/components/test_collective_plan_choice.py \
             tests/components/test_roce_reduce_scatter_addend.py \
             tests/components/test_head_exchange_ptx.py \
             tests/components/test_global_kv_tap_cpu.py \
             tests/components/test_compressed_mla_split_swa.py \
             tests/components/test_functional_speculative_sampling.py \
+            tests/components/test_speculative_grammar_masks.py \
             tests/components/test_vocabulary_filter.py \
             tests/components/test_vocabulary_nvfp4_scale_search.py \
             tests/components/test_shortlist_topk.py \
             tests/components/test_vocabulary_sampling_contracts.py \
             tests/components/test_vocabulary_topk.py \
+            tests/components/test_linear.py \
             tests/components/test_grammar_delivery_wiring.py \
             tests/components/test_moe_functional.py \
             tests/components/test_paged_attention_wiring.py \
+            tests/components/test_isocast_attention.py \
             tests/components/test_packed_and_mixed_batch.py \
             tests/components/test_paged_batch_verify_pack.py \
             tests/components/test_paged_nvfp4_contracts.py \
             tests/components/test_pin_sparse_index_planes.py \
+            tests/components/test_indexer_request_ids.py \
             tests/components/test_dual_stream_overlap_ordering.py \
             tests/components/test_shared_expert_schedule_tuning.py \
             tests/components/test_external_stream_anchoring.py \
             tests/components/test_column_pair_gather.py \
             tests/components/test_side_streams.py \
             tests/components/test_window_attention_ptx.py \
+            tests/components/test_ring_commit.py \
             tests/components/test_host_embedding.py \
             tests/components/test_gated_compression_ptx.py \
             tests/components/test_ds41_canonical_presplit.py \
@@ -202,6 +211,7 @@ jobs:
             tests/components/test_weight_gather_and_vision_staging.py \
             tests/components/test_sm120_pdl_fusion_wave.py \
             tests/components/test_pdl_compile.py \
+            tests/components/test_gated_norm.py \
             tests/components/test_vram_diet_main_allocs.py \
             tests/components/test_probability_mask.py \
             tests/components/test_sm120_shared_components_fixes.py \
@@ -210,6 +220,7 @@ jobs:
             tests/components/test_planar_index_history.py \
             tests/components/test_fused_mhc_allreduce_wiring.py \
             tests/components/test_head_norm_rope_ptx.py \
+            tests/components/test_head_exchange.py \
             tests/components/test_hyperconnection_decode_pdl.py \
             tests/components/test_ergo_qk_norm_rope_ptx.py \
             tests/components/test_inkling2_router_vec_residual_sm121.py \
@@ -235,6 +246,18 @@ jobs:
             tests/recipes/test_qwen38_native_mxfp8_lmhead.py \
             tests/components/test_candidate_rows.py \
             tests/recipes/test_qwen38_public_qsa_api.py
+      - name: Run CPU prefill-routing regressions
+        env:
+          CUDA_VISIBLE_DEVICES: ""
+          HF_HUB_OFFLINE: "1"
+          OMP_NUM_THREADS: "1"
+        run: |
+          .venv/bin/python -m pytest -q -ra \
+            tests/recipes/test_glm53_moe_sm_reservation.py \
+            tests/recipes/test_kimi31_prefill_pipeline.py \
+            tests/recipes/test_kimi31_row_shard_prefill.py \
+            tests/recipes/test_pipelined_valid_tokens_and_ds4_residual.py \
+            tests/recipes/test_qwen38_decoder_capacity.py
       - name: Run CPU preparation pytest suite
         env:
           CUDA_VISIBLE_DEVICES: ""
@@ -270,6 +293,7 @@ jobs:
         run: |
           .venv/bin/python -m pytest -q -ra \
             tests/recipes/test_capture_graph_reset.py \
+            tests/recipes/test_compiler_owned_temporaries.py \
             tests/recipes/test_oneshot_allreduce_channel_sizing.py \
             tests/recipes/test_steering_aot.py \
             tests/recipes/test_deepseek4_hosts.py \
@@ -278,10 +302,15 @@ jobs:
             tests/recipes/test_steering_sidecar.py \
             tests/recipes/test_published_sidecar_compat.py \
             tests/recipes/test_ergo_steering_sidecar.py \
+            tests/recipes/test_ergo_shared_expert_schedule.py \
             tests/recipes/test_glm53_steering_sidecar.py \
             tests/recipes/test_muse_glimmer_steering.py \
+            tests/recipes/test_muse_glimmer_mixed_precision.py \
+            tests/recipes/test_muse_glimmer_fusions.py \
             tests/recipes/test_glm53_weights.py \
+            tests/recipes/test_glm53_kda_projections.py \
             tests/recipes/test_glm53_row_shard_prefill.py \
+            tests/recipes/test_glm53_draft_norm.py \
             tests/recipes/test_glm54_recipe.py \
             tests/recipes/test_glm54_dcp4.py \
             tests/recipes/test_ling33_recipe.py \
@@ -297,8 +326,12 @@ jobs:
             tests/recipes/test_deepseek41_staged.py \
             tests/recipes/test_deepseek41_persistent_decode.py \
             tests/recipes/test_deepseek41_trellismx.py \
+            tests/recipes/test_deepseek41_engram_partition.py \
             tests/recipes/test_deepseek41_p2p_stream_wait.py \
             tests/recipes/test_deepseek41_dcp3.py \
+            tests/recipes/test_deepseek41_prefill_inplace_steering.py \
+            tests/recipes/test_deepseek41_shared_expert_inplace_steering.py \
+            tests/recipes/test_deepseek41_steering_scale_views.py \
             tests/recipes/test_deepseek41_zero_abi_vram_diet.py \
             tests/recipes/test_deepseek41_main_export_fixes.py \
             tests/recipes/test_deepseek41_vram_diet_policy.py \
@@ -314,14 +347,17 @@ jobs:
             tests/recipes/test_qwen38_state.py \
             tests/recipes/test_ovis_ocr3.py \
             tests/recipes/test_step5_shared_expert_schedule.py \
-            tests/recipes/test_nemotron_parse.py
+            tests/recipes/test_nemotron_parse.py \
+            tests/recipes/test_deepseek4_replicated_markov.py \
+            tests/recipes/test_step5_compiler_owned_temporaries.py
       - name: Run CPU Kimi draft KV layout contracts
         env:
           CUDA_VISIBLE_DEVICES: ""
           HF_HUB_OFFLINE: "1"
         run: |
           .venv/bin/python -m pytest -q -ra \
-            tests/recipes/test_kimi31_draft_kv_dtype.py
+            tests/recipes/test_kimi31_draft_kv_dtype.py \
+            tests/recipes/test_kimi31_dspark_dcp.py
       - name: Run CPU external draft snapshot contracts
         env:
           CUDA_VISIBLE_DEVICES: ""
@@ -337,6 +373,7 @@ jobs:
             tests/recipes/nemotron_h/test_litetree_contracts.py \
             tests/recipes/nemotron_h/test_overlap_tuning.py \
             tests/recipes/test_kimi3_preparation.py \
+            tests/recipes/test_qwen38_dense_nvfp4.py \
             tests/recipes/test_muse_spark_preparation.py \
             tests/recipes/test_qwen4_tether.py \
             tests/recipes/test_qwen38_dense_dflash.py \

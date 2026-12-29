@@ -520,6 +520,8 @@ def test_escaped_fake_cuda_inputs_through_production_dispatch(monkeypatch, radix
         pytest.skip("production wrap_triton FakeTensor dispatch requires Triton JIT mode")
 
     from b12x.attention import row_topk
+    from b12x.preparation.device import DetectedDevice
+    from b12x.preparation.types import DeviceIdentity, Selection, _Prepared
     from torch._subclasses.fake_tensor import FakeTensor, FakeTensorMode
     from hyperflare_recipes.components import ordered_row_topk as component
 
@@ -528,7 +530,39 @@ def test_escaped_fake_cuda_inputs_through_production_dispatch(monkeypatch, radix
         operands = metadata_inputs('cuda:1', width=1024, topk=512)
     buffers = SimpleNamespace(zeros=lambda shape, dtype: operands[0].new_zeros(shape, dtype=dtype))
     finalizers = []
-    session = SimpleNamespace(prepare=lambda *args, **kwargs: None, register_finalizer=finalizers.append)
+
+    def prepare_requests(requests, *args, **kwargs):
+        # Populate metadata-only prepared state so b12x::row_topk fake dispatch validates the plan without CUDA.
+        for request in requests:
+            plan = request.plan
+            ordinal = 0 if plan._device is None or plan._device.index is None else plan._device.index
+            detected = DetectedDevice(
+                ordinal=ordinal,
+                identity=DeviceIdentity(
+                    vendor='nvidia',
+                    compute_capability=(12, 0),
+                    sm_count=170,
+                    product_name='fake-sm120',
+                ),
+            )
+            selection = Selection(
+                component_id=plan.component_id,
+                query=plan.query,
+                config=None,
+                source='fixed',
+            )
+            prepared = _Prepared(
+                state=SimpleNamespace(query=plan.query, device=torch.device('cuda', ordinal)),
+                selection=selection,
+                programs=frozenset(),
+                retained=None,
+                owners=(),
+                closers=(),
+                device=detected,
+            )
+            object.__setattr__(plan, '_prepared', prepared)
+
+    session = SimpleNamespace(prepare=prepare_requests, register_finalizer=finalizers.append)
 
     # Spy pass-throughs record dispatched targets while still invoking real production dispatch.
     dispatched_kernels = []

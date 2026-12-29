@@ -1747,3 +1747,123 @@ def test_adjust_weights_bytes_accounts_for_68_replicated_fp32_moe_routers():
             abs(adjusted - (sharded_stored // world_size + rec._REPLICATED_TEXT_BYTES))
             <= 1
         )
+
+
+@pytest.mark.parametrize(
+    "predicated_scatter",
+    (True, False, None),
+    ids=("flag_true", "flag_false", "flag_absent"),
+)
+def test_ling33_sm12x_moe_op_q1_zero_follows_fc2_scatter_capability(
+    monkeypatch, predicated_scatter: bool | None
+):
+    """Verify _sm12x_block_fp8_moe_op skips q1.zero_() only when FC2 scatter predication is advertised."""
+    import sys
+    import types
+
+    from hyperflare_recipes.recipes.ling33.moe import (
+        _sm12x_block_fp8_moe_op,
+        _supports_predicated_fc2_scatter,
+    )
+
+    observed: dict[str, object] = {}
+
+    def fake_q0(x, route_idx, route_w, num_experts, workspace13, workspace2):
+        # Match 3 tokens, 2 experts, top_k=2: tokens 0 and 1 route to experts 0 and 1
+        # (4 valid rows), while token 2 has -1 unrouted entries, leaving q1 rows 4..5
+        # as a non-empty unwritten tail of shape (2, 8).
+        assert x.shape == (3, 8)
+        assert route_idx.shape == (3, 2)
+        assert num_experts == 2
+        offsets = torch.tensor([0, 2, 4], dtype=torch.int32)
+        token_map = torch.tensor([0, 1, 0, 1], dtype=torch.int32)
+        route_weights = torch.tensor([0.5, 0.5, 0.5, 0.5], dtype=torch.float32)
+        return (
+            offsets,
+            token_map,
+            route_weights,
+            x,
+            torch.ones((1, 4), dtype=torch.float32),
+        )
+
+    def fake_fc1(
+        a_q, a_scale, w1, w1_sf, offsets, *, activation, swiglu_limit, out_q, out_sf
+    ):
+        raw_q1 = out_q.view(torch.uint8)
+        observed["q1_pre_fc1_all_0x7f"] = bool((raw_q1 == 0x7F).all().item())
+        observed["q1_pre_fc1_all_zero"] = bool((raw_q1 == 0).all().item())
+        observed["sf1_pre_fc1_all_zero"] = bool((out_sf == 0).all().item())
+        out_q[: int(offsets[-1].item())].zero_()
+
+    def fake_fc2(q1, sf1, w2, w2_sf, offsets, token_map, route_weights, tokens, *, out):
+        valid_rows = int(offsets[-1].item())
+        tail = q1.view(torch.uint8)[valid_rows:]
+        assert tail.shape == (2, 8)
+        observed["out_pre_fc2_all_zero"] = bool((out == 0).all().item())
+        observed["q1_tail_shape"] = tuple(tail.shape)
+        observed["q1_tail_still_0x7f"] = bool((tail == 0x7F).all().item())
+        observed["q1_tail_all_zero"] = bool((tail == 0).all().item())
+        out.fill_(1.0)
+
+    mod_q0 = types.ModuleType(
+        "flashinfer.fused_moe.cute_dsl.blackwell_sm12x.moe_fp8_q0_route_triton"
+    )
+    mod_q0.fp8_q0_route_triton = fake_q0
+    mod_fc1 = types.ModuleType(
+        "flashinfer.fused_moe.cute_dsl.blackwell_sm12x.moe_fp8_fc1_act_q1"
+    )
+    mod_fc1.cute_dsl_sm12x_fc1_act_q1_fp8 = fake_fc1
+    mod_fc2 = types.ModuleType(
+        "flashinfer.fused_moe.cute_dsl.blackwell_sm12x.moe_fp8_fc2_finalize"
+    )
+    mod_fc2.cute_dsl_sm12x_fc2_finalize_fp8 = fake_fc2
+    if predicated_scatter is not None:
+        mod_fc2.SUPPORTS_PREDICATED_FC2_SCATTER = predicated_scatter
+    mod_enum = types.ModuleType("flashinfer.tllm_enums")
+    mod_enum.ActivationType = types.SimpleNamespace(Swiglu="swiglu")
+
+    for name, mod in (
+        (
+            "flashinfer.fused_moe.cute_dsl.blackwell_sm12x.moe_fp8_q0_route_triton",
+            mod_q0,
+        ),
+        ("flashinfer.fused_moe.cute_dsl.blackwell_sm12x.moe_fp8_fc1_act_q1", mod_fc1),
+        ("flashinfer.fused_moe.cute_dsl.blackwell_sm12x.moe_fp8_fc2_finalize", mod_fc2),
+        ("flashinfer.tllm_enums", mod_enum),
+    ):
+        monkeypatch.setitem(sys.modules, name, mod)
+
+    expect_skip = bool(predicated_scatter)
+    assert _supports_predicated_fc2_scatter() is expect_skip
+
+    q1 = torch.full((6, 8), 0x7F, dtype=torch.uint8).view(torch.float8_e4m3fn)
+    sf1 = torch.ones((1, 8), dtype=torch.float32)
+    output = torch.full((3, 8), 3.0, dtype=torch.bfloat16)
+    route_idx = torch.tensor([[0, 1], [0, 1], [-1, -1]], dtype=torch.int32)
+    route_w = torch.tensor([[0.5, 0.5], [0.5, 0.5], [0.0, 0.0]], dtype=torch.float32)
+    _sm12x_block_fp8_moe_op(
+        torch.zeros((3, 8), dtype=torch.bfloat16),
+        route_idx,
+        route_w,
+        torch.zeros((2, 16, 8), dtype=torch.float8_e4m3fn),
+        torch.ones((2, 1, 1), dtype=torch.float32),
+        torch.zeros((2, 8, 8), dtype=torch.float8_e4m3fn),
+        torch.ones((2, 1, 1), dtype=torch.float32),
+        torch.empty((16,), dtype=torch.bfloat16),
+        torch.empty((16,), dtype=torch.bfloat16),
+        q1,
+        sf1,
+        output,
+        0.0,
+    )
+
+    assert observed == {
+        "q1_pre_fc1_all_0x7f": expect_skip,
+        "q1_pre_fc1_all_zero": not expect_skip,
+        "sf1_pre_fc1_all_zero": True,
+        "out_pre_fc2_all_zero": True,
+        "q1_tail_shape": (2, 8),
+        "q1_tail_still_0x7f": expect_skip,
+        "q1_tail_all_zero": not expect_skip,
+    }
+    assert bool((output == 1.0).all().item())

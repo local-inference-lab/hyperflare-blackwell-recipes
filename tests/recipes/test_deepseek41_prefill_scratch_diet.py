@@ -832,17 +832,220 @@ def test_collective_runtimes_compact_oneshot_works_on_tp4_without_rs_only_dma(mo
         cfg, None, torch.device("cpu"), coordinator=coord, core_storage=core_storage, verification_samples=1
     )
 
+    # With persistent_decode enabled at max_tokens=128 on TP=4 (2-shot RS+AG), the
+    # oneshot buffer floors to 6 * 128 = 768 tokens for 3 disjoint Lamport banks.
+    assert seen_ar_tokens == [6 * pol_tp4.decode.persistent_decode_max_tokens]
+    assert seen_dma_ar_capable == [True]
+
+    # Without persistent_decode, compact_oneshot shrinks to ENGRAM_SINGLE_CHUNK_DECODE_TOKENS.
+    seen_ar_tokens.clear()
+    seen_dma_ar_capable.clear()
+    pol_tp4_no_pd = replace(pol_tp4, decode=replace(pol_tp4.decode, persistent_decode=False))
+    cfg_no_pd = bootstrap.PreparationConfig(
+        devices=(0, 1, 2, 3),
+        parameters=params,
+        policy=pol_tp4_no_pd,
+    )
+    bootstrap._collective_runtimes(
+        cfg_no_pd, None, torch.device("cpu"), coordinator=coord, core_storage=core_storage, verification_samples=1
+    )
     assert seen_ar_tokens == [bootstrap.ENGRAM_SINGLE_CHUNK_DECODE_TOKENS]
     assert seen_dma_ar_capable == [True]
 
     # prompt_logprobs=True must stay conservative and use config.pcie_all_reduce_tokens.
     seen_ar_tokens.clear()
     pl_on = replace(params.prompt_logprobs, enabled=True) if params.prompt_logprobs is not None else SimpleNamespace(enabled=True)
-    cfg_pl = replace(cfg, parameters=replace(params, prompt_logprobs=pl_on))
+    cfg_pl = replace(cfg_no_pd, parameters=replace(params, prompt_logprobs=pl_on))
     bootstrap._collective_runtimes(
         cfg_pl, None, torch.device("cpu"), coordinator=coord, core_storage=core_storage, verification_samples=1
     )
     assert seen_ar_tokens == [max(cfg_pl.pcie_all_reduce_tokens, bootstrap.ENGRAM_SINGLE_CHUNK_DECODE_TOKENS)]
+
+
+def test_collective_runtimes_compact_oneshot_3bank_floor_across_tp2_tp3_tp4(
+    monkeypatch: pytest.MonkeyPatch,
+):
+    """compact_oneshot preserves 3 disjoint Lamport banks for persistent_decode across TP=2, TP=3, and TP=4."""
+    seen_ar_tokens: list[int] = []
+    monkeypatch.setattr(
+        bootstrap,
+        "create_all_reduce_runtime",
+        lambda group, device, *, max_tokens, hidden_size, ipc=None: (
+            seen_ar_tokens.append(int(max_tokens)) or SimpleNamespace(max_tokens=max_tokens)
+        ),
+    )
+    monkeypatch.setattr(
+        bootstrap,
+        "_dma_all_reduce_capable_target",
+        lambda: ("wrapper", lambda *a, **kw: SimpleNamespace()),
+    )
+    monkeypatch.setattr(bootstrap, "create_dma_all_reduce_runtime", lambda *a, **kw: SimpleNamespace())
+    monkeypatch.setattr(bootstrap, "create_all_gather_runtime", lambda *a, **kw: SimpleNamespace())
+    monkeypatch.setattr(bootstrap, "create_result_broadcast_runtime", lambda *a, **kw: SimpleNamespace())
+
+    coord = SimpleNamespace(spans_hosts=False)
+    core_storage = SimpleNamespace(peer_storage=None)
+    base_params = replace(
+        RECIPE.parameters,
+        row_shard_prefill=True,
+        row_shard_attention=True,
+        row_shard_prefill_world_sizes=(2, 3, 4),
+    )
+
+    # TP=2 TrellisMX (1-shot, 1 region/bank): 3 * 1 * 128 = 384 tokens.
+    pol_tp2 = DeepSeek41TP3Policy.resolve(
+        world_size=2, prefill_chunk_size=8192, row_shard_prefill=True, row_shard_attention=True, trellismx=True
+    )
+    cfg_tp2 = bootstrap.PreparationConfig(
+        devices=(0, 1),
+        parameters=replace(base_params, prefill_chunk=8192),
+        policy=pol_tp2,
+        trellismx_sidecar_sha256="a" * 64,
+    )
+    bootstrap._collective_runtimes(
+        cfg_tp2, None, torch.device("cpu"), coordinator=coord, core_storage=core_storage, verification_samples=1
+    )
+    assert seen_ar_tokens[-1] == 384
+
+    # TP=3 resident (2-shot RS+AG, 2 regions/bank): 3 * 2 * 128 = 768 tokens.
+    pol_tp3 = DeepSeek41TP3Policy.resolve(
+        world_size=3, prefill_chunk_size=18432, row_shard_prefill=True, row_shard_attention=True
+    )
+    cfg_tp3 = bootstrap.PreparationConfig(
+        devices=(0, 1, 2),
+        parameters=replace(base_params, prefill_chunk=18432),
+        policy=pol_tp3,
+    )
+    bootstrap._collective_runtimes(
+        cfg_tp3, None, torch.device("cpu"), coordinator=coord, core_storage=core_storage, verification_samples=1
+    )
+    assert seen_ar_tokens[-1] == 768
+
+    # Non-bucket capacity 80 aligns to compile bucket 96 -> 3 * 2 * 96 = 576 tokens on TP=3.
+    pol_tp3_80 = replace(pol_tp3, decode=replace(pol_tp3.decode, persistent_decode_max_tokens=80))
+    cfg_tp3_80 = bootstrap.PreparationConfig(
+        devices=(0, 1, 2),
+        parameters=replace(base_params, prefill_chunk=18432),
+        policy=pol_tp3_80,
+    )
+    bootstrap._collective_runtimes(
+        cfg_tp3_80, None, torch.device("cpu"), coordinator=coord, core_storage=core_storage, verification_samples=1
+    )
+    assert seen_ar_tokens[-1] == 576
+
+    # TP=4 resident (2-shot RS+AG, 2 regions/bank): 3 * 2 * 128 = 768 tokens.
+    pol_tp4 = DeepSeek41TP3Policy.resolve(
+        world_size=4, prefill_chunk_size=16384, row_shard_prefill=True, row_shard_attention=True
+    )
+    cfg_tp4 = bootstrap.PreparationConfig(
+        devices=(0, 1, 2, 3),
+        parameters=replace(base_params, prefill_chunk=16384),
+        policy=pol_tp4,
+    )
+    bootstrap._collective_runtimes(
+        cfg_tp4, None, torch.device("cpu"), coordinator=coord, core_storage=core_storage, verification_samples=1
+    )
+    assert seen_ar_tokens[-1] == 768
+
+    # Low-concurrency non-speculative export (max_concurrency=8, draft_tokens=0) bounds the
+    # 3-bank floor to compile_max_tokens_bucket(8, 3)=8 -> 3 * 2 * 8 = 48 (avoiding 768).
+    from ignition.parameters import SpeculationParameters
+
+    low_conc_params = replace(
+        base_params,
+        max_concurrency=8,
+        prefill_chunk=18432,
+        speculation=SpeculationParameters(draft_tokens=0),
+    )
+    cfg_tp3_low = bootstrap.PreparationConfig(
+        devices=(0, 1, 2),
+        parameters=low_conc_params,
+        policy=pol_tp3,
+    )
+    bootstrap._collective_runtimes(
+        cfg_tp3_low, None, torch.device("cpu"), coordinator=coord, core_storage=core_storage, verification_samples=1
+    )
+    expected_low = (
+        bootstrap.ENGRAM_SINGLE_CHUNK_DECODE_TOKENS
+        if pol_tp3.memory.engram_single_chunk_decode
+        else 128
+    )
+    assert seen_ar_tokens[-1] == expected_low
+    assert seen_ar_tokens[-1] < 768
+
+
+def test_plain_prefill_dynamic_live_rows_threshold_preserves_twoshot_at_256(
+    monkeypatch: pytest.MonkeyPatch,
+):
+    """Plain prefill reductions keep live-row trimming at <=128 and >4 MiB non-DMA, while 256 (2.50 MiB) stays off."""
+    from hyperflare_recipes.recipes.deepseek41 import decoder as decoder_mod
+
+    prefill_on = SimpleNamespace(chunked_live_rows_ar=True)
+    prefill_off = SimpleNamespace(chunked_live_rows_ar=False)
+    oneshot_rt = SimpleNamespace(algorithm="oneshot")
+    dma_rt = SimpleNamespace(algorithm="dma")
+
+    monkeypatch.setattr(decoder_mod, "_is_dma_runtime", lambda rt: rt is dma_rt)
+    assert decoder_mod._bf16_twoshot_max_bytes() == 4 * 1024 * 1024
+
+    def _eval(tokens: int, *, runtime=oneshot_rt, prefill_pol=prefill_on, mode="prefill",
+              use_plain_reduce=True, use_padded_dma=False, use_ffn_fused_mhc=False, has_live_counts=True) -> bool:
+        return decoder_mod._should_use_dynamic_live_rows(
+            mode=mode,
+            tokens=tokens,
+            hidden_size=5120,
+            element_size=2,
+            runtime=runtime,
+            prefill_pol=prefill_pol,
+            use_plain_reduce=use_plain_reduce,
+            use_padded_dma=use_padded_dma,
+            use_ffn_fused_mhc=use_ffn_fused_mhc,
+            has_live_counts=has_live_counts,
+        )
+
+    # tokens <= 128 always enable dynamic live-row trimming regardless of chunked_live_rows_ar.
+    assert _eval(64) is True
+    assert _eval(128) is True
+    assert _eval(128, prefill_pol=prefill_off) is True
+
+    # 256 tokens (2.50 MiB <= 4 MiB) disables dynamic live rows so PCIeTwoShotBF16 stays eligible.
+    assert _eval(256) is False
+
+    # 512 tokens (5.00 MiB > 4 MiB) and non-DMA 768 tokens (7.50 MiB > 4 MiB) restore live-row trimming.
+    assert _eval(512) is True
+    assert _eval(768) is True
+
+    # DMA runtime or chunked_live_rows_ar=False disables >128 live-row trimming.
+    assert _eval(512, runtime=dma_rt) is False
+    assert _eval(768, runtime=dma_rt) is False
+    assert _eval(512, prefill_pol=prefill_off) is False
+    assert _eval(768, prefill_pol=prefill_off) is False
+
+    # Existing guards remain fail-closed.
+    assert _eval(128, mode="decode") is False
+    assert _eval(512, mode="decode") is False
+    assert _eval(128, use_plain_reduce=False) is False
+    assert _eval(128, use_padded_dma=True) is False
+    assert _eval(128, use_ffn_fused_mhc=True) is False
+    assert _eval(128, has_live_counts=False) is False
+
+    # Custom BF16_TWOSHOT_TP3_MAX_BYTES export from b12x overrides the default ceiling.
+    import b12x.comm.pcie.pcie_allreduce as ar_mod
+
+    monkeypatch.setattr(ar_mod, "BF16_TWOSHOT_TP3_MAX_BYTES", 6 * 1024 * 1024)
+    assert decoder_mod._bf16_twoshot_max_bytes() == 6 * 1024 * 1024
+    assert _eval(512) is False
+    assert _eval(768) is True
+
+    # Single-rank PreparedAllReduce keeps dynamic_live_rows=False even when has_live_rows=True.
+    from hyperflare_recipes.components.collectives import PreparedAllReduce
+
+    src = torch.zeros((512, 5120), dtype=torch.bfloat16)
+    dst = torch.zeros((512, 5120), dtype=torch.bfloat16)
+    single_ar = PreparedAllReduce(
+        src, dst, runtime=None, coordinator=None, session=None, name="test.single", has_live_rows=True
+    )
+    assert single_ar.dynamic_live_rows is False
 
 
 # ---------------------------------------------------------------------------

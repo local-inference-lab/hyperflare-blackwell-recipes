@@ -28,7 +28,12 @@ On Linux 16-rank exports, set `ulimit -Sn 65536` in the export shell.
   checkpoint precision for batched K/V, routers, dense layer 0, embeddings,
   vocab head, and MoonViT). Also accepts `--enable-offload`,
   `--row-shard-prefill`, `--expert-scale-compression`, `--no-context-parallel`,
-  `--no-stream-overlap`, and `--native-dense-activations`.
+  `--no-stream-overlap`, `--native-dense-activations`, and `--bpe-shadow-guard`
+  (opt-in multilingual byte-level BPE split-prefix shadow logit suppression,
+  with `--bpe-shadow-penalty`, `--bpe-shadow-gap-min`, and
+  `--bpe-shadow-max-tail-r`; activates on unconstrained requests with
+  `temperature=1.0` and `0 < top_p < 1`, so on `kimi3` it applies when a
+  request sets `top_p < 1.0` and no-ops at the `top_p=1.0` default).
 
 ## `kimi31` (`kimi-k3.1-pro`)
 
@@ -81,4 +86,7 @@ On Linux 16-rank exports, set `ulimit -Sn 65536` in the export shell.
     [docs/TODO.txt](../TODO.txt).
 - **Other flags:** `--enable-offload`, `--row-shard-prefill`,
   `--expert-scale-compression`, `--no-stream-overlap`,
-  `--native-dense-activations`.
+  `--native-dense-activations`, and `--bpe-shadow-guard` (with
+  `--bpe-shadow-penalty`, `--bpe-shadow-gap-min`, and
+  `--bpe-shadow-max-tail-r`; active at `kimi31`'s default `temperature=1.0`,
+  `top_p=0.95` and any unconstrained request with `0 < top_p < 1`).

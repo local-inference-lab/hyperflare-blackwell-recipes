@@ -68,7 +68,7 @@ def test_latent_moe_dispatches_routed_down_up_via_prepare_projection(monkeypatch
     monkeypatch.setattr(linear, "UnquantizedProjection", _FakeUnquantizedProjection)
     monkeypatch.setattr(m5_moe, "UnquantizedProjection", _FakeUnquantizedProjection)
     monkeypatch.setattr(m5_moe, "PreparedRouter", lambda *a, **kw: SimpleNamespace(functional=lambda **f: None))
-    monkeypatch.setattr(m5_moe, "PreparedTorchRMSNorm", lambda *a, **kw: SimpleNamespace(functional=lambda **f: None))
+    monkeypatch.setattr(m5_moe, "PreparedRMSNorm", lambda *a, **kw: SimpleNamespace(functional=lambda: SimpleNamespace()))
     monkeypatch.setattr(m5_moe, "PreparedUngatedMLP", lambda *a, **kw: SimpleNamespace(functional=lambda **f: None))
     monkeypatch.setattr(m5_moe, "record_numeric_tensor", lambda tensor: None)
     monkeypatch.setattr(

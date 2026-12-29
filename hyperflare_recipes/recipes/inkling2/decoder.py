@@ -28,11 +28,29 @@ from ignition.preparation.persistent import persistent_copy
 from ignition.preparation.tensor_metadata import record_numeric_tensor
 
 from .attention import LayerCache, PreparedAttention, VerifyBatchSlabs, batched_retain_kv_fp8
+from .experts import DEFAULT_PREFILL_A16_MAX_TOKENS
 from .pool import KV_DTYPE
 from .residual import PreparedResidualMix
 from .vocabulary import PreparedLogits, embedding_rows, head_rows
 
 SHARDED_PREFILL_ROWS = 2048
+
+
+def expert_activation_mode(*, mode: str, tokens: int, prefill_a16_max_tokens: int = DEFAULT_PREFILL_A16_MAX_TOKENS) -> str:
+    """Select the routed-expert activation mode for one Inkling 2 graph variant.
+
+    Decode and speculative verification graphs always run W4A16 ("a16"),
+    preserving full A16 precision on packed verification shapes such as 128
+    tokens even when the prefill cutoff is 64. Prefill graphs use "a16" up to
+    ``prefill_a16_max_tokens`` and calibrated "a4" above it.
+    """
+    if type(tokens) is not int or tokens < 0:
+        raise ValueError("tokens must be a non-negative integer")
+    if type(prefill_a16_max_tokens) is not int or prefill_a16_max_tokens < 0:
+        raise ValueError("prefill_a16_max_tokens must be a non-negative integer")
+    if mode != "prefill" or tokens <= prefill_a16_max_tokens:
+        return "a16"
+    return "a4"
 
 
 @dataclass(frozen=True)
@@ -137,12 +155,16 @@ class PreparedLayer(torch.nn.Module):
         return routes
 
     def _build_experts(self, source, weights, routes, *, tokens, mode, session, workspace, name, example):
-        del tokens
         plan = getattr(weights.experts, "plan", None)
-        activation_mode = (
-            None if plan is not None and plan.activation.mode == "a8"
-            else ("a4" if mode == "prefill" else "a16")
-        )
+        activation = getattr(plan, "activation", None)
+        if getattr(activation, "mode", None) == "a8":
+            activation_mode = None
+        else:
+            a16_max_tokens = getattr(activation, "a16_max_tokens", None)
+            cutoff = DEFAULT_PREFILL_A16_MAX_TOKENS if a16_max_tokens is None else int(a16_max_tokens)
+            activation_mode = expert_activation_mode(
+                mode=mode, tokens=tokens, prefill_a16_max_tokens=cutoff
+            )
         return PreparedRoutedExperts(source, weights.experts, routes.ids, routes.weights,
             example("partial", source.shape), session=session, name=name + ".experts",
             workspace=workspace, activation_mode=activation_mode).functional(session=session)

@@ -196,6 +196,24 @@ def _forward_inputs(inputs: BatchInputs, *, resume=False):
     return (*_ROW_INPUTS, *scales, "sampling_grammar_mask")
 
 
+def _tune_shared_expert_schedules(
+    session, tuning, *, compile_decoder, coordinator, config, core_storage, progress
+):
+    from hyperflare_recipes.components.expert_overlap import (
+        has_shared_expert_schedule_targets,
+        tune_shared_expert_schedules,
+    )
+
+    if not compile_decoder or not has_shared_expert_schedule_targets(session):
+        return
+    with phase(progress, "Tune shared-expert overlap"), transient_storage_context(core_storage):
+        tuning["shared_expert_schedules"] = tune_shared_expert_schedules(
+            session, coordinator=coordinator, cache_root=config.kernel_cache,
+        )
+    if torch.cuda.is_available():
+        torch.cuda.empty_cache()
+
+
 @with_autotune_effort
 @torch.no_grad()
 def prepare_rank(snapshot, config: PreparationConfig, *, rank=0, group=None, progress=None, core_storage=None):
@@ -420,6 +438,7 @@ def prepare_rank(snapshot, config: PreparationConfig, *, rank=0, group=None, pro
             coordinator=coordinator,
             examples=examples,
             overlap=config.stream_overlap,
+            tune_overlap=config.compile_decoder,
         )
         speculation = SpeculativePreparation(
             weights,
@@ -486,6 +505,7 @@ def prepare_rank(snapshot, config: PreparationConfig, *, rank=0, group=None, pro
                             workspace=arena,
                             examples=examples,
                             overlap=config.stream_overlap,
+                            tune_overlap=config.compile_decoder,
                             scoring=scoring if graph_kind == "scored_prefill" else None,
                             sample=sample,
                         )
@@ -588,6 +608,10 @@ def prepare_rank(snapshot, config: PreparationConfig, *, rank=0, group=None, pro
     with phase(progress, "Prepare and tune kernels") as stage, transient_tune:
         tuning = session.tune(show_progress=progress is not None and rank == 0, console=stage.console)
     torch.cuda.synchronize(device)
+    _tune_shared_expert_schedules(
+        session, tuning, compile_decoder=config.compile_decoder, coordinator=coordinator,
+        config=config, core_storage=core_storage, progress=progress,
+    )
     arena.release_preparation()
     examples.clear()
 

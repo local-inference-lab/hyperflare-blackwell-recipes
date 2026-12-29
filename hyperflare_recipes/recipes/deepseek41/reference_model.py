@@ -450,7 +450,12 @@ def _restore_reference_process_globals(compute_sm_count: int = 0) -> None:
             pass
         else:
             deep_gemm.set_pdl(True)
-            if compute_sm_count > 0:
+            # Dynamo guard unpickling can leave _compute_sm_count as a non-int sentinel (e.g. _Missing).
+            if (
+                isinstance(compute_sm_count, int)
+                and not isinstance(compute_sm_count, bool)
+                and compute_sm_count > 0
+            ):
                 deep_gemm.set_num_sms(compute_sm_count)
 
 

@@ -12,7 +12,8 @@ from triton.compiler import ASTSource, compile as triton_compile
 from hyperflare_recipes.components import gated_norm as gn
 
 
-def test_gated_norm_kernels_sm120_ptx_emit_evict_first():
+@pytest.mark.parametrize("enable_pdl", [False, True])
+def test_gated_norm_kernels_sm120_ptx_emit_evict_first(enable_pdl: bool):
     if os.environ.get("TRITON_INTERPRET") == "1":
         pytest.skip("SM120 PTX compilation check requires Triton JIT compiler")
 
@@ -21,7 +22,9 @@ def test_gated_norm_kernels_sm120_ptx_emit_evict_first():
         "EPS": 1e-6, "HEADS": 32, "DIM": 128, "HEAD_BLOCK": 2,
         "ROUND_NORMALIZED": False, "BF16_WEIGHT": True,
         "SILU_GATE": True, "NORM_BEFORE_GATE": True, "WEIGHT_PER_HEAD": False,
+        "ENABLE_PDL": enable_pdl,
     }
+    compile_options = {"num_warps": 4, **({"launch_pdl": True} if enable_pdl else {})}
     c_bf16 = triton_compile(
         ASTSource(
             fn=gn._gated_rms_norm,
@@ -32,9 +35,13 @@ def test_gated_norm_kernels_sm120_ptx_emit_evict_first():
             constexprs=common_const,
         ),
         target=target,
-        options={"num_warps": 4},
+        options=compile_options,
     )
-    assert any("evict_first" in line and "ld.global" in line for line in c_bf16.asm["ptx"].splitlines())
+    ptx_bf16 = c_bf16.asm["ptx"]
+    assert any("evict_first" in line and "ld.global" in line for line in ptx_bf16.splitlines())
+    if enable_pdl:
+        assert "griddepcontrol.wait" in ptx_bf16
+        assert "griddepcontrol.launch_dependents" in ptx_bf16
 
     c_mx = triton_compile(
         ASTSource(
@@ -47,6 +54,10 @@ def test_gated_norm_kernels_sm120_ptx_emit_evict_first():
             constexprs={**common_const, "ROWS": 2048},
         ),
         target=target,
-        options={"num_warps": 4},
+        options=compile_options,
     )
-    assert any("evict_first" in line and "ld.global" in line for line in c_mx.asm["ptx"].splitlines())
+    ptx_mx = c_mx.asm["ptx"]
+    assert any("evict_first" in line and "ld.global" in line for line in ptx_mx.splitlines())
+    if enable_pdl:
+        assert "griddepcontrol.wait" in ptx_mx
+        assert "griddepcontrol.launch_dependents" in ptx_mx

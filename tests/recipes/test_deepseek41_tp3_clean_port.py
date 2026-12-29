@@ -145,7 +145,7 @@ def test_tp3_resident_18k_policy_defaults():
     # Decode fusion.
     d = pol.decode
     assert d.spec_graph_budget == 64
-    assert d.prune_wide_p64 is True
+    assert d.prune_wide_p64 is False
     assert d.fuse_decode_prologue is True
     assert d.rotary_once is True
     assert d.glue_pass2 is True
@@ -1153,7 +1153,26 @@ def test_packed_prefill_1024_cap_and_packed_speculative_pruning():
     assert shapes_cap == ((4, 128, 512), (8, 128, 1024), (16, 128, 1024))
 
     pol = DeepSeek41TP3Policy.resolve(world_size=3, prefill_chunk_size=18432, row_shard_prefill=True, row_shard_attention=True)
-    pruned_shapes = packed_shapes(64, 6, 96, 64, pol)
+    assert pol.decode.prune_wide_p64 is False
+
+    shapes_96 = packed_shapes(64, 6, 96, 64, pol)
+    assert 0 < len(shapes_96) <= 64
+    assert all(tokens <= 96 for _, tokens in shapes_96)
+    tokens_96 = {tokens for _, tokens in shapes_96}
+    assert {78, 87, 96}.issubset(tokens_96)
+    assert (64, 96) in shapes_96
+
+    shapes_128 = packed_shapes(64, 6, 128, 64, pol)
+    assert 0 < len(shapes_128) <= 64
+    assert all(tokens <= 128 for _, tokens in shapes_128)
+    tokens_128 = {tokens for _, tokens in shapes_128}
+    assert {78, 96, 111, 128}.issubset(tokens_128)
+    assert (32, 128) in shapes_128
+    assert (64, 128) in shapes_128
+
+    # Explicit prune_wide_p64=True continues to clamp packed speculative shapes to <= 64 tokens.
+    pol_pruned = replace(pol, decode=replace(pol.decode, prune_wide_p64=True))
+    pruned_shapes = packed_shapes(64, 6, 128, 64, pol_pruned)
     assert 0 < len(pruned_shapes) <= 64
     assert all(tokens <= 64 for _, tokens in pruned_shapes)
     assert not any(batch > 16 and tokens > 64 for batch, tokens in pruned_shapes)

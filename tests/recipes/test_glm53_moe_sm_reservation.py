@@ -284,6 +284,49 @@ def test_glm53_stack_passes_next_row_shard_attention_per_layer(
         assert recorded[-1] == (True, False)
 
 
+def _pipeline_layer_declaration(monkeypatch, tokens):
+    from ignition.preparation.scratch import ScratchArena
+
+    class Dma:
+        world_size, rank, max_bytes = 4, 1, 32 << 20
+        should_reduce_scatter = should_all_gather = staticmethod(lambda source: True)
+
+    runtime = Dma()
+    shard = TensorParallelShard(runtime.rank, runtime.world_size)
+    context = SimpleNamespace(records=object(), shards=SimpleNamespace(world=shard.world_size), remote=False)
+    blocks = tokens // (256 * shard.world_size)
+    scratch = stack.DecoderScratch.allocate(tokens, blocks, "prefill", "meta", shard=shard,
+                                            sample_rows=1, context_ranks=shard.world_size)
+    exchange = stack.RowShardExchangeScratch.allocate(tokens, shard, "meta", blocks=blocks, context=context)
+    layers = [SimpleNamespace(
+        block_type="indexed_attention" if i % 4 == 3 else "linear_attention",
+        attn_hc=SimpleNamespace(input_norm=SimpleNamespace(eps=1e-6), hc_eps=1e-6, hc_sinkhorn_iters=20),
+        ffn_hc=None, input_layernorm=SimpleNamespace(variance_epsilon=1e-6),
+        post_attention_layernorm=None, self_attn=None, mlp=None) for i in range(45)]
+    language = SimpleNamespace(layers=layers, embed_tokens=SimpleNamespace(weight=None))
+    moe = MoEWeights(router=None, correction=None, experts=None, shared=None)
+    weights = SimpleNamespace(tree=SimpleNamespace(model=SimpleNamespace(language_model=language)), shard=shard,
+                              layers=[SimpleNamespace(attention={"input_proj": object()}, mlp=moe, residual=None)
+                                      for _ in layers])
+    meta = SimpleNamespace(token_ids=torch.arange(tokens), sample_indices=torch.tensor([0]), indexed=None,
+                           recurrent=DeltaMetadata.allocate(1, torch.device("cpu")))
+    monkeypatch.setattr(stack.pcie, "DmaAllReduce", Dma)
+    monkeypatch.setattr(stack, "PreparedEmbedding", lambda *a, **kw: None)
+    monkeypatch.setattr(stack, "AttentionWeightGatherer", lambda *a, **kw: SimpleNamespace(
+        register_parallel=lambda *args: None))
+    monkeypatch.setattr(stack, "full_kda_template", lambda *a, **kw: {})
+    monkeypatch.setattr(stack, "full_mla_template", lambda *a, **kw: {})
+    monkeypatch.setattr(stack, "PreparedGlmLayer", lambda *args, **kwargs: SimpleNamespace(
+        args=args, kwargs=kwargs, attention=None, mlp_hc=None, mlp=None))
+    prepared = stack.PreparedDecoder(
+        weights, scratch, SimpleNamespace(layers=[None] * len(layers)), meta, mode="prefill", runtime=runtime,
+        vocabulary_runtime=None, coordinator=None, session=None, workspace=ScratchArena("cpu"), name="text",
+        sample=False, context=context, row_shard_exchange=exchange, row_shard_prefill=True,
+        row_shard_attention=True, boundary_runtime=runtime)
+    assert prepared.pipelined
+    return prepared
+
+
 @pytest.mark.parametrize("mlp_quarters", [False, True], ids=["half-microbatch", "quarter-microbatch"])
 @pytest.mark.parametrize(
     ("is_roce", "pipe_blocks", "expected_floor", "expected_moe_reserve"),
@@ -303,6 +346,17 @@ def test_glm53_pipelined_layer_registers_collective_reserve_sms(
     monkeypatch.setattr(collectives, "_roce", lambda rt: isinstance(rt, _FakeRoceRuntime))
     monkeypatch.setattr(decoder, "_roce", lambda rt: isinstance(rt, _FakeRoceRuntime))
     monkeypatch.setattr(decoder, "_install_mhc", lambda *args, **kwargs: None)
+    tokens = 12288 if mlp_quarters else 2048
+    prepared = _pipeline_layer_declaration(monkeypatch, tokens)
+    assert prepared.mlp_quarters is mlp_quarters
+    half = tokens // 2
+    rows = half // prepared.weights.shard.world_size
+    rank = prepared.weights.shard.rank
+    first = rank * rows * (2 if mlp_quarters else 1)
+    second = first + (rows if mlp_quarters else half)
+    torch.testing.assert_close(prepared.shard_rows_a, torch.arange(first, first + rows))
+    torch.testing.assert_close(prepared.shard_rows_b, torch.arange(second, second + rows))
+    declaration = prepared.layers[3]
 
     def _build(*, force_moe_reserve=None):
         arena = ScratchArena("cpu")
@@ -313,65 +367,41 @@ def test_glm53_pipelined_layer_registers_collective_reserve_sms(
                 self.single = False
                 self.runtime = runtime
                 self.plan = SimpleNamespace(name=kwargs.get("name", "op"))
-                self.plans = (self.plan,)
 
-        class _StubGlmMoe(_StubOp):
+        class _StubGlmMLA:
             def __init__(self, *args, **kwargs):
-                super().__init__(*args, **kwargs)
-                captured["reserve_sms"] = kwargs.get("reserve_sms")
-                declared = kwargs.get("reserve_sms", 0) if force_moe_reserve is None else force_moe_reserve
-                arena.register_cooperative_plan(self.plan, reserve_sms=declared)
+                self.projections = {}
+                self.writer = None
+                self.indexer = SimpleNamespace(query_projection=None, gate_projection=None,
+                                               query_plan=object(), pool_plan=object(), selectors=())
+
+        class _StubGlmMoe:
+            def __init__(self, module, source, weights, scratch, *, reserve_sms, **kwargs):
+                assert source.shape == scratch.output.shape
+                assert source.shape[0] == tokens // (4 if mlp_quarters else 2)
+                self.router_projection = self.shared = None
+                self.routing, self.experts = SimpleNamespace(plan=object()), SimpleNamespace(plan=object())
+                captured["reserve_sms"] = reserve_sms
+                declared = reserve_sms if force_moe_reserve is None else force_moe_reserve
+                arena.register_cooperative_plan(self.experts.plan, reserve_sms=declared)
 
         monkeypatch.setattr(decoder, "PreparedMHC", _StubOp)
         monkeypatch.setattr(decoder, "PreparedGatherShards", _StubOp)
         monkeypatch.setattr(decoder, "PreparedReduceScatter", _StubOp)
-        monkeypatch.setattr(decoder, "PreparedAllReduce", _StubOp)
-        monkeypatch.setattr(decoder, "PreparedMHCPost", _StubOp)
-        monkeypatch.setattr(decoder, "PreparedGlmMLA", _StubOp)
-        monkeypatch.setattr(decoder, "PreparedGlmKDA", _StubOp)
+        monkeypatch.setattr(decoder, "PreparedGlmMLA", _StubGlmMLA)
         monkeypatch.setattr(decoder, "PreparedGlmMoe", _StubGlmMoe)
 
-        q_rows = 64
-        half_tokens = 256
-        mlp_tokens = 128 if mlp_quarters else half_tokens
-        hc_attn = MHCScratch.allocate(q_rows, 4096, "meta")
-        hc_mlp = MHCScratch.allocate(q_rows, 4096, "meta")
-        layer_scratch = SimpleNamespace(
-            attention_hc=hc_attn,
-            mlp_hc=hc_mlp,
-            attention=SimpleNamespace(output=torch.empty((half_tokens, 4096), dtype=torch.bfloat16, device="meta")),
-            mlp=SimpleNamespace(output=torch.empty((mlp_tokens, 4096), dtype=torch.bfloat16, device="meta")),
-            attention_output=torch.empty((q_rows, 4096), dtype=torch.bfloat16, device="meta"),
-            mlp_output=torch.empty((q_rows, 4096), dtype=torch.bfloat16, device="meta"),
-        )
-        module = SimpleNamespace(
-            block_type="linear_attention",
-            attn_hc=SimpleNamespace(input_norm=SimpleNamespace(eps=1e-6), hc_eps=1e-6, hc_sinkhorn_iters=20),
-            ffn_hc=SimpleNamespace(),
-            input_layernorm=SimpleNamespace(variance_epsilon=1e-6),
-            post_attention_layernorm=SimpleNamespace(variance_epsilon=1e-6),
-            self_attn=SimpleNamespace(),
-            mlp=SimpleNamespace(),
-        )
-        moe_weights = MoEWeights(router=None, correction=None, experts=None, shared=None)
-        source = torch.empty((q_rows, 4, 4096), dtype=torch.bfloat16, device="meta")
-        output = torch.empty((q_rows, 4, 4096), dtype=torch.bfloat16, device="meta")
-        gathered = torch.empty((half_tokens, 4096), dtype=torch.bfloat16, device="meta")
-        gathered_mlp = torch.empty((mlp_tokens, 4096), dtype=torch.bfloat16, device="meta") if mlp_quarters else None
-        row_shard_buffers = (
-            SimpleNamespace(attn_norm=torch.empty((q_rows * 2, 4096), dtype=torch.bfloat16, device="meta"))
-            if mlp_quarters
-            else None
-        )
-        runtime = _FakeRoceRuntime(pipe_blocks=pipe_blocks) if is_roce else object()
-        decoder.PreparedGlmLayer(
-            module, None, moe_weights, None, source, output, layer_scratch, None, None,
-            mode="prefill", runtime=runtime, coordinator=None, session=None, name="layer",
-            workspace=arena, defer_post=True, gathered_input=gathered,
-            pipelined=True, row_shard_attention=False,
-            row_shard_buffers=row_shard_buffers,
-            mlp_quarters=mlp_quarters, gathered_mlp=gathered_mlp,
-        )
+        options = dict(declaration.kwargs, workspace=arena)
+        # The stack admits PCIe DMA pipelines. Exercise the layer's independent
+        # RoCE reservation floor on the same caller-selected buffer geometry.
+        if is_roce:
+            options["runtime"] = _FakeRoceRuntime(pipe_blocks=pipe_blocks)
+        layer = decoder.PreparedGlmLayer(*declaration.args, **options)
+        assert layer.row_shard_mla is mlp_quarters
+        assert layer.q_shard_tokens == rows // (2 if mlp_quarters else 1)
+        assert layer.shard_tokens == rows
+        mlp_input = options["gathered_mlp"] if mlp_quarters else options["gathered_input"]
+        assert mlp_input.shape[0] == layer.q_shard_tokens * prepared.weights.shard.world_size
         return arena, captured
 
     arena, captured = _build()

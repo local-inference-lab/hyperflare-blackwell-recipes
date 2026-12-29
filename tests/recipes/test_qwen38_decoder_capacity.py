@@ -213,6 +213,7 @@ def test_qwen38_moe_shard_source_geometry_and_validation(monkeypatch):
         def __init__(self, logits, scratch, **kwargs):
             self.plan = object()
             captured["router_rows"] = (logits.shape[0], scratch.ids.shape[0])
+            captured["router_num_valid_tokens"] = kwargs.get("num_valid_tokens")
 
     class _StubShared:
         def __init__(self, src, weights, **kwargs):
@@ -246,16 +247,18 @@ def test_qwen38_moe_shard_source_geometry_and_validation(monkeypatch):
     assert captured == {
         "router_proj_rows": (1024, 1024),
         "router_rows": (1024, 1024),
+        "router_num_valid_tokens": None,
         "shared_rows": 2048,
         "gate_source_rows": 1024,
         "experts_rows": 2048,
     }
 
-    with pytest.raises(ValueError, match="num_valid_tokens"):
-        qmoe.PreparedQwenMoe(
-            source, weights, session=None, name="test.moe", scratch=scratch, prefill=True,
-            shard_source=shard_source, num_valid_tokens=torch.empty((1,), dtype=torch.int32, device="meta"),
-        )
+    shard_valid = torch.empty((1,), dtype=torch.int32, device="meta")
+    qmoe.PreparedQwenMoe(
+        source, weights, session=None, name="test.moe", scratch=scratch, prefill=True,
+        shard_source=shard_source, num_valid_tokens=shard_valid,
+    )
+    assert captured["router_num_valid_tokens"] is shard_valid
     with pytest.raises(ValueError, match="shard source"):
         qmoe.PreparedQwenMoe(
             source, weights, session=None, name="test.moe", scratch=scratch, prefill=True,

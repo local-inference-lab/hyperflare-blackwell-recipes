@@ -10,6 +10,26 @@ _MXFP8_SCALE_DTYPES = tuple(
     dtype for dtype in (torch.uint8, getattr(torch, "float8_e8m0fnu", None)) if dtype is not None
 )
 
+DEFAULT_PREFILL_A16_MAX_TOKENS = 64
+SM121_PREFILL_A16_MAX_TOKENS = 2048
+
+
+def default_prefill_a16_max_tokens(device) -> int:
+    """Return the architecture default prefill token threshold for W4A16 experts.
+
+    SM121 (NVIDIA GB10) routes prefill capacities up to 2048 tokens through
+    W4A16 (A16) because 384 routed experts with top_k=8 average at most 42.7
+    tokens per expert and remain weight-bandwidth bound; SM120 and all other
+    architectures keep the 64-token default.
+    """
+    if (
+        device is not None
+        and getattr(device, "type", None) == "cuda"
+        and tuple(torch.cuda.get_device_capability(device)) == (12, 1)
+    ):
+        return SM121_PREFILL_A16_MAX_TOKENS
+    return DEFAULT_PREFILL_A16_MAX_TOKENS
+
 
 def _layer_expert_format(sources, prefixes):
     """Classify one Inkling2 layer's routed experts from checkpoint tensor dtypes."""
@@ -81,7 +101,7 @@ def load_experts(
     layer_index,
     *,
     shard,
-    a16_max_tokens=64,
+    a16_max_tokens=None,
     scale_compression=None,
     scale_scratch=None,
     num_experts=384,
@@ -106,6 +126,10 @@ def load_experts(
             intermediate_range=extent,
             activation="situ",
         )
+    if a16_max_tokens is None:
+        a16_max_tokens = default_prefill_a16_max_tokens(getattr(loader, "device", None))
+    if type(a16_max_tokens) is not int or a16_max_tokens < 0:
+        raise ValueError("a16_max_tokens must be a non-negative integer")
     if scale_compression is not None and scale_scratch is None:
         scale_scratch = getattr(loader, "scale_scratch", None) or None
     return loader.load_fp4_experts(

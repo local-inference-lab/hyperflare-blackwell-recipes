@@ -24,6 +24,19 @@ def _require_sm12x_capability() -> None:
         pytest.skip("Inkling 2 mixed NVFP4/MXFP8 routed experts require SM120/SM121")
 
 
+def _expected_nvfp4_quant_mode(*, mode: str, tokens: int, device: torch.device) -> str:
+    """Return the b12x quant_mode expected for Inkling 2 NVFP4 experts on ``device``."""
+    from hyperflare_recipes.recipes.inkling2.decoder import expert_activation_mode
+    from hyperflare_recipes.recipes.inkling2.experts import default_prefill_a16_max_tokens
+
+    activation_mode = expert_activation_mode(
+        mode=mode,
+        tokens=tokens,
+        prefill_a16_max_tokens=default_prefill_a16_max_tokens(device),
+    )
+    return {"a16": "w4a16", "a4": "nvfp4"}[activation_mode]
+
+
 def _write_indexed_checkpoint(directory: Path, tensors: dict[str, torch.Tensor], config: dict) -> Path:
     directory.mkdir(parents=True, exist_ok=True)
     shard_name = "model-00001-of-00001.safetensors"
@@ -84,7 +97,7 @@ def test_mixed_checkpoint_model_config_and_load_experts_parity_and_replay_cuda(t
     from hyperflare_recipes.components.weights import DirectWeightLoader
     from hyperflare_recipes.recipes.inkling2.config import ModelConfig
     from hyperflare_recipes.recipes.inkling2.decoder import PreparedLayer
-    from hyperflare_recipes.recipes.inkling2.experts import load_experts
+    from hyperflare_recipes.recipes.inkling2.experts import default_prefill_a16_max_tokens, load_experts
 
     runtime_patches.apply()
     device = torch.device("cuda:0")
@@ -126,6 +139,7 @@ def test_mixed_checkpoint_model_config_and_load_experts_parity_and_replay_cuda(t
         )
 
     assert nvfp4_l0.plan.activation.mode == "a4"
+    assert nvfp4_l0.plan.activation.a16_max_tokens == default_prefill_a16_max_tokens(device)
     assert mxfp8_l1.plan.activation.mode == "a8"
 
     # Build reference MXFP8 weight stacks for layer 1 from the exact checkpoint shard slice.
@@ -146,7 +160,7 @@ def test_mixed_checkpoint_model_config_and_load_experts_parity_and_replay_cuda(t
     layer1 = object.__new__(PreparedLayer)
     w0 = SimpleNamespace(experts=nvfp4_l0)
     w1 = SimpleNamespace(experts=mxfp8_l1)
-    cases = (("decode", 1), ("verify", 64), ("prefill", 4096))
+    cases = (("decode", 1), ("verify", 64), ("prefill", 128), ("prefill", 2048), ("prefill", 4096))
 
     arena = ScratchArena(device)
     with RecordedPreparationSession(
@@ -174,7 +188,9 @@ def test_mixed_checkpoint_model_config_and_load_experts_parity_and_replay_cuda(t
                 name=f"l1_{mode}_{tokens}",
                 example=lambda _r, s: torch.empty(s, dtype=torch.bfloat16, device=device),
             )
-            assert ex0.plan.query.quant_mode == ("nvfp4" if mode == "prefill" else "w4a16")
+            assert ex0.plan.query.quant_mode == _expected_nvfp4_quant_mode(
+                mode=mode, tokens=tokens, device=device
+            )
             assert ex1.plan.query.quant_mode == "w8a8_mx"
             built[(mode, tokens)] = (ex0, ex1, x, ids, wts)
 
@@ -306,7 +322,9 @@ def test_six_layer_hybrid_prepared_decoder_capture_and_replay_cuda():
                 runtime=None, vocabulary_runtime=None, coordinator=None,
                 vocabulary_parallel=True, row_shard_prefill=False, sample=sample,
             )
-            assert dec.layers[0].experts.plan.query.quant_mode == ("nvfp4" if mode == "prefill" else "w4a16")
+            assert dec.layers[0].experts.plan.query.quant_mode == _expected_nvfp4_quant_mode(
+                mode=mode, tokens=tokens, device=device
+            )
             assert dec.layers[5].experts.plan.query.quant_mode == "w8a8_mx"
             decoders[(mode, tokens, sample)] = (dec, m)
 

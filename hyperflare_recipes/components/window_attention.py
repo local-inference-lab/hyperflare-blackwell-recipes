@@ -29,19 +29,31 @@ from .selected_attention import metadata_tensor, tensor_facts
 from .window_staging import mixed_window_tile
 
 
-def stage_windows(history, values, output, metadata, *, counts=None, first_position=0):
+def stage_windows(history, values, output, metadata, *, counts=None, first_position=0, scale=None):
     """Linearize circular prefixes and append packed candidates into caller storage."""
+    if scale is not None and (not isinstance(scale, torch.Tensor) or scale.numel() != 1 or not scale.is_floating_point()):
+        raise ValueError("window staging scale must be a single-element floating-point tensor")
     m = metadata
     rows, window = m.starts.numel(), history.shape[1]
     capacity = output.shape[0] * output.shape[1] // rows
     offsets = torch.arange(capacity, device=values.device)[None, :]
     first = (m.starts - window).clamp_min(first_position)[:, None]
     positions = first + offsets
-    previous = history[m.state_rows[:, None], positions.remainder(window)].to(values.dtype)
     indices = (m.query_start_loc[:-1, None] + positions - m.starts[:, None]).clamp(0, values.shape[0] - 1)
-    current = values[indices]
     counts = m.lengths if counts is None else counts
     valid = (m.lengths[:, None] > 0) & (positions < (m.starts + counts)[:, None])
+    if output.dtype == torch.float8_e4m3fn and scale is not None:
+        inv_scale = (1.0 / scale.float()).reshape(1, 1, 1, 1)
+        previous = history[m.state_rows[:, None], positions.remainder(window)].float()
+        if history.dtype != torch.float8_e4m3fn:
+            previous = (previous * inv_scale).clamp(-448.0, 448.0)
+        current = (values[indices].float() * inv_scale).clamp(-448.0, 448.0)
+        staged = torch.where(valid[:, :, None, None],
+            torch.where((positions < m.starts[:, None])[:, :, None, None], previous, current), 0.0)
+        output.view(rows, capacity, *values.shape[1:]).copy_(staged.to(output.dtype))
+        return
+    previous = history[m.state_rows[:, None], positions.remainder(window)].to(values.dtype)
+    current = values[indices]
     staged = torch.where(valid[:, :, None, None],
         torch.where((positions < m.starts[:, None])[:, :, None, None], previous, current), 0)
     if output.dtype == torch.float8_e4m3fn:
@@ -49,15 +61,25 @@ def stage_windows(history, values, output, metadata, *, counts=None, first_posit
     output.view(rows, capacity, *values.shape[1:]).copy_(staged.to(output.dtype))
 
 
-def commit_window(history, values, row, start, length):
+def commit_window(history, values, row, start, length, *, scale=None):
     """Retain the final window with token positions selecting their circular slots."""
+    if scale is not None and (not isinstance(scale, torch.Tensor) or scale.numel() != 1 or not scale.is_floating_point()):
+        raise ValueError("window commit scale must be a single-element floating-point tensor")
     offsets = torch.arange(history.shape[1], device=values.device)
     end = start + length
     positions = end - 1 - (end - 1 - offsets).remainder(history.shape[1])
-    current = values[(positions - start).clamp(0, values.shape[0] - 1)]
     rows = row.expand_as(offsets)
+    mask = ((positions >= start) & (positions < end))[:, None, None]
+    if history.dtype == torch.float8_e4m3fn and scale is not None:
+        inv_scale = (1.0 / scale.float()).reshape(1, 1, 1)
+        current = (values[(positions - start).clamp(0, values.shape[0] - 1)].float() * inv_scale).clamp(-448.0, 448.0)
+        previous = history[rows, offsets].float()
+        committed = torch.where(mask, current, previous)
+        history[rows, offsets] = committed.to(history.dtype)
+        return
+    current = values[(positions - start).clamp(0, values.shape[0] - 1)]
     previous = history[rows, offsets].to(values.dtype)
-    committed = torch.where(((positions >= start) & (positions < end))[:, None, None], current, previous)
+    committed = torch.where(mask, current, previous)
     if history.dtype == torch.float8_e4m3fn:
         committed = committed.clamp(-448, 448)
     history[rows, offsets] = committed.to(history.dtype)

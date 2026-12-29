@@ -97,7 +97,8 @@ independently without a shared model framework:
     `split_down_pre_route` and `split_down_post_route` when `split_down=True`)
     via cold-L2 `race_compositions` once per unique `(hidden, sh_intermediate,
     routed_signature, rows, active_sms)` and materialized child-plan cohort
-    when autotuning is enabled (`nemotron_h` and `glm53` wire this after
+    when autotuning is enabled (`deepseek4`, `ergo`, `glm53`, `glm54`,
+    `minimax_m3`, `nemotron_h`, `qwen38`, and `step5` wire this after
     `session.tune()`, while `--autotune-effort off` keeps conservative defaults
     with zero extra compilation; DeepSeek V4.1 retains its static split-down
     and 1–4 / 5–64 / 65–128 row crossovers pending follow-up wiring).
@@ -162,9 +163,9 @@ independently without a shared model framework:
   or collective requests afterward while non-owning ranks still join completion
   and failure relays.
 - **Temporary lifetimes:** Prefer invocation-local tensors allocated in compiled
-  forwards over caller-owned scratch pools. Step, Muse, and MiMo retain
-  caller-owned graph-buffer pools whose cursors must reuse storage only after
-  the last consumer while keeping concurrent branches and draft context
+  forwards over caller-owned scratch pools. Ergo Parallax and Muse Glimmer
+  retain caller-owned graph-buffer pools whose cursors must reuse storage only
+  after the last consumer while keeping concurrent branches and draft context
   disjoint. Preserve model-specific retention boundaries (Qwen image validation
   before active metadata and prefill target residuals through feedback
   absorption; recurrent correction/compressor records through accepted-state

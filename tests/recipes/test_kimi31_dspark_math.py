@@ -131,7 +131,7 @@ def test_attention_partition_merge_handles_empty_and_inactive_rows():
 def test_draft_capacity_views_share_mutable_storage_and_keep_constants(config):
     from ignition.preparation.disposable import storage_ranges
 
-    scratch = dspark.DraftScratch.allocate(config, TensorParallelShard(0, 16), 14, 7, "cpu")
+    scratch = dspark.DraftScratch.allocate(config, TensorParallelShard(0, 16), 14, 7, "cpu", context_size=16)
     rows = scratch.rows(7, 7)
     assert rows.embedding.data_ptr() == scratch.embedding.data_ptr()
     assert rows.mlp.output.data_ptr() == scratch.mlp.output.data_ptr()

@@ -1217,3 +1217,94 @@ class KvCacheDtypeParameters(ParameterGroup):
             state_row_bytes=costs.state_row_bytes - saved,
             page_bytes=costs.page_bytes - saved,
         )
+
+
+@dataclass(frozen=True)
+class BpeShadowGuardParameters(ParameterGroup):
+    """Opt-in multilingual byte-level BPE split-prefix shadow guard parameters."""
+
+    default_group: ClassVar[str | None] = "advanced options"
+
+    enabled: bool = param(
+        False,
+        flag="--bpe-shadow-guard",
+        manifest_key="bpe_shadow_guard",
+        dict_key="bpe_shadow_guard",
+        scope=ParameterScope.TARGET_WEIGHT,
+        default_label="off",
+        help="enable deterministic multilingual byte-level BPE split-prefix shadow logit suppression "
+             "for incomplete-tail cross-character bridge pairs on full-vocabulary sampling paths "
+             "(activates on unconstrained requests with temperature=1.0 and 0 < top_p < 1)",
+        status_label=lambda v: "BPE shadow guard" if v else None,
+    )
+    penalty: float = param(
+        -8.0,
+        flag="--bpe-shadow-penalty",
+        metavar="DELTA",
+        value_type=float,
+        manifest_key="bpe_shadow_penalty",
+        dict_key="bpe_shadow_penalty",
+        scope=ParameterScope.DEPLOYMENT,
+        default_label="-8.0",
+        help="logit delta added to the incomplete-UTF-8 prefix shadow token when the guard fires "
+             "(range [-100.0, 0.0); requires --bpe-shadow-guard)",
+    )
+    gap_min: float = param(
+        1.25,
+        flag="--bpe-shadow-gap-min",
+        metavar="GAP",
+        value_type=float,
+        manifest_key="bpe_shadow_gap_min",
+        dict_key="bpe_shadow_gap_min",
+        scope=ParameterScope.DEPLOYMENT,
+        default_label="1.25",
+        help="minimum FP32 logit margin between the complete argmax token and its incomplete-UTF-8 "
+             "prefix shadow required before intervention (range (0.0, 50.0]; requires --bpe-shadow-guard)",
+    )
+    max_tail_r: float = param(
+        0.25,
+        flag="--bpe-shadow-max-tail-r",
+        metavar="RATIO",
+        value_type=float,
+        manifest_key="bpe_shadow_max_tail_r",
+        dict_key="bpe_shadow_max_tail_r",
+        scope=ParameterScope.DEPLOYMENT,
+        default_label="0.25",
+        help="maximum non-(M, P) softmax mass ratio relative to the argmax token allowed for intervention "
+             "(range [0.0, 0.99]; requires --bpe-shadow-guard)",
+    )
+
+    def __post_init__(self) -> None:
+        import math
+
+        if type(self.enabled) is not bool:
+            raise TypeError("bpe_shadow_guard.enabled must be a boolean")
+        for name, val, lo, hi, lo_strict, hi_strict in (
+            ("penalty", self.penalty, -100.0, 0.0, False, True),
+            ("gap_min", self.gap_min, 0.0, 50.0, True, False),
+            ("max_tail_r", self.max_tail_r, 0.0, 0.99, False, False),
+        ):
+            if isinstance(val, bool) or not isinstance(val, (int, float)) or not math.isfinite(float(val)):
+                raise ValueError(f"bpe_shadow_guard.{name} must be finite, got {val!r}")
+            fval = float(val)
+            if (fval <= lo if lo_strict else fval < lo) or (fval >= hi if hi_strict else fval > hi):
+                raise ValueError(f"bpe_shadow_guard.{name} out of valid range: {val!r}")
+
+    def validate(self, context: ParameterContext) -> None:
+        super().validate(context)
+        if not self.enabled:
+            dependent = (
+                "--bpe-shadow-penalty",
+                "--bpe-shadow-gap-min",
+                "--bpe-shadow-max-tail-r",
+            )
+            if (
+                any(flag in context.explicit_flags for flag in dependent)
+                or self.penalty != -8.0
+                or self.gap_min != 1.25
+                or self.max_tail_r != 0.25
+            ):
+                raise UsageError(
+                    "--bpe-shadow-penalty, --bpe-shadow-gap-min, and --bpe-shadow-max-tail-r "
+                    "require --bpe-shadow-guard"
+                )

@@ -333,7 +333,8 @@ def _rank(rank, world, pipe):
     assert bool(active_gate[0]) is False
     assert torch.equal(records.view(torch.int32), records_before.view(torch.int32))
     post_records = exchange(summary, output=records, gate=active_gate)
-    assert torch.equal(post_records, records_before)
+    # Words 6 to 31 of a record are never written here and can hold NaN, so compare bits.
+    assert torch.equal(post_records.view(torch.int32), records_before.view(torch.int32))
 
 
 def _distributed(world):

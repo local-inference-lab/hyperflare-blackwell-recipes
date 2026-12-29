@@ -326,3 +326,74 @@ def test_preencoded_mxfp8_projection_passes_fixed_row_count_as_expected_m(monkey
         encoded=encoded,
     )
     assert seen_expected_m == [rows]
+
+
+def test_slice_linear_weight_rows_cpu_and_value_error_fallbacks(monkeypatch):
+    dense = torch.arange(256 * 16, dtype=torch.bfloat16).reshape(256, 16)
+    sliced = linear.slice_linear_weight_rows(dense, 128, 256)
+    assert sliced is not None
+    assert sliced.shape == (128, 16)
+    assert sliced.data_ptr() == dense[128:256].data_ptr()
+    assert torch.equal(sliced, dense[128:256])
+
+    # Bounds, contiguity, and unsupported object fallbacks.
+    assert linear.slice_linear_weight_rows(dense, -1, 128) is None
+    assert linear.slice_linear_weight_rows(dense, 128, 128) is None
+    assert linear.slice_linear_weight_rows(dense, 128, 300) is None
+    assert linear.slice_linear_weight_rows(dense.t(), 0, 8) is None
+    assert linear.slice_linear_weight_rows(object(), 0, 128) is None
+
+    # Exercise both MXFP8 scale_mma ValueError fallback branches without requiring CUDA.
+    from types import SimpleNamespace
+    from b12x.gemm import blockscaled
+    from b12x.quantization import mxfp8
+
+    class _FakeCudaTensor:
+        def __init__(self, shape=(256, 128)):
+            self.ndim = len(shape)
+            self.shape = shape
+            self.device = SimpleNamespace(type="cuda")
+
+        def is_contiguous(self):
+            return True
+
+        def __getitem__(self, item):
+            return _FakeCudaTensor((128, 128))
+
+        def data_ptr(self):
+            return 256
+
+    fake_weight = blockscaled.MXFP8LinearWeight(
+        weight=mxfp8.MXFP8Rows(
+            values=_FakeCudaTensor((256, 128)),
+            scale_rows=None,
+            scale_mma=_FakeCudaTensor((32, 4, 2, 4, 1, 1)),
+            values_tiled=None,
+        ),
+        in_features=128,
+        padded_in_features=128,
+        out_features=256,
+    )
+
+    def _raise_storage(_scale_mma):
+        raise ValueError("incompatible scale_mma layout")
+
+    monkeypatch.setattr(mxfp8, "dense_scale_storage", _raise_storage)
+    assert linear.slice_linear_weight_rows(fake_weight, 128, 256) is None
+
+    for bad_physical in (
+        torch.zeros((2, 1, 32, 4, 4), dtype=torch.uint8),
+        torch.zeros((2, 2, 1, 32, 4, 4), dtype=torch.uint8),
+        torch.zeros((1, 2, 1, 16, 4, 4), dtype=torch.uint8),
+    ):
+        monkeypatch.setattr(mxfp8, "dense_scale_storage", lambda _s, _p=bad_physical: _p)
+        assert linear.slice_linear_weight_rows(fake_weight, 128, 256) is None
+
+    physical = torch.zeros((1, 2, 1, 32, 4, 4), dtype=torch.uint8)
+    monkeypatch.setattr(mxfp8, "dense_scale_storage", lambda _s: physical)
+
+    def _raise_view(_phys, _rows, _cols):
+        raise ValueError("incompatible sub-view shape")
+
+    monkeypatch.setattr(mxfp8, "dense_scale_view_from_storage", _raise_view)
+    assert linear.slice_linear_weight_rows(fake_weight, 128, 256) is None

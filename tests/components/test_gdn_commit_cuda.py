@@ -115,7 +115,7 @@ def test_commit_matches_fp32_reference_across_counts_null_slots_and_inactive_row
 
     state_bytes = batch * num_layers * VALUE_HEADS * 128 * 128 * 4
     l2_bytes = torch.cuda.get_device_properties(device).L2_cache_size
-    expect_waves = state_bytes > l2_bytes and torch.cuda.get_device_capability(device) != (12, 0)
+    expect_waves = state_bytes > l2_bytes and torch.cuda.get_device_capability(device) not in ((12, 0), (12, 1))
     assert (commit.launches is not None and len(commit.launches) > 1) if expect_waves else (commit.launches is None)
 
     commit()
@@ -261,7 +261,7 @@ def test_gdn_layer_records_allocate_emits_no_zero_fill_kernels():
 
 
 def test_commit_wave_mode_matches_fp32_reference_when_forced(monkeypatch):
-    """Wave-chunked commit (NUM_LAYERS > 0) stays bit-exact with zero spills even on SM120 hosts."""
+    """Wave-chunked commit (NUM_LAYERS > 0) stays bit-exact with zero spills even on SM12x hosts."""
     device = torch.device("cuda")
     batch, num_layers, width = 4, 24, 8
     layers = tuple(range(num_layers))
@@ -279,7 +279,7 @@ def test_commit_wave_mode_matches_fp32_reference_when_forced(monkeypatch):
         def __getattr__(self, name):
             return getattr(real_props, name)
 
-    monkeypatch.setattr(torch.cuda, "get_device_capability", lambda _dev: (12, 1))
+    monkeypatch.setattr(torch.cuda, "get_device_capability", lambda _dev: (10, 3))
     monkeypatch.setattr(torch.cuda, "get_device_properties", lambda _dev: _SmallL2Props())
     commit = PreparedGDNCommit(backing, states, records, metadata, counts, key_heads=KEY_HEADS, value_heads=VALUE_HEADS)
     assert commit.launches is not None and len(commit.launches) > 1

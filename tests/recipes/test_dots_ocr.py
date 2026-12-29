@@ -916,3 +916,151 @@ def test_prepared_decoder_falls_back_when_active_sms_below_megakernel_floor(monk
     )
     assert dec_b2._use_megakernel is False
     assert len(dec_b2.layers) == 2
+
+
+@pytest.mark.parametrize("n_layers", (1, 3))
+def test_dots_ocr_non_sampling_prefill_skips_last_layer_tail(monkeypatch, n_layers: int):
+    """Non-sampling prefill writes final-layer KV across chunks and skips its unused attention/MLP tail."""
+    from hyperflare_recipes.recipes.dots_ocr import decoder as dots_decoder
+
+    calls: list[tuple[int, str]] = []
+    kv_writes: dict[bool, dict[int, tuple[torch.Tensor, torch.Tensor]]] = {}
+
+    def fake_kv_write(qkv, bias, positions, slots, cos_table, sin_table, query, key_cache, value_cache):
+        layer_idx = int(bias[0].item())
+        calls.append((layer_idx, "kv_write"))
+        pos_scale = (positions.to(torch.bfloat16) + 1.0).unsqueeze(1)
+        query.copy_((qkv[:, :4] * pos_scale).view_as(query))
+        key_cache.index_copy_(0, slots, qkv[:, : key_cache.shape[1]] * pos_scale)
+        value_cache.index_copy_(
+            0, slots, qkv[:, key_cache.shape[1] : key_cache.shape[1] + value_cache.shape[1]] + pos_scale * 0.125
+        )
+
+    monkeypatch.setattr(dots_decoder, "cute_llm_qkv_bias_rope_kv_write", fake_kv_write)
+
+    tokens, hidden = 4, 8
+    total_slots = tokens * 2
+    for sample in (True, False):
+        calls.clear()
+        layers = []
+        k_caches = []
+        v_caches = []
+        for idx in range(n_layers):
+            layer = dots_decoder.PreparedDecoderLayer.__new__(dots_decoder.PreparedDecoderLayer)
+            layer.index = idx
+            layer._fused_mxfp8 = False
+            layer.qkv_bias = torch.full((hidden,), float(idx), dtype=torch.bfloat16)
+            kc = torch.zeros((total_slots, 4), dtype=torch.bfloat16)
+            vc = torch.zeros((total_slots, 4), dtype=torch.bfloat16)
+            layer.key_cache = kc
+            layer.value_cache = vc
+            layer.q_shape = (tokens, 1, 4)
+
+            def _make_in_norm(i):
+                def _fn(res, prev=None):
+                    calls.append((i, "input_norm"))
+                    if prev is not None:
+                        res.add_(prev)
+                    return res + (i + 1) * 0.25
+
+                return _fn
+
+            def _make_qkv(i):
+                def _fn(normed):
+                    calls.append((i, "qkv"))
+                    return normed * (1.0 + 0.1 * i)
+
+                return _fn
+
+            def _make_attn(i):
+                def _fn(query, **kwargs):
+                    calls.append((i, "attention"))
+                    return query * 0.5
+
+                return _fn
+
+            def _make_o_proj(i):
+                def _fn(flat):
+                    calls.append((i, "o_proj"))
+                    return torch.cat([flat, flat * 0.5], dim=1) + 0.1 * (i + 1)
+
+                return _fn
+
+            def _make_post_norm(i):
+                def _fn(res, attn_out):
+                    calls.append((i, "post_norm"))
+                    res.add_(attn_out)
+                    return res
+
+                return _fn
+
+            def _make_mlp(i):
+                def _fn(normed):
+                    calls.append((i, "mlp"))
+                    return normed * 0.25 + 0.2 * (i + 1)
+
+                return _fn
+
+            layer.input_norm = _make_in_norm(idx)
+            layer.qkv = _make_qkv(idx)
+            layer.attention = _make_attn(idx)
+            layer.o_proj = _make_o_proj(idx)
+            layer.post_norm = _make_post_norm(idx)
+            layer.mlp = _make_mlp(idx)
+            layers.append(layer)
+            k_caches.append(kc)
+            v_caches.append(vc)
+
+        dec = dots_decoder.PreparedDecoder.__new__(dots_decoder.PreparedDecoder)
+        dec._use_megakernel = False
+        dec.sample = sample
+        dec.vision = None
+        dec.layers = layers
+        dec.cos_table = torch.zeros((16, 2))
+        dec.sin_table = torch.zeros((16, 2))
+        dec.embedding = lambda *, token_ids, num_rows: (
+            torch.arange(tokens * hidden, dtype=torch.bfloat16).view(tokens, hidden) * 0.01
+            + token_ids.to(torch.bfloat16).unsqueeze(1) * 0.1
+        )
+        dec.schedules = lambda lengths, qsl: None
+        dec.norm = lambda res, idx: res.index_select(0, idx)
+        dec.head = lambda sampled: sampled * 2.0
+
+        # Execute two prefill chunks into contiguous KV slots (0..3 and 4..7).
+        for chunk in (0, 1):
+            start = chunk * tokens
+            metadata = SimpleNamespace(
+                lengths=torch.tensor([start + tokens], dtype=torch.int32),
+                starts=torch.tensor([start], dtype=torch.int32),
+                positions=torch.arange(start, start + tokens, dtype=torch.int32),
+                token_page_table=torch.zeros((tokens, 1), dtype=torch.int32),
+                token_ids=torch.arange(start, start + tokens, dtype=torch.int32),
+                live_counts=torch.tensor([tokens], dtype=torch.int32),
+                page_table=torch.zeros((1, 1), dtype=torch.int32),
+                query_start_loc=torch.tensor([0, tokens], dtype=torch.int32),
+                sample_indices=torch.tensor([tokens - 1], dtype=torch.int32),
+            )
+            out = dec(metadata)
+            if sample:
+                assert out[0] is not None and out[1] is not None
+                assert torch.equal(out[1], out[0] * 2.0)
+            else:
+                assert out == (None, None, None, None)
+
+        kv_writes[sample] = {i: (k_caches[i].clone(), v_caches[i].clone()) for i in range(n_layers)}
+        last_idx = n_layers - 1
+        if sample:
+            assert (last_idx, "attention") in calls and (last_idx, "o_proj") in calls and (last_idx, "mlp") in calls
+        else:
+            for idx in range(last_idx):
+                assert (idx, "kv_write") in calls and (idx, "attention") in calls and (idx, "mlp") in calls
+            assert (last_idx, "input_norm") in calls and (last_idx, "qkv") in calls and (last_idx, "kv_write") in calls
+            assert (last_idx, "attention") not in calls
+            assert (last_idx, "o_proj") not in calls
+            assert (last_idx, "post_norm") not in calls
+            assert (last_idx, "mlp") not in calls
+
+    # Every layer's committed KV cache (including the final layer across both chunks) must be bit-identical.
+    for idx in range(n_layers):
+        assert torch.equal(kv_writes[False][idx][0], kv_writes[True][idx][0])
+        assert torch.equal(kv_writes[False][idx][1], kv_writes[True][idx][1])

@@ -954,13 +954,14 @@ def _fake_radio_qkv_split(qkv, q_out, k_out, v_out, emit_fp8) -> None:
 
 
 def _get_radio_sm120_fp8_attn(device: torch.device):
-    """Validate SM120 capability and flashinfer ragged FMHA symbol, then compile and cache once."""
+    """Validate SM120/SM121 capability and flashinfer ragged FMHA symbol, then compile and cache once."""
     import inspect
 
     capability = torch.cuda.get_device_capability(device)
-    if capability != (12, 0):
+    if capability not in ((12, 0), (12, 1)):
         raise RuntimeError(
-            f"Nemotron-3.5-Parse SM120 FP8-TMA ViT attention requires SM120, got SM{capability[0]}{capability[1]}"
+            "Nemotron-3.5-Parse SM120/SM121 FP8-TMA ViT attention requires SM120 or SM121, "
+            f"got SM{capability[0]}{capability[1]}"
         )
     key = ("nemo_radio_sm120_fp8_attn", capability)
     with _LOCK:

@@ -7,16 +7,34 @@
 import torch
 import triton
 import triton.language as tl
+from triton.language.extra.cuda import libdevice
 
 from ignition.preparation.triton import launch_triton, warmup_triton
 from b12x.gemm.blockscaled import mxfp8_scale_offset as _scale_offset
+
+from .pdl_compile import supports_triton_pdl
+
+
+def _select_head_block_and_warps(rows: int, heads: int, dim: int) -> tuple[int, int]:
+    """Select power-of-two head tile size and warp count to balance occupancy and lane utilization."""
+    if heads <= 0:
+        return 1, 1
+    if rows <= 32 and dim == 64:
+        head_block = 2 if (heads >= 2 and heads % 2 == 0) else 1
+        return head_block, (2 if head_block == 2 else 1)
+    if dim == 64:
+        divisor = heads & -heads
+        if divisor >= 4:
+            return min(8, divisor), 4
+    return min(8, triton.next_power_of_2(heads)), 4
 
 
 @triton.jit
 def _gated_values(Hidden, Gate, Weight, Live, gate_row_stride, EPS: tl.constexpr, HEADS: tl.constexpr,
                     DIM: tl.constexpr, HEAD_BLOCK: tl.constexpr, ROUND_NORMALIZED: tl.constexpr,
                     BF16_WEIGHT: tl.constexpr, SILU_GATE: tl.constexpr,
-                    NORM_BEFORE_GATE: tl.constexpr = True, WEIGHT_PER_HEAD: tl.constexpr = False):
+                    NORM_BEFORE_GATE: tl.constexpr = True, WEIGHT_PER_HEAD: tl.constexpr = False,
+                    ENABLE_PDL: tl.constexpr = False):
     # FP32 RMS normalization per head with configurable gate placement.
     # ROUND_NORMALIZED rounds the normalized values to BF16 before weighting, and BF16_WEIGHT also
     # rounds their product with a BF16 weight, as a module computing in its input dtype does.
@@ -25,6 +43,9 @@ def _gated_values(Hidden, Gate, Weight, Live, gate_row_stride, EPS: tl.constexpr
     head = tl.program_id(1) * HEAD_BLOCK + tl.arange(0, HEAD_BLOCK)[:, None]
     column = tl.arange(0, DIM)[None, :]
     mask = head < HEADS
+    weight = tl.load(Weight + (head * DIM if WEIGHT_PER_HEAD else 0) + column, mask=mask, other=0).to(tl.float32)
+    if ENABLE_PDL:
+        tl.extra.cuda.gdc_wait()
     live = row < tl.load(Live)
     live_mask = mask & live
     offset = row * (HEADS * DIM) + head * DIM + column
@@ -33,7 +54,6 @@ def _gated_values(Hidden, Gate, Weight, Live, gate_row_stride, EPS: tl.constexpr
     gate = gate * tl.sigmoid(gate) if SILU_GATE else tl.sigmoid(gate)
     if not NORM_BEFORE_GATE:
         hidden = hidden * gate
-    weight = tl.load(Weight + (head * DIM if WEIGHT_PER_HEAD else 0) + column, mask=mask, other=0).to(tl.float32)
     variance = tl.sum(hidden * hidden, axis=1)[:, None] / DIM
     # A constexpr epsilon keeps the arithmetic FP32 under whole-forward compilation,
     # which would pass a float argument as FP64.
@@ -54,42 +74,63 @@ def _gated_values(Hidden, Gate, Weight, Live, gate_row_stride, EPS: tl.constexpr
 def _gated_rms_norm(Hidden, Gate, Weight, Output, Live, gate_row_stride, EPS: tl.constexpr, HEADS: tl.constexpr,
                     DIM: tl.constexpr, HEAD_BLOCK: tl.constexpr, ROUND_NORMALIZED: tl.constexpr,
                     BF16_WEIGHT: tl.constexpr, SILU_GATE: tl.constexpr,
-                    NORM_BEFORE_GATE: tl.constexpr = True, WEIGHT_PER_HEAD: tl.constexpr = False):
+                    NORM_BEFORE_GATE: tl.constexpr = True, WEIGHT_PER_HEAD: tl.constexpr = False,
+                    ENABLE_PDL: tl.constexpr = False):
     offset, mask, value = _gated_values(Hidden, Gate, Weight, Live, gate_row_stride, EPS, HEADS,
-        DIM, HEAD_BLOCK, ROUND_NORMALIZED, BF16_WEIGHT, SILU_GATE, NORM_BEFORE_GATE, WEIGHT_PER_HEAD)
+        DIM, HEAD_BLOCK, ROUND_NORMALIZED, BF16_WEIGHT, SILU_GATE, NORM_BEFORE_GATE, WEIGHT_PER_HEAD,
+        ENABLE_PDL)
     tl.store(Output + offset, value, mask=mask)
+    if ENABLE_PDL:
+        tl.extra.cuda.gdc_launch_dependents()
 
 
 @triton.jit
 def _gated_rms_norm_mxfp8(Hidden, Gate, Weight, Output, Live, gate_row_stride, Values, ScaleRows, ScaleMma,
                          EPS: tl.constexpr, HEADS: tl.constexpr, DIM: tl.constexpr, HEAD_BLOCK: tl.constexpr,
                          ROUND_NORMALIZED: tl.constexpr, BF16_WEIGHT: tl.constexpr, SILU_GATE: tl.constexpr,
-                         NORM_BEFORE_GATE: tl.constexpr, WEIGHT_PER_HEAD: tl.constexpr, ROWS: tl.constexpr):
+                         NORM_BEFORE_GATE: tl.constexpr, WEIGHT_PER_HEAD: tl.constexpr, ROWS: tl.constexpr,
+                         ENABLE_PDL: tl.constexpr = False):
     row = tl.program_id(0)
     groups: tl.constexpr = HEADS * DIM // 32
     local_groups: tl.constexpr = HEAD_BLOCK * DIM // 32
     group = tl.program_id(1) * local_groups + tl.arange(0, local_groups)
     if row >= ROWS:
+        if ENABLE_PDL:
+            tl.extra.cuda.gdc_wait()
         tl.store(
             ScaleMma + _scale_offset(row, group, groups),
             tl.full((local_groups,), 127, dtype=tl.uint8),
             group < groups,
         )
+        if ENABLE_PDL:
+            tl.extra.cuda.gdc_launch_dependents()
         return
     offset, mask, value = _gated_values(Hidden, Gate, Weight, Live, gate_row_stride, EPS, HEADS,
-        DIM, HEAD_BLOCK, ROUND_NORMALIZED, BF16_WEIGHT, SILU_GATE, NORM_BEFORE_GATE, WEIGHT_PER_HEAD)
+        DIM, HEAD_BLOCK, ROUND_NORMALIZED, BF16_WEIGHT, SILU_GATE, NORM_BEFORE_GATE, WEIGHT_PER_HEAD,
+        ENABLE_PDL)
     if Output is not None:
         tl.store(Output + offset, value, mask=mask)
     x = tl.reshape(value.to(tl.float32), (local_groups, 32))
     amax = tl.max(tl.abs(x), 1)
-    ratio = tl.where(amax > 0, amax / 448.0, 1.0)
-    exponent = tl.minimum(tl.maximum(tl.ceil(tl.log2(ratio)), -127.0), 127.0)
-    scale = tl.exp2(exponent)
-    quantized = (x / scale[:, None]).to(tl.float8e4nv)
+    scaled_max = libdevice.div_rn(amax, 448.0)
+    bits = scaled_max.to(tl.int32, bitcast=True)
+    exponent = (bits >> 23) & 0xFF
+    mantissa = bits & 0x7FFFFF
+    round_up = (mantissa != 0) & ((exponent != 0) | (mantissa > 0x400000))
+    e8m0 = tl.where(amax == 0.0, 127, tl.minimum(exponent + round_up.to(tl.int32), 254))
+    inv_bits = tl.where(e8m0 == 254, 0x00400000, (254 - e8m0) << 23)
+    inv_scale = tl.where(amax == 0.0, 0.0, inv_bits.to(tl.float32, bitcast=True))
+    quantized = tl.maximum(
+        tl.minimum(x * inv_scale[:, None], 448.0, tl.PropagateNan.ALL),
+        -448.0,
+        tl.PropagateNan.ALL,
+    ).to(tl.float8e4nv, fp_downcast_rounding="rtne")
     tl.store(Values + offset, tl.reshape(quantized, (HEAD_BLOCK, DIM)), mask=mask)
-    byte = (exponent + 127).to(tl.uint8)
-    tl.store(ScaleRows + row * groups + group, byte, group < groups)
+    byte = e8m0.to(tl.uint8)
     tl.store(ScaleMma + _scale_offset(row, group, groups), byte, group < groups)
+    if ENABLE_PDL:
+        tl.extra.cuda.gdc_launch_dependents()
+    tl.store(ScaleRows + row * groups + group, byte, group < groups)
 
 
 class PreparedGatedRMSNorm:
@@ -124,14 +165,18 @@ class PreparedGatedRMSNorm:
                 or live.shape != (1,) or dim & (dim - 1) or activation not in ("sigmoid", "silu")):
             raise ValueError("gated RMS norm requires BF16 [rows,heads,dim] tensors with contiguous rows "
                              "and a [dim] or [heads,dim] weight")
-        self.head_block = min(8, triton.next_power_of_2(heads))
+        use_pdl = supports_triton_pdl(hidden.device)
+        self.head_block, num_warps = _select_head_block_and_warps(rows, heads, dim)
         self.args = (hidden, gate, weight, output, live, gate.stride(0))
         self.grid = (rows, triton.cdiv(heads, self.head_block), 1)
         self.options = {"EPS": float(eps), "HEADS": heads, "DIM": dim, "HEAD_BLOCK": self.head_block,
                         "ROUND_NORMALIZED": bool(round_normalized),
                         "BF16_WEIGHT": weight.dtype == torch.bfloat16, "SILU_GATE": activation == "silu",
                         "NORM_BEFORE_GATE": bool(norm_before_gate), "WEIGHT_PER_HEAD": weight.ndim == 2,
-                        "num_warps": 4}
+                        "ENABLE_PDL": use_pdl,
+                        "num_warps": num_warps}
+        if use_pdl:
+            self.options["launch_pdl"] = True
         self.kernel = _gated_rms_norm
         if encoded is not None:
             from b12x.quantization import mxfp8

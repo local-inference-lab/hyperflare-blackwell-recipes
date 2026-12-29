@@ -2066,3 +2066,237 @@ def test_decode_csa_mla_with_inactive_leading_row_left_packed_requests():
         assert cos_b > 0.9999, (
             f"use_token_table={use_token_table}: seq B cos={cos_b:.6f}"
         )
+
+
+@pytest.mark.parametrize(
+    "pattern",
+    (
+        "balanced",
+        "skewed_empty_experts",
+        "unrouted_tail",
+        "mixed_unrouted_per_token",
+        "all_unrouted",
+        "multi_tile_boundary",
+    ),
+)
+@pytest.mark.parametrize(
+    "poison_byte", (0x7F, 0xFF, 0x7E), ids=("pos_nan", "neg_nan", "max_finite")
+)
+def test_ling33_sm12x_block_fp8_moe_poisoned_q1_and_graph_reuse(
+    pattern: str, poison_byte: int
+):
+    """Skipping q1.zero_() stays finite and matches zeroed q1 across NaN/finite tails and graph replay."""
+    from hyperflare_recipes.recipes.ling33.moe import (
+        _sm12x_block_fp8_moe_op,
+        _sm12x_moe_scratch_shapes,
+        _supports_predicated_fc2_scatter,
+    )
+
+    device = torch.device("cuda", 0)
+    if torch.cuda.get_device_capability(device)[0] < 12:
+        pytest.skip("requires SM120+ device")
+    if not _supports_predicated_fc2_scatter():
+        pytest.skip(
+            "requires FlashInfer SM12x predicated FC2 scatter "
+            "(local-inference-lab/flashinfer#825)"
+        )
+
+    gen = torch.Generator(device=device).manual_seed(2026)
+    if pattern == "multi_tile_boundary":
+        # Exercise expert populations of 127 (M_tile - 1), 128 (M_tile), and 129 (M_tile + 1).
+        tokens, hidden, inter, num_experts, top_k = 130, 256, 256, 8, 4
+    else:
+        tokens, hidden, inter, num_experts, top_k = 33, 256, 256, 16, 4
+    x = (
+        torch.randn(
+            (tokens, hidden), generator=gen, device=device, dtype=torch.bfloat16
+        )
+        * 0.5
+    ).contiguous()
+
+    w1_q = torch.empty(
+        (num_experts, 2 * inter, hidden), device=device, dtype=torch.float8_e4m3fn
+    )
+    w1_s = torch.empty(
+        (num_experts, hidden // 128, (2 * inter) // 128),
+        device=device,
+        dtype=torch.float32,
+    )
+    w2_q = torch.empty(
+        (num_experts, hidden, inter), device=device, dtype=torch.float8_e4m3fn
+    )
+    w2_s = torch.empty(
+        (num_experts, inter // 128, hidden // 128), device=device, dtype=torch.float32
+    )
+    for e in range(num_experts):
+        q1_e, s1_e = _quantize_block_fp8_128(
+            torch.randn(
+                (2 * inter, hidden), generator=gen, device=device, dtype=torch.bfloat16
+            )
+            * 0.05
+        )
+        q2_e, s2_e = _quantize_block_fp8_128(
+            torch.randn(
+                (hidden, inter), generator=gen, device=device, dtype=torch.bfloat16
+            )
+            * 0.05
+        )
+        w1_q[e], w1_s[e] = q1_e, s1_e.transpose(0, 1)
+        w2_q[e], w2_s[e] = q2_e, s2_e.transpose(0, 1)
+
+    route_idx = (
+        torch.arange(tokens * top_k, device=device, dtype=torch.int32) % num_experts
+    ).view(tokens, top_k)
+    if pattern == "skewed_empty_experts":
+        route_idx = (
+            torch.tensor([0, 3, 7, 15], device=device, dtype=torch.int32)
+            .expand(tokens, -1)
+            .contiguous()
+        )
+    elif pattern == "unrouted_tail":
+        route_idx = route_idx.clone()
+        route_idx[tokens // 2 :] = -1
+    elif pattern == "mixed_unrouted_per_token":
+        route_idx = route_idx.clone()
+        route_idx[:, 1::2] = -1
+    elif pattern == "all_unrouted":
+        route_idx = torch.full((tokens, top_k), -1, device=device, dtype=torch.int32)
+    elif pattern == "multi_tile_boundary":
+        # Expert 0 gets 127 rows, expert 1 gets 128 rows, expert 2 gets 129 rows;
+        # remaining assignments are unrouted (-1) to leave a poisoned q1 tail.
+        route_idx = torch.full((tokens, top_k), -1, device=device, dtype=torch.int32)
+        route_idx[:127, 0] = 0
+        route_idx[:128, 1] = 1
+        route_idx[:129, 2] = 2
+    route_w = torch.rand(
+        (tokens, top_k), generator=gen, device=device, dtype=torch.float32
+    )
+
+    sh13, sh2, q1_sh, sf1_sh = _sm12x_moe_scratch_shapes(
+        tokens, top_k, hidden, inter, num_experts
+    )
+
+    def _run_fresh_zeroed(r_idx: torch.Tensor) -> torch.Tensor:
+        ws13_ref = torch.empty(sh13, device=device, dtype=torch.bfloat16)
+        ws2_ref = torch.empty(sh2, device=device, dtype=torch.bfloat16)
+        sf1_ref = torch.empty(sf1_sh, device=device, dtype=torch.float32)
+        q1_ref = torch.zeros(q1_sh, device=device, dtype=torch.float8_e4m3fn)
+        out_ref = torch.empty((tokens, hidden), device=device, dtype=torch.bfloat16)
+        _sm12x_block_fp8_moe_op(
+            x,
+            r_idx,
+            route_w,
+            w1_q,
+            w1_s,
+            w2_q,
+            w2_s,
+            ws13_ref,
+            ws2_ref,
+            q1_ref,
+            sf1_ref,
+            out_ref,
+            0.0,
+        )
+        return out_ref
+
+    # Independent fresh workspaces for clean reference vs poisoned invocation.
+    out_c = _run_fresh_zeroed(route_idx)
+
+    ws13_p = torch.empty(sh13, device=device, dtype=torch.bfloat16)
+    ws2_p = torch.empty(sh2, device=device, dtype=torch.bfloat16)
+    sf1_p = torch.empty(sf1_sh, device=device, dtype=torch.float32)
+    q1_p = torch.full(q1_sh, poison_byte, device=device, dtype=torch.uint8).view(
+        torch.float8_e4m3fn
+    )
+    out_p = torch.empty((tokens, hidden), device=device, dtype=torch.bfloat16)
+    _sm12x_block_fp8_moe_op(
+        x,
+        route_idx,
+        route_w,
+        w1_q,
+        w1_s,
+        w2_q,
+        w2_s,
+        ws13_p,
+        ws2_p,
+        q1_p,
+        sf1_p,
+        out_p,
+        0.0,
+    )
+    torch.cuda.synchronize()
+
+    assert torch.isfinite(out_p).all()
+    if pattern == "all_unrouted":
+        assert bool((out_p == 0).all().item())
+        assert bool((out_c == 0).all().item())
+    else:
+        assert out_p.abs().sum().item() > 0
+        assert torch.allclose(out_p.float(), out_c.float(), atol=2e-2, rtol=2e-2)
+        if pattern == "unrouted_tail":
+            assert bool((out_p[tokens // 2 :] == 0).all().item())
+        elif pattern == "multi_tile_boundary":
+            assert bool((out_p[129:] == 0).all().item())
+
+    # Same-address workspace reuse under CUDAGraph replay across changing routes:
+    # balanced -> unrouted_tail (stale finite q1 tail) -> all_unrouted -> poisoned unrouted_tail -> balanced.
+    if poison_byte == 0x7F and pattern == "balanced":
+        route_buf = route_idx.clone()
+        out_g = torch.empty((tokens, hidden), device=device, dtype=torch.bfloat16)
+        _sm12x_block_fp8_moe_op(
+            x,
+            route_buf,
+            route_w,
+            w1_q,
+            w1_s,
+            w2_q,
+            w2_s,
+            ws13_p,
+            ws2_p,
+            q1_p,
+            sf1_p,
+            out_g,
+            0.0,
+        )
+        torch.cuda.synchronize()
+        graph = torch.cuda.CUDAGraph()
+        with torch.cuda.graph(graph):
+            _sm12x_block_fp8_moe_op(
+                x,
+                route_buf,
+                route_w,
+                w1_q,
+                w1_s,
+                w2_q,
+                w2_s,
+                ws13_p,
+                ws2_p,
+                q1_p,
+                sf1_p,
+                out_g,
+                0.0,
+            )
+
+        route_tail = route_idx.clone()
+        route_tail[tokens // 2 :] = -1
+        route_none = torch.full((tokens, top_k), -1, device=device, dtype=torch.int32)
+        for route_name, next_route, repoison in (
+            ("balanced", route_idx, None),
+            ("unrouted_tail", route_tail, None),
+            ("all_unrouted", route_none, None),
+            ("unrouted_tail", route_tail, 0x7F),
+            ("balanced", route_idx, 0x7E),
+        ):
+            route_buf.copy_(next_route)
+            if repoison is not None:
+                q1_p.view(torch.uint8).fill_(repoison)
+            out_g.fill_(float("nan"))
+            graph.replay()
+            ref_step = _run_fresh_zeroed(next_route)
+            torch.cuda.synchronize()
+            assert torch.isfinite(out_g).all()
+            assert torch.allclose(out_g.float(), ref_step.float(), atol=2e-2, rtol=2e-2)
+            if route_name == "unrouted_tail":
+                assert bool((out_g[tokens // 2 :] == 0).all().item())
+            elif route_name == "all_unrouted":
+                assert bool((out_g == 0).all().item())

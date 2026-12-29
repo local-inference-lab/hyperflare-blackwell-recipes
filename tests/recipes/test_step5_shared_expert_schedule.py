@@ -10,7 +10,7 @@ from types import SimpleNamespace
 import pytest
 import torch
 from b12x.preparation import FrozenMapping
-from ignition.preparation.scratch import GraphBufferPool, ScratchArena
+from ignition.preparation.scratch import ScratchArena
 from ignition.preparation.tuning import RecordedPreparationSession
 
 from hyperflare_recipes.components import causal_draft, expert_overlap
@@ -55,8 +55,11 @@ class _Projection:
         self.weight, self.output = weight, output
         self.plan = _Plan(name.rsplit(".", 1)[-1])
 
+    def functional(self, *, session=None):
+        return self
+
     def __call__(self, source):
-        return self.output.copy_(source[:, :self.output.shape[1]])
+        return source[:, :self.output.shape[1]].clone()
 
 
 class _Router:
@@ -64,10 +67,15 @@ class _Router:
         self.plan = _Plan("route")
         self.ids, self.live = scratch.ids, num_valid_tokens
 
-    def __call__(self, logits):
-        self.ids.copy_(logits.topk(self.ids.shape[1]).indices)
-        if self.live is not None:
-            self.ids[self.live.item():].fill_(-1)
+    def functional(self, *, session=None):
+        return self
+
+    def __call__(self, logits, *, num_valid_tokens=None):
+        ids = logits.topk(self.ids.shape[1]).indices.clone()
+        live = self.live if num_valid_tokens is None else num_valid_tokens
+        if live is not None:
+            ids[live.item():].fill_(-1)
+        return SimpleNamespace(ids=ids, weights=torch.ones_like(ids, dtype=torch.float32))
 
 
 class _Experts:
@@ -78,10 +86,15 @@ class _Experts:
         binding = SimpleNamespace(implementation=experts.implementation)
         workspace.register_finalizer(partial(setattr, self, "binding", binding))
 
-    def __call__(self):
+    def functional(self, *, session=None):
+        return self
+
+    def __call__(self, source=None, ids=None, weights=None):
         self.events.append("routed")
-        torch.mul(self.source, 0.5, out=self.output)
-        return self.output.masked_fill_(self.ids[:, :1] < 0, 0)
+        src = self.source if source is None else source
+        idx = self.ids if ids is None else ids
+        out = torch.mul(src, 0.5)
+        return out.masked_fill_(idx[:, :1] < 0, 0)
 
 
 class _MLP:
@@ -93,9 +106,12 @@ class _MLP:
         self.down_projection = _Projection(intermediate, weights.down, output, name="down")
         self.intermediate = intermediate
 
+    def functional(self, *, session=None):
+        return self
+
     def __call__(self, source):
         self.events.append("shared")
-        return torch.mul(source, 2, out=self.down_projection.output)
+        return torch.mul(source, 2)
 
 
 class _Overlap(expert_overlap.ConcurrentSharedExpert):
@@ -104,18 +120,22 @@ class _Overlap(expert_overlap.ConcurrentSharedExpert):
     def __init__(self, mlp, **kwargs):
         super().__init__(mlp, stream=SimpleNamespace(cuda_stream=0), **kwargs)
 
+    def functional(self, *, session=None):
+        return self
+
     def start(self, source, *, launch_order=None):
         order = self.launch_order if launch_order is None else launch_order
         self.mlp.events.append(("start", order))
         if order == 0:
-            self.mlp(source)
+            return self.mlp(source)
+        return source
 
     def finish(self, source, routed, *, launch_order=None):
         order = self.launch_order if launch_order is None else launch_order
         self.mlp.events.append(("finish", order))
         if order == 1:
-            self.mlp(source)
-        return self.mlp.down_projection.output
+            return self.mlp(source)
+        return source
 
 
 @pytest.fixture
@@ -148,8 +168,7 @@ def _inputs(rows, *, dense=False, num_experts=8, top_k=2, routed_intermediate=32
         correction=None if correction_dtype is None else torch.zeros(num_experts, dtype=correction_dtype),
         input_norm=torch.ones(hidden), post_attention_norm=torch.ones(hidden),
     )
-    buffers = GraphBufferPool("cpu", chunk_bytes=4096).cursor()
-    scratch = decoder.Scratch.allocate(config, TensorParallelShard(0, 1), rows, rows, 128, "cpu", buffers=buffers)
+    scratch = decoder.Scratch.allocate(config, TensorParallelShard(0, 1), rows, rows, 128, "cpu")
     return weights, config, scratch
 
 
@@ -161,8 +180,8 @@ def _layer(session, *, rows=2, overlap=True, tune_overlap=True, prefill=False, a
 
 
 def _source(layer):
-    buf = layer.scratch.normalized
-    return torch.arange(1, buf.numel() + 1).view_as(buf).bfloat16() / 32
+    shape = (layer._tokens, layer._hidden)
+    return torch.arange(1, shape[0] * shape[1] + 1).view(shape).bfloat16() / 32
 
 
 def _assert_serial(layer):
@@ -293,10 +312,8 @@ def test_forward_uses_bound_order_and_fp32_sum(session, reduce_output):
         else:
             _assert_overlap(layer, schedule)
         session.events.clear()
-        layer.scratch.partial.fill_(float("nan"))
         result = layer(source)
         assert session.events == _ORDERS[schedule]
-        torch.testing.assert_close(layer.scratch.partial, expected, rtol=0, atol=0)
         torch.testing.assert_close(result, expected, rtol=0, atol=0)
     with pytest.raises(ValueError, match="without an overlap owner"):
         layer.apply_shared_expert_schedule("overlap_immediate")
@@ -322,10 +339,9 @@ def test_schedule_overrides_preserve_binding_and_update_only_live_tokens(session
     for schedule in BASE_SHARED_EXPERT_SCHEDULES:
         session.events.clear()
         metadata.live_counts[0] = 2
-        layer.scratch.normalized.zero_()
         routed, shared = layer._run_schedule(source, schedule=schedule, num_valid_tokens=live)
         assert session.events == _ORDERS[schedule]
-        assert metadata.live_counts.tolist() == [1 if with_counts else 2, 2]
+        assert metadata.live_counts.tolist() == [2, 2]
         torch.testing.assert_close(routed, expected_routed, rtol=0, atol=0)
         torch.testing.assert_close(shared, source * 2, rtol=0, atol=0)
         _assert_overlap(layer, "overlap_deferred")
@@ -347,16 +363,23 @@ def test_trial_writes_bf16_branch_sum_to_private_output(session, prefill, kind, 
         assert source.abs().amax(dim=1).gt(0).all()
         trial.output_tensor.fill_(float("nan"))
         forward()
-        layer.scratch.experts.zero_()
-        layer.scratch.shared.output.zero_()
         torch.testing.assert_close(trial.output_tensor, source / 2 + source * 2, rtol=0, atol=0)
 
 
 @pytest.mark.parametrize("mode", ["prefill", "decode", "verify"])
 @pytest.mark.parametrize("tune_overlap", [False, True])
 def test_decoder_and_speculative_target_respect_tuning_policy(session, monkeypatch, mode, tune_overlap):
+    class _Decl:
+        def __init__(self, *args, **kwargs):
+            self.operands = args
+            for k, v in kwargs.items():
+                setattr(self, k, v)
+
+        def functional(self, *args, **kwargs):
+            return self
+
     def declaration(*args, **kwargs):
-        return SimpleNamespace(operands=args, **kwargs)
+        return _Decl(*args, **kwargs)
 
     for component in ("PreparedShardedEmbedding", "PreparedRMSNorm", "PreparedVocabularyProjection"):
         monkeypatch.setattr(decoder, component, declaration)
@@ -376,9 +399,7 @@ def test_decoder_and_speculative_target_respect_tuning_policy(session, monkeypat
             rng=None, offset=None, generation=None, draft_scratch=None)
         if not tune_overlap:
             owner.tune_overlap = False
-        buffers = GraphBufferPool("cpu", chunk_bytes=4096).cursor()
-        round_ = speculative.PreparedRound(owner, 1, 2, "verify", buffers=buffers)
-        assert round_.draft.buffers is buffers
+        round_ = speculative.PreparedRound(owner, 1, 2, "verify")
         target = round_.decoder
     else:
         metadata = Metadata.allocate(2, 1 if mode == "prefill" else 2, 1, "cpu")
