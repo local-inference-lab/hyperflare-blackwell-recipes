@@ -570,6 +570,7 @@ class Mistral5Weights:
     steering: SteeringSidecarV2 | None = None
     mapped_host_bytes: int = 0
     expert_scale_scratch: tuple[torch.Tensor, torch.Tensor] | None = None
+    draft_head: torch.Tensor | object | None = None
 
     @classmethod
     def load(
@@ -592,6 +593,7 @@ class Mistral5Weights:
         host_allocator: HostWeightAllocator | None = None,
         mtp_overlay: str | Path | None = None,
         load_mtp_indexer: bool = True,
+        load_draft_head: bool = False,
         core_storage=None,
         group: torch.distributed.ProcessGroup | None = None,
         lcm_shards: int | None = None,
@@ -637,8 +639,12 @@ class Mistral5Weights:
             else bool(k_shard_up_proj)
         )
         load_mtp = bool(include_mtp and manifest.config.mtp is not None)
-        if draft_head_quantization is not None and not load_mtp:
-            raise ValueError("draft_head_quantization requires include_mtp=True and an MTP-enabled config")
+        standalone_draft_head = bool(load_draft_head and not load_mtp and draft_head_quantization is not None)
+        if draft_head_quantization is not None and not load_mtp and not standalone_draft_head:
+            raise ValueError(
+                "draft_head_quantization requires include_mtp=True (with an MTP-enabled config) "
+                "or load_draft_head=True"
+            )
         before = allocated_tensor_bytes(device)
         loader_kwargs: dict[str, Any] = {}
         if expert_scale_compression is not None:
@@ -676,12 +682,24 @@ class Mistral5Weights:
                             norm_weight=mtp_norm,
                         )
                         del mtp_norm
+                    elif standalone_draft_head:
+                        draft_head = _quantize_draft_head(
+                            raw_lm_head,
+                            draft_head_quantization,
+                            norm_weight=None,
+                        )
                     lm_head: torch.Tensor | object = pack_bf12_csr_head(
                         raw_lm_head, group=group if shard.world_size > 1 else None
                     )
                     del raw_lm_head
                 else:
                     lm_head = loader.load_lm_head()
+                    if standalone_draft_head:
+                        draft_head = _quantize_draft_head(
+                            lm_head,
+                            draft_head_quantization,
+                            norm_weight=None,
+                        )
             if lm_head_quantization == "bf12" and torch.device(device).type == "cuda":
                 gc.collect()
                 torch.cuda.empty_cache()
@@ -768,6 +786,7 @@ class Mistral5Weights:
             steering=steering,
             mapped_host_bytes=loader.mapped_host_bytes,
             expert_scale_scratch=getattr(loader, "_expert_scale_scratch", None),
+            draft_head=draft_head if standalone_draft_head else None,
         )
         if lcm_shards is not None:
             annotate_mistral5_weights(loaded, lcm_shards=lcm_shards)

@@ -17,7 +17,14 @@ import struct
 from types import MappingProxyType
 from typing import Any, ClassVar
 
-from ignition.declaration import Checkpoint, RankCosts, RankUsage, Recipe, SamplingDefaults
+from ignition.declaration import (
+    Checkpoint,
+    RankCosts,
+    RankUsage,
+    Recipe,
+    SamplingDefaults,
+    SpeculativeMethod,
+)
 from ignition.errors import UsageError
 from ignition.parameters import (
     MixedPrefillParameters,
@@ -80,6 +87,10 @@ _NANO_DEVICE_BYTES = 59_944_620_478
 # Conservative 29% lossless CSF savings across 29 * 512 MXFP4 routed-expert block scales (2,919,235,584 B raw).
 _NANO_CSF_DEVICE_BYTES = _NANO_DEVICE_BYTES - 846_578_319
 _NANO_DRAFT_BYTES = 1_878_470_656
+_DFLASH2_WEIGHT_BYTES = 1_119_685_920
+_DFLASH2_GRAPH_EXTRA_BYTES = 512 << 20
+_DFLASH2_DRAFT_KV_TP1_BYTES = 5 * 2 * 2048 * 2 * 128
+_DFLASH2_DRAFT_KV_TPN_BYTES = 5 * 2 * 2048 * 1 * 128
 # 28 backbone MoE layers + 1 cold MTP MoE layer x 512 MXFP4 experts (d_lat=768, d_ff=4096).
 _NANO_BACKBONE_OFFLOADED_EXPERT_BYTES = 47_915_728_896
 _NANO_MTP_OFFLOADED_EXPERT_BYTES = 1_711_276_032
@@ -655,6 +666,20 @@ class LocalSparkParameters(ParameterGroup):
         ),
         status_label=lambda v: f"MTP local W={v}" if v is not None else None,
     )
+    draft_model: str | None = param(
+        None,
+        flag="--draft-model",
+        metavar="PATH_OR_REPO",
+        value_type=str,
+        requires_speculation=True,
+        scope=ParameterScope.DRAFT_WEIGHT,
+        default_label="pinned DFlash2-v12",
+        help=(
+            "local directory or Hugging Face repo id of a compatible DFlash2 draft checkpoint "
+            "for --speculative-method dflash2 (defaults to andginja/NemoChonk-Nano-95B-A7B-DFlash2-v12)"
+        ),
+        status_label=lambda v: f"draft {Path(v).name}" if v else None,
+    )
 
     @staticmethod
     def _speculation_active(context: ParameterContext) -> bool:
@@ -688,6 +713,8 @@ class LocalSparkParameters(ParameterGroup):
             entries.append(("mistral5.mtp_overlay_sha256", ParameterScope.DRAFT_WEIGHT, digest))
         if self.mtp_local_window is not None:
             entries.append(("mtp_local_window", ParameterScope.DRAFT_WEIGHT, int(self.mtp_local_window)))
+        if self.draft_model is not None:
+            entries.append(("mistral5.draft_model", ParameterScope.DRAFT_WEIGHT, str(self.draft_model)))
         return entries
 
     def reproduction_args(self, context: ParameterContext) -> list[str]:
@@ -698,6 +725,8 @@ class LocalSparkParameters(ParameterGroup):
             args.extend(["--mtp-overlay", Path(self.mtp_overlay).name])
         if self.mtp_local_window is not None:
             args.extend(["--mtp-local-window", str(self.mtp_local_window)])
+        if self.draft_model is not None:
+            args.extend(["--draft-model", Path(self.draft_model).name])
         return args
 
     def status_parts(self, context: ParameterContext) -> list[str]:
@@ -1048,6 +1077,22 @@ class Mistral5Parameters(RecipeParameters):
                 and _overlay_has_global_kv_tap(self.localspark.mtp_overlay)
             ):
                 raise UsageError("--mixed-prefill cannot accompany --mtp-overlay with GlobalKVTap")
+        spec_method = "mtp" if self.speculation is None else (getattr(self.speculation, "method", None) or "mtp")
+        if self.localspark.draft_model is not None and spec_method != "dflash2":
+            raise UsageError("--draft-model requires --speculative-method dflash2")
+        if spec_method == "dflash2":
+            if _is_flash_checkpoint(context.checkpoint):
+                raise UsageError(
+                    "--speculative-method dflash2 is currently supported only on NemoChonk Nano"
+                )
+            if self.localspark.mtp_overlay is not None:
+                raise UsageError("--mtp-overlay cannot accompany --speculative-method dflash2")
+            if self.localspark.mtp_local_window is not None:
+                raise UsageError("--mtp-local-window cannot accompany --speculative-method dflash2")
+            if self.mixed_prefill.enabled:
+                raise UsageError("--mixed-prefill cannot accompany --speculative-method dflash2")
+            if self.packed_prefill.enabled:
+                raise UsageError("--packed-prefill cannot accompany --speculative-method dflash2")
 
     def manifest_parameters(self, context: ParameterContext):
         entries = super().manifest_parameters(context)
@@ -1246,10 +1291,23 @@ def prepare(
             world_size=plan.world_size,
         )
         prep_kwargs["parameters"] = replace(prep_kwargs["parameters"], tiered_moe_offload=resolved_offload)
+    spec_params = plan.parameters.speculation
+    spec_active = spec_params is not None and spec_params.draft_tokens > 0
+    spec_method = "mtp" if spec_params is None else (getattr(spec_params, "method", None) or "mtp")
+    draft_snapshot = None
+    if spec_active and spec_method == "dflash2":
+        from .draft_config import resolve_draft_snapshot
+
+        draft_snapshot = resolve_draft_snapshot(
+            snapshot,
+            draft_model=plan.parameters.localspark.draft_model,
+            cache_dir=plan.hub_cache,
+        )
     config = PreparationConfig(
         **prep_kwargs,
         devices=tuple(range(plan.world_size)) if ranks is None else (0,) * plan.world_size,
         hosts=None if ranks is None else ranks.hosts,
+        draft_snapshot=draft_snapshot,
     )
     if plan.world_size == 1:
         return prepare_model(snapshot, config, progress=progress, core_storage=core_storage)
@@ -1315,6 +1373,35 @@ RECIPE = Recipe(
             8: _nano_rank_costs(8, 3_899_648, _NANO_PLAIN_PAGE_BYTES),
         }
     ),
+    speculative_methods=MappingProxyType(
+        {
+            "dflash2": SpeculativeMethod(
+                MappingProxyType(
+                    {
+                        1: replace(
+                            _nano_rank_costs(1, 28_754_176 + 7_569_408 + _DFLASH2_DRAFT_KV_TP1_BYTES, _NANO_PLAIN_PAGE_BYTES),
+                            graph_bytes=_NANO_GRAPH_BYTES + _DFLASH2_GRAPH_EXTRA_BYTES,
+                        ),
+                        2: replace(
+                            _nano_rank_costs(2, 14_549_248 + 3_784_704 + _DFLASH2_DRAFT_KV_TPN_BYTES, _NANO_PLAIN_PAGE_BYTES),
+                            graph_bytes=_NANO_GRAPH_BYTES + _DFLASH2_GRAPH_EXTRA_BYTES,
+                        ),
+                        4: replace(
+                            _nano_rank_costs(4, 7_446_784 + 1_892_352 + _DFLASH2_DRAFT_KV_TPN_BYTES, _NANO_PLAIN_PAGE_BYTES),
+                            graph_bytes=_NANO_GRAPH_BYTES + _DFLASH2_GRAPH_EXTRA_BYTES,
+                        ),
+                        8: replace(
+                            _nano_rank_costs(8, 3_899_648 + 942_080 + _DFLASH2_DRAFT_KV_TPN_BYTES, _NANO_PLAIN_PAGE_BYTES),
+                            graph_bytes=_NANO_GRAPH_BYTES + _DFLASH2_GRAPH_EXTRA_BYTES,
+                        ),
+                    }
+                ),
+                draft_bytes=_DFLASH2_WEIGHT_BYTES,
+                label="DFlash2",
+                mixed_prefill=False,
+            ),
+        }
+    ),
     parameters=Mistral5Parameters(
         max_concurrency=8,
         max_concurrency_limit=64,
@@ -1323,6 +1410,8 @@ RECIPE = Recipe(
             draft_tokens=3,
             max_draft_tokens=7,
             token_capacity=64,
+            method="mtp",
+            supported_methods=("mtp", "dflash2"),
         ),
         vision=VisionParameters(),
     ),

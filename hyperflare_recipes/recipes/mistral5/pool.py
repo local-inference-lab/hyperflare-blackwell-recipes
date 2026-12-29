@@ -126,6 +126,7 @@ def continuation_layout(
     mtp_trailing_pages: bool = False,
     include_donor_indices: bool = False,
     mtp_local_window: int | None = None,
+    draft_config=None,
 ) -> StateLayout:
     """Build the 256-byte-aligned continuation row layout for GDP state and boundary pages."""
     if type(speculative_tokens) is not int or speculative_tokens < 0:
@@ -136,6 +137,8 @@ def continuation_layout(
         raise ValueError("mtp_local_window requires include_mtp=True")
     if shard is not None:
         config.validate_shard(shard)
+    if draft_config is not None and include_mtp:
+        raise ValueError("DFlash2 draft_config is mutually exclusive with include_mtp=True")
     if include_mtp and config.mtp is None:
         raise ValueError("include_mtp=True requires a Mistral 5 config with an MTP declaration")
 
@@ -166,6 +169,11 @@ def continuation_layout(
     if mtp_local_window is not None:
         regions.append(("local_mtp_k", (mtp_local_window, config.head_dim), torch.bfloat16))
         regions.append(("local_mtp_v", (mtp_local_window, config.head_dim), torch.bfloat16))
+    if draft_config is not None:
+        from hyperflare_recipes.components.dflash2_geometry import draft_context_specs
+
+        draft_shard = TensorParallelShard(0, 1) if shard is None else shard
+        regions.extend(draft_context_specs(draft_config, draft_shard, dtype=torch.float8_e4m3fn))
     regions.append(("last_hidden", (config.dim,), torch.bfloat16))
     regions.append(("consumed_tokens", (1,), torch.int64))
     return StateLayout.from_specs(regions)
@@ -221,6 +229,7 @@ class Mistral5StatePool(PagedStateStorage):
         page_tokens: int = PAGE_TOKENS,
         include_donor_indices: bool = False,
         mtp_local_window: int | None = None,
+        draft_config=None,
         **kwargs,
     ) -> Mistral5StatePool:
         """Allocate continuation rows and KV/indexer pages for ``config``."""
@@ -235,6 +244,7 @@ class Mistral5StatePool(PagedStateStorage):
             mtp_trailing_pages=mtp_trailing_pages and include_mtp_pages,
             include_donor_indices=include_donor_indices,
             mtp_local_window=mtp_local_window,
+            draft_config=draft_config,
         )
         specs = tuple(page_specs(config, shard, include_mtp=include_mtp_pages))
         backing = PagedStateStorage.allocate(layout, specs, slots, pages, device, **kwargs)
