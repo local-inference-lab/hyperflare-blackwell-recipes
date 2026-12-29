@@ -296,10 +296,10 @@ jobs:
           export HF_HOME="$test_home/hf"
           export TIKTOKEN_CACHE_DIR="$test_home/tiktoken"
           # Template tests use FLARE_TEST_TEMPLATE_DIR when provided and skip missing fixtures otherwise.
-          # Seven parametrizations require canonical template bytes that are not available offline:
+          # Eight parametrizations require canonical template bytes that are not available offline:
           # - Muse Spark has no prepared fixture in the offline template bundle.
           # - Nemotron Super's patch is absent from the pinned fixture generator.
-          # - Qwen3.5 dense, Qwen3.5-0.8B, OvisOCR3, GLM-5.4, and Ling-3.3-flash patches are absent from the pinned fixture generator.
+          # - Qwen3.5 dense, Qwen3.5-0.8B, OvisOCR3, GLM-5.4, Ling-3.3-flash, and MiniCPM-o 5.5 patches are absent from the pinned fixture generator.
           .venv/bin/python -m pytest tests/preparation \
             --ignore-glob="*_cuda.py" \
             --deselect="tests/preparation/test_template_patches.py::test_recipe_patches_preserve_previously_exported_bytes[muse_spark/chat_template.patch.json]" \
@@ -309,6 +309,7 @@ jobs:
             --deselect="tests/preparation/test_template_patches.py::test_recipe_patches_preserve_previously_exported_bytes[ovis_ocr3/chat_template.patch.json]" \
             --deselect="tests/preparation/test_template_patches.py::test_recipe_patches_preserve_previously_exported_bytes[glm54/chat_template.patch.json]" \
             --deselect="tests/preparation/test_template_patches.py::test_recipe_patches_preserve_previously_exported_bytes[ling33/chat_template.patch.json]" \
+            --deselect="tests/preparation/test_template_patches.py::test_recipe_patches_preserve_previously_exported_bytes[minicpmo/chat_template.patch.json]" \
             -q -ra
       - name: Run CPU recipe contract tests
         env:
@@ -316,6 +317,7 @@ jobs:
           HF_HUB_OFFLINE: "1"
         run: |
           .venv/bin/python -m pytest -q -ra \
+            tests/recipes/test_minicpmo.py \
             tests/recipes/test_capture_graph_reset.py \
             tests/recipes/test_compiler_owned_temporaries.py \
             tests/recipes/test_oneshot_allreduce_channel_sizing.py \

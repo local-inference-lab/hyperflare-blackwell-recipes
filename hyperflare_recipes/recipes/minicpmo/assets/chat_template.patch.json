@@ -1,0 +1,17 @@
+{
+  "source": {
+    "repository": "openbmb/MiniCPM-o-5_5",
+    "revision": "b2edea784972888c43d42ce5c76d97ea5814d4b9",
+    "filename": "chat_template.jinja"
+  },
+  "source_sha256": "c5bb3ab9196915df1287b8bd89b41d1391775981aa15a88a91dfa54f0a5a68fd",
+  "result_sha256": "a9ffa477e9a4bfeb325609e9cd7dd2d2b0b60f9d0788d96617434ffade7aa7b5",
+  "insertions": [
+    3107,
+    3303,
+    4389,
+    6722,
+    7080,
+    7144
+  ]
+}

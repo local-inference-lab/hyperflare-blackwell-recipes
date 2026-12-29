@@ -34,17 +34,19 @@ def test_default_mode_uses_manually_declared_model_card_sampling(recipe):
     qwen = recipe.name in ("qwen38", "qwen38_dense", "qwen4_35b")
     qwen35 = recipe.name in ("qwen35_dense", "qwen35_9b")
     qwen35_08b = recipe.name == "qwen35_08b"
+    minicpmo = recipe.name == "minicpmo"
     nemotron_parse = recipe.name == "nemotron_parse"
     ovis_ocr3 = recipe.name == "ovis_ocr3"
     top_p = (
         1. if recipe.name in ("deepseek41", "kimi3", "muse_spark", "inkling2", "inkling2_mini", "inkling2_parallax", "mistral5", "qwen35_08b", "dots_ocr", "ovis_ocr3", "nemotron_parse") else
-        .99 if recipe.name in ("ergo", "ergo_parallax") else .95
+        .99 if recipe.name in ("ergo", "ergo_parallax") else
+        .8 if minicpmo else .95
     )
     expected = dict(
-        seed=0, temperature=.01 if (ovis_ocr3 or nemotron_parse) else .1 if recipe.name == "dots_ocr" else .2 if recipe.name == "voxtral" else 1., top_p=top_p,
-        top_k=1 if (ovis_ocr3 or nemotron_parse) else 20 if (qwen or qwen35 or qwen35_08b or recipe.name == "ling33") else 64 if recipe.name in ("gemma4", "muse_glimmer") else -1,
+        seed=0, temperature=.01 if (ovis_ocr3 or nemotron_parse) else .1 if recipe.name == "dots_ocr" else .2 if recipe.name == "voxtral" else .7 if minicpmo else 1., top_p=top_p,
+        top_k=1 if (ovis_ocr3 or nemotron_parse) else 20 if (qwen or qwen35 or qwen35_08b or recipe.name == "ling33") else 64 if recipe.name in ("gemma4", "muse_glimmer") else 100 if minicpmo else -1,
         min_p=.005 if recipe.name == "mistral5" else 0.,
-        repetition_penalty=1.1 if nemotron_parse else 1.,
+        repetition_penalty=1.1 if nemotron_parse else 1.02 if minicpmo else 1.,
         presence_penalty=1.5 if qwen35 else 0., frequency_penalty=0.,
     )
     if qwen:
@@ -58,6 +60,11 @@ def test_default_mode_uses_manually_declared_model_card_sampling(recipe):
     elif qwen35_08b:
         expected["ranges"] = {"temperature": {"min": .6, "max": 1.}, "top_p": {"min": .8, "max": 1.},
                               "presence_penalty": {"min": 0., "max": 2.}}
+    elif minicpmo:
+        expected["ranges"] = {
+            "temperature": {"min": .1, "max": 1.}, "top_p": {"min": .8, "max": .95},
+            "top_k": {"min": 20, "max": 100}, "repetition_penalty": {"min": 1., "max": 1.05},
+        }
     elif recipe.name == "deepseek41":
         expected["ranges"] = {"repetition_penalty": {"min": 1., "max": 1.1}}
     elif recipe.name == "glm53":

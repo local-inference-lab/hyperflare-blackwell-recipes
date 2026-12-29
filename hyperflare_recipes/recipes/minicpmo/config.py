@@ -1,0 +1,333 @@
+# SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+# SPDX-FileCopyrightText: Copyright (c) 2026 Flare community contributors
+# SPDX-License-Identifier: Apache-2.0
+
+"""Structural checkpoint configuration for the MiniCPM-o 5.5 hybrid GDN and MoE backbone."""
+
+from __future__ import annotations
+
+from dataclasses import dataclass
+import json
+from pathlib import Path
+from typing import Any
+
+from ignition.preparation.quantization import quantized_layers
+
+MODEL_ID = "openbmb/MiniCPM-o-5_5"
+REVISION = "b2edea784972888c43d42ce5c76d97ea5814d4b9"
+ARCHITECTURE = "MiniCPMO"
+TEXT_PREFIX = "llm.model"
+LM_HEAD_PREFIX = "llm.lm_head"
+PAGE_TOKENS = 128
+DEFAULT_SECTIONS = (11, 11, 10)
+KV_CACHE_DTYPES = ("fp8", "bf16")
+
+_TEXT_CONFIG_KEYS = (
+    "attention_bias",
+    "attention_dropout",
+    "attn_output_gate",
+    "bos_token_id",
+    "eos_token_id",
+    "pad_token_id",
+    "full_attention_interval",
+    "head_dim",
+    "hidden_act",
+    "hidden_size",
+    "initializer_range",
+    "layer_types",
+    "linear_conv_kernel_dim",
+    "linear_key_head_dim",
+    "linear_num_key_heads",
+    "linear_num_value_heads",
+    "linear_value_head_dim",
+    "max_position_embeddings",
+    "mlp_only_layers",
+    "moe_intermediate_size",
+    "mtp_num_hidden_layers",
+    "mtp_use_dedicated_embeddings",
+    "num_attention_heads",
+    "num_experts",
+    "num_experts_per_tok",
+    "num_hidden_layers",
+    "num_key_value_heads",
+    "output_router_logits",
+    "rms_norm_eps",
+    "rope_parameters",
+    "router_aux_loss_coef",
+    "shared_expert_intermediate_size",
+    "tie_word_embeddings",
+    "use_cache",
+    "vocab_size",
+)
+
+
+def validate_kv_cache_dtype(kv_cache_dtype: str) -> str:
+    """Validate paged KV storage precision selector for MiniCPM-o 5.5."""
+    if kv_cache_dtype not in KV_CACHE_DTYPES:
+        raise ValueError(
+            f"unsupported MiniCPM-o KV cache dtype {kv_cache_dtype!r}; expected one of {KV_CACHE_DTYPES}"
+        )
+    return kv_cache_dtype
+
+
+def kv_itemsize(kv_cache_dtype: str) -> int:
+    """Return byte width of one stored KV element for ``fp8`` or ``bf16``."""
+    return 1 if validate_kv_cache_dtype(kv_cache_dtype) == "fp8" else 2
+
+
+def rotary_sections(rotary: dict[str, Any]) -> tuple[int, int, int]:
+    """Return validated three-axis interleaved rotary frequency-pair section counts."""
+    sections = rotary.get("mrope_section", DEFAULT_SECTIONS)
+    if not isinstance(sections, (list, tuple)):
+        raise ValueError("MiniCPM-o rotary geometry requires three position sections")
+    parsed = tuple(sections)
+    if len(parsed) != 3 or any(type(size) is not int or size <= 0 for size in parsed):
+        raise ValueError("MiniCPM-o rotary geometry requires three positive integer sections")
+    return parsed  # type: ignore[return-value]
+
+
+def rotary_axes(rotary: dict[str, Any], pairs: int):
+    """Return per-pair axis indices for three-axis interleaved M-RoPE positions."""
+    import torch
+
+    sections = rotary_sections(rotary)
+    if sum(sections) != pairs:
+        raise ValueError("MiniCPM-o rotary sections must cover every rotated frequency pair")
+    axes = torch.zeros(pairs, dtype=torch.int64)
+    for axis, size in enumerate(sections):
+        axes[axis : size * 3 : 3] = axis
+    return axes
+
+
+def _parse_quantization(raw: dict[str, Any]) -> dict[str, Any]:
+    quant = raw.get("quantization_config")
+    if quant is None:
+        return {}
+    return dict(quantized_layers(raw))
+
+
+def _resolve_tie_word_embeddings(raw: dict[str, Any], text: dict[str, Any]) -> bool:
+    top_tie = raw.get("tie_word_embeddings")
+    text_tie = text.get("tie_word_embeddings")
+    if top_tie is not None and type(top_tie) is not bool:
+        raise ValueError(f"unsupported MiniCPM-o tie_word_embeddings: {top_tie!r}")
+    if text_tie is not None and type(text_tie) is not bool:
+        raise ValueError(f"unsupported MiniCPM-o tie_word_embeddings: {text_tie!r}")
+    if top_tie is not None and text_tie is not None and top_tie != text_tie:
+        raise ValueError("conflicting top-level and text_config tie_word_embeddings declarations")
+    if text_tie is not None:
+        return text_tie
+    if top_tie is not None:
+        return top_tie
+    return False
+
+
+def extract_text_config(raw: dict[str, Any]) -> dict[str, Any]:
+    """Extract normalized ``Qwen3_5MoeTextConfig`` fields from top-level or nested ``config.json``."""
+    nested = raw.get("text_config")
+    if isinstance(nested, dict):
+        source = nested
+        model_type = nested.get("model_type", raw.get("text_model_type"))
+    else:
+        source = raw
+        model_type = raw.get("text_model_type", raw.get("model_type"))
+    text = {key: source[key] for key in _TEXT_CONFIG_KEYS if key in source}
+    text["model_type"] = model_type
+    text["tie_word_embeddings"] = _resolve_tie_word_embeddings(raw, text)
+    text.setdefault("attn_output_gate", True)
+    return text
+
+
+def kv_page_bytes(config: ModelConfig, *, kv_cache_dtype: str | None = None) -> int:
+    """Physical KV page bytes across all full-attention decoder layers."""
+    dtype = config.kv_cache_dtype if kv_cache_dtype is None else kv_cache_dtype
+    itemsize = kv_itemsize(dtype)
+    full_layers = sum(1 for kind in config.layers if kind == "full_attention")
+    return full_layers * 2 * PAGE_TOKENS * config.text["num_key_value_heads"] * config.text["head_dim"] * itemsize
+
+
+def state_row_bytes(
+    config: ModelConfig,
+    *,
+    kv_cache_dtype: str | None = None,
+    rotary_offset: bool = False,
+) -> int:
+    """256-byte-aligned continuation row bytes matching ``StateLayout.from_specs`` without PyTorch."""
+    def align256(value: int) -> int:
+        return (value + 255) // 256 * 256
+
+    dtype = config.kv_cache_dtype if kv_cache_dtype is None else kv_cache_dtype
+    itemsize = kv_itemsize(dtype)
+    conv_bytes = config.gdn_conv_dim * 3 * 2
+    recurrent_bytes = config.gdn_value_heads * 128 * 128 * 4
+    page_field_bytes = PAGE_TOKENS * config.text["num_key_value_heads"] * config.text["head_dim"] * itemsize
+
+    regions: list[int] = []
+    for kind in config.layers:
+        if kind == "linear_attention":
+            regions.extend((conv_bytes, recurrent_bytes))
+    for kind in config.layers:
+        if kind == "full_attention":
+            regions.extend((page_field_bytes, page_field_bytes))
+    regions.extend((config.hidden * 2, 8))
+    if rotary_offset:
+        regions.append(8)
+
+    offset = 0
+    for nbytes in regions:
+        offset = align256(offset) + nbytes
+    return align256(offset)
+
+
+@dataclass(frozen=True)
+class ModelConfig:
+    text: dict[str, Any]
+    quantization: dict[str, Any]
+    kv_cache_dtype: str = "fp8"
+
+    @classmethod
+    def from_dict(cls, raw: dict[str, Any], *, kv_cache_dtype: str = "fp8") -> ModelConfig:
+        """Validate structural language-backbone configuration from parsed ``config.json``."""
+        validate_kv_cache_dtype(kv_cache_dtype)
+        if not isinstance(raw, dict):
+            raise ValueError("MiniCPM-o configuration must be a JSON object")
+        if raw.get("architectures") != [ARCHITECTURE]:
+            raise ValueError(f"MiniCPM-o preparation requires architectures={[ARCHITECTURE]!r}")
+        text = extract_text_config(raw)
+        required = {
+            "model_type": "qwen3_5_moe_text",
+            "hidden_act": "silu",
+            "attention_bias": False,
+            "attn_output_gate": True,
+            "linear_conv_kernel_dim": 4,
+            "linear_key_head_dim": 128,
+            "linear_value_head_dim": 128,
+            "head_dim": 256,
+        }
+        for name, expected in required.items():
+            if text.get(name) != expected:
+                raise ValueError(f"unsupported MiniCPM-o {name}: {text.get(name)!r} (expected {expected!r})")
+
+        positive_ints = (
+            "hidden_size",
+            "vocab_size",
+            "num_hidden_layers",
+            "num_attention_heads",
+            "num_key_value_heads",
+            "linear_num_key_heads",
+            "linear_num_value_heads",
+            "max_position_embeddings",
+            "num_experts",
+            "num_experts_per_tok",
+            "moe_intermediate_size",
+            "shared_expert_intermediate_size",
+        )
+        for name in positive_ints:
+            if type(text.get(name)) is not int or text[name] <= 0:
+                raise ValueError(f"MiniCPM-o requires a positive integer {name}")
+
+        if text["hidden_size"] % 32 != 0:
+            raise ValueError("MiniCPM-o hidden_size must be a multiple of 32")
+        num_experts = text["num_experts"]
+        top_k = text["num_experts_per_tok"]
+        if num_experts > 1024 or (num_experts & (num_experts - 1)) != 0:
+            raise ValueError(f"MiniCPM-o num_experts must be a power of two <= 1024, got {num_experts}")
+        if not 1 <= top_k <= num_experts:
+            raise ValueError(f"MiniCPM-o num_experts_per_tok ({top_k}) must lie in [1, {num_experts}]")
+        if text["moe_intermediate_size"] % 16 != 0:
+            raise ValueError("MiniCPM-o moe_intermediate_size must be a multiple of 16")
+        if text["shared_expert_intermediate_size"] % 32 != 0:
+            raise ValueError("MiniCPM-o shared_expert_intermediate_size must be a multiple of 32")
+        if text.get("mlp_only_layers", []):
+            raise ValueError("MiniCPM-o preparation requires sparse MoE across all decoder layers")
+
+        layers = text.get("layer_types", ())
+        if (
+            not isinstance(layers, (list, tuple))
+            or len(layers) != text["num_hidden_layers"]
+            or any(kind not in ("linear_attention", "full_attention") for kind in layers)
+        ):
+            raise ValueError("MiniCPM-o layer_types must classify every layer as linear_attention or full_attention")
+        if (
+            text["num_attention_heads"] % text["num_key_value_heads"] != 0
+            or text["linear_num_value_heads"] % text["linear_num_key_heads"] != 0
+        ):
+            raise ValueError("MiniCPM-o query and value head counts must divide their key head counts")
+        if text["linear_num_value_heads"] // text["linear_num_key_heads"] not in (1, 2, 3):
+            raise ValueError("unsupported MiniCPM-o linear_num_value_heads/linear_num_key_heads ratio")
+
+        rope = text.get("rope_parameters", {})
+        if not isinstance(rope, dict) or rope.get("rope_type") != "default" or rope.get("partial_rotary_factor") != 0.25:
+            raise ValueError("MiniCPM-o preparation requires default partial rotary embeddings (factor 0.25)")
+        if not 0 < float(rope.get("rope_theta", 0)) or not 0 < float(text.get("rms_norm_eps", 0)):
+            raise ValueError("MiniCPM-o rotary theta and normalization epsilon must be positive")
+        return cls(text=text, quantization=_parse_quantization(raw), kv_cache_dtype=kv_cache_dtype)
+
+    @classmethod
+    def load(cls, snapshot: Path | str, *, kv_cache_dtype: str = "fp8") -> ModelConfig:
+        """Load and validate structural configuration from a checkpoint snapshot directory."""
+        raw = json.loads((Path(snapshot) / "config.json").read_text(encoding="utf-8"))
+        return cls.from_dict(raw, kv_cache_dtype=kv_cache_dtype)
+
+    @property
+    def layers(self) -> tuple[str, ...]:
+        return tuple(self.text["layer_types"])
+
+    @property
+    def hidden(self) -> int:
+        return int(self.text["hidden_size"])
+
+    @property
+    def vocabulary(self) -> int:
+        return int(self.text["vocab_size"])
+
+    @property
+    def num_experts(self) -> int:
+        return int(self.text["num_experts"])
+
+    @property
+    def top_k(self) -> int:
+        return int(self.text["num_experts_per_tok"])
+
+    @property
+    def moe_intermediate(self) -> int:
+        return int(self.text["moe_intermediate_size"])
+
+    @property
+    def shared_intermediate(self) -> int:
+        return int(self.text["shared_expert_intermediate_size"])
+
+    @property
+    def gdn_key_heads(self) -> int:
+        return int(self.text["linear_num_key_heads"])
+
+    @property
+    def gdn_value_heads(self) -> int:
+        return int(self.text["linear_num_value_heads"])
+
+    @property
+    def gdn_conv_dim(self) -> int:
+        return (2 * self.gdn_key_heads + self.gdn_value_heads) * 128
+
+    @property
+    def gdn_value_dim(self) -> int:
+        return self.gdn_value_heads * 128
+
+    @property
+    def tie_word_embeddings(self) -> bool:
+        return bool(self.text.get("tie_word_embeddings", False))
+
+    @property
+    def pack_gdn_inputs(self) -> bool:
+        from ignition.preparation.quantization import linear_format
+
+        names = tuple(
+            f"{TEXT_PREFIX}.layers.{index}.linear_attn.in_proj_{part}"
+            for index, kind in enumerate(self.layers)
+            if kind == "linear_attention"
+            for part in ("qkv", "z", "b", "a")
+        )
+        return bool(names) and all(
+            name in self.quantization and linear_format(self.quantization, name) == "mxfp8"
+            for name in names
+        )
