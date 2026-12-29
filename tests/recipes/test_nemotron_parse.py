@@ -344,6 +344,7 @@ def test_nemotron_parse_megakernel_cooperative_sm_contract(monkeypatch):
 
 
 def test_nemotron_parse_fp8_vit_guard_and_template_parts(monkeypatch):
+    from contextlib import nullcontext
     import sys
     import types
     from hyperflare_recipes.recipes.nemotron_parse import cute_kernels as np_ck
@@ -352,26 +353,52 @@ def test_nemotron_parse_fp8_vit_guard_and_template_parts(monkeypatch):
     assert np_ck.RADIO_FP8_QK_SCALE == 2.0
     assert np_ck.RADIO_FP8_V_SCALE == 4.0
 
-    # Non-SM120 capabilities (including SM121 and SM90) fail closed before importing flashinfer.
-    for bad_cap in ((12, 1), (9, 0), (10, 3)):
+    # Unsupported capabilities (outside SM120 and SM121) fail closed before importing flashinfer.
+    for bad_cap in ((9, 0), (10, 3), (12, 2)):
         monkeypatch.setattr(torch.cuda, "get_device_capability", lambda _d, c=bad_cap: c)
-        with pytest.raises(RuntimeError, match="requires SM120"):
+        with pytest.raises(RuntimeError, match="requires SM120 or SM121"):
             np_ck._get_radio_sm120_fp8_attn(torch.device("cpu"))
 
-    # Missing flashinfer ragged FMHA symbol or missing valid_head_dim parameter fails closed on SM120.
-    monkeypatch.setattr(torch.cuda, "get_device_capability", lambda _d: (12, 0))
+    # Both SM120 and SM121 fail closed on missing symbol or missing valid_head_dim, and cache distinctly.
+    monkeypatch.setattr(np_ck, "_CACHE", {})
+    for good_cap in ((12, 0), (12, 1)):
+        monkeypatch.setattr(torch.cuda, "get_device_capability", lambda _d, c=good_cap: c)
+
+        empty_mod = types.ModuleType("flashinfer.cute_dsl.attention.fmha.sm120")
+        monkeypatch.setitem(sys.modules, "flashinfer.cute_dsl.attention.fmha.sm120", empty_mod)
+        with pytest.raises(RuntimeError, match="compile_sm120_fmha_fp8_ragged_kernel"):
+            np_ck._get_radio_sm120_fp8_attn(torch.device("cpu"))
+
+        old_sig_mod = types.ModuleType("flashinfer.cute_dsl.attention.fmha.sm120")
+        old_sig_mod.compile_sm120_fmha_fp8_ragged_kernel = lambda in_dtype, out_dtype: None  # type: ignore[attr-defined]
+        monkeypatch.setitem(sys.modules, "flashinfer.cute_dsl.attention.fmha.sm120", old_sig_mod)
+        with pytest.raises(RuntimeError, match="valid_head_dim"):
+            np_ck._get_radio_sm120_fp8_attn(torch.device("cpu"))
+
+    compiled_calls = []
+
+    def _fake_compile(*, in_dtype, out_dtype, num_qo_heads, num_kv_heads, head_dim, is_causal,
+                      kv_tile, q_tile, device, with_lse=False, balanced_scheduler=False,
+                      enable_skip_softmax=False, valid_head_dim=None):
+        token = ("compiled", torch.cuda.get_device_capability(device), num_qo_heads, head_dim)
+        compiled_calls.append(token)
+        return token
+
+    good_mod = types.ModuleType("flashinfer.cute_dsl.attention.fmha.sm120")
+    good_mod.compile_sm120_fmha_fp8_ragged_kernel = _fake_compile  # type: ignore[attr-defined]
+    monkeypatch.setitem(sys.modules, "flashinfer.cute_dsl.attention.fmha.sm120", good_mod)
+    monkeypatch.setattr(torch.cuda, "device", lambda _d: nullcontext())
     monkeypatch.setattr(np_ck, "_CACHE", {})
 
-    empty_mod = types.ModuleType("flashinfer.cute_dsl.attention.fmha.sm120")
-    monkeypatch.setitem(sys.modules, "flashinfer.cute_dsl.attention.fmha.sm120", empty_mod)
-    with pytest.raises(RuntimeError, match="compile_sm120_fmha_fp8_ragged_kernel"):
-        np_ck._get_radio_sm120_fp8_attn(torch.device("cpu"))
+    monkeypatch.setattr(torch.cuda, "get_device_capability", lambda _d: (12, 0))
+    sm120_fn = np_ck._get_radio_sm120_fp8_attn(torch.device("cpu"))
+    assert np_ck._get_radio_sm120_fp8_attn(torch.device("cpu")) is sm120_fn
 
-    old_sig_mod = types.ModuleType("flashinfer.cute_dsl.attention.fmha.sm120")
-    old_sig_mod.compile_sm120_fmha_fp8_ragged_kernel = lambda in_dtype, out_dtype: None  # type: ignore[attr-defined]
-    monkeypatch.setitem(sys.modules, "flashinfer.cute_dsl.attention.fmha.sm120", old_sig_mod)
-    with pytest.raises(RuntimeError, match="valid_head_dim"):
-        np_ck._get_radio_sm120_fp8_attn(torch.device("cpu"))
+    monkeypatch.setattr(torch.cuda, "get_device_capability", lambda _d: (12, 1))
+    sm121_fn = np_ck._get_radio_sm120_fp8_attn(torch.device("cpu"))
+    assert np_ck._get_radio_sm120_fp8_attn(torch.device("cpu")) is sm121_fn
+    assert sm120_fn != sm121_fn
+    assert compiled_calls == [("compiled", (12, 0), 16, 128), ("compiled", (12, 1), 16, 128)]
 
     # Chat template places image segments before text for both 'image' and 'image_url' parts.
     template_path = np_frontend._CHAT_TEMPLATE_PATH

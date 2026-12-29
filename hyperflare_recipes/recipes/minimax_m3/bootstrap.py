@@ -20,6 +20,7 @@ from hyperflare_recipes.components.paged_generation import PreparedGeneration
 from ignition.components.completion import CompletionOutputs, VECTOR_TOKENS_FIELD
 from hyperflare_recipes.components.paged_maintenance import PreparedMaintenance
 from hyperflare_recipes.components.paged_resume import PreparedResume
+from hyperflare_recipes.components.paged_state import validate_kv_cache_dtype
 from hyperflare_recipes.components.parallel import TensorParallelShard
 from hyperflare_recipes.components.prompt_logprobs import prefill_variants, terminal_prefill_capacities
 from ignition.components.sampling import AdmissionBuffers, DeviceRequestState
@@ -40,16 +41,15 @@ from ignition.preparation.model import PreparedModel
 from ignition.preparation.rank_group import minimum_across_ranks
 from ignition.preparation.scratch import ScratchArena
 from ignition.preparation.tuning import RecordedPreparationSession, with_autotune_effort
-from ignition.preparation.tuning_replicas import TuningReplica
 from ignition.progress import phase
 
-from .config import PAGE_TOKENS
+from .config import ModelConfig, PAGE_TOKENS
 from .contract import prepare as prepare_contract
 from .decoder import PreparedDecoder, Scratch
 from .pool import ContinuationPool, continuation_layout, page_bytes
 from .weights import ModelWeights
 from .vision import FEATURES, PATCH_CAPACITIES, PreparedVision, PreparedVisionGeneration, VisionInputs, VisionScratch
-from .recipe import MiniMaxM3Parameters, RECIPE
+from .recipe import FP8_KV_PAGE_BYTES, FP8_PAGE_BYTES, MiniMaxM3Parameters, RECIPE
 from ignition.preparation.bootstrap import BasePreparationConfig
 
 
@@ -74,6 +74,10 @@ class PreparationConfig(BasePreparationConfig):
     draft_prefix_selection: str | None = None
 
     @property
+    def kv_cache_dtype(self) -> str:
+        return self.parameters.kv_cache_dtype.dtype
+
+    @property
     def native_dense_activations(self) -> bool:
         return self.parameters.native_dense_activations.enabled
 
@@ -96,6 +100,7 @@ class PreparationConfig(BasePreparationConfig):
     def __post_init__(self):
         if not isinstance(self.parameters, MiniMaxM3Parameters):
             raise TypeError("MiniMax M3 PreparationConfig requires MiniMaxM3Parameters")
+        validate_kv_cache_dtype(self.kv_cache_dtype)
         if self.mtp_only and (not self.dspark
                 or max(self.speculative_widths, default=1) <= 1 or self.speculative_fixed_width == 1):
             raise ValueError("--mtp-only requires enabled learned speculation with positive draft depth")
@@ -290,6 +295,28 @@ def _tune_shared_expert_schedules(session, tuning, *, compile_decoder, coordinat
         torch.cuda.empty_cache()
 
 
+def validate_nvfp4_readers(model, shard, *, prefill_tokens, widths):
+    """Check the sparse readers against rank-local heads, not the unsharded checkpoint."""
+    from b12x.attention import paged_decode, paged_nvfp4
+
+    model.validate_shard(shard)
+    text = model.text
+    geometry = dict(num_q_heads=text["num_attention_heads"] // shard.world_size,
+                    num_kv_heads=text["num_key_value_heads"] // shard.world_size,
+                    head_dim_qk=text["head_dim"], head_dim_vo=text["head_dim"],
+                    page_size=PAGE_TOKENS, msa_block_sparse=True)
+    for tokens in prefill_capacities(prefill_tokens):
+        if not paged_nvfp4.supports(kv_format="nvfp4_4o6k", max_q_per_req=tokens, **geometry):
+            raise ValueError(f"MiniMax M3 requires NVFP4 sparse prefill/extend for {tokens} tokens, {geometry}")
+    for width in widths:
+        if not paged_decode.supports(kv_dtype="nvfp4_4o6k", max_q_per_req=width, **geometry):
+            raise ValueError(f"MiniMax M3 requires NVFP4 sparse decode/verify for width={width}, {geometry}")
+    kv_bytes = model.layers * 2 * PAGE_TOKENS * geometry["num_kv_heads"] * text["head_dim"]
+    if (kv_bytes != FP8_KV_PAGE_BYTES
+            or page_bytes(model, shard, kv_cache_dtype="nvfp4") != FP8_PAGE_BYTES - kv_bytes * 7 // 16):
+        raise ValueError("MiniMax M3 checkpoint does not match the TP4 NVFP4 KV and FP8 index page budget")
+
+
 @torch.no_grad()
 @with_autotune_effort
 def prepare_rank(snapshot, config, *, rank, group, progress=None, core_storage):
@@ -297,6 +324,10 @@ def prepare_rank(snapshot, config, *, rank, group, progress=None, core_storage):
 
     snapshot = Path(snapshot).resolve()
     shard = TensorParallelShard(rank, len(config.devices))
+    if config.kv_cache_dtype == "nvfp4":
+        # Plain decode uses width one. Packed rounds can narrow to any smaller positive width.
+        validate_nvfp4_readers(ModelConfig.load(snapshot), shard, prefill_tokens=config.prefill_chunk_size,
+                               widths=range(1, config.completion_token_capacity + 1))
     device = torch.device("cuda", config.devices[rank])
     torch.cuda.set_device(device)
     if torch.cuda.get_device_capability(device) not in ((12, 0), (12, 1)):
@@ -311,7 +342,8 @@ def prepare_rank(snapshot, config, *, rank, group, progress=None, core_storage):
     release_unused()
     if config.context > weights.config.text["max_position_embeddings"]:
         raise ValueError("prepared context exceeds the checkpoint's rotary position extent")
-    layout = continuation_layout(weights.config, shard)
+    layout = continuation_layout(weights.config, shard, kv_cache_dtype=config.kv_cache_dtype)
+    bytes_per_page = page_bytes(weights.config, shard, kv_cache_dtype=config.kv_cache_dtype)
     snapshots = layout.snapshot_capacity(config.snapshot_budget_bytes)
     if snapshots < 1:
         raise ValueError("snapshot budget must hold a complete MiniMax M3 continuation")
@@ -333,7 +365,7 @@ def prepare_rank(snapshot, config, *, rank, group, progress=None, core_storage):
     total_memory = minimum_across_ranks(torch.cuda.mem_get_info(device)[1], group)
     with phase(progress, "Allocate model state"):
         pool = ContinuationPool.for_model(weights.config, shard, state_rows + 1, pages, device,
-            storage=core_storage, maximum_pages=total_memory // page_bytes(weights.config, shard),
+            kv_cache_dtype=config.kv_cache_dtype, storage=core_storage, maximum_pages=total_memory // bytes_per_page,
             maximum_rows=total_memory // layout.row_bytes, backed_slots=min(state_rows + 1, 1 + 2 * slots))
         vocabulary = weights.config.vocabulary
         requests = DeviceRequestState.allocate(device, vocab_size=vocabulary, capacity=slots)
@@ -370,6 +402,7 @@ def prepare_rank(snapshot, config, *, rank, group, progress=None, core_storage):
         identity = hashlib.sha256(json.dumps({"text": weights.config.text,
             "quantization": weights.config.quantization, "target_layers": weights.config.target_layers,
             "headers": headers, "world_size": shard.world_size,
+            **({} if config.kv_cache_dtype == "fp8" else {"kv_cache_dtype": config.kv_cache_dtype}),
             "draft": None if weights.config.draft is None else weights.config.draft.text,
             "vision": weights.config.vision if config.vision else None,
             "contract": "minimax-m3.paged-text.v1"}, sort_keys=True).encode()).hexdigest()
@@ -387,9 +420,9 @@ def prepare_rank(snapshot, config, *, rank, group, progress=None, core_storage):
         vision_storage = (VisionScratch.allocate(PATCH_CAPACITIES[-1], shard, device)
                           if config.vision else None)
         prefill_storage = Scratch.allocate(weights.config, shard, config.prefill_chunk_size, 1,
-                                           device)
+                                           device, kv_cache_dtype=pool.kv_cache_dtype)
         decode_storage = Scratch.allocate(weights.config, shard, decode_tokens, decode_samples,
-                                          device)
+                                          device, kv_cache_dtype=pool.kv_cache_dtype)
         draft_storage = None
         if config.dspark:
             from .draft import DraftScratch
@@ -581,8 +614,8 @@ def prepare_rank(snapshot, config, *, rank, group, progress=None, core_storage):
         continuation_bytes=pool.backing.nbytes, state_rows=state_rows,
         preparation_state_rows=int(pool.memory_capacity[0].item()),
         preparation_state_bytes=int(pool.memory_capacity[0].item()) * layout.row_bytes,
-        pages=pages, page_bytes=page_bytes(weights.config, shard), page_tokens=PAGE_TOKENS,
-        kv_bytes=pages * page_bytes(weights.config, shard), kv_dtype="float8_e4m3fn",
+        pages=pages, page_bytes=bytes_per_page, page_tokens=PAGE_TOKENS,
+        kv_bytes=pages * bytes_per_page, kv_dtype="nvfp4_4o6k" if config.kv_cache_dtype == "nvfp4" else "float8_e4m3fn",
         operator_scratch_bytes=arena.nbytes, graph_buffer_bytes=0,
         private_buffer_bytes=0, graphs=len(graphs), prefill_capacities=prefills,
         free_device_bytes=free, total_device_bytes=total, allocated_tensor_bytes=torch.cuda.memory_allocated(device),

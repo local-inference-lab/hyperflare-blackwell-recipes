@@ -564,7 +564,8 @@ def test_window_attention_tuning_uses_backed_continuation_rows(recipe, mode, tmp
             assert key[:expected].float().count_nonzero() == 0
             assert int(pool.memory_capacity[1]) == 7
         else:
-            assert operation.tuning_page_count == prepared.staged_key.shape[0]
-            assert prepared.staged_key.untyped_storage().data_ptr() != region.address
+            assert operation.tuning_page_count == prepared.staged_key_shape[0]
+            assert operation.arguments["k_cache"] is None
+            assert operation.arguments["v_cache"] is None
     torch.cuda.synchronize()
     storage.close()

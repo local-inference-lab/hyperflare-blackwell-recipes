@@ -759,15 +759,16 @@ class SpeculativePreparation:
 
         # The anchor predicts the first draft, so a block holds one position per draft.
         self.block_size, self.logit_offset = max(1, draft_tokens), 0
-        context_type, draft_type, scratch_type = PreparedContext, PreparedDraft, DraftScratch
+        context_type, draft_type, allocate_scratch = PreparedContext, PreparedDraft, DraftScratch.allocate
         if weights.config.draft.window is None:
-            from hyperflare_recipes.recipes.kimi31.dspark import DraftScratch as scratch_type
+            from hyperflare_recipes.recipes.kimi31.dspark import DraftScratch as MLADraftScratch
             from hyperflare_recipes.recipes.kimi31.dspark import PreparedContext as context_type
             from hyperflare_recipes.recipes.kimi31.dspark import PreparedDraft as draft_type
 
-            context_type = partial(context_type, context=collectives["context"])
-            draft_type = partial(draft_type, context=collectives["context"],
-                                 latents=collectives["latent_runtimes"][-1])
+            context = collectives["context"]
+            allocate_scratch = partial(MLADraftScratch.allocate, context_size=context.shards.world)
+            context_type = partial(context_type, context=context)
+            draft_type = partial(draft_type, context=context, latents=collectives["latent_runtimes"][-1])
         draft_kwargs = dict(block=self.block_size, embedding_runtime=collectives["embedding_runtime"])
         if draft_type is PreparedDraft:
             draft_kwargs["row_tuning"] = decoder_buffers.row_tuning
@@ -778,7 +779,7 @@ class SpeculativePreparation:
         self.rng = SpeculativeRngState.allocate(pool.backing.device, capacity=requests.capacity)
         self.generation, self.offset = (persistent_zeros(requests.generation.shape, requests.generation.dtype,
             requests.generation.device) for _ in range(2))
-        self.draft_scratch = scratch_type.allocate(weights.config, weights.shard,
+        self.draft_scratch = allocate_scratch(weights.config, weights.shard,
             requests.capacity * self.block_size, self.block_size, pool.backing.device)
 
     def release_examples(self):

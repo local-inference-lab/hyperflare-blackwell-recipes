@@ -31,7 +31,8 @@ from .weight_gather import (
     AttentionWeightGatherer, full_kda_template, full_mla_template,
 )
 
-from .decoder import LayerScratch, PreparedGlmLayer
+from hyperflare_recipes.components.moe import slice_valid_tokens
+from .decoder import LayerScratch, PreparedGlmLayer, _pipelined_mlp_valid_tokens
 from .kda import (
     KDAScratch, ROW_SHARD_SCAN_SHAPE, row_shard_halo_shape, row_shard_sinit_shape,
 )
@@ -250,7 +251,7 @@ def _split_recurrent_metadata(metadata: DeltaMetadata, half: int) -> tuple[Delta
     # ConcatKernel cannot alias len_a/len_b inside query_start_loc and prematurely reuse its pool slot.
     qsl_scale = torch.arange(2, dtype=torch.int32, device=live.device)
 
-    len_a = live.clamp(0, half).to(torch.int32)
+    len_a = slice_valid_tokens(live, 0, half)
     has_a = active & (len_a > 0)
     ckpt_a = (metadata.checkpoint_offsets > 0) & (metadata.checkpoint_offsets <= half)
     meta_a = DeltaMetadata(
@@ -267,7 +268,7 @@ def _split_recurrent_metadata(metadata: DeltaMetadata, half: int) -> tuple[Delta
         num_tokens=len_a,
     )
 
-    len_b = (live - half).clamp(0, half).to(torch.int32)
+    len_b = slice_valid_tokens(live, half, half)
     has_b = active & (len_b > 0)
     ckpt_b = metadata.checkpoint_offsets > half
     meta_b = DeltaMetadata(
@@ -554,7 +555,7 @@ class PreparedDecoder:
                 contiguous_shards=self.contiguous_shards,
                 mlp_quarters=self.mlp_quarters,
                 gathered_mlp=gathered_mlp,
-                num_valid_tokens=metadata.recurrent.num_tokens if gathered_input is None else None,
+                num_valid_tokens=metadata.recurrent.num_tokens,
                 steering=steering)
             self.layers.append(layer)
             if progress is not None:
@@ -754,6 +755,9 @@ class PreparedDecoder:
                 emb_b[:, None, :].expand(-1, 4, -1).contiguous(),
             )
         meta_a, meta_b = _split_recurrent_metadata(metadata.recurrent, self.half_tokens)
+        mlp_valid_tokens = _pipelined_mlp_valid_tokens(
+            metadata.recurrent.num_tokens, half_tokens=self.half_tokens, shard_tokens=emb_a.shape[0],
+            contiguous_shards=self.contiguous_shards, slices=len(incoming))
         pos_a = pos_b = None
         if metadata.indexed is not None:
             pos_a = torch.index_select(metadata.indexed.positions, 0, self.shard_rows_a)
@@ -810,6 +814,7 @@ class PreparedDecoder:
                 scale_a=scale_a,
                 scale_b=scale_b,
                 full_scale=full_scale,
+                mlp_valid_tokens=mlp_valid_tokens,
             )
             cur_weights = None
             if len(result) == 3:

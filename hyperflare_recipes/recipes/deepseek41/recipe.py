@@ -223,6 +223,16 @@ class DeepSeek41Parameters(RecipeParameters):
         help="path to a safetensors steering sidecar removing a layer direction from attention and shared-expert outputs, scaled per request by core_parameters.steering_scale in [0, 1]",
         status_label=lambda v: f"steering sidecar ({Path(v).name})" if v else None,
     )
+    engram_presharded: str | None = param(
+        None,
+        flag="--engram-presharded",
+        metavar="PATH",
+        value_type=str,
+        group="advanced options",
+        scope=ParameterScope.COMBINE,
+        help="path to a JSON manifest mapping DeepSeek V4.1 Engram layers and canonical LCM buckets to pre-sharded blob spans (omitting unsharded Engram shards)",
+        status_label=lambda v: f"pre-sharded Engram ({Path(v).name})" if v else None,
+    )
     packed_prefill: bool = param(
         False,
         flag="--packed-prefill",
@@ -603,6 +613,14 @@ class DeepSeek41Parameters(RecipeParameters):
                 raise UsageError(f"--steering-sidecar file does not exist: {sidecar_path}")
             if context.world_size == 1 and any(gpu.capability == (10, 3) for gpu in context.gpus):
                 raise UsageError("reference SM103 preparation does not support --steering-sidecar")
+        if self.engram_presharded is not None:
+            engram_manifest = Path(self.engram_presharded).expanduser()
+            if not engram_manifest.is_file():
+                raise UsageError(f"--engram-presharded file does not exist: {engram_manifest}")
+            if context.world_size == 1 and any(gpu.capability == (10, 3) for gpu in context.gpus):
+                raise UsageError("reference SM103 preparation does not support --engram-presharded")
+            if _is_exl3_checkpoint(context.checkpoint):
+                raise UsageError("DeepSeek V4.1 EXL3 checkpoints do not support --engram-presharded")
         if self.row_shard_attention and not self.row_shard_prefill:
             raise UsageError("--row-shard-attention requires --row-shard-prefill")
         if self.tiered_moe_offload.enabled and self.row_shard_prefill and not self._is_unified_offload_export(context):
@@ -730,7 +748,8 @@ class DeepSeek41Parameters(RecipeParameters):
             # TP=2 resident 2.35 bpw TrellisMX keeps ~1.95 GiB free before tuning on 96 GiB
             # discrete GPUs, where _TUNING_GROWTH_BYTES (1 GiB) reserves physical headroom; on
             # unified-memory GPUs (>16 GiB), tight integrated preparation zeroes that 1 GiB
-            # growth reserve while host_memory retains the 8 GiB OS headroom, checkpoint and
+            # growth reserve (and caps integrated host headroom at 2 GiB during tuning and
+            # forward compilation on >64 GiB TP=2 resident TrellisMX), checkpoint and
             # sidecar page cache is dropped after load, and plan.reserve_bytes still adds on top.
             return 0
         if (
@@ -886,6 +905,18 @@ class DeepSeek41Parameters(RecipeParameters):
                 raise UsageError(f"failed to read --steering-sidecar file {sidecar_path}: {exc}") from exc
             steering_sha = digest
             entries.append(("deepseek41.steering_sidecar_sha256", ParameterScope.TARGET_WEIGHT, digest))
+        if self.engram_presharded is not None:
+            from hashlib import file_digest
+
+            engram_manifest = Path(self.engram_presharded).expanduser()
+            if not engram_manifest.is_file():
+                raise UsageError(f"--engram-presharded file does not exist: {engram_manifest}")
+            try:
+                with engram_manifest.open("rb") as manifest_file:
+                    engram_digest = file_digest(manifest_file, "sha256").hexdigest()
+            except OSError as exc:
+                raise UsageError(f"failed to read --engram-presharded file {engram_manifest}: {exc}") from exc
+            entries.append(("deepseek41.engram_presharded_sha256", ParameterScope.TARGET_WEIGHT, engram_digest))
         if self.speculation is None:
             entries = [item for item in entries if item[0] != "speculation.vocabulary_parallel_sampling"]
         policy = self.resolve_policy(context)

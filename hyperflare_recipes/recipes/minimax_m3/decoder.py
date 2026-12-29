@@ -28,12 +28,14 @@ from hyperflare_recipes.components.linear import QuantizedProjection, Unquantize
 from hyperflare_recipes.components.mlp import MLPScratch, PreparedMLP
 from hyperflare_recipes.components.moe import PreparedRoutedExperts, PreparedRouter, RouterScratch
 from hyperflare_recipes.components.msa_attention import PreparedMSAIndexer, PreparedPackedAttention
-from hyperflare_recipes.components.paged_attention import PreparedPagedAttention
+from hyperflare_recipes.components.paged_attention import PreparedPagedAttention, PreparedPagedKVWriter
 from hyperflare_recipes.components.paged_schedule import PreparedPagedSchedules
 from hyperflare_recipes.components.rms_norm import PreparedIndexedRMSNorm, PreparedRMSNorm
 from ignition.components.state import save_hidden
 from hyperflare_recipes.components.vocabulary import PreparedVocabularyProjection
 from ignition.preparation.persistent import persistent_copy
+
+from .config import PAGE_TOKENS
 
 
 def projection(source, weight, output, *, session, name, workspace):
@@ -51,24 +53,31 @@ class AttentionScratch:
     selected: torch.Tensor
     attended: torch.Tensor
     output: torch.Tensor
+    write_rows: tuple[torch.Tensor, torch.Tensor, torch.Tensor] | None
 
     @classmethod
-    def allocate(cls, config, shard, tokens, *, device):
+    def allocate(cls, config, shard, tokens, *, device, kv_cache_dtype="fp8"):
         c = config.text
         heads, kv = c["num_attention_heads"] // shard.world_size, c["num_key_value_heads"] // shard.world_size
         dim = c["head_dim"]
         def zeros(shape, dtype):
             return torch.zeros(shape, dtype=dtype, device=device)
+        write_rows = None
+        if kv_cache_dtype == "nvfp4":
+            # Declaration slots are shared across layers and must never address live pages.
+            write_rows = (zeros((tokens, kv, dim), torch.bfloat16), zeros((tokens, kv, dim), torch.bfloat16),
+                          torch.full((tokens,), -1, dtype=torch.int64, device=device))
         return cls(zeros((tokens, (heads + 3 * kv + 1) * dim), torch.bfloat16),
             zeros((tokens, heads, dim), torch.bfloat16),
             zeros((tokens, kv, dim), torch.float8_e4m3fn),
             zeros((kv, tokens, c["sparse_attention_config"]["sparse_topk_blocks"]), torch.int32),
             zeros((tokens, heads * dim), torch.bfloat16),
-            zeros((tokens, config.hidden), torch.bfloat16))
+            zeros((tokens, config.hidden), torch.bfloat16), write_rows)
 
     def rows(self, tokens):
         return type(self)(self.projected[:tokens], self.query[:tokens], self.index_query[:tokens],
-                          self.selected[:, :tokens], self.attended[:tokens], self.output[:tokens])
+                          self.selected[:, :tokens], self.attended[:tokens], self.output[:tokens],
+                          None if self.write_rows is None else tuple(t[:tokens] for t in self.write_rows))
 
 
 @dataclass(frozen=True)
@@ -92,14 +101,14 @@ class Scratch:
     logits: torch.Tensor
 
     @classmethod
-    def allocate(cls, config, shard, tokens, samples, device):
+    def allocate(cls, config, shard, tokens, samples, device, *, kv_cache_dtype="fp8"):
         c = config.text
         def zeros(rows, columns, dtype=torch.bfloat16):
             return torch.zeros((rows, columns), dtype=dtype, device=device)
         embedding = zeros(tokens, config.hidden)
         local_embedding = zeros(tokens, config.hidden // shard.world_size)
         normalized, residual, reduced, partial = (zeros(tokens, config.hidden) for _ in range(4))
-        attention = AttentionScratch.allocate(config, shard, tokens, device=device)
+        attention = AttentionScratch.allocate(config, shard, tokens, device=device, kv_cache_dtype=kv_cache_dtype)
         dense = MLPScratch.allocate(tokens, config.hidden, c["dense_intermediate_size"] // shard.world_size,
                                     device)
         shared = MLPScratch.allocate(tokens, config.hidden, c["shared_intermediate_size"] // shard.world_size,
@@ -121,16 +130,38 @@ class Scratch:
             for name in self.__dataclass_fields__))
 
 
+def _kv_slots(metadata):
+    """Map live packed tokens to the same physical slots as the sparse index writer."""
+    positions, requests = metadata.positions, metadata.requests
+    batch, blocks = metadata.page_table.shape
+    live = (positions >= 0) & (positions < blocks * PAGE_TOKENS) & (requests >= 0) & (requests < batch)
+    columns = (positions // PAGE_TOKENS).clamp(0, blocks - 1)
+    pages = metadata.page_table[requests.clamp(0, batch - 1), columns]
+    return torch.where(live & (pages >= 0), pages.long() * PAGE_TOKENS + positions % PAGE_TOKENS, -1)
+
+
 class PreparedAttention:
     def __init__(self, layer, weights, config, shard, source, scratch, metadata, pool, *, mode,
                  inverse_frequency, session, name, workspace, cache_lengths, schedules=None):
         self.scratch, self.lengths = scratch, cache_lengths
         self.input = projection(source, weights.qkv_index, scratch.projected, session=session,
                                 name=name + ".input", workspace=workspace)
-        key, value, index = (pool.cache(layer, kind) for kind in ("key", "value", "index"))
+        index = pool.cache(layer, "index")
+        self.writer = None
+        scales = {}
+        if getattr(pool, "kv_cache_dtype", "fp8") == "nvfp4":
+            key, ks, value, vs = pool.nvfp4_kv_views(f"layer{layer}", page_tokens=PAGE_TOKENS,
+                kv_heads=config.text["num_key_value_heads"] // shard.world_size, head_dim=config.text["head_dim"])
+            scales = dict(k_scales=ks, v_scales=vs)
+            pack_key, pack_value, write_slots = scratch.write_rows
+            self.writer = PreparedPagedKVWriter(pack_key, pack_value, key, value, write_slots,
+                session=session, name=name + ".cache_write", **scales).functional()
+        else:
+            pack_key = key = pool.cache(layer, "key")
+            pack_value = value = pool.cache(layer, "value")
         self.pack = PreparedPackedAttention(scratch.projected, weights.q_norm, weights.k_norm,
             weights.index_q_norm, weights.index_k_norm, inverse_frequency, metadata,
-            scratch.query, scratch.index_query, key, value, index,
+            scratch.query, scratch.index_query, pack_key, pack_value, index,
             epsilon=config.text["rms_norm_eps"], session=session, name=name + ".norm_rope_write").functional(session=session)
         self.indexer = PreparedMSAIndexer(scratch.index_query, index, metadata.page_table, self.lengths,
             metadata.query_start_loc, metadata.positions, scratch.selected,
@@ -140,13 +171,19 @@ class PreparedAttention:
             self.lengths, metadata.query_start_loc, scratch.attended.view_as(scratch.query),
             selected_blocks=scratch.selected, mode=mode, tuning_page_count=int(pool.memory_capacity[1].item()),
             width=metadata.max_query_tokens if mode == "verify" else 1,
-            session=session, workspace=workspace, name=name + ".attention", schedules=schedules).functional(session=session, cache_seqlens=None, page_table=None, cu_seqlens_q=None, selected_blocks=None, schedule_storage=None)
+            session=session, workspace=workspace, name=name + ".attention", schedules=schedules, **scales).functional(
+                session=session, cache_seqlens=None, page_table=None, cu_seqlens_q=None, selected_blocks=None,
+                schedule_storage=None)
         self.output = projection(scratch.attended, weights.output, scratch.output, session=session,
                                  name=name + ".output", workspace=workspace)
 
-    def __call__(self, source, *, metadata, lengths, schedule_storage):
+    def __call__(self, source, *, metadata, lengths, schedule_storage, slots=None):
         projected = self.input(source)
-        query, index_query = self.pack(projected, metadata)
+        if self.writer is None:
+            query, index_query = self.pack(projected, metadata)
+        else:
+            query, index_query, key, value = self.pack(projected, metadata)
+            self.writer(key, value, _kv_slots(metadata) if slots is None else slots)
         selected = self.indexer(index_query, metadata.page_table, lengths, metadata.query_start_loc, metadata.positions)
         attended = self.attention(query, page_table=metadata.page_table, cache_seqlens=lengths,
             cu_seqlens_q=metadata.query_start_loc, selected_blocks=selected, schedule_storage=schedule_storage)
@@ -359,8 +396,10 @@ class PreparedDecoderLayer:
     def normalize(self, residual, update, normalized):
         return normalized if self.input_norm is None else self.input_norm(residual, update)
 
-    def __call__(self, normalized, residual, *, metadata, lengths, schedule_storage):
-        attended = self.attention(normalized, metadata=metadata, lengths=lengths, schedule_storage=schedule_storage)
+    def __call__(self, normalized, residual, *, metadata, lengths, schedule_storage, slots=None):
+        extra = {"slots": slots} if slots is not None else {}
+        attended = self.attention(normalized, metadata=metadata, lengths=lengths,
+                                  schedule_storage=schedule_storage, **extra)
         if self.attention_reduce is not None:
             attended = self.attention_reduce(attended)
         normalized = (self.post_norm(attended, residual) if self.fused else self.post_norm(residual, attended))
@@ -431,9 +470,11 @@ class CanonicalPreparedLayer:
         self.module.mlp = _FeedForward(feed_forward, ffn_reduction)
         self.module.eval().requires_grad_(False)
 
-    def __call__(self, hidden, *, metadata, lengths, schedule_storage):
+    def __call__(self, hidden, *, metadata, lengths, schedule_storage, slots=None):
         normalized = self.module.input_layernorm(hidden)
-        attended, _ = self.module.self_attn(normalized, metadata=metadata, lengths=lengths, schedule_storage=schedule_storage)
+        extra = {"slots": slots} if slots is not None else {}
+        attended, _ = self.module.self_attn(normalized, metadata=metadata, lengths=lengths,
+                                           schedule_storage=schedule_storage, **extra)
         hidden = hidden + attended
         normalized = self.module.post_attention_layernorm(hidden)
         projected = self.module.mlp.operation(normalized, metadata=metadata)
@@ -442,6 +483,7 @@ class CanonicalPreparedLayer:
 
 class PreparedDecoder:
     sample: bool = True
+    nvfp4_kv: bool = False
 
     def __init__(self, weights, scratch, metadata, pool, *, mode, runtime, embedding_runtime,
                  vocabulary_runtime, coordinator, session, name, workspace, overlap=True, vision=None, sample=True,
@@ -454,8 +496,9 @@ class PreparedDecoder:
         self.vision = vision if mode == "prefill" else None
         self.auxiliary = scratch.auxiliary
         self.cache_lengths = (torch.zeros_like(metadata.lengths))
-        self.schedules = PreparedPagedSchedules(self.cache_lengths, metadata.query_start_loc,
-            len(weights.layers))
+        self.nvfp4_kv = getattr(pool, "kv_cache_dtype", "fp8") == "nvfp4"
+        self.schedules = (None if self.nvfp4_kv else
+                          PreparedPagedSchedules(self.cache_lengths, metadata.query_start_loc, len(weights.layers)))
         c = weights.config.text
         self.embedding = PreparedShardedEmbedding(weights.embedding, metadata.token_ids,
             scratch.local_embedding, scratch.embedding, runtime=embedding_runtime, coordinator=coordinator,
@@ -487,8 +530,9 @@ class PreparedDecoder:
                 prepared = CanonicalPreparedLayer(index, attention, feed_forward, layer, weights.config, scratch,
                     runtime=runtime, coordinator=coordinator, session=session, name=prefix)
             self.layers.append(prepared)
-        self.schedules.finalize(session)
-        self.schedules.functional(session=session)
+        if self.schedules is not None:
+            self.schedules.finalize(session)
+            self.schedules.functional(session=session)
         if self.sample:
             self.norm = PreparedIndexedRMSNorm(scratch.residual, metadata.sample_indices, weights.norm, scratch.hidden,
                 eps=c["rms_norm_eps"], zero_centered=True, session=session, name=name + ".norm").functional()
@@ -502,7 +546,8 @@ class PreparedDecoder:
 
     def __call__(self, metadata):
         lengths = torch.where(metadata.lengths > 0, (metadata.starts + metadata.lengths).int(), 0)
-        schedule_storage = self.schedules(lengths, metadata.query_start_loc)
+        schedule_storage = self.schedules(lengths, metadata.query_start_loc) if self.schedules is not None else None
+        slots = _kv_slots(metadata) if self.nvfp4_kv else None
         local = self.embedding.lookup(token_ids=metadata.token_ids, num_rows=metadata.live_counts[:1])
         if self.vision is not None:
             self.vision.inject(metadata, local)
@@ -515,13 +560,14 @@ class PreparedDecoder:
                 normalized = layer.normalize(residual, update, normalized)
                 if index in self.taps:
                     auxiliary[:, self.taps[index]].copy_(residual)
-                normalized, update = layer(normalized, residual, metadata=metadata, lengths=lengths, schedule_storage=schedule_storage)
+                normalized, update = layer(normalized, residual, metadata=metadata, lengths=lengths,
+                                           schedule_storage=schedule_storage, slots=slots)
             if update is not None:
                 residual.add_(update)
             hidden = residual
         else:
             for index, layer in enumerate(self.layers):
-                hidden = layer(hidden, metadata=metadata, lengths=lengths, schedule_storage=schedule_storage)
+                hidden = layer(hidden, metadata=metadata, lengths=lengths, schedule_storage=schedule_storage, slots=slots)
                 if index + 1 in self.taps:
                     auxiliary[:, self.taps[index + 1]].copy_(hidden)
         if len(self.layers) in self.taps:

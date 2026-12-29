@@ -140,6 +140,12 @@ class PreparedLingMLA:
         uses_dcp_collectives = (
             dcp is not None and dcp_world > 1 and dcp.heads is not None
         )
+        requires_lse = (mode == "prefill") or uses_dcp_collectives
+        effective_return_lse = requires_lse if return_lse is None else bool(return_lse)
+        if requires_lse and not effective_return_lse:
+            raise ValueError(
+                "PreparedLingMLA requires return_lse=True for prefill and DCP collective modes"
+            )
         attn_heads = local_heads * dcp_world if uses_dcp_collectives else local_heads
 
         self.weights = weights
@@ -271,11 +277,6 @@ class PreparedLingMLA:
             else self.pool_topk * GROUP
         )
         attn_mode = "decode" if mode == "decode" else "extend"
-        effective_return_lse = (
-            ((mode == "prefill") or uses_dcp_collectives)
-            if return_lse is None
-            else bool(return_lse)
-        )
         self._return_lse = effective_return_lse
         # PreparedLseReduceScatter requires natural-log LSE (is_lse_base_on_e=True).
         self.lse_scale = (

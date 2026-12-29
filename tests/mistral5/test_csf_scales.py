@@ -7,7 +7,7 @@ from __future__ import annotations
 
 import os
 from dataclasses import replace
-from types import SimpleNamespace
+from types import MethodType, SimpleNamespace
 
 import pytest
 import torch
@@ -19,6 +19,7 @@ from hyperflare_recipes.parameters import (
 )
 from hyperflare_recipes.recipes.mistral5 import bootstrap as m5_bootstrap
 from hyperflare_recipes.recipes.mistral5 import weights as m5_weights
+from hyperflare_recipes.recipes.mistral5.config import Mistral5Config
 from hyperflare_recipes.recipes.mistral5.recipe import (
     Mistral5Parameters,
     RECIPE,
@@ -27,11 +28,24 @@ from ignition.errors import UsageError
 from ignition.parameters import ParameterContext
 
 
-def _synthetic_flash_cfg() -> SimpleNamespace:
-    return SimpleNamespace(
-        moe=SimpleNamespace(num_experts=512, expert_latent_dim=1536, expert_hidden_dim=7168),
+def _synthetic_flash_cfg(
+    *,
+    num_experts: int = 512,
+    expert_latent_dim: int = 1536,
+    expert_hidden_dim: int = 7168,
+) -> SimpleNamespace:
+    cfg = SimpleNamespace(
+        moe=SimpleNamespace(
+            num_experts=num_experts,
+            expert_latent_dim=expert_latent_dim,
+            expert_hidden_dim=expert_hidden_dim,
+        ),
+        pruned_expert_hidden_dims={},
         squared_relu_tanh_clamp_scale=16.0,
     )
+    cfg.expert_hidden_dim_for_block = MethodType(Mistral5Config.expert_hidden_dim_for_block, cfg)
+    cfg.partition_routed_experts = MethodType(Mistral5Config.partition_routed_experts, cfg)
+    return cfg
 
 
 def test_expert_scale_compression_cli_and_offload_rejection() -> None:
@@ -290,10 +304,7 @@ def test_mistral5_csf_core_storage_transient_and_poisoned_scratch_cuda() -> None
         sources[f"{ep}.w2.weight"] = torch.randint(0, 256, (latent, inter // 2), dtype=torch.uint8)
         sources[f"{ep}.w2.weight_scale"] = torch.randint(115, 123, (latent, inter // 32), dtype=torch.uint8)
 
-    cfg = SimpleNamespace(
-        moe=SimpleNamespace(num_experts=e, expert_latent_dim=latent, expert_hidden_dim=inter),
-        squared_relu_tanh_clamp_scale=16.0,
-    )
+    cfg = _synthetic_flash_cfg(num_experts=e, expert_latent_dim=latent, expert_hidden_dim=inter)
 
     def _load(encoding: str | None, core_storage: CoreStorage):
         loader = object.__new__(m5_weights.Mistral5WeightLoader)

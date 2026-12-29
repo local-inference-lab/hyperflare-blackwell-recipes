@@ -1,7 +1,7 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 Flare community contributors
 # SPDX-License-Identifier: Apache-2.0
 
-"""GLM KDA decode projection partitions, BF16 boundaries and SM120 compilation."""
+"""GLM KDA decode projection partitions, BF16 boundaries and SM120/SM121 compilation."""
 
 import json
 import os
@@ -108,8 +108,9 @@ def test_mixed_input_preserves_mxfp8_and_excludes_incompatible_gates():
     assert decode_projection_weights(x[:, :2048].contiguous(), weights, 16) is None
 
 
+@pytest.mark.parametrize("cc", [120, 121])
 @pytest.mark.parametrize("heads", [16, 32, 64])
-def test_decode_gates_sm120_compilation(heads):
+def test_decode_gates_sm12x_compilation(cc, heads):
     for kernel, constants in (
         (_gate_inputs, {"HEADS": heads, "ROWS": 4}),
         (_gate_outputs, {"HEADS": heads, "ROWS": 4, "BLOCK": 64}),
@@ -117,7 +118,7 @@ def test_decode_gates_sm120_compilation(heads):
         signature = {key: "*bf16" for key in kernel.arg_names if key not in constants}
         attrs = {(i,): [["tt.divisibility", 16]] for i in range(len(signature))}
         source = ASTSource(kernel, signature=signature, constexprs=constants, attrs=attrs)
-        compiled = triton.compile(source, target=GPUTarget("cuda", 120, 32))
+        compiled = triton.compile(source, target=GPUTarget("cuda", cc, 32))
         assert compiled.asm["cubin"]
 
 
@@ -155,7 +156,7 @@ def _check_projections(heads, rows, device):
     if device == "cpu":
         actual = _interpret(x, gates, heads)
     else:
-        outputs = [x.new_empty((rows, n)) for n in (heads + 256, heads * 128, heads * 128)]
+        outputs = [x.new_full((rows, n), float("nan")) for n in (heads + 256, heads * 128, heads * 128)]
         side = DecodeGates(gates, outputs, None)
         side.finish(side.start(x), x)
         actual = outputs
@@ -181,15 +182,16 @@ def test_decode_fusion_gate_envelope_and_fallbacks(monkeypatch):
 
     cuda_dev = torch.device("cuda:0")
     cpu_dev = torch.device("cpu")
-    monkeypatch.setattr(torch.cuda, "get_device_capability", lambda dev=None: (12, 0))
-    for heads, rows in ((16, 1), (16, 4), (32, 1), (32, 4), (64, 1), (64, 4)):
-        assert should_fuse_decode_projections("decode", rows, heads, cuda_dev) is True
-    for heads, rows in ((16, 0), (16, 5), (16, 8), (32, 5), (32, 8), (64, 5), (64, 8)):
-        assert should_fuse_decode_projections("decode", rows, heads, cuda_dev) is False
-    assert should_fuse_decode_projections("prefill", 1, 16, cuda_dev) is False
-    assert should_fuse_decode_projections("decode", 1, 16, cpu_dev) is False
+    for cap in ((12, 0), (12, 1)):
+        monkeypatch.setattr(torch.cuda, "get_device_capability", lambda dev=None, c=cap: c)
+        for heads, rows in ((16, 1), (16, 4), (32, 1), (32, 4), (64, 1), (64, 4)):
+            assert should_fuse_decode_projections("decode", rows, heads, cuda_dev) is True
+        for heads, rows in ((16, 0), (16, 5), (16, 8), (32, 5), (32, 8), (64, 5), (64, 8)):
+            assert should_fuse_decode_projections("decode", rows, heads, cuda_dev) is False
+        assert should_fuse_decode_projections("prefill", 1, 16, cuda_dev) is False
+        assert should_fuse_decode_projections("decode", 1, 16, cpu_dev) is False
 
-    for cap in ((10, 3), (12, 1), (9, 0)):
+    for cap in ((10, 3), (9, 0), (12, 2)):
         monkeypatch.setattr(torch.cuda, "get_device_capability", lambda dev=None, c=cap: c)
         assert should_fuse_decode_projections("decode", 1, 16, cuda_dev) is False
 
@@ -291,14 +293,15 @@ def _runs_concurrently(graph):
     return len(ready) > 1
 
 
-@pytest.mark.skipif(os.environ.get("FLARE_RUN_CUDA_TESTS") != "1", reason="requires an assigned SM120 GPU")
+@pytest.mark.skipif(os.environ.get("FLARE_RUN_CUDA_TESTS") != "1", reason="requires an assigned SM120/SM121 GPU")
 @pytest.mark.parametrize("heads,rows", [(16, 4), (32, 4), (64, 4)])
 def test_decode_gate_projections_overlapped_compiled_cuda_graph_replay(heads, rows):
-    if torch.cuda.get_device_capability() != (12, 0):
-        pytest.skip("GLM fused gate projections require SM120")
+    if torch.cuda.get_device_capability() not in ((12, 0), (12, 1)):
+        pytest.skip("GLM fused gate projections require SM120 or SM121")
     from ignition.preparation.compilation import compile_forward
 
     device = torch.device("cuda")
+    assert should_fuse_decode_projections("decode", rows, heads, device) is True
     x, matrices = _case(heads, rows, "cuda")
     beta, fa, ga, fb, gb = matrices
     gates = (torch.cat((beta, fa)), ga, fb, gb)
@@ -337,19 +340,20 @@ def test_decode_gate_projections_overlapped_compiled_cuda_graph_replay(heads, ro
         graph.reset()
 
 
-@pytest.mark.skipif(os.environ.get("FLARE_RUN_CUDA_TESTS") != "1", reason="requires an assigned SM120 GPU")
+@pytest.mark.skipif(os.environ.get("FLARE_RUN_CUDA_TESTS") != "1", reason="requires an assigned SM120/SM121 GPU")
 @pytest.mark.parametrize("heads,rows", CASES)
 def test_decode_gate_projections_cuda(heads, rows):
-    if torch.cuda.get_device_capability() != (12, 0):
-        pytest.skip("GLM fused gate projections require SM120")
+    if torch.cuda.get_device_capability() not in ((12, 0), (12, 1)):
+        pytest.skip("GLM fused gate projections require SM120 or SM121")
+    assert should_fuse_decode_projections("decode", rows, heads, torch.device("cuda")) is True
     _check_projections(heads, rows, "cuda")
 
 
-@pytest.mark.skipif(os.environ.get("FLARE_RUN_CUDA_TESTS") != "1", reason="requires an assigned SM120 GPU")
+@pytest.mark.skipif(os.environ.get("FLARE_RUN_CUDA_TESTS") != "1", reason="requires an assigned SM120/SM121 GPU")
 @pytest.mark.parametrize("heads,rows", [(16, 4), (32, 4), (64, 4)])
 def test_decode_gate_projections_cuda_graph_replay(heads, rows):
-    if torch.cuda.get_device_capability() != (12, 0):
-        pytest.skip("GLM fused gate projections require SM120")
+    if torch.cuda.get_device_capability() not in ((12, 0), (12, 1)):
+        pytest.skip("GLM fused gate projections require SM120 or SM121")
     x, matrices = _case(heads, rows, "cuda")
     beta, fa, ga, fb, gb = matrices
     gates = (torch.cat((beta, fa)), ga, fb, gb)
@@ -359,7 +363,7 @@ def test_decode_gate_projections_cuda_graph_replay(heads, rows):
         side.finish(side.start(x), x)
     torch.cuda.synchronize()
     for out in outputs:
-        out.zero_()
+        out.fill_(float("nan"))
     graph = torch.cuda.CUDAGraph()
     try:
         with torch.cuda.graph(graph):

@@ -414,8 +414,8 @@ def test_concurrent_projection_chain_sliced_edges_multitoken_cuda():
 def test_glm53_kda_fused_vs_unfused_prepared_parity(heads, tokens, dense_input, monkeypatch):
     _require_cuda()
     device = torch.device("cuda:0")
-    if torch.cuda.get_device_capability(device) != (12, 0):
-        pytest.skip("GLM fused KDA gate projections require SM120")
+    if torch.cuda.get_device_capability(device) not in ((12, 0), (12, 1)):
+        pytest.skip("GLM fused KDA gate projections require SM120 or SM121")
     import hyperflare_recipes.recipes.glm53.kda as kda_mod
 
     torch.manual_seed(400 + heads * 13 + tokens + int(dense_input))
@@ -470,8 +470,8 @@ def test_glm53_kda_fused_vs_unfused_prepared_parity(heads, tokens, dense_input, 
 def test_glm53_kda_fused_vs_unfused_mtp_records_parity(heads, tokens, monkeypatch):
     _require_cuda()
     device = torch.device("cuda:0")
-    if torch.cuda.get_device_capability(device) != (12, 0):
-        pytest.skip("GLM fused KDA gate projections require SM120")
+    if torch.cuda.get_device_capability(device) not in ((12, 0), (12, 1)):
+        pytest.skip("GLM fused KDA gate projections require SM120 or SM121")
     import hyperflare_recipes.recipes.glm53.kda as kda_mod
     from hyperflare_recipes.recipes.glm53.kda import KDARecords
 

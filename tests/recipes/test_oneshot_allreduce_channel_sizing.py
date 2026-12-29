@@ -111,7 +111,7 @@ def test_deepseek4_local_channels_size_oneshot_from_actual_callers(
         lambda group, device, **kwargs: gathers.append(kwargs) or object(),
     )
     ipc = object()
-    collective, prefill, vocabulary, markov = ds4_bootstrap._collective_runtimes(
+    collective, prefill, vocabulary = ds4_bootstrap._collective_runtimes(
         config,
         None,
         None,
@@ -120,7 +120,7 @@ def test_deepseek4_local_channels_size_oneshot_from_actual_callers(
     )
     assert collective is not None
     assert vocabulary is not None
-    assert markov is not None
+    assert len(gathers) == 1
     expected_oneshot = min(prefill_chunk, 768) if prefill_chunk < 1024 else 512
     assert config.all_reduce_tokens == expected_oneshot
     assert reductions == [{"max_tokens": expected_oneshot, "hidden_size": 4096, "ipc": ipc}]

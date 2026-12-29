@@ -11,7 +11,7 @@ import torch
 
 from hyperflare_recipes.components.msa_attention import PreparedPackedAttention
 from hyperflare_recipes.components.msa_attention import PreparedMSAIndexer
-from hyperflare_recipes.components.paged_attention import PreparedPagedAttention
+from hyperflare_recipes.components.paged_attention import PreparedPagedAttention, PreparedPagedKVWriter
 from hyperflare_recipes.components.paged_batch import Metadata
 from ignition.preparation.compilation import compile_forward
 from ignition.preparation.tuning import RecordedPreparationSession
@@ -177,6 +177,133 @@ def test_packed_gemma_rope_index_cache_graph(cache_dtype, start, separate_index_
         )
         torch.testing.assert_close(vc.float(), expected_v.float(), rtol=0, atol=0)
         torch.testing.assert_close(ik.float(), expected_i.float(), rtol=0, atol=0)
+        graph.reset()
+
+
+@pytest.mark.parametrize("mode,width,counts", [
+    ("prefill", 128, (128,)), ("decode", 1, (1,)), ("verify", 8, (8,)),
+    pytest.param("decode", 1, (1, 0, 1, 1), id="ragged-decode-hole"),
+    pytest.param("verify", 8, (3, 5), id="ragged-verify"),
+])
+@torch.no_grad()
+def test_nvfp4_msa_replay_uses_live_selected_blocks(mode, width, counts):
+    from hyperflare_recipes.recipes.minimax_m3.decoder import _kv_slots
+    from tests.components.test_paged_nvfp4_cuda import _dequantize_nvfp4_4o6k, _require_sm120_sm121, _sdpa_reference
+
+    _require_sm120_sm121()
+
+    device = torch.device("cuda", 0)
+    torch.manual_seed(413)
+    batch = len(counts)
+    rows, live = batch * width, sum(counts)
+    # Each request maps its prefix to an odd page and its live tokens to the preceding even page.
+    pages = torch.arange(2 * batch, dtype=torch.int32, device=device).view(batch, 2).flip(1)
+    metadata = Metadata.pack(torch.full((batch,), 128, device=device), torch.tensor(counts, dtype=torch.int32, device=device),
+        torch.arange(batch, device=device), pages, torch.zeros((batch, width), dtype=torch.int64, device=device),
+        torch.tensor([batch], device=device), token_capacity=rows)
+    lengths = torch.where(metadata.lengths > 0, 128 + metadata.lengths, 0)
+    slots = _kv_slots(metadata)
+    if live < rows:
+        assert (metadata.positions[live:] == -1).all() and (slots[live:] == -1).all()
+    selected = torch.full((1, rows, 16), -1, dtype=torch.int32, device=device)
+    selected[:, :live, 0] = 1
+    projected = torch.zeros(rows, 20 * 128, dtype=torch.bfloat16, device=device)
+    projected[:, 16 * 128:17 * 128] = 1
+    projected[:, 17 * 128:18 * 128] = 6
+    projected[:, -128:] = 1
+    norms = tuple(projected.new_zeros(128) for _ in range(4))
+    inverse = torch.ones(32, device=device)
+    q = projected.new_empty((rows, 16, 128))
+    iq = torch.empty((rows, 1, 128), dtype=torch.float8_e4m3fn, device=device)
+    # Keep a leading guard page before slot 0 so negative-slot writes fail the sentinel check.
+    index_backing = torch.zeros((2 * batch + 1, 128, 128), dtype=iq.dtype, device=device)
+    index = index_backing[1:]
+    k, v = (projected.new_empty((rows, 1, 128)) for _ in range(2))
+    kv_backing = tuple(
+        torch.zeros((2 * batch + 1, 128, 1, d), dtype=torch.uint8, device=device) for d in (64, 8, 64, 8)
+    )
+    key, ks, value, vs = (plane[1:] for plane in kv_backing)
+    backing_planes = (*kv_backing, index_backing)
+    with RecordedPreparationSession(device=device, checkpoint="msa-nvfp4", workload_schema="msa",
+                                    numerical_policy="default", autotune_effort="off") as session:
+        arena = ScratchArena(device)
+        session.register_scratch(arena)
+        pack = PreparedPackedAttention(projected, *norms, inverse, metadata, q, iq, k, v, index,
+            epsilon=1e-6, session=session, name="pack").functional(session=session)
+        write = PreparedPagedKVWriter(k, v, key, value, slots, k_scales=ks, v_scales=vs,
+            session=session, name="write").functional()
+        attend = PreparedPagedAttention(q, key, value, metadata.page_table, lengths, metadata.query_start_loc,
+            torch.empty_like(q), k_scales=ks, v_scales=vs, mode=mode, width=width, selected_blocks=selected,
+            session=session, workspace=arena, name="read").functional(session=session, selected_blocks=None)
+        session.tune()
+
+        def step():
+            query, _, key_rows, value_rows = pack(projected, metadata)
+            write(key_rows, value_rows, slots)
+            return attend(query, selected_blocks=selected), query, key_rows, value_rows
+
+        compiled = compile_forward(step)
+        compiled()
+        graph = torch.cuda.CUDAGraph()
+        with session.capture(), torch.cuda.graph(graph):
+            output, query, key_rows, value_rows = compiled()
+        session.freeze()
+        expected_writes = torch.zeros((2 * batch + 1, 128), dtype=torch.bool, device=device)
+        expected_writes[1::2] = torch.arange(128, device=device) < metadata.lengths[:, None]
+        for block in (1, 0):
+            selected[:, :live, 0] = block
+            # Nonzero padding exposes stray zero writes. The prefix-only read needs zero values.
+            sentinel = 0x5A if block else 0
+            for plane in backing_planes:
+                plane.view(torch.uint8).fill_(sentinel)
+            torch.cuda.synchronize(device)
+            allocated = torch.cuda.memory_allocated(device)
+            allocations = torch.cuda.memory_stats(device)["allocation.all.allocated"]
+            for _ in range(3):
+                graph.replay()
+            torch.cuda.synchronize(device)
+            assert torch.cuda.memory_allocated(device) == allocated
+            assert torch.cuda.memory_stats(device)["allocation.all.allocated"] == allocations
+            actual = output[:live].float()
+            torch.testing.assert_close(actual, torch.full_like(actual, 6. * block), atol=.05, rtol=.02)
+            for plane in backing_planes:
+                written = (plane.view(torch.uint8) != sentinel).flatten(2).any(-1)
+                assert torch.equal(written, expected_writes)
+
+        # A nonempty prefix makes even single-token decode sensitive to the query and key scores.
+        projected.normal_(std=.25)
+        for data, scales in ((key, ks), (value, vs)):
+            data[1::2].random_(0, 256)
+            scales[1::2].view(torch.float8_e4m3fn).fill_(.125)
+        x = projected[:live].view(live, 20, 128)
+        qk = torch.nn.functional.rms_norm(x[:, :17].float(), (128,), eps=1e-6)
+        angle = metadata.positions[:live, None, None].float() * inverse
+        cos, sin = angle.cos().bfloat16().float(), angle.sin().bfloat16().float()
+        a, b = qk[..., :32].clone(), qk[..., 32:64].clone()
+        qk[..., :32], qk[..., 32:64] = a * cos - b * sin, b * cos + a * sin
+        for include_live in (False, True):
+            selected[:, :live, 1] = 1 if include_live else -1
+            graph.replay()
+            torch.testing.assert_close(query[:live], qk[:, :16].bfloat16(), atol=.008, rtol=.008)
+            torch.testing.assert_close(key_rows[:live], qk[:, 16:17].bfloat16(), atol=.008, rtol=.008)
+            torch.testing.assert_close(value_rows[:live], x[:, 17:18], atol=0, rtol=0)
+            keys = _dequantize_nvfp4_4o6k(key, ks)
+            values = _dequantize_nvfp4_4o6k(value, vs)
+            offset = 0
+            for request, count in enumerate(counts):
+                if count == 0:
+                    continue
+                span = slice(offset, offset + count)
+                end = 128 + count if include_live else 128
+                order = pages[request]
+                expected = _sdpa_reference(query[span], keys[order].flatten(0, 1)[:end],
+                                           values[order].flatten(0, 1)[:end], start=128)
+                actual = output[span].float()
+                relative_error = (actual - expected).norm() / expected.norm()
+                cosine = torch.nn.functional.cosine_similarity(actual.flatten(), expected.flatten(), dim=0)
+                assert relative_error < (.04 if mode == "prefill" else .005)
+                assert cosine > (.999 if mode == "prefill" else .9998)
+                offset += count
         graph.reset()
 
 

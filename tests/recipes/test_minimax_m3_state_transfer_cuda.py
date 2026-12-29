@@ -24,12 +24,13 @@ pytestmark = pytest.mark.skipif(os.environ.get("FLARE_RUN_CUDA_TESTS") != "1",
 
 @pytest.mark.parametrize("endpoint", [1, 127, 128, 129, 255, 256])
 @pytest.mark.parametrize("draft", [False, True])
+@pytest.mark.parametrize("kv_cache_dtype", ["fp8", "nvfp4"])
 @torch.no_grad()
-def test_captured_snapshot_forks_isolate_gqa_index_and_saved_target_taps(endpoint, draft):
+def test_captured_snapshot_forks_isolate_gqa_index_and_saved_target_taps(endpoint, draft, kv_cache_dtype):
     config = ModelConfig.from_dict(configuration(), target_layers=(0, 1))
     if draft:
         config = replace(config, draft=SimpleNamespace(layers=2, window=4096, kv_heads=4, head_dim=128))
-    pool = ContinuationPool.for_model(config, TensorParallelShard(0, 4), 8, 5, "cuda:0")
+    pool = ContinuationPool.for_model(config, TensorParallelShard(0, 4), 8, 5, "cuda:0", kv_cache_dtype=kv_cache_dtype)
     commands = StateCommands.allocate("cuda:0", capacity=4)
     tables = torch.full((4, 3), -1, dtype=torch.int32, device="cuda:0")
     consumed = pool.region("consumed_tokens")

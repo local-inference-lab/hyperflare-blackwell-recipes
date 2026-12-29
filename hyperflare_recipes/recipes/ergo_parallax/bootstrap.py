@@ -11,6 +11,7 @@ import json
 from pathlib import Path
 
 import torch
+from b12x.preparation import get_active_sm_count
 
 from hyperflare_recipes.components.ergo_qk_norm_rope import precompute_ergo_inv_freq
 from hyperflare_recipes.components.paged_batch import BatchInputs, Metadata, PreparedBatch
@@ -240,6 +241,22 @@ def _prime_flashinfer_cute_dsl_alpha_one(device: torch.device) -> None:
         cache[device] = alpha_one
 
 
+def _configure_deep_gemm_num_sms(sm103, device: torch.device) -> int:
+    """Configure DeepGEMM's SM budget from Green Context or active SMs and return compute SMs."""
+    import deep_gemm
+
+    if sm103.dynamic_mover is not None:
+        from hyperflare_recipes.components.sm103_expert_mover import query_green_context_compute_sms
+
+        _, compute_sm_count = query_green_context_compute_sms(
+            device.index, sm103.dynamic_mover.worker_sm_count
+        )
+        deep_gemm.set_num_sms(compute_sm_count)
+        return compute_sm_count
+    deep_gemm.set_num_sms(int(get_active_sm_count(device)))
+    return 0
+
+
 @torch.no_grad()
 @with_autotune_effort
 def prepare(snapshot, config: PreparationConfig, *, progress=None, core_storage=None):
@@ -329,19 +346,7 @@ def prepare(snapshot, config: PreparationConfig, *, progress=None, core_storage=
                 ),
             )
 
-    compute_sm_count = 0
-    if sm103.dynamic_mover is not None:
-        import deep_gemm
-        from hyperflare_recipes.components.sm103_expert_mover import query_green_context_compute_sms
-
-        _, compute_sm_count = query_green_context_compute_sms(
-            device.index, sm103.dynamic_mover.worker_sm_count
-        )
-        deep_gemm.set_num_sms(compute_sm_count)
-    else:
-        import deep_gemm
-
-        deep_gemm.set_num_sms(torch.cuda.get_device_properties(device).multi_processor_count)
+    compute_sm_count = _configure_deep_gemm_num_sms(sm103, device)
 
     max_capacity = max(config.prefill_chunk_size, config.decode_tokens)
     moe_capacity = (

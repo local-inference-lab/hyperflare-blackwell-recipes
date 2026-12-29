@@ -27,7 +27,7 @@ from hyperflare_recipes.components import side_streams
 from hyperflare_recipes.components.collectives import PreparedAllGather, PreparedAllReduce
 from hyperflare_recipes.components.dense_epilogues import uses_quantized_dense_activation
 from hyperflare_recipes.components.head_exchange import PreparedLseReduceScatter, pack_width
-from hyperflare_recipes.components.indexer import PreparedSparseIndexer
+from hyperflare_recipes.components.indexer import PreparedSparseIndexer, supports_fp8_request_ids
 from hyperflare_recipes.components.linear import QuantizedProjection, UnquantizedProjection
 from hyperflare_recipes.components.selected_attention import (
     PreparedSelectedAttention,
@@ -63,6 +63,8 @@ from .wide_residual import (
 DCP_COMM_STREAM_PURPOSE = "mistral5-dcp-comm"
 MQA_KV_STREAM_PURPOSE = "mistral5-mqa-kv"
 _DSA_AMAX_FLOOR = 1e-10
+_MIN_GROUPED_DECODE_REQUESTS = 16
+_MIN_GROUPED_DECODE_CONTEXT = 32768
 
 
 @dataclass(frozen=True)
@@ -832,11 +834,36 @@ class PreparedDSAIndexer:
         ):
             raise ValueError(f"{name}: DCP indexer requires DSAIndexerScratch allocated with context_world > 1")
 
+        # Use request-indexed page tables with request_ids on large-batch,
+        # long-context multi-query decode plans (mode == "decode",
+        # max_seqs >= _MIN_GROUPED_DECODE_REQUESTS, tokens > max_seqs, and
+        # max_kv_tokens >= _MIN_GROUPED_DECODE_CONTEXT) so b12x selects the
+        # grouped planar-FP8 decode route under route="auto". Because b12x pins
+        # paged_grouped whenever request_ids is supplied rather than racing it
+        # against paged_tiled or paged_fused, smaller batches (B <= 8),
+        # single-query decode (tokens <= max_seqs), short-context plans
+        # (max_kv_tokens < 32768), and non-shared prefill plans
+        # (--packed-prefill and --mixed-prefill) stay on token_page_table.
+        request_slots = int(metadata.page_table.shape[0])
+        self._use_grouped_request_ids = (
+            mode == "decode"
+            and not metadata.shared_page_table
+            and request_slots >= _MIN_GROUPED_DECODE_REQUESTS
+            and request_slots < self.tokens
+            and max_kv_tokens >= _MIN_GROUPED_DECODE_CONTEXT
+            and int(metadata.page_table.shape[1]) == int(metadata.token_page_table.shape[1])
+            and supports_fp8_request_ids(
+                caps,
+                query=scratch.q_fp8,
+                cache=index_k_cache,
+                shared_page_table=metadata.shared_page_table,
+            )
+        )
         self.selection = PreparedSparseIndexer(
             scratch.q_fp8,
             scratch.query_weights,
             index_k_cache,
-            metadata.token_page_table,
+            metadata.page_table if self._use_grouped_request_ids else metadata.token_page_table,
             metadata.cache_lengths,
             metadata.active_width,
             scratch.selected_positions,
@@ -845,6 +872,7 @@ class PreparedDSAIndexer:
             name=f"{name}.select",
             workspace=workspace,
             scores=None if context is None else scratch.selected_scores,
+            request_ids=metadata.request_ids if self._use_grouped_request_ids else None,
         )
 
         self.dcp_gathers: tuple[tuple[int, int, int, PreparedAllGather], ...] = ()
@@ -937,6 +965,18 @@ class PreparedDSAIndexer:
         metadata: SparseMQAMetadata | None = None,
     ) -> torch.Tensor:
         meta = self.metadata if metadata is None else metadata
+        if self._use_grouped_request_ids and (
+            meta.shared_page_table
+            or tuple(meta.page_table.shape) != tuple(self.metadata.page_table.shape)
+            or tuple(meta.request_ids.shape) != (self.tokens,)
+        ):
+            raise ValueError(
+                "Grouped PreparedDSAIndexer metadata override requires an unshared page_table "
+                f"of shape {tuple(self.metadata.page_table.shape)} and request_ids of shape "
+                f"{(self.tokens,)}, got shared_page_table={meta.shared_page_table}, "
+                f"page_table={tuple(meta.page_table.shape)}, and "
+                f"request_ids={tuple(meta.request_ids.shape)}"
+            )
         if self._functional_mode:
             if self._fuse_q_mxfp8:
                 q_mx = allocate_mxfp8_activation(self.tokens, self.hidden, source.device)
@@ -982,9 +1022,10 @@ class PreparedDSAIndexer:
             selected_res = self.selection(
                 q_fp8,
                 query_weights,
-                meta.token_page_table,
+                meta.page_table if self._use_grouped_request_ids else meta.token_page_table,
                 meta.cache_lengths,
                 meta.active_width,
+                request_ids=meta.request_ids if self._use_grouped_request_ids else None,
             )
             if self.context is None:
                 return selected_res

@@ -66,6 +66,7 @@ class PreparedLayer(torch.nn.Module):
         inv_freq: torch.Tensor,
         unit_scale: torch.Tensor,
         overlap: bool = True,
+        tune_overlap: bool = True,
         steering: LayerSteering | None = None,
     ):
         super().__init__()
@@ -115,6 +116,8 @@ class PreparedLayer(torch.nn.Module):
                 workspace=workspace,
                 examples=examples,
                 overlap=overlap,
+                prefill=mode == "prefill",
+                tune_overlap=tune_overlap,
             )
             shared_scale = weights.feed_forward.shared_output_norm
         else:
@@ -193,6 +196,7 @@ class PreparedDecoder:
         workspace,
         examples=None,
         overlap: bool = True,
+        tune_overlap: bool = True,
         scoring=None,
         vocabulary_parallel: bool = False,
         compact_logits: bool = False,
@@ -289,6 +293,7 @@ class PreparedDecoder:
                     inv_freq=inv_freq,
                     unit_scale=unit_scale,
                     overlap=overlap,
+                    tune_overlap=tune_overlap,
                     steering=None if weights.steering is None else weights.steering.layers.get(index),
                 )
             )

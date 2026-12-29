@@ -35,7 +35,7 @@ class AttentionScratch:
     pages: torch.Tensor | None
 
     @classmethod
-    def allocate(cls, config, shard, tokens, device, *, requests=1, buffers=None):
+    def allocate(cls, config, shard, tokens, device, *, requests=1):
         """Size the sliding-window staging and the shared declaration examples.
 
         Query, key, value, attended, and reduction temporaries are allocated inside
@@ -53,8 +53,7 @@ class AttentionScratch:
         kv_heads = max(a.local(shard)[1] for a in geometries)
         heads = geometry.local(shard)[0]
         def zeros(*shape, dtype=torch.bfloat16):
-            return (torch.zeros(shape, dtype=dtype, device=device) if buffers is None
-                    else buffers.zeros(shape, dtype))
+            return torch.zeros(shape, dtype=dtype, device=device)
         window = max(a.window for a in geometries)
         pages = max((tokens + max(window, 0) + PAGE_TOKENS - 1) // PAGE_TOKENS,
                     requests * ((max(window, 0) + 8 + PAGE_TOKENS - 1) // PAGE_TOKENS))
@@ -136,7 +135,7 @@ class PreparedAttention(torch.nn.Module):
         super().__init__()
         self.geometry = config.attention(layer)
         self.heads, self.kv_heads = self.geometry.local(shard)
-        scratch = self.scratch = scratch.for_kv_heads(self.kv_heads)
+        scratch = scratch.for_kv_heads(self.kv_heads)
         if mode not in ("prefill", "decode", "verify"):
             raise ValueError(f"unsupported MiMo attention mode: {mode}")
         self.mode, self.pool, self.layer = mode, pool, layer
@@ -174,10 +173,12 @@ class PreparedAttention(torch.nn.Module):
             if mode in ("prefill", "verify"):
                 key, value = scratch.window_key, scratch.window_value
                 rows = metadata.lengths.numel()
+                width = self.tokens if mode == "prefill" else metadata.max_query_tokens
+                staging_pages = (geometry.window + width + PAGE_TOKENS - 1) // PAGE_TOKENS
+                if rows * staging_pages > key.shape[0]:
+                    raise ValueError("MiMo window staging scratch does not cover requested rows and pages")
+                key, value = key[:rows * staging_pages], value[:rows * staging_pages]
                 if mode == "verify":
-                    width = metadata.max_query_tokens
-                    staging_pages = (geometry.window + width + PAGE_TOKENS - 1) // PAGE_TOKENS
-                    key, value = key[:rows * staging_pages], value[:rows * staging_pages]
                     # Declaration examples for the commit writer's row geometry;
                     # the commit writes the invocation's record rows per call. The
                     # priming slots cover the record rows: one entry per token.
@@ -186,7 +187,8 @@ class PreparedAttention(torch.nn.Module):
                     self.commit_writer = PreparedPagedKVWriter(record_key, record_value,
                         self.key_cache, self.value_cache, scratch.slots[:self.tokens],
                         session=session, name=name + ".commit").functional()
-                self.staged_key, self.staged_value = key, value
+                self.staged_key_shape, self.staged_key_dtype = tuple(key.shape), key.dtype
+                self.staged_value_shape, self.staged_value_dtype = tuple(value.shape), value.dtype
                 # Declaration example for the windowed page table: one staged
                 # page per column, grouped by request. Verification slices each
                 # request's window plus its draft width; prefill stages one
@@ -227,10 +229,14 @@ class PreparedAttention(torch.nn.Module):
             tuning_page_count=tuning_page_count,
             width=1 if mode == "prefill" else metadata.max_query_tokens,
             session=session, workspace=workspace, name=name + ".attention")
-        # Page tables and packed query offsets are per-call request metadata: every
-        # forward supplies them from its own packed span, and the prepared bindings
-        # keep only the declaration shapes.
-        self.attention = self.attention.functional(session=session, page_table=None, cu_seqlens_q=None)
+        # Page tables, cache lengths, packed query offsets, and sliding-window
+        # staging buffers are invocation-local: every forward supplies them from
+        # its own packed span and only declaration shapes survive preparation.
+        unbind_kv = geometry.window > 0 and mode in ("prefill", "verify")
+        extra_unbind = dict(k_cache=None, v_cache=None) if unbind_kv else {}
+        self.attention = self.attention.functional(
+            session=session, cache_seqlens=None, page_table=None, cu_seqlens_q=None, **extra_unbind
+        )
 
     def _rotary(self, values, cos, sin):
         rotary, tail = values.split((self.geometry.rotary_dim, values.shape[-1] - self.geometry.rotary_dim), -1)
@@ -239,7 +245,7 @@ class PreparedAttention(torch.nn.Module):
         return torch.cat((rotary * cos[:, None] + rotated * sin[:, None], tail), -1)
 
     def forward(self, hidden_states, metadata, **kwargs):
-        s, m, a = self.scratch, metadata, self.geometry
+        m, a = metadata, self.geometry
         record = None
         tokens = hidden_states.shape[0]
         device = hidden_states.device
@@ -281,23 +287,25 @@ class PreparedAttention(torch.nn.Module):
                 m.state_rows[m.requests] * a.window + m.positions.remainder(a.window), -1))
             query_start_loc = m.query_start_loc
         elif self.mode == "prefill":
+            staged_key = torch.empty(self.staged_key_shape, dtype=self.staged_key_dtype, device=device)
+            staged_value = torch.empty(self.staged_value_shape, dtype=self.staged_value_dtype, device=device)
             row, start, length = m.state_rows[0], m.starts[0], m.lengths[0]
-            stage_window(self.key_cache, key, s.window_key, row, start, length)
-            stage_window(self.value_cache, value, s.window_value, row, start, length)
+            stage_window(self.key_cache, key, staged_key, row, start, length)
+            stage_window(self.value_cache, value, staged_value, row, start, length)
             lengths.copy_(m.starts.clamp(max=a.window).int() + m.lengths)
-            count = s.window_key.shape[0]
+            count = staged_key.shape[0]
             pages = torch.arange(count, dtype=torch.int32, device=device).view(1, -1)
             query_start_loc = m.query_start_loc
         else:
-            # Verification stages into the bound staging rows: __init__ sliced
-            # window_key to one staging page set per request and the kernel reads
-            # that same buffer, so staging into the unbounded scratch would write
-            # past the declared page table and stage many extra positions.
-            stage_windows(self.key_cache, key, self.staged_key, m)
-            stage_windows(self.value_cache, value, self.staged_value, m)
+            # Verification stages into invocation-local buffers matching the
+            # per-request staging page count declared at preparation.
+            staged_key = torch.empty(self.staged_key_shape, dtype=self.staged_key_dtype, device=device)
+            staged_value = torch.empty(self.staged_value_shape, dtype=self.staged_value_dtype, device=device)
+            stage_windows(self.key_cache, key, staged_key, m)
+            stage_windows(self.value_cache, value, staged_value, m)
             lengths.copy_(m.starts.clamp(max=a.window).int() + m.lengths)
             rows = m.lengths.numel()
-            staging = self.staged_key.shape[0] // rows
+            staging = staged_key.shape[0] // rows
             pages = torch.arange(rows * staging, dtype=torch.int32, device=device).view(rows, staging)
             query_start_loc = m.query_start_loc
             # Verification records this layer's projected rows so accepting a
@@ -305,7 +313,13 @@ class PreparedAttention(torch.nn.Module):
             record = (key, value)
         if self.writer is not None:
             self.writer(key, value, slots)
-        attended = self.attention(query, cache_seqlens=lengths, page_table=pages, cu_seqlens_q=query_start_loc)
+        if a.window > 0 and self.mode in ("prefill", "verify"):
+            attended = self.attention(
+                query, k_cache=staged_key, v_cache=staged_value,
+                cache_seqlens=lengths, page_table=pages, cu_seqlens_q=query_start_loc,
+            )
+        else:
+            attended = self.attention(query, cache_seqlens=lengths, page_table=pages, cu_seqlens_q=query_start_loc)
         if a.window > 0 and self.mode == "prefill":
             commit_window(self.key_cache, key, m.state_rows[0], m.starts[0], m.lengths[0])
             commit_window(self.value_cache, value, m.state_rows[0], m.starts[0], m.lengths[0])
@@ -326,14 +340,7 @@ class PreparedAttention(torch.nn.Module):
         return ()
 
     def functional(self, *, session):
-        """Return attention whose per-forward temporaries are invocation-local.
-
-        The window staging and cache-write slots stay explicit: their lifetimes
-        cross the staged-attention, cache-write, and commit calls within one
-        forward. The scratch reference stays bound — the forward reads the
-        shared window staging from it — and only the projections' outputs unbind
-        to invocation-local values.
-        """
+        """Return attention whose per-forward temporaries are invocation-local."""
         self.projection.functional(session=session)
         self.output_projection.functional(session=session)
         if self.reduction is not None:

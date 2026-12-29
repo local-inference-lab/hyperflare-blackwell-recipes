@@ -117,8 +117,8 @@ class PreparationConfig(BasePreparationConfig):
 
         if self.draft_head_quantization not in (None, "nvfp4"):
             raise ValueError("DeepSeek V4 draft head quantization must be omitted or nvfp4")
-        if self.markov_head_quantization not in (None, "nvfp4", "fp8"):
-            raise ValueError("DeepSeek V4 Markov head quantization must be omitted, nvfp4, or fp8")
+        if self.markov_head_quantization not in (None, "nvfp4"):
+            raise ValueError("DeepSeek V4 Markov head quantization must be omitted or nvfp4")
         if (self.draft_head_quantization is not None or self.markov_head_quantization is not None) and self.draft_tokens < 1:
             raise ValueError("draft head quantization requires positive learned draft depth")
 
@@ -201,10 +201,10 @@ class PreparationConfig(BasePreparationConfig):
 def _collective_runtimes(config, group, device, *, coordinator, core_storage):
     """Allocate the reduction and gather channels, sharing one RoCEnante runtime across hosts.
 
-    Returns the hidden reduction, the prefill reduction, the vocabulary gather, and the DSpark
-    Markov gather, or None without drafting. Ranks on separate hosts run every collective in
-    rank-serial order over one runtime, so its gather capacity covers the largest gather and the
-    sampling broadcasts that ride the vocabulary channel.
+    Returns the hidden reduction, the prefill reduction, and the vocabulary gather. DSpark replicates
+    its Markov head on every rank, so no Markov vocabulary gather channel is allocated. Ranks on
+    separate hosts run every collective in rank-serial order over one runtime, so its gather capacity
+    covers the largest vocabulary gather and the sampling broadcasts that ride the vocabulary channel.
     """
     slots = config.request_capacity
     world = len(config.devices)
@@ -213,25 +213,24 @@ def _collective_runtimes(config, group, device, *, coordinator, core_storage):
     vocabulary_rows = max(config.decode_samples, slots * config.draft_tokens)
     if coordinator.spans_hosts:
         from hyperflare_recipes.components.collectives import packed_broadcast_layout
-        from hyperflare_recipes.components.draft_sampling import PreparedDraftBlockBroadcast, PreparedDraftDistribution
+        from hyperflare_recipes.components.draft_sampling import PreparedDraftBlockBroadcast
         from hyperflare_recipes.components.speculation import SpeculativeAcceptance
 
-        # Every rank contributes its BF16 vocabulary partition to sampling gathers and its FP32
-        # Markov logits, carried as BF16 column pairs, to the Markov gather. Proposal and acceptance
-        # broadcasts share the vocabulary channel, so its capacity also covers their packed rows.
+        # Every rank contributes its BF16 vocabulary partition to sampling gathers. Proposal and
+        # acceptance broadcasts share the vocabulary channel, so its capacity also covers their
+        # packed rows.
         local_vocabulary = 129280 // world
         gathers = [vocabulary_rows * local_vocabulary * 2]
         if config.dspark:
             batch = max(config.batch_capacities)
-            gathers.append(slots * local_vocabulary * 4)
-            gathers.extend((packed_broadcast_layout(layout.values())[1] + 15) // 16 * 16 for layout in (
-                PreparedDraftDistribution.broadcast_layout(batch),
-                SpeculativeAcceptance.broadcast_layout(batch, max(config.speculative_widths)),
-                PreparedDraftBlockBroadcast.broadcast_layout(batch, config.draft_tokens)))
+            layouts = (SpeculativeAcceptance.broadcast_layout(batch, max(config.speculative_widths)),)
+            if config.draft_tokens:
+                layouts += (PreparedDraftBlockBroadcast.broadcast_layout(batch, config.draft_tokens),)
+            gathers.extend((packed_broadcast_layout(layout.values())[1] + 15) // 16 * 16 for layout in layouts)
         runtime = create_roce_runtime(group, device, max_tokens=max(one_shot_tokens, vocabulary_rows),
             pipe_tokens=pipe_tokens, hidden_size=4096, gather_bytes=max(gathers), ring=config.roce_ring,
             ring_open=config.roce_chain, core_storage=core_storage)
-        return runtime, runtime, runtime, runtime if config.dspark else None
+        return runtime, runtime, runtime
     ipc = core_storage.peer_storage
     collective = create_all_reduce_runtime(group, device,
                                            max_tokens=one_shot_tokens, hidden_size=4096, ipc=ipc)
@@ -241,9 +240,7 @@ def _collective_runtimes(config, group, device, *, coordinator, core_storage):
         if config.prefill_chunk_size >= DMA_PREFILL_TOKENS else collective
     )
     vocabulary = create_all_gather_runtime(group, device, max_rows=vocabulary_rows, columns=129280, ipc=ipc)
-    markov = (create_all_gather_runtime(group, device, max_rows=slots, columns=2 * 129280, ipc=ipc)
-              if config.dspark else None)
-    return collective, prefill, vocabulary, markov
+    return collective, prefill, vocabulary
 
 
 def _tune_shared_expert_schedules(
@@ -320,7 +317,7 @@ def prepare_rank(snapshot, config, *, rank, group, progress=None, core_storage=N
         completion = CompletionOutputs.allocate((2, slots, VECTOR_TOKENS_FIELD + config.completion_token_capacity), device=device)
         grammar_delivery = attach_recipe_grammar_delivery(requests, config, completion, frame=frame, shard=shard)
         coordinator = CollectivePreparation(group)
-        collective, prefill_collective, vocabulary_collective, markov_collective = _collective_runtimes(
+        collective, prefill_collective, vocabulary_collective = _collective_runtimes(
             config, group, device, coordinator=coordinator, core_storage=core_storage)
         identity = hashlib.sha256(
             json.dumps(
@@ -397,7 +394,8 @@ def prepare_rank(snapshot, config, *, rank, group, progress=None, core_storage=N
                 workspace=arena,
                 runtime=collective,
                 vocabulary_runtime=vocabulary_collective,
-                markov_runtime=markov_collective,
+                markov_runtime=None,
+                block_proposal_broadcast=True,
                 coordinator=coordinator,
                 forwards=dspark_forwards,
                 page_tokens=PAGE_TOKENS,
@@ -740,14 +738,13 @@ def prepare_rank(snapshot, config, *, rank, group, progress=None, core_storage=N
             collective,
             prefill_collective,
             vocabulary_collective,
-            markov_collective,
             coordinator,
             speculation,
         ),
         # Ranks on separate hosts share one runtime across these roles; close it once.
         close_resources=tuple(dict.fromkeys(
             c
-            for c in (scoring, markov_collective, prefill_collective, vocabulary_collective, collective)
+            for c in (scoring, prefill_collective, vocabulary_collective, collective)
             if c is not None
         )),
     )

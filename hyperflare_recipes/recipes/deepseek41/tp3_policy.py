@@ -895,6 +895,14 @@ class DeepSeek41TP3Policy:
             and not trellismx
             and world in (3, 4)
         )
+        is_roce_sm121_trellismx = bool(
+            is_roce
+            and is_sm121
+            and not is_sm103
+            and not tiered_offload
+            and trellismx
+            and world == 2
+        )
         is_trellismx_pcie = not is_sm103 and not is_roce and bool(trellismx)
         is_trellismx_resident = is_trellismx_pcie and not tiered_offload
         is_trellismx_offload = is_trellismx_pcie and bool(tiered_offload)
@@ -1031,7 +1039,7 @@ class DeepSeek41TP3Policy:
 
             decode = DecodeFusionPolicy(
                 spec_graph_budget=int(speculative_graph_budget),
-                prune_wide_p64=True,
+                prune_wide_p64=False,
                 fuse_decode_prologue=True,
                 rotary_once=True,
                 glue_pass2=True,
@@ -1194,7 +1202,7 @@ class DeepSeek41TP3Policy:
                 dcp_degree=dcp_degree,
             )
 
-        if is_roce_sm121_resident:
+        if is_roce_sm121_resident or is_roce_sm121_trellismx:
             use_dspark_markov = bool(dspark and not is_dfly2)
             use_vp = bool(vocabulary_parallel_sampling)
             memory = MemoryPlacementPolicy(
@@ -1211,6 +1219,9 @@ class DeepSeek41TP3Policy:
                 engram_single_chunk_decode=True,
                 scratch_pool_split=8,
                 examples_pool_flush_bytes=16 << 20,
+                tight_vram_export=is_roce_sm121_trellismx,
+                indexer_bench_mib=32 if is_roce_sm121_trellismx else 96,
+                unmap_dynamic_during_compile=is_roce_sm121_trellismx,
             )
             prefill = PrefillSchedulePolicy(
                 staged_compile=False,
@@ -1219,8 +1230,8 @@ class DeepSeek41TP3Policy:
                 index_side_prefill=True,
                 prefill_shared_overlap=True,
                 prefill_shared_preinit_scatter=True,
-                prefill_strided_ffn_a=True,
-                async_csf_decode=True,
+                prefill_strided_ffn_a=not is_roce_sm121_trellismx,
+                async_csf_decode=not is_roce_sm121_trellismx,
                 wo_micro_chunk=True,
             )
             decode = DecodeFusionPolicy(

@@ -273,13 +273,23 @@ __global__ void __launch_bounds__(w1::AttnCX::kThreads, 1) attn_cx_kernel(const 
 std::atomic<int> g_num_sms_override{0};
 
 int device_num_sms() {
-    static int n = 0;
-    if (n == 0) {
-        int dev = 0;
-        cudaGetDevice(&dev);
-        cudaDeviceGetAttribute(&n, cudaDevAttrMultiProcessorCount, dev);
+    int dev = 0;
+    if (cudaGetDevice(&dev) != cudaSuccess) return 0;
+    static std::atomic<int> cached[64]{};
+    if (dev >= 0 && dev < 64) {
+        int n = cached[dev].load(std::memory_order_relaxed);
+        if (n > 0) return n;
+        if (cudaDeviceGetAttribute(&n, cudaDevAttrMultiProcessorCount, dev) == cudaSuccess && n > 0) {
+            cached[dev].store(n, std::memory_order_relaxed);
+            return n;
+        }
+        return 0;
     }
-    return n;
+    int n = 0;
+    if (cudaDeviceGetAttribute(&n, cudaDevAttrMultiProcessorCount, dev) == cudaSuccess && n > 0) {
+        return n;
+    }
+    return 0;
 }
 
 int num_sms() {
@@ -289,8 +299,9 @@ int num_sms() {
 }
 
 int cap_sms(int64_t max_ctas) {
-    if (max_ctas > 0) return std::min<int>((int)max_ctas, device_num_sms());
-    return num_sms();
+    const int active_sms = num_sms();
+    if (max_ctas > 0) return std::min<int>((int)max_ctas, active_sms);
+    return active_sms;
 }
 
 void set_num_sms(int n) {

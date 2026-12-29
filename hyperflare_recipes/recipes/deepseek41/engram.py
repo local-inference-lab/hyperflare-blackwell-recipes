@@ -13,10 +13,14 @@ request publication, and decode side-stream overlap — all driven by ``DeepSeek
 
 from __future__ import annotations
 
+from collections.abc import Mapping
 from dataclasses import dataclass, field, replace
 from functools import cached_property
+import hashlib
 import inspect
 import itertools
+import json
+from pathlib import Path
 import weakref
 
 import torch
@@ -287,6 +291,102 @@ class LookaheadInputs:
 
 
 @dataclass(frozen=True)
+class _PreshardedSpan:
+    """Validated file span for a remote rank's pre-sharded Engram bucket."""
+
+    path: Path
+    offset: int
+    nbytes: int
+
+    def __post_init__(self):
+        if type(self.offset) is not int or self.offset < 0:
+            raise ValueError(f"presharded Engram offset must be a nonnegative int, got {self.offset!r}")
+        if type(self.nbytes) is not int or self.nbytes <= 0:
+            raise ValueError(f"presharded Engram nbytes must be a positive int, got {self.nbytes!r}")
+
+
+def _parse_presharded_plane(spec, *, base_dir: Path, expected_bytes: int, label: str, local_check: bool):
+    if not isinstance(spec, Mapping):
+        raise ValueError(f"{label}: expected a mapping with path, offset, and nbytes")
+    raw_path = spec.get("path")
+    offset = spec.get("offset")
+    nbytes = spec.get("nbytes")
+    if not isinstance(raw_path, str) or not raw_path.strip():
+        raise ValueError(f"{label}: path must be a non-empty string")
+    if type(offset) is not int or offset < 0:
+        raise ValueError(f"{label}: offset must be a nonnegative int, got {offset!r}")
+    if type(nbytes) is not int or nbytes <= 0:
+        raise ValueError(f"{label}: nbytes must be a positive int, got {nbytes!r}")
+    if nbytes != expected_bytes:
+        raise ValueError(f"{label}: byte length {nbytes} != expected {expected_bytes}")
+    resolved = Path(raw_path).expanduser()
+    if not resolved.is_absolute():
+        resolved = base_dir / resolved
+    if local_check:
+        if not resolved.is_file():
+            raise FileNotFoundError(f"{label}: missing presharded Engram blob: {resolved}")
+        return FileSource(resolved, offset, nbytes)
+    return _PreshardedSpan(resolved, offset, nbytes)
+
+
+def _load_presharded_engram_sources(manifest_path: str | Path, geometry, shard, *, lcm_shards: int | None = None):
+    """Load and validate an explicit ``--engram-presharded`` JSON manifest and its SHA-256 digest."""
+    resolved_manifest = Path(manifest_path).expanduser()
+    if not resolved_manifest.is_file():
+        raise FileNotFoundError(f"Missing --engram-presharded manifest: {resolved_manifest}")
+    manifest_bytes = resolved_manifest.read_bytes()
+    manifest_sha256 = hashlib.sha256(manifest_bytes).hexdigest()
+    raw = json.loads(manifest_bytes.decode("utf-8"))
+    if not isinstance(raw, Mapping) or not isinstance(raw.get("layers"), Mapping):
+        raise ValueError(f"{resolved_manifest}: expected JSON object with a 'layers' mapping")
+    layers = raw["layers"]
+    base_dir = resolved_manifest.parent
+    buckets = EmbeddingHeadPartition.resolve_lcm_shards(24, shard.world_size, lcm_shards)
+    buckets_per_rank = buckets // shard.world_size
+    presharded_sources = {}
+    for index, layer in enumerate(geometry.layer_ids):
+        layer_key = str(layer)
+        if layer_key not in layers:
+            raise ValueError(f"{resolved_manifest}: missing layer {layer}")
+        entries = layers[layer_key]
+        if not isinstance(entries, list) or len(entries) != buckets:
+            raise ValueError(
+                f"{resolved_manifest}: layer {layer} must list {buckets} bucket entries, got {len(entries) if isinstance(entries, list) else type(entries).__name__}"
+            )
+        partitions = tuple(
+            EmbeddingHeadPartition.lcm_buckets(
+                geometry.offsets[index],
+                geometry.num_embeddings[index],
+                buckets,
+            )
+        )
+        per_bucket = []
+        for bucket, (entry, partition) in enumerate(zip(entries, partitions, strict=True)):
+            if not isinstance(entry, Mapping):
+                raise ValueError(f"{resolved_manifest}: layer {layer} bucket {bucket} must be a mapping")
+            bucket_rank = bucket // buckets_per_rank
+            # Rank 0 reads every bucket during core export; non-zero ranks only open their own buckets.
+            local_check = shard.rank == 0 or bucket_rank == shard.rank
+            weights_src = _parse_presharded_plane(
+                entry.get("weights"),
+                base_dir=base_dir,
+                expected_bytes=partition.rows * 256,
+                label=f"{resolved_manifest.name} layer {layer} bucket {bucket} weights",
+                local_check=local_check,
+            )
+            scales_src = _parse_presharded_plane(
+                entry.get("scales"),
+                base_dir=base_dir,
+                expected_bytes=partition.rows * 8,
+                label=f"{resolved_manifest.name} layer {layer} bucket {bucket} scales",
+                local_check=local_check,
+            )
+            per_bucket.append((weights_src, scales_src))
+        presharded_sources[layer] = tuple(per_bucket)
+    return presharded_sources, manifest_sha256
+
+
+@dataclass(frozen=True)
 class Tables:
     geometry: object
     token_map: tuple[int, ...]
@@ -303,6 +403,8 @@ class Tables:
     staging_hosts: dict = field(default_factory=dict)
     share_token_map: bool = False
     no_readiness_barrier: bool = False
+    presharded_sources: dict | None = None
+    presharded_manifest_sha256: str | None = None
 
     @property
     def staged_heads(self) -> int:
@@ -336,6 +438,7 @@ class Tables:
         engram_staging_host: bool | None = None,
         share_token_map: bool | None = None,
         no_readiness_barrier: bool | None = None,
+        engram_presharded: str | Path | None = None,
     ):
         from transformers import PreTrainedTokenizerFast
         from hyperflare_recipes.components.parallel import TensorParallelShard
@@ -364,18 +467,34 @@ class Tables:
         staged_heads = 24 // shard.world_size if compact_heads else 24
         advisory_prefetch = _supports_advisory_prefetch()
         sources, inputs, mailboxes, prefetch_mailboxes, row_mapping, staging_hosts = {}, {}, {}, {}, {}, {}
+        presharded_sources = None
+        presharded_manifest_sha256 = None
+        if engram_presharded is not None:
+            presharded_sources, presharded_manifest_sha256 = _load_presharded_engram_sources(
+                engram_presharded, geometry, shard, lcm_shards=lcm_shards
+            )
+        buckets = EmbeddingHeadPartition.resolve_lcm_shards(24, shard.world_size, lcm_shards)
+        buckets_per_rank = buckets // shard.world_size
         timings = ReadinessTimings.allocate(frame, len(geometry.layer_ids) + extra_readiness_intervals)
         with phase(progress, "Prepare embedding tables") as stage:
             for index, layer in enumerate(geometry.layer_ids):
                 rows = geometry.num_embeddings[index]
-                pair = []
-                for suffix, columns, dtype in (("weight", 256, "F8_E4M3"), ("scale", 8, "F8_E8M0")):
-                    name = f"layers.{layer}.engram.embed.{suffix}"
-                    metadata = manifest.tensors[name]
-                    if metadata.shape != (rows, columns) or metadata.dtype != dtype:
-                        raise ValueError(f"{name}: invalid Engram table geometry or dtype")
-                    pair.append(FileSource(manifest.snapshot / metadata.shard, metadata.offset, rows * columns))
-                sources[layer] = tuple(pair)
+                if presharded_sources is not None:
+                    first_bucket = shard.rank * buckets_per_rank
+                    sources[layer] = tuple(
+                        src
+                        for bucket in range(first_bucket, first_bucket + buckets_per_rank)
+                        for src in presharded_sources[layer][bucket]
+                    )
+                else:
+                    pair = []
+                    for suffix, columns, dtype in (("weight", 256, "F8_E4M3"), ("scale", 8, "F8_E8M0")):
+                        name = f"layers.{layer}.engram.embed.{suffix}"
+                        metadata = manifest.tensors[name]
+                        if metadata.shape != (rows, columns) or metadata.dtype != dtype:
+                            raise ValueError(f"{name}: invalid Engram table geometry or dtype")
+                        pair.append(FileSource(manifest.snapshot / metadata.shard, metadata.offset, rows * columns))
+                    sources[layer] = tuple(pair)
                 partition = EmbeddingHeadPartition.for_rank(
                     geometry.offsets[index], rows, shard.rank, shard.world_size, lcm_shards=lcm_shards
                 )
@@ -405,7 +524,8 @@ class Tables:
                     )
                     prefetch_mailboxes[layer].host_view.zero_()
             stage.update(
-                f"{sum(source.nbytes for pair in sources.values() for source in pair) / (1 << 30):.1f} GiB in checkpoint spans"
+                f"{sum(source.nbytes for pair in sources.values() for source in pair) / (1 << 30):.1f} GiB in "
+                f"{'presharded' if presharded_sources is not None else 'checkpoint'} spans"
             )
         rank_heads = EmbeddingHeadPartition.rank_heads(24, shard.rank, shard.world_size, lcm_shards=lcm_shards)
         columns = persistent_copy(
@@ -426,6 +546,8 @@ class Tables:
             staging_hosts=staging_hosts,
             share_token_map=bool(share_token_map),
             no_readiness_barrier=bool(no_readiness_barrier),
+            presharded_sources=presharded_sources,
+            presharded_manifest_sha256=presharded_manifest_sha256,
         )
 
     @cached_property
@@ -459,23 +581,47 @@ class Tables:
     def resident_catalog(self):
         """Source spans and native bindings for shared RAM delivery without core export."""
         staged_heads = self.staged_heads
+        buckets = EmbeddingHeadPartition.resolve_lcm_shards(24, self.shard.world_size, self.lcm_shards)
+        buckets_per_rank = buckets // self.shard.world_size
+        first_bucket = self.shard.rank * buckets_per_rank
+        rank_buckets = range(first_bucket, first_bucket + buckets_per_rank)
+
+        def _plane_segments(ordinal: int, layer: int, plane_idx: int, row_bytes: int):
+            if self.presharded_sources is not None:
+                bucket_sources = self.presharded_sources[layer]
+                if len(bucket_sources) != buckets:
+                    raise ValueError(
+                        f"Pre-sharded Engram layer {layer} has {len(bucket_sources)} buckets, expected {buckets}"
+                    )
+                return [
+                    {
+                        "path": str(bucket_sources[bucket][plane_idx].path),
+                        "offset": bucket_sources[bucket][plane_idx].offset,
+                        "nbytes": bucket_sources[bucket][plane_idx].nbytes,
+                    }
+                    for bucket in rank_buckets
+                ]
+            partition = self.partition(ordinal, self.shard.rank)
+            source = self.sources[layer][plane_idx]
+            return [
+                {
+                    "path": str(source.path),
+                    "offset": source.offset + first * row_bytes,
+                    "nbytes": (last - first) * row_bytes,
+                }
+                for first, last in partition.source_rows
+            ]
+
         return {
             "vocabulary": len(self.token_map),
             "tables": [
                 {
                     "planes": [
                         {
-                            "segments": [
-                                {
-                                    "path": str(source.path),
-                                    "offset": source.offset + first * row_bytes,
-                                    "nbytes": (last - first) * row_bytes,
-                                }
-                                for first, last in partition.source_rows
-                            ],
+                            "segments": _plane_segments(ordinal, layer, plane_idx, row_bytes),
                             "row_bytes": row_bytes,
                         }
-                        for source, row_bytes in zip(self.sources[layer], (256, 8), strict=True)
+                        for plane_idx, row_bytes in enumerate((256, 8))
                     ],
                     "heads": staged_heads,
                     "weights": f"engram_{layer}_weights",
@@ -485,7 +631,6 @@ class Tables:
                     "request": f"engram_{layer}_requests",
                 }
                 for ordinal, layer in enumerate(self.geometry.layer_ids)
-                for partition in (self.partition(ordinal, self.shard.rank),)
             ],
         }
 
@@ -530,11 +675,25 @@ class Tables:
                 for head in partition.heads:
                     offsets[head] = first + partition.row_mapping[head][2]
                 planes = dict(rank=bucket // buckets_per_rank, first_row=first, rows=partition.rows)
-                for name, source, width in zip(("weights", "scales"), self.sources[layer], (256, 8), strict=True):
-                    planes[name] = [
-                        dict(path=str(source.path), offset=source.offset + start * width, nbytes=(end - start) * width)
-                        for start, end in partition.source_rows
-                    ]
+                if self.presharded_sources is not None:
+                    bucket_sources = self.presharded_sources[layer]
+                    if len(bucket_sources) != buckets:
+                        raise ValueError(
+                            f"Pre-sharded Engram layer {layer} has {len(bucket_sources)} buckets, expected {buckets}"
+                        )
+                    for name, source, width in zip(("weights", "scales"), bucket_sources[bucket], (256, 8), strict=True):
+                        expected = partition.rows * width
+                        if source.nbytes != expected:
+                            raise ValueError(
+                                f"Pre-sharded Engram layer {layer} bucket {bucket} {name} bytes {source.nbytes} != {expected}"
+                            )
+                        planes[name] = [dict(path=str(source.path), offset=source.offset, nbytes=source.nbytes)]
+                else:
+                    for name, source, width in zip(("weights", "scales"), self.sources[layer], (256, 8), strict=True):
+                        planes[name] = [
+                            dict(path=str(source.path), offset=source.offset + start * width, nbytes=(end - start) * width)
+                            for start, end in partition.source_rows
+                        ]
                 if buckets == 1:
                     table.update(weights=planes["weights"], scales=planes["scales"])
                 else:

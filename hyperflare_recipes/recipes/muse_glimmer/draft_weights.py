@@ -81,10 +81,13 @@ def load_draft(snapshot, config, device, shard, *, progress=None):
     manifest = inspect_indexed_checkpoint(snapshot)
     validate_metadata(manifest, config)
     c = config.text
+    d = c["dflash_config"]
     h = shard.partition(c["hidden_size"], alignment=128)
     q_rows = shard.partition(c["num_attention_heads"] * c["head_dim"], alignment=c["head_dim"])
     kv = shard.partition(c["num_key_value_heads"] * c["head_dim"], alignment=c["head_dim"])
     intermediate = shard.partition(c["intermediate_size"], alignment=128)
+    conv_channels = 2 * d["conv_kernel_size"] * (c["hidden_size"] // d["conv_group_size"])
+    conv_rows = shard.partition(conv_channels, alignment=4)
     layers = []
     context = []
     with DirectWeightLoader(manifest, device, progress=progress, progress_label="Load DFlash2 weights") as loader:
@@ -114,7 +117,8 @@ def load_draft(snapshot, config, device, shard, *, progress=None):
 
             def conv(name):
                 base, projection = loader.load_tensors(
-                    (f"{p}.{name}.base_kernel", f"{p}.{name}.kernel_projection.weight")
+                    (f"{p}.{name}.base_kernel", f"{p}.{name}.kernel_projection.weight"),
+                    extents=(None, (slice(*conv_rows), slice(None))),
                 )
                 return dict(base=base, projection=projection)
 

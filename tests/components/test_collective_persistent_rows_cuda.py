@@ -161,7 +161,7 @@ def _layer_handoff_rank(rank, world, rendezvous):
                         reference_outputs = [[matrix(), matrix()] for _ in range(2)]
                         layers, canonical = [], []
                         for index in range(2):
-                            def attention(source, *, metadata=None, lengths=None, schedule_storage=None,
+                            def attention(source, *, metadata=None, lengths=None, schedule_storage=None, slots=None,
                                           index=index, seen=seen, scratch=scratch, sources=sources):
                                 seen[index][0].copy_(source)
                                 scratch.attention.output.copy_(sources[index][0])

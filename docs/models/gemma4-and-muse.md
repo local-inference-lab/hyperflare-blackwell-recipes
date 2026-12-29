@@ -71,16 +71,32 @@
   pages during planning and serving), 128-token pages, concurrency 4 (up to 32),
   2,048-token prefill chunks, and `--prompt-logprobs`. Sampling follows the
   model card (`temperature=1.0`, `top_p=0.95`, `top_k=64`).
-- **Text precision and KV storage:** Target text layers use `W4A16_NVFP4`
-  attention/output projections, `NVFP4` (W4A4) SwiGLU MLPs, and BF16 embeddings
-  expanded on load. Each continuation stores 39 circular sliding windows of
-  2,048 tokens; the 13 global NoPE layers use 128-token paged KV storage.
+- **Text precision and KV storage:** Target text layers support both
+  `W4A16_NVFP4` and `MXFP8` (`weight_scale` or `weight_scale_inv`) attention
+  and output projections, `NVFP4` (W4A4) SwiGLU MLPs, `W4A16_NVFP4`/`NVFP4`
+  (expanded on load) or unquantized `BF16` embeddings, and `W4A16_NVFP4`,
+  `MXFP8`, native per-tensor `FP8`, or unquantized `BF16` `lm_head`. When the
+  checkpoint stores an unquantized `BF16` `lm_head`, `--online-mxfp8` repacks
+  `lm_head` to `MXFP8` on load (leaving the DFlash2 draft body unchanged);
+  native per-tensor `FP8` `lm_head` checkpoints (such as
+  `original-el8/Muse-Glimmer-1.5-30B-NVFP4-MXFP8-QAD` rev `b65c2b7376`,
+  qualified at TP2 on SM121 with FP8 KV, vision, and DFlash2 without
+  `--online-mxfp8`) load directly via `TensorFP8Weight`. Each
+  continuation stores 39 circular sliding windows of 2,048 tokens; the 13
+  global NoPE layers use 128-token paged KV storage.
   `--kv-cache-dtype {fp8,bf16}` selects FP8 E4M3 (default: 60 MiB/row with
   DFlash2, 851,968 B/page at TP1) or BF16 (100 MiB/row with DFlash2,
-  1,703,936 B/page at TP1).
+  1,703,936 B/page at TP1). When the checkpoint sets
+  `kv_cache_quant_algo="FP8"`, required paired per-layer `k_scale`/`v_scale`
+  tensors are applied in paged KV writes, paged attention, and sliding-window
+  staging/commit (and bypassed under `--kv-cache-dtype bf16`). Two-host TP2
+  SM121 (2× GB10) qualification covers mixed-precision MXFP8/BF16 export
+  (`original-el8/Muse-Glimmer-1.5-30B-NVFP4-MXFP8-QAD`) with `--online-mxfp8`,
+  calibrated FP8 KV, 50-layer MXFP8 vision, 15-token DFlash2 (`--include-no-mtp`),
+  and `--steering-sidecar`, followed by live `flare run` serving.
 - **Multimodal vision (`PATCH_MERGE_IMAGE_PREPARATION` + `BRACKETED_IMAGE_LAYOUT`):**
   Prepares the 50-layer windowed/global vision tower (`MXFP8` attention and
-  `mlp.fc2`, `W4A16_NVFP4` `mlp.fc1`, BF16 patch embedder with `(T,C)->(C,T)`
+  `mlp.fc2`, `W4A16_NVFP4` or `MXFP8` `mlp.fc1`, BF16 patch embedder with `(T,C)->(C,T)`
   column permutation, GELU adapter, text-space projection, and weightless
   perception RMSNorm) with on-GPU 32×32 bilinear position-embedding
   interpolation and 32×32-patch window partitioning across capacities

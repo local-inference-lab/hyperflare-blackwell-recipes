@@ -1378,7 +1378,9 @@ class DirectWeightLoader:
             bits.append(int(scalar.reshape(()).view(torch.int32).item()))
         return tuple(bits)
 
-    def _load_tensor_fp8_group(self, prefixes, *, row_ranges=None, columns=None, temporary=False):
+    def _load_tensor_fp8_group(self, prefixes, *, row_ranges=None, columns=None, temporary=False, row_alignment=1):
+        if type(row_alignment) is not int or row_alignment <= 0:
+            raise ValueError("row_alignment must be a positive integer")
         import torch
         from b12x.gemm.blockscaled import pack_weight
         from hyperflare_recipes.components.tensor_fp8 import TensorFP8Weight
@@ -1403,11 +1405,16 @@ class DirectWeightLoader:
             elif c1 - c0 != logical_k:
                 raise ValueError("fused tensor-FP8 projections must share input width")
             parts.append((prefix, source, r0, r1, c0, c1))
-        total_rows = sum(r1 - r0 for _, _, r0, r1, _, _ in parts)
+        raw_rows = sum(r1 - r0 for _, _, r0, r1, _, _ in parts)
+        total_rows = (raw_rows + row_alignment - 1) // row_alignment * row_alignment
         empty = torch.empty if temporary else persistent_empty
+        zeros = torch.zeros if temporary else persistent_zeros
         allocate = None if temporary else persistent_empty
-        values = (torch.empty if logical_k % 128 else empty)(
-            (total_rows, logical_k), dtype=torch.float8_e4m3fn, device=self.device)
+        if logical_k % 128:
+            values_alloc = torch.zeros if total_rows > raw_rows else torch.empty
+        else:
+            values_alloc = zeros if total_rows > raw_rows else empty
+        values = values_alloc((total_rows, logical_k), dtype=torch.float8_e4m3fn, device=self.device)
         offset = 0
         provenance_sources = []
         for prefix, source, r0, r1, c0, c1 in parts:
@@ -1617,8 +1624,8 @@ class DirectWeightLoader:
         if type(row_alignment) is not int or row_alignment <= 0:
             raise ValueError("row_alignment must be a positive integer")
         fmt = formats[0]
-        if row_alignment != 1 and fmt not in ("mxfp8", "mxfp4", "nvfp4"):
-            raise ValueError("row_alignment is only supported for MXFP8, MXFP4, and NVFP4 linear groups")
+        if row_alignment != 1 and fmt not in ("mxfp8", "mxfp4", "nvfp4", "tensor_fp8"):
+            raise ValueError("row_alignment is only supported for MXFP8, MXFP4, NVFP4, and tensor-FP8 linear groups")
         import torch
         from b12x.gemm.blockscaled import pack_weight
         empty = torch.empty if temporary else persistent_empty
@@ -1673,8 +1680,13 @@ class DirectWeightLoader:
                 concatenation_axis=0 if len(sources) > 1 else None, statistics_domain="tensor")
             return values if scales is None else BlockFP8Weight(values, scales)
         if fmt == "tensor_fp8":
-            return self._load_tensor_fp8_group(prefixes, row_ranges=tuple(row_ranges), columns=column_range,
-                                               temporary=temporary)
+            return self._load_tensor_fp8_group(
+                prefixes,
+                row_ranges=tuple(row_ranges),
+                columns=column_range,
+                temporary=temporary,
+                row_alignment=row_alignment,
+            )
         if fmt == "nvfp4":
             return self._load_nvfp4_group(
                 prefixes,

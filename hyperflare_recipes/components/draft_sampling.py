@@ -212,10 +212,33 @@ def _restore_draft_support(Selected, SupportIds, SupportProbabilities, Probabili
 
 
 @triton.jit
+def _apply_draft_grammar_mask(score, token, load_mask, safe, GrammarMask, GrammarEnabled,
+                              GrammarMaskCount, mask_stride, mask_pos_stride,
+                              PREFIX: tl.constexpr, HAS_3D_GRAMMAR: tl.constexpr,
+                              GRAMMAR_ROWS: tl.constexpr):
+    if tl.load(GrammarEnabled + safe) != 0:
+        if HAS_3D_GRAMMAR:
+            cnt = tl.load(GrammarMaskCount + safe)
+            mask_active = (PREFIX < cnt) & (cnt <= GRAMMAR_ROWS)
+            word = tl.load(
+                GrammarMask + safe * mask_stride + tl.full((), PREFIX, dtype=tl.int64) * mask_pos_stride + token // 32,
+                mask=load_mask & mask_active,
+                other=0,
+            )
+            score = tl.where(((word >> (token % 32)) & 1) != 0, score, -float("inf"))
+        else:
+            word = tl.load(GrammarMask + safe * mask_stride + token // 32, mask=load_mask, other=0)
+            score = tl.where(((word >> (token % 32)) & 1) != 0, score, -float("inf"))
+    return score
+
+
+@triton.jit
 def _draft_score_values(Logits, Bias, Histogram, Candidates, Slots, Params, GrammarMask, GrammarEnabled,
                         hist_stride, mask_stride, candidate_stride, logit_stride, bias_stride,
+                        GrammarMaskCount, mask_pos_stride,
                         ADD_BIAS: tl.constexpr, CAPACITY: tl.constexpr, V: tl.constexpr,
-                        PREFIX: tl.constexpr, BLOCK: tl.constexpr):
+                        PREFIX: tl.constexpr, BLOCK: tl.constexpr,
+                        HAS_3D_GRAMMAR: tl.constexpr, GRAMMAR_ROWS: tl.constexpr):
     # One vocabulary block of one row: the committed histogram plus the row's earlier drafts give the penalty
     # counts; repetition, presence and frequency penalties, temperature and the grammar mask follow the
     # unfused order of operations. The caller reduces each block's maximum.
@@ -244,19 +267,22 @@ def _draft_score_values(Logits, Bias, Histogram, Candidates, Slots, Params, Gram
         score = tl.where(count > 0, adjusted, score)
         score = score - (count > 0).to(tl.float32) * presence - count.to(tl.float32) * frequency
     score = tl.math.div_rn(score, tl.where(temperature > 0, temperature, 1.))
-    if tl.load(GrammarEnabled + safe) != 0:
-        word = tl.load(GrammarMask + safe * mask_stride + token // 32, mask=inside, other=0)
-        score = tl.where(((word >> (token % 32)) & 1) != 0, score, -float("inf"))
+    score = _apply_draft_grammar_mask(
+        score, token, inside, safe, GrammarMask, GrammarEnabled, GrammarMaskCount,
+        mask_stride, mask_pos_stride, PREFIX, HAS_3D_GRAMMAR, GRAMMAR_ROWS,
+    )
     return token, inside, score
 
 
 @triton.jit
 def _draft_scores(Logits, Histogram, Candidates, Slots, Params, GrammarMask, GrammarEnabled, Scores, BlockMax,
-                  hist_stride, mask_stride, candidate_stride, CAPACITY: tl.constexpr, V: tl.constexpr,
-                  PREFIX: tl.constexpr, BLOCK: tl.constexpr, BLOCKS: tl.constexpr):
+                  hist_stride, mask_stride, candidate_stride, GrammarMaskCount, mask_pos_stride,
+                  CAPACITY: tl.constexpr, V: tl.constexpr, PREFIX: tl.constexpr, BLOCK: tl.constexpr,
+                  BLOCKS: tl.constexpr, HAS_3D_GRAMMAR: tl.constexpr = False, GRAMMAR_ROWS: tl.constexpr = 0):
     token, inside, score = _draft_score_values(Logits, Logits, Histogram, Candidates, Slots, Params,
         GrammarMask, GrammarEnabled, hist_stride, mask_stride, candidate_stride, V, V,
-        False, CAPACITY, V, PREFIX, BLOCK)
+        GrammarMaskCount, mask_pos_stride,
+        False, CAPACITY, V, PREFIX, BLOCK, HAS_3D_GRAMMAR, GRAMMAR_ROWS)
     row, block = tl.program_id(0), tl.program_id(1)
     tl.store(Scores + row * V + token, score, mask=inside)
     has_nan = tl.max((inside & (score != score)).to(tl.int32), 0)
@@ -267,12 +293,14 @@ def _draft_scores(Logits, Histogram, Candidates, Slots, Params, GrammarMask, Gra
 @triton.jit
 def _draft_score_candidates(Logits, Bias, Histogram, PrefixIds, Slots, Params, GrammarMask, GrammarEnabled,
                             TopK, Probabilities, LocalCandidates, BlockMax, hist_stride, mask_stride,
-                            candidate_stride, logit_stride, bias_stride, ADD_BIAS: tl.constexpr,
-                            CAPACITY: tl.constexpr, V: tl.constexpr, PREFIX: tl.constexpr,
-                            BLOCK: tl.constexpr, BLOCKS: tl.constexpr, K: tl.constexpr):
+                            candidate_stride, logit_stride, bias_stride, GrammarMaskCount, mask_pos_stride,
+                            ADD_BIAS: tl.constexpr, CAPACITY: tl.constexpr, V: tl.constexpr, PREFIX: tl.constexpr,
+                            BLOCK: tl.constexpr, BLOCKS: tl.constexpr, K: tl.constexpr,
+                            HAS_3D_GRAMMAR: tl.constexpr = False, GRAMMAR_ROWS: tl.constexpr = 0):
     tokens, inside, scores = _draft_score_values(Logits, Bias, Histogram, PrefixIds, Slots, Params,
         GrammarMask, GrammarEnabled, hist_stride, mask_stride, candidate_stride, logit_stride,
-        bias_stride, ADD_BIAS, CAPACITY, V, PREFIX, BLOCK)
+        bias_stride, GrammarMaskCount, mask_pos_stride,
+        ADD_BIAS, CAPACITY, V, PREFIX, BLOCK, HAS_3D_GRAMMAR, GRAMMAR_ROWS)
     row, block = tl.program_id(0), tl.program_id(1)
     # Validity depends on every score, including nonfinite entries outside the selected support.
     has_nan = tl.max((inside & (scores != scores)).to(tl.int32), 0)
@@ -336,9 +364,11 @@ def _draft_shortlist_score_candidates(
     Generation, Status, TopK, Params, GrammarMask, GrammarEnabled,
     LocalCandidates, Maximum, Valid, PackedTopK, PackedTopP,
     hist_stride, mask_stride, candidate_stride, score_stride, id_stride,
+    GrammarMaskCount, mask_pos_stride,
     CAPACITY: tl.constexpr, BATCH: tl.constexpr, V: tl.constexpr,
     PREFIX: tl.constexpr, SUPPORT: tl.constexpr, POOL: tl.constexpr,
     K: tl.constexpr, RUNNING: tl.constexpr,
+    HAS_3D_GRAMMAR: tl.constexpr = False, GRAMMAR_ROWS: tl.constexpr = 0,
 ):
     """Score only shortlisted tokens and emit candidate keys without materializing full-vocab logits."""
     row = tl.program_id(0)
@@ -381,9 +411,10 @@ def _draft_shortlist_score_candidates(
         score = tl.where(count > 0, adjusted, score)
         score = score - (count > 0).to(tl.float32) * presence - count.to(tl.float32) * frequency
     score = tl.math.div_rn(score, tl.where(temperature > 0, temperature, 1.))
-    if tl.load(GrammarEnabled + safe) != 0:
-        word = tl.load(GrammarMask + safe * mask_stride + token // 32, is_support & present, other=0)
-        score = tl.where(((word >> (token % 32)) & 1) != 0, score, -float("inf"))
+    score = _apply_draft_grammar_mask(
+        score, token, is_support & present, safe, GrammarMask, GrammarEnabled, GrammarMaskCount,
+        mask_stride, mask_pos_stride, PREFIX, HAS_3D_GRAMMAR, GRAMMAR_ROWS,
+    )
     score = tl.where(is_support, score, -float("inf"))
 
     has_nan = tl.max((is_support & present & (score != score)).to(tl.int32), 0)
@@ -510,9 +541,11 @@ class PreparedDraftDistribution(PreparedSpeculativeDistributions):
             "shortlist_candidates": ((batch, 4, DRAFT_CANDIDATES), torch.int64)}
 
     def __init__(self, logits, requests, slots, generations, live_rows, candidate_prefix_ids, *,
-                 seed, offset, sampled, prefix_offset=0, workspace=None):
+                 seed, offset, sampled, prefix_offset=0, grammar_masks=None, grammar_mask_count=None,
+                 workspace=None):
         super().__init__(logits, requests, slots, generations, live_rows, candidate_prefix_ids,
-                         prefix_offset=prefix_offset, workspace=workspace, grammar_delivery=False)
+                         prefix_offset=prefix_offset, grammar_masks=grammar_masks,
+                         grammar_mask_count=grammar_mask_count, workspace=workspace, grammar_delivery=False)
         if logits.shape[1] != 1:
             raise ValueError("draft proposals cover one position")
         # Fused scoring: per-block maxima of each row before the row reduction.
@@ -601,19 +634,27 @@ class PreparedDraftDistribution(PreparedSpeculativeDistributions):
         state = self.state
         batch, _, vocab = self.logits.shape
         blocks = self.block_max.shape[1]
+        has_3d = self.grammar_masks is not None
+        gmask = self.grammar_masks if has_3d else state.grammar_mask
+        gcount = self.grammar_mask_count if has_3d else state.grammar_enabled
+        g_row_stride = gmask.stride(0)
+        g_pos_stride = gmask.stride(1) if has_3d else 0
+        g_rows = gmask.shape[1] if has_3d else 0
         if self.source_shortlist_scores is not None:
             shortlist_ids = self.proposal._shortlist_args[1]
             self._score_kernels = ()
             self._shortlist_score_kernel = prepare_triton(_draft_shortlist_score_candidates, (
                 self.source_shortlist_scores, shortlist_ids, state.histogram, self.candidates,
                 self.slots, self.generations, self.live_rows, state.generation, state.status,
-                state.top_k, state.parameters, state.grammar_mask, state.grammar_enabled,
+                state.top_k, state.parameters, gmask, state.grammar_enabled,
                 self.shortlist_candidates, self.maximum, self.valid, self.packed_top_k, self.packed_top_p,
-                state.histogram.stride(0), state.grammar_mask.stride(0), self.candidates.stride(0),
+                state.histogram.stride(0), g_row_stride, self.candidates.stride(0),
                 self.source_shortlist_scores.stride(0), shortlist_ids.stride(0),
+                gcount, g_pos_stride,
             ), (batch, 1, 1), CAPACITY=state.capacity, BATCH=batch, V=vocab,
                 PREFIX=self.prefix_offset, SUPPORT=self.source_shortlist_scores.shape[1],
                 POOL=4 * DRAFT_CANDIDATES, K=DRAFT_CANDIDATES, RUNNING=RUNNING,
+                HAS_3D_GRAMMAR=has_3d, GRAMMAR_ROWS=g_rows,
                 num_warps=4, enable_fp_fusion=False)
             self._prepared = True
             self._shortlist_score_kernel()
@@ -623,10 +664,11 @@ class PreparedDraftDistribution(PreparedSpeculativeDistributions):
             return
         self._score_kernels = (
             prepare_triton(_draft_scores, (self.logits, state.histogram, self.candidates, self.slots,
-                state.parameters, state.grammar_mask, state.grammar_enabled, self.scores, self.block_max,
-                state.histogram.stride(0), state.grammar_mask.stride(0), self.candidates.stride(0)),
+                state.parameters, gmask, state.grammar_enabled, self.scores, self.block_max,
+                state.histogram.stride(0), g_row_stride, self.candidates.stride(0),
+                gcount, g_pos_stride),
                 (batch, blocks, 1), CAPACITY=state.capacity, V=vocab, PREFIX=self.prefix_offset, BLOCK=_SCORE_BLOCK,
-                BLOCKS=blocks, num_warps=8, enable_fp_fusion=False),
+                BLOCKS=blocks, HAS_3D_GRAMMAR=has_3d, GRAMMAR_ROWS=g_rows, num_warps=8, enable_fp_fusion=False),
             prepare_triton(_draft_scores_finish, (self.block_max, self.candidates, self.slots,
                 self.generations, self.live_rows, state.generation, state.status, state.top_k, state.parameters,
                 self.maximum, self.valid, self.packed_top_k,
@@ -637,12 +679,13 @@ class PreparedDraftDistribution(PreparedSpeculativeDistributions):
             bias = self.source_logits if self.source_bias is None else self.source_bias
             self._candidate_kernels = (
                 prepare_triton(_draft_score_candidates, (self.source_logits, bias, state.histogram,
-                    self.candidates, self.slots, state.parameters, state.grammar_mask, state.grammar_enabled,
+                    self.candidates, self.slots, state.parameters, gmask, state.grammar_enabled,
                     state.top_k, self.probabilities, self.proposal_candidates, self.block_max,
-                    state.histogram.stride(0), state.grammar_mask.stride(0), self.candidates.stride(0),
-                    self.source_logits.stride(0), bias.stride(0)), (batch, blocks, 1),
+                    state.histogram.stride(0), g_row_stride, self.candidates.stride(0),
+                    self.source_logits.stride(0), bias.stride(0), gcount, g_pos_stride), (batch, blocks, 1),
                     ADD_BIAS=self.source_bias is not None, CAPACITY=state.capacity, V=vocab,
                     PREFIX=self.prefix_offset, BLOCK=BLOCK, BLOCKS=blocks, K=DRAFT_CANDIDATES,
+                    HAS_3D_GRAMMAR=has_3d, GRAMMAR_ROWS=g_rows,
                     num_warps=8, enable_fp_fusion=False), self._score_kernels[1])
         self._prepared = True
         self.prepare_scores()

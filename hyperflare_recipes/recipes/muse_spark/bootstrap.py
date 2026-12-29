@@ -30,9 +30,8 @@ from ignition.preparation.host_memory import release_unused
 from ignition.preparation.model import PreparedModel
 from ignition.preparation.rank_group import minimum_across_ranks
 from ignition.preparation.rebuild_manifest import declare_weights
-from ignition.preparation.scratch import GraphBufferPool, ScratchArena
+from ignition.preparation.scratch import ScratchArena
 from ignition.preparation.tuning import RecordedPreparationSession, with_autotune_effort
-from ignition.preparation.tuning_replicas import TuningReplica
 from ignition.progress import phase
 
 from .contract import prepare as prepare_contract
@@ -179,16 +178,11 @@ def prepare_rank(snapshot, config, *, rank, group, progress=None, core_storage):
             workload_schema="muse_spark", numerical_policy="default", coordinator=coordinator,
             headroom_bytes=config.headroom_bytes, benchmark_storage=core_storage)
         session.__enter__()
+        session.register_benchmark_resource("continuations", pool, restore=pool.clear_for_preparation)
         arena = ScratchArena(device, overlap=config.stream_overlap)
         session.register_scratch(arena)
-        graph_buffers, private_buffers = (GraphBufferPool(device, chunk_bytes=2 << 20) for _ in range(2))
-        target_buffers = GraphBufferPool(device, chunk_bytes=2 << 20) if config.dflash else None
-        context_buffers = GraphBufferPool(device, chunk_bytes=2 << 20) if config.dflash else None
-        with core_storage.scratch_pool() as scratch_pool:
-            prefill_storage = Scratch.allocate(weights.config, shard, config.prefill_chunk_size, 1, device,
-                                               buffers=graph_buffers.cursor())
-            decode_storage = Scratch.allocate(weights.config, shard, config.decode_tokens, config.decode_samples, device,
-                                              buffers=graph_buffers.cursor())
+        prefill_storage = Scratch.allocate(weights.config, shard, config.prefill_chunk_size, 1, device)
+        decode_storage = Scratch.allocate(weights.config, shard, config.decode_tokens, config.decode_samples, device)
         buffers = dict(inputs.buffers(), **commands.buffers(),
             **{name: getattr(admission, name) for name in admission.__dataclass_fields__},
             state_pool=pool.backing, memory_capacity=pool.memory_capacity, request_pending_token=requests.pending_token,
@@ -202,9 +196,7 @@ def prepare_rank(snapshot, config, *, rank, group, progress=None, core_storage):
                 completion=completion, frame=frame, sequence=sequence, session=session, workspace=arena,
                 runtime=collective, vocabulary_runtime=vocabulary_collective,
                 context_runtime=embedding_collective, embedding_runtime=embedding_collective,
-                preexpert_runtime=preexpert_collective, coordinator=coordinator,
-                buffers=graph_buffers.cursor(), decoder_buffers=target_buffers.cursor(),
-                context_buffers=context_buffers.cursor())
+                preexpert_runtime=preexpert_collective, coordinator=coordinator)
     scoring = PromptScoring.allocate(config, device, buffers, frame=frame, group=group,
         ipc=core_storage.peer_storage, runtime=collective, coordinator=coordinator)
     forwards, signatures, metadata = {}, {}, {}
@@ -227,19 +219,18 @@ def prepare_rank(snapshot, config, *, rank, group, progress=None, core_storage):
                 for capacity in sizes:
                     rows = 1 if mode == "prefill" else capacity
                     name = f"{kind}{capacity}" + (suffix if mode == "prefill" else "")
-                    private = private_buffers.cursor()
-                    m = metadata[name] = Metadata.allocate(capacity, rows, blocks, device, buffers=private)
+                    m = metadata[name] = Metadata.allocate(capacity, rows, blocks, device)
                     scratch = (prefill_storage if mode == "prefill" else decode_storage).rows(capacity, rows)
                     decoder = PreparedDecoder(mode_weights, scratch, m, pool, mode=mode,
                         runtime=prefill_collective if mode == "prefill" else collective,
                         embedding_runtime=embedding_collective, preexpert_runtime=preexpert_collective,
                         vocabulary_runtime=vocabulary_collective,
                         coordinator=coordinator, session=session, name=name, workspace=arena,
-                        buffers=private, scoring=scoring if kind == "scored_prefill" else None)
-                    batch = PreparedBatch(inputs, requests, m, mode=mode, shard=shard, pool=pool, buffers=private)
+                        scoring=scoring if kind == "scored_prefill" else None)
+                    batch = PreparedBatch(inputs, requests, m, mode=mode, shard=shard, pool=pool)
                     forward = PreparedGeneration(decoder, batch, completion, frame, sequence,
                         runtime=collective, coordinator=coordinator, session=session,
-                        name=name + ".generation", workspace=arena, buffers=private,
+                        name=name + ".generation", workspace=arena,
                         context_factory=None if speculation is None else speculation.forwards.context)
                     add(name, forward, kind, rows, capacity if mode == "prefill" else 1, forward_inputs,
                         enabled=enabled)
@@ -250,7 +241,7 @@ def prepare_rank(snapshot, config, *, rank, group, progress=None, core_storage):
                     key=lambda shape: (shape[2], shape[0]), reverse=True):
                 name = f"speculative{batch}x{width}-tokens{packed}"
                 forward = PreparedParallelDraftRound(speculation, batch, width, name,
-                    buffers=private_buffers.cursor(), target_token_capacity=packed)
+                    target_token_capacity=packed)
                 forward.prepare()
                 add(name, forward, "speculative", batch, width, forward_inputs, enabled=True,
                     packed_tokens=packed)
@@ -262,36 +253,37 @@ def prepare_rank(snapshot, config, *, rank, group, progress=None, core_storage):
                 name = f"resume{capacity}" + suffix
                 forward = PreparedResume(mode_weights, requests, pool, inputs, completion, frame, sequence, rows=capacity,
                     runtime=collective, vocabulary_runtime=vocabulary_collective, coordinator=coordinator,
-                    session=session, name=name, buffers=private_buffers.cursor())
+                    session=session, name=name)
                 add(name, forward, "resume", capacity, 1, (*row_inputs, "sampling_grammar_mask"), enabled=enabled)
                 for mode in ("init", "restore", "snapshot"):
                     name = f"{mode}{capacity}" + suffix
                     forward = PreparedMaintenance(mode, requests, pool, commands, inputs, completion, frame, sequence,
                         runtime=collective, coordinator=coordinator, session=session, name=name, capacity=capacity,
-                        admission_buffers=admission, draft_state=enabled, buffers=private_buffers.cursor())
+                        admission_buffers=admission, draft_state=enabled)
                     fields = row_inputs if mode == "snapshot" else ("request_state_rows", *admission.__dataclass_fields__)
                     add(name, forward, mode, capacity, 1, (*fields, "page_tables", *commands.buffers()), enabled=enabled)
+    prefill_storage = decode_storage = None
+    m = scratch = decoder = batch = forward = None
+    metadata.clear()
+    if speculation is not None:
+        speculation.scratch = speculation.draft_scratch = None
+        speculation.examples.clear()
     with phase(progress, "Prepare and tune kernels") as stage, core_storage.transient():
         tuning = session.tune(show_progress=progress is not None and rank == 0, console=stage.console)
     stream, graph_pool = torch.cuda.Stream(device=device), core_storage.graph_pool.id
-    if config.compile_decoder:
-        scratch_pool.release_backing()
+    arena.release_preparation()
 
     def materialize():
-        scratch_pool.materialize()
         pool.clear_for_preparation()
 
     from hyperflare_recipes.components.pdl_compile import pdl_compile_options
 
-    try:
-        graphs, compiled = capture_forwards(forwards, signatures, session=session, device=device, stream=stream,
-            pool=graph_pool, collective=collective, coordinator=coordinator, compile_decoder=config.compile_decoder,
-            progress=progress, cache_root=config.kernel_cache, retain_graphs=config.retain_graphs,
-            materialize=materialize, warmup_storage=core_storage,
-            compile_options=pdl_compile_options(device),
-            compile_kinds=("prefill", "scored_prefill", "decode", "resume", "speculative"))
-    finally:
-        scratch_pool.materialize()
+    graphs, compiled = capture_forwards(forwards, signatures, session=session, device=device, stream=stream,
+        pool=graph_pool, collective=collective, coordinator=coordinator, compile_decoder=config.compile_decoder,
+        progress=progress, cache_root=config.kernel_cache, retain_graphs=config.retain_graphs,
+        materialize=materialize, warmup_storage=core_storage,
+        compile_options=pdl_compile_options(device),
+        compile_kinds=("prefill", "scored_prefill", "decode", "resume", "speculative"))
     session.freeze()
     pool.clear_for_preparation()
     torch.cuda.synchronize(device)
@@ -310,8 +302,9 @@ def prepare_rank(snapshot, config, *, rank, group, progress=None, core_storage):
         preparation_state_bytes=int(pool.memory_capacity[0].item()) * layout.row_bytes,
         pages=pages, page_bytes=page_bytes(weights.config, shard), page_tokens=PAGE_TOKENS,
         kv_bytes=pages * page_bytes(weights.config, shard), kv_dtype="float8_e4m3fn", completion_output_bytes=completion.nbytes,
-        operator_scratch_bytes=arena.nbytes, graphs=len(graphs), graph_buffer_bytes=graph_buffers.nbytes,
-        private_buffer_bytes=private_buffers.nbytes, prefill_capacities=prefills, free_device_bytes=free,
+        operator_scratch_bytes=arena.nbytes, graphs=len(graphs),
+        graph_buffer_bytes=0, private_buffer_bytes=0,
+        prefill_capacities=prefills, free_device_bytes=free,
         total_device_bytes=total, headroom_bytes=config.headroom_bytes, tuning=tuning, compiled_decoder=config.compile_decoder)
     if scoring is not None:
         memory.update(scoring.memory_report())
@@ -324,12 +317,10 @@ def prepare_rank(snapshot, config, *, rank, group, progress=None, core_storage):
                 max(config.speculative_widths), config.speculative_token_capacity),
             speculative_fixed_width=config.speculative_fixed_width)
         memory.update(speculative_round_shapes=config.speculative_round_shapes,
-                      speculative_graph_budget=config.speculative_graph_budget)
+                      speculative_graph_budget=config.speculative_graph_budget,
+                      speculative_buffer_bytes=0, context_buffer_bytes=0)
     channels = (collective, prefill_collective, vocabulary_collective, embedding_collective, preexpert_collective)
-    disposable = [prefill_storage, decode_storage, arena.tensor, metadata, graph_buffers.chunks, private_buffers.chunks]
-    if speculation is not None:
-        disposable.extend((speculation.draft_scratch.scratch_tensors(), target_buffers.chunks, context_buffers.chunks))
-        memory.update(speculative_buffer_bytes=target_buffers.nbytes, context_buffer_bytes=context_buffers.nbytes)
+    disposable = [arena.tensor]
     for forward in forwards.values():
         if isinstance(forward, PreparedScoredPrefill):
             forward = forward.forward
@@ -343,7 +334,6 @@ def prepare_rank(snapshot, config, *, rank, group, progress=None, core_storage):
         device=config.devices[rank], graphs=graphs, buffers=buffers, signatures=signatures, max_active=config.max_active,
         grammar_delivery=grammar_delivery, session=session, server_config=server_config, memory_report=memory,
         export_zero_ranges=(*(() if scoring is None else scoring.zero_ranges()), *storage_ranges(disposable), *completion.zero_ranges()),
-        resources=(scoring, weights, pool, requests, inputs, admission, commands, arena, forwards, prefill_storage,
-            decode_storage, metadata, compiled, stream, graph_pool, session, coordinator, *channels,
-            scratch_pool, graph_buffers, private_buffers, target_buffers, context_buffers, speculation),
+        resources=(scoring, weights, pool, requests, inputs, admission, commands, arena, forwards,
+            compiled, stream, graph_pool, session, coordinator, *channels, speculation),
         close_resources=tuple(c for c in (*channels, scoring) if c is not None))

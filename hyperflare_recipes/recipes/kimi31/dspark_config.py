@@ -72,7 +72,8 @@ class DSparkConfig:
                 raise ValueError(f"unsupported Kimi K3.1 DSpark {name}: {actual!r}")
         if (raw["hidden_size"] != target.get("hidden_size")
                 or raw["vocab_size"] != target.get("vocab_size")
-                or raw["target_num_hidden_layers"] != target.get("num_hidden_layers")):
+                or raw["target_num_hidden_layers"] != target.get("num_hidden_layers")
+                or raw["num_attention_heads"] != target.get("num_attention_heads")):
             raise ValueError("Kimi K3.1 DSpark target geometry differs from its checkpoint configuration")
         taps = raw.get("target_layer_ids")
         if (not isinstance(taps, list) or len(taps) != raw["num_target_layers"]

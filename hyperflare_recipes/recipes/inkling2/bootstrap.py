@@ -49,6 +49,7 @@ from ignition.progress import phase
 from .config import ModelConfig
 from .contract import prepare as prepare_contract
 from .decoder import PreparedDecoder, Scratch
+from .experts import DEFAULT_PREFILL_A16_MAX_TOKENS, default_prefill_a16_max_tokens
 from .vocabulary import head_rows
 from .weights import ModelWeights
 from .pool import PAGE_TOKENS, ContinuationPool, RankGeometry, continuation_layout, page_specs
@@ -285,6 +286,7 @@ def preparation_identity_payload(
     draft_head_quantization=None, draft_body_quantization=None, markov_head_quantization=None,
     online_mxfp8=False, online_mxfp8_scope="all", expert_scale_compression=None,
     row_shard_prefill=False, kv_cache_dtype="fp8",
+    prefill_a16_max_tokens=DEFAULT_PREFILL_A16_MAX_TOKENS,
 ):
     """Build the canonical Inkling 2 preparation/tuning cache identity payload."""
     payload = {
@@ -314,6 +316,8 @@ def preparation_identity_payload(
         payload["row_shard_prefill"] = True
     if kv_cache_dtype != "fp8":
         payload["kv_cache_dtype"] = kv_cache_dtype
+    if prefill_a16_max_tokens != DEFAULT_PREFILL_A16_MAX_TOKENS:
+        payload["prefill_a16_max_tokens"] = prefill_a16_max_tokens
     return payload
 
 
@@ -450,6 +454,11 @@ def prepare_rank(snapshot, config, *, rank, group, progress=None, core_storage):
             expert_scale_compression=config.expert_scale_compression,
             row_shard_prefill=config.row_shard_prefill,
             kv_cache_dtype=config.kv_cache_dtype,
+            prefill_a16_max_tokens=(
+                default_prefill_a16_max_tokens(device)
+                if model.text.loop is None
+                else DEFAULT_PREFILL_A16_MAX_TOKENS
+            ),
         )
         session = RecordedPreparationSession(compile_workers=config.compile_workers,
             native_dense_activations=config.native_dense_activations, lock_gpu_clocks=config.lock_gpu_clocks,

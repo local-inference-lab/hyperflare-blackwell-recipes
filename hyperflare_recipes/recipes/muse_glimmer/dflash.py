@@ -8,14 +8,15 @@ from functools import partial
 from hyperflare_recipes.components.dflash2_preparation import DFlash2Preparation
 from hyperflare_recipes.components.vocabulary_topk import bounded_vocabulary_top_k
 
+from .attention import projection_activation_mode
 from .config import PAGE_TOKENS
 from .recipe import RECIPE
 
 
-def _target_decoder(weights, tables, scratch, metadata, pool, **kwargs):
+def _target_decoder(weights, tables, scratch, metadata, pool, *, compact_logits: bool = False, **kwargs):
     from .decoder import PreparedDecoder
 
-    return PreparedDecoder(weights, scratch, metadata, pool, **kwargs)
+    return PreparedDecoder(weights, scratch, metadata, pool, compact_logits=compact_logits, **kwargs)
 
 
 class SpeculativePreparation(DFlash2Preparation):
@@ -36,6 +37,7 @@ class SpeculativePreparation(DFlash2Preparation):
             shortlist_only=True,
             vocabulary_top_k=top_k,
             valid_vocabulary=weights.config.vocabulary,
-            head_activation_mode="a16",
+            head_activation_mode=projection_activation_mode(weights.head),
+            convolution_runtime=embedding_runtime,
             **kwargs,
         )

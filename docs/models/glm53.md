@@ -28,15 +28,16 @@ reasoning effort is `max`.
   only (text first-token logprobs within vLLM run-to-run spread; GIF/JPEG color
   answers are less reliable than vLLM). TP1, TP2, SM103, and SM121 remain open
   in [docs/TODO.txt](../TODO.txt).
-- **SM120 small-batch KDA decode gate fusion:** On SM120 decode graphs with
-  `heads in (16, 32, 64)` and `tokens <= 4` (covering default decode capacities
-  `(4, 2, 1)` across TP4, TP2, and TP1), `PreparedGlmKDA` replaces the four
-  separate `b12x.gemm.bf16_gemv` side projections and `ConcurrentProjectionChain`
-  with `DecodeGates` (row-tiled Triton kernels `_gate_inputs` and
-  `_gate_outputs`) running concurrently on the auxiliary stream beside
-  `qkv_proj`. Exported-core `ignition export` + live `flare run` A/B
-  qualification behind concurrent `qkv_proj` remains open in
-  [docs/TODO.txt](../TODO.txt).
+- **SM120/SM121 small-batch KDA decode gate fusion:** On SM120 and SM121
+  decode graphs with `heads in (16, 32, 64)` and `tokens <= 4` (covering
+  default decode capacities `(4, 2, 1)` across TP4, TP2, and TP1),
+  `PreparedGlmKDA` replaces the four separate `b12x.gemm.bf16_gemv` side
+  projections and `ConcurrentProjectionChain` with `DecodeGates` (row-tiled
+  Triton kernels `_gate_inputs` and `_gate_outputs`) running concurrently on
+  the auxiliary stream beside `qkv_proj`. Component-level CUDA parity and
+  `CUDAGraph` replay are verified on SM120 and SM121; exported-core
+  `ignition export` and live `flare run` A/B qualification behind concurrent
+  `qkv_proj` remain open on both architectures in [docs/TODO.txt](../TODO.txt).
 
 ## Recipe-specific flags (`Glm53Parameters`)
 

@@ -485,6 +485,10 @@ class PreparationConfig(BasePreparationConfig):
         return self.parameters.steering_sidecar
 
     @property
+    def engram_presharded(self) -> str | None:
+        return self.parameters.engram_presharded
+
+    @property
     def dcp(self) -> bool:
         if hasattr(self.parameters, "dcp_enabled"):
             return bool(self.parameters.dcp_enabled)
@@ -643,6 +647,8 @@ class PreparationConfig(BasePreparationConfig):
                 raise ValueError("reference SM103 preparation does not support --speculative-method dfly2")
             if self.steering_sidecar is not None:
                 raise ValueError("reference SM103 preparation does not support --steering-sidecar")
+            if self.engram_presharded is not None:
+                raise ValueError("reference SM103 preparation does not support --engram-presharded")
             if self.draft_head_quantization not in (None, "nvfp4", "mxfp8"):
                 raise ValueError("reference SM103 draft head quantization must be None, 'nvfp4', or 'mxfp8'")
             if self.markov_head_quantization not in (None, "fp8"):
@@ -655,6 +661,8 @@ class PreparationConfig(BasePreparationConfig):
             if isinstance(self.devices, tuple) and len(self.devices) > 0:
                 EmbeddingHeadPartition.resolve_lcm_shards(24, len(self.devices), self.lcm_shards)
         if self.is_exl3:
+            if self.engram_presharded is not None:
+                raise ValueError("DeepSeek V4.1 EXL3 checkpoints do not support --engram-presharded")
             if self.tiered_moe_offload.uses_shared_extents:
                 raise ValueError(
                     "DeepSeek V4.1 EXL3 checkpoints do not support tiered MoE offload or --offload-extents-dir"
@@ -1277,6 +1285,40 @@ def _collective_runtimes(config, group, device, *, coordinator, core_storage, ve
             collective_tokens = config.pcie_all_reduce_tokens
         if policy is not None and policy.memory.engram_single_chunk_decode:
             collective_tokens = max(collective_tokens, ENGRAM_SINGLE_CHUNK_DECODE_TOKENS)
+        if (
+            policy is not None
+            and policy.decode.persistent_decode
+            and policy.decode.persistent_decode_max_tokens > 0
+            and world > 1
+        ):
+            # Persistent post-attention decode compiles to bucket-aligned token capacities
+            # and requires 3 disjoint Lamport banks inside the single-channel PCIe oneshot
+            # buffer (2 regions per bank for two-shot RS+AG at world >= 3; 1 region per
+            # bank for one-shot at world == 2). Applying this floor unconditionally when
+            # persistent_decode is enabled covers both compact_oneshot buffers and
+            # non-compact_oneshot exports whose pcie_all_reduce_tokens is below the 3-bank
+            # threshold (for example TP=4 resident at 640 < 768 tokens).
+            from hyperflare_recipes.components.persistent_decode import (
+                compile_max_tokens_bucket,
+            )
+
+            pd_max_graph_tokens = min(
+                int(policy.decode.persistent_decode_max_tokens),
+                max(
+                    int(config.decode_tokens),
+                    int(config.request_capacity * config.draft_block_size),
+                ),
+            )
+            if pd_max_graph_tokens > 0:
+                pd_regions_per_bank = 2 if world >= 3 else 1
+                pd_compile_bucket = compile_max_tokens_bucket(
+                    pd_max_graph_tokens,
+                    world,
+                )
+                collective_tokens = max(
+                    collective_tokens,
+                    3 * pd_regions_per_bank * pd_compile_bucket,
+                )
         if getattr(config, "dcp", False):
             collective_tokens = max(collective_tokens, 128)
         collective = create_all_reduce_runtime(group, device, max_tokens=collective_tokens, hidden_size=5120, ipc=ipc)
@@ -1523,6 +1565,135 @@ def _restore_dynamic_regions(unbacked_dynamic):
         region, saved_nbytes = unbacked_dynamic[-1]
         region.grow(saved_nbytes)
         unbacked_dynamic.pop()
+
+
+def _preseed_streams_with_external(streams, device):
+    """Return each non-None CUDA stream alongside its ``ExternalStream`` wrapper.
+
+    PyTorch's ``c10::cuda::CUDAStream`` hashes and compares packed ``StreamId``
+    tags (``StreamIdType::EXT`` versus native ``DEFAULT``/``LOW``/``HIGH``) rather
+    than raw ``cudaStream_t`` handles. Custom ops that reconstruct an auxiliary
+    stream via ``torch.cuda.ExternalStream(handle, device=device)`` therefore
+    look up a distinct entry in DeepGEMM's per-stream barrier and cuBLASLt
+    workspace caches.
+    """
+    ext_cls = getattr(torch.cuda, "ExternalStream", None)
+    result = []
+    seen_native = set()
+    seen_ext_handles = set()
+    for s in streams:
+        if s is None:
+            continue
+        if id(s) not in seen_native:
+            seen_native.add(id(s))
+            result.append(s)
+        if ext_cls is None:
+            continue
+        handle = getattr(s, "cuda_stream", None)
+        if isinstance(ext_cls, type) and isinstance(s, ext_cls):
+            if handle is not None:
+                seen_ext_handles.add(int(handle))
+            continue
+        if handle is None:
+            continue
+        handle_int = int(handle)
+        if handle_int == 0 or handle_int in seen_ext_handles:
+            continue
+        seen_ext_handles.add(handle_int)
+        result.append(ext_cls(handle_int, device=device))
+    return tuple(result)
+
+
+def _seed_reference_deepgemm_workspaces(
+    model,
+    *,
+    device,
+    stream,
+    warm_stream,
+    warm_pool,
+    core_storage,
+    deep_gemm_mod=None,
+):
+    """Pre-seed DeepGEMM per-stream barrier and cuBLASLt workspace caches outside capture.
+
+    DeepGEMM lazily allocates per-stream barrier and cuBLASLt workspace tensors on
+    first use and asserts ``CaptureStatus::None``. Pre-seeding both native CUDA
+    streams and their ``ExternalStream`` wrappers in persistent storage prevents
+    cache misses inside ``core_storage.transient()`` during compiled warmup and
+    during CUDA graph capture.
+    """
+    if deep_gemm_mod is None:
+        import deep_gemm as deep_gemm_mod
+    _dg = deep_gemm_mod
+    _h = int(model.cfg.hidden_size)
+    _hc = int(getattr(model.cfg, "hc_mult", 4))
+    _e = 64
+    _k = 1
+    with core_storage.transient(allow_pinned=True):
+        _x = torch.zeros((1, _h), dtype=torch.bfloat16, device=device)
+        _res = torch.zeros((1, _hc, _h), dtype=torch.bfloat16, device=device)
+        _pm = torch.zeros((1, _hc, 1), dtype=torch.float32, device=device)
+        _cm = torch.zeros((1, _hc, _hc), dtype=torch.float32, device=device)
+        _fn = torch.zeros((_hc * (_hc + 2), _hc * _h), dtype=torch.float32, device=device)
+        _ms = torch.zeros((3,), dtype=torch.float32, device=device)
+        _mb = torch.zeros((_hc * (_hc + 2),), dtype=torch.float32, device=device)
+        _nw = torch.ones((_h,), dtype=torch.bfloat16, device=device)
+        _nres = torch.empty_like(_res)
+        _npm = torch.empty_like(_pm)
+        _ncm = torch.empty_like(_cm)
+        _y = torch.empty_like(_x)
+        _gw = torch.zeros((_e, _h), dtype=torch.bfloat16, device=device)
+        _gids = torch.empty((1, _k), dtype=torch.int64, device=device)
+        _gprob = torch.empty((1, _k), dtype=torch.float32, device=device)
+        _ks = torch.zeros((1,), dtype=torch.int32, device=device)
+        _ke = torch.zeros((1,), dtype=torch.int32, device=device)
+        _sblk = torch.zeros((1, 4), dtype=torch.int32, device=device)
+        _cb = torch.zeros((32, _h), dtype=torch.bfloat16, device=device)
+        _cd = torch.empty((1, 32), dtype=torch.bfloat16, device=device)
+    mhc_streams = _preseed_streams_with_external(
+        (stream, getattr(model, "_sm103_aux_stream", None)), device
+    )
+    cublaslt_streams = _preseed_streams_with_external(
+        (getattr(model, "_sm103_aux_kv_stream", None),), device
+    )
+    for _seed_stream in (*mhc_streams, warm_stream):
+        pool_ctx = (
+            torch.cuda.use_mem_pool(warm_pool, device=device)
+            if _seed_stream is warm_stream
+            else contextlib.nullcontext()
+        )
+        with pool_ctx, torch.cuda.stream(_seed_stream):
+            if hasattr(_dg, "mega_mhc"):
+                _dg.mega_mhc(
+                    _x, _res, None, _pm, _cm,
+                    fn=_fn, mix_scales=_ms, mix_bases=_mb, hc_mult=_hc,
+                    hc_norm_eps=1e-20, hc_pre_eps=1e-6, hc_post_scale=2.0,
+                    sinkhorn_eps=1e-6, num_sinkhorn_iters=20,
+                    rmsnorm_weight=_nw, rmsnorm_eps=1e-20, rmsnorm_scale=1.0,
+                    new_residual=_nres, new_prev_mix=None, new_post_mix=_npm,
+                    new_comb_res_mix=_ncm, y_bf16=_y,
+                )
+            if _seed_stream is stream or _seed_stream is warm_stream:
+                if hasattr(_dg, "bf16_mega_gate"):
+                    _dg.bf16_mega_gate(
+                        _x, _gw, num_topk=_k, use_shared_as_routed=False,
+                        num_shared_experts=0, routed_scaling_factor=1.0,
+                        ep_rank=0, scoring_func="sqrtsoftplus", out=(_gids, _gprob),
+                    )
+                if hasattr(_dg, "get_sparse_mqa_logits_metadata"):
+                    _dg.get_sparse_mqa_logits_metadata(
+                        _ks, _ke, 0, _sblk, torch.float8_e4m3fn, 16,
+                    )
+        _seed_stream.synchronize()
+    for _seed_stream in cublaslt_streams:
+        with torch.cuda.stream(_seed_stream):
+            if hasattr(_dg, "cublaslt_gemm_nt"):
+                _dg.cublaslt_gemm_nt(_x, _cb, _cd)
+        _seed_stream.synchronize()
+    del (_x, _res, _pm, _cm, _fn, _ms, _mb, _nw, _nres, _npm, _ncm, _y,
+         _gw, _gids, _gprob, _ks, _ke, _sblk, _cb, _cd)
+    if torch.device(device).type == "cuda":
+        torch.cuda.empty_cache()
 
 
 def _bind_reference_draft_heads(model, config):
@@ -2012,83 +2183,19 @@ def _assemble_reference_prepared_model(model, *, config, metadata_path, snapshot
             device,
             {"reorder_for_peak_memory": False} if expert_stagers else None,
         )
-        # DeepGEMM lazily allocates per-stream barrier/workspace tensors on first use and
-        # asserts CaptureStatus::None. Because capture_forwards warms on a separate stream,
-        # seed the capture stream once here in persistent storage before graph capture.
-        import deep_gemm as _dg
-        _h = int(model.cfg.hidden_size)
-        _hc = int(getattr(model.cfg, "hc_mult", 4))
-        _e = 64
-        _k = 1
-        with core_storage.transient(allow_pinned=True):
-            _x = torch.zeros((1, _h), dtype=torch.bfloat16, device=device)
-            _res = torch.zeros((1, _hc, _h), dtype=torch.bfloat16, device=device)
-            _pm = torch.zeros((1, _hc, 1), dtype=torch.float32, device=device)
-            _cm = torch.zeros((1, _hc, _hc), dtype=torch.float32, device=device)
-            _fn = torch.zeros((_hc * (_hc + 2), _hc * _h), dtype=torch.float32, device=device)
-            _ms = torch.zeros((3,), dtype=torch.float32, device=device)
-            _mb = torch.zeros((_hc * (_hc + 2),), dtype=torch.float32, device=device)
-            _nw = torch.ones((_h,), dtype=torch.bfloat16, device=device)
-            _nres = torch.empty_like(_res)
-            _npm = torch.empty_like(_pm)
-            _ncm = torch.empty_like(_cm)
-            _y = torch.empty_like(_x)
-            _gw = torch.zeros((_e, _h), dtype=torch.bfloat16, device=device)
-            _gids = torch.empty((1, _k), dtype=torch.int64, device=device)
-            _gprob = torch.empty((1, _k), dtype=torch.float32, device=device)
-            _ks = torch.zeros((1,), dtype=torch.int32, device=device)
-            _ke = torch.zeros((1,), dtype=torch.int32, device=device)
-            _sblk = torch.zeros((1, 4), dtype=torch.int32, device=device)
-            _cb = torch.zeros((32, _h), dtype=torch.bfloat16, device=device)
-            _cd = torch.empty((1, 32), dtype=torch.bfloat16, device=device)
         from ignition.preparation.capture import _seed_warmup_workspaces, _warmup_pools, _warmup_stream
 
         warm_stream = _warmup_stream(device)
         _seed_warmup_workspaces(warm_stream, device)
         warm_pool = _warmup_pools[torch.cuda.current_device() if device.index is None else device.index]
-        mhc_streams = tuple(
-            s for s in (stream, getattr(model, "_sm103_aux_stream", None)) if s is not None
+        _seed_reference_deepgemm_workspaces(
+            model,
+            device=device,
+            stream=stream,
+            warm_stream=warm_stream,
+            warm_pool=warm_pool,
+            core_storage=core_storage,
         )
-        cublaslt_streams = tuple(
-            s for s in (getattr(model, "_sm103_aux_kv_stream", None),) if s is not None
-        )
-        for _seed_stream in (*mhc_streams, warm_stream):
-            pool_ctx = (
-                torch.cuda.use_mem_pool(warm_pool, device=device)
-                if _seed_stream is warm_stream
-                else contextlib.nullcontext()
-            )
-            with pool_ctx, torch.cuda.stream(_seed_stream):
-                if hasattr(_dg, "mega_mhc"):
-                    _dg.mega_mhc(
-                        _x, _res, None, _pm, _cm,
-                        fn=_fn, mix_scales=_ms, mix_bases=_mb, hc_mult=_hc,
-                        hc_norm_eps=1e-20, hc_pre_eps=1e-6, hc_post_scale=2.0,
-                        sinkhorn_eps=1e-6, num_sinkhorn_iters=20,
-                        rmsnorm_weight=_nw, rmsnorm_eps=1e-20, rmsnorm_scale=1.0,
-                        new_residual=_nres, new_prev_mix=None, new_post_mix=_npm,
-                        new_comb_res_mix=_ncm, y_bf16=_y,
-                    )
-                if _seed_stream in (stream, warm_stream):
-                    if hasattr(_dg, "bf16_mega_gate"):
-                        _dg.bf16_mega_gate(
-                            _x, _gw, num_topk=_k, use_shared_as_routed=False,
-                            num_shared_experts=0, routed_scaling_factor=1.0,
-                            ep_rank=0, scoring_func="sqrtsoftplus", out=(_gids, _gprob),
-                        )
-                    if hasattr(_dg, "get_sparse_mqa_logits_metadata"):
-                        _dg.get_sparse_mqa_logits_metadata(
-                            _ks, _ke, 0, _sblk, torch.float8_e4m3fn, 16,
-                        )
-            _seed_stream.synchronize()
-        for _seed_stream in cublaslt_streams:
-            with torch.cuda.stream(_seed_stream):
-                if hasattr(_dg, "cublaslt_gemm_nt"):
-                    _dg.cublaslt_gemm_nt(_x, _cb, _cd)
-            _seed_stream.synchronize()
-        del (_x, _res, _pm, _cm, _fn, _ms, _mb, _nw, _nres, _npm, _ncm, _y,
-             _gw, _gids, _gprob, _ks, _ke, _sblk, _cb, _cd)
-        torch.cuda.empty_cache()
         release_dynamic_regions()
         graphs, compiled = capture_forwards(forwards, signatures, session=session, device=device, stream=stream,
             pool=graph_pool, collective=None, coordinator=None, compile_decoder=config.compile_decoder,
@@ -2326,6 +2433,7 @@ def _preparation_identity_payload(
     trellismx_manifest_sha256: str | None = None,
     dfly_identity: Mapping[str, object] | None = None,
     steering_sidecar_sha256: str | None = None,
+    engram_presharded_sha256: str | None = None,
 ) -> dict[str, object]:
     """Build the deterministic tuning/forward-identity payload for DeepSeek V4.1 preparation."""
     payload: dict[str, object] = {
@@ -2343,6 +2451,8 @@ def _preparation_identity_payload(
         payload["dfly2"] = dfly_identity
     if steering_sidecar_sha256 is not None:
         payload["steering_sidecar_sha256"] = steering_sidecar_sha256
+    if engram_presharded_sha256 is not None:
+        payload["engram_presharded_sha256"] = engram_presharded_sha256
     return payload
 
 
@@ -2594,6 +2704,9 @@ def _tuning_growth_scope(
     return contextlib.nullcontext()
 
 
+_TIGHT_INTEGRATED_TRELLISMX_HEADROOM_BYTES = 2 << 30
+
+
 def _compile_worker_scope(
     device, *, is_exl3: bool, world_size: int, is_trellismx: bool = False
 ):
@@ -2602,6 +2715,34 @@ def _compile_worker_scope(
     ):
         return worker_device_bytes_override(_TIGHT_INTEGRATED_COMPILE_WORKER_DEVICE_BYTES)
     return contextlib.nullcontext()
+
+
+@contextlib.contextmanager
+def _tuning_headroom_scope(
+    device, *, world_size: int, is_trellismx: bool = False
+):
+    """Cap Ignition's integrated host headroom at 2 GiB during tuning and compile for resident TP=2 TrellisMX."""
+    props = torch.cuda.get_device_properties(device)
+    if not (
+        props.is_integrated
+        and getattr(props, "total_memory", 0) > (64 << 30)
+        and is_trellismx
+        and world_size == 2
+    ):
+        yield
+        return
+    from ignition.preparation import host_memory as _host_memory
+
+    prev_headroom = _host_memory._HEADROOM_BYTES
+    release_unused()
+    torch.cuda.empty_cache()
+    _host_memory._HEADROOM_BYTES = min(
+        prev_headroom, _TIGHT_INTEGRATED_TRELLISMX_HEADROOM_BYTES
+    )
+    try:
+        yield
+    finally:
+        _host_memory._HEADROOM_BYTES = prev_headroom
 
 
 def _preflight_exl3_engram_tables(metadata_path: Path, manifest) -> None:
@@ -2765,6 +2906,8 @@ def _prepare_rank_impl(
         if cfg_file.is_file():
             is_exl3 = is_exl3_quantization(json.loads(cfg_file.read_text()).get("quantization_config"))
     if is_exl3:
+        if config.engram_presharded is not None:
+            raise ValueError("DeepSeek V4.1 EXL3 checkpoints do not support --engram-presharded")
         if is_sm103(device):
             raise ValueError(
                 "DeepSeek V4.1 EXL3 checkpoints are not supported on SM103; select SM120 or SM121 GPUs"
@@ -2938,6 +3081,7 @@ def _prepare_rank_impl(
         lcm_shards=lcm_shards,
         extra_readiness_intervals=1,
         engram_staging_host=bool(policy is not None and policy.memory.engram_staging_host),
+        engram_presharded=config.engram_presharded,
     )
     with phase(progress, "Allocate model state and collectives"):
         page_tokens = config.page_tokens
@@ -3246,6 +3390,7 @@ def _prepare_rank_impl(
             trellismx_manifest_sha256=None if tmx_source is None else tmx_source.manifest_sha256,
             dfly_identity=dfly_identity,
             steering_sidecar_sha256=None if getattr(weights, "steering", None) is None else weights.steering.sha256.hex(),
+            engram_presharded_sha256=getattr(tables, "presharded_manifest_sha256", None),
         )
         if config.dcp_degree > 1:
             tuning_payload["dcp_degree"] = config.dcp_degree
@@ -3768,8 +3913,15 @@ def _prepare_rank_impl(
                 device, is_exl3=weights.config.is_exl3, world_size=shard.world_size,
                 is_trellismx=is_trellismx,
             )
+        headroom_scope = partial(
+            _tuning_headroom_scope,
+            device,
+            world_size=shard.world_size,
+            is_trellismx=is_trellismx,
+        )
         with _defer_declaration_scratch(device, decoder_scratch_pools, deferred_vision_pool):
             with (
+                headroom_scope(),
                 growth_scope,
                 phase(progress, "Prepare and tune kernels") as stage,
                 core_storage.transient(),
@@ -3841,7 +3993,7 @@ def _prepare_rank_impl(
         )
         from hyperflare_recipes.components.pdl_compile import pdl_compile_options
 
-        with compile_scope:
+        with headroom_scope(), compile_scope:
             graphs, compiled = capture_forwards(forwards, signatures, session=session, device=device, stream=stream,
                 pool=graph_pool, collective=capture_collectives, coordinator=coordinator, compile_decoder=config.compile_decoder,
                 progress=progress, cache_root=config.kernel_cache, retain_graphs=config.retain_graphs,

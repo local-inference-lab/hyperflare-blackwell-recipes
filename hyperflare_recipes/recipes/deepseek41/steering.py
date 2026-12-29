@@ -10,6 +10,7 @@ from dataclasses import dataclass
 import math
 from pathlib import Path
 import re
+from typing import NamedTuple
 
 import torch
 
@@ -94,7 +95,7 @@ class SteeringSidecar:
 
 
 def steer_attention(
-    output: torch.Tensor, steering: LayerSteering, token_scale: torch.Tensor
+    output: torch.Tensor, steering: LayerSteering, token_scale: torch.Tensor, *, inplace: bool = False
 ) -> torch.Tensor:
     """Apply scaled directional removal and row-gain rescaling to attention outputs or zero-bias TP partials."""
     return project_subspace_steering(
@@ -103,6 +104,7 @@ def steer_attention(
         steering.alpha_tensor,
         token_scale,
         gain_delta=steering.attention_gain_delta,
+        inplace=inplace,
     )
 
 
@@ -112,6 +114,7 @@ def steer_shared_expert(
     token_scale: torch.Tensor,
     *,
     addend: torch.Tensor | None = None,
+    inplace: bool = False,
 ) -> torch.Tensor:
     """Apply scaled directional removal to one rank's shared-expert partial before all-reduce."""
     return project_subspace_steering(
@@ -120,4 +123,108 @@ def steer_shared_expert(
         steering.alpha_tensor,
         token_scale,
         addend=addend,
+        inplace=inplace,
     )
+
+
+def steer_shared_expert_(
+    output: torch.Tensor,
+    steering: LayerSteering,
+    token_scale: torch.Tensor,
+    *,
+    addend: torch.Tensor | None = None,
+) -> torch.Tensor:
+    """Steer a private shared-expert partial, optionally fusing the routed addend in place."""
+    return steer_shared_expert(output, steering, token_scale, addend=addend, inplace=True)
+
+
+class SteeringScaleViews(NamedTuple):
+    """Attention shard gathers and gathered-FFN half views for one decoder pass.
+
+    Metadata refills the token scales in place, so the gathers cannot outlive the pass.
+    DMA uses two shard gathers and two half views. RoCE uses a single shard gather
+    and passes the full token scales to the gathered FFN.
+    """
+
+    token_scale: torch.Tensor
+    half: int
+    half_a: torch.Tensor | None
+    half_b: torch.Tensor | None
+    rows_a: torch.Tensor | None
+    scale_a: torch.Tensor | None
+    rows_b: torch.Tensor | None
+    scale_b: torch.Tensor | None
+    rows: torch.Tensor | None
+    scale: torch.Tensor | None
+
+
+def steering_scale_views(
+    token_scale: torch.Tensor | None,
+    *,
+    dma_rows: tuple[torch.Tensor | None, torch.Tensor | None] | None,
+    roce_rows: torch.Tensor | None,
+) -> SteeringScaleViews | None:
+    """Gather each requested shard once, without copying the two DMA token halves."""
+    if token_scale is None:
+        return None
+    half = token_scale.shape[0] // 2
+    rows_a, rows_b = dma_rows if dma_rows is not None else (None, None)
+    half_a, half_b = (token_scale[:half], token_scale[half:]) if dma_rows is not None else (None, None)
+    return SteeringScaleViews(
+        token_scale,
+        half,
+        half_a,
+        half_b,
+        rows_a,
+        None if rows_a is None else torch.index_select(token_scale, 0, rows_a),
+        rows_b,
+        None if rows_b is None else torch.index_select(token_scale, 0, rows_b),
+        roce_rows,
+        None if roce_rows is None else torch.index_select(token_scale, 0, roce_rows),
+    )
+
+
+def _matches_rows(candidate: torch.Tensor | None, token_scale: torch.Tensor, rows: int) -> bool:
+    return (
+        candidate is not None
+        and candidate.dtype == token_scale.dtype
+        and candidate.device == token_scale.device
+        and candidate.shape == (rows, *token_scale.shape[1:])
+    )
+
+
+def shard_steering_scale(
+    views: SteeringScaleViews | None,
+    token_scale: torch.Tensor,
+    rows: torch.Tensor,
+) -> torch.Tensor:
+    """Reuse a gather only for the same source and row tensor, without reading device values."""
+    if views is not None and views.token_scale is token_scale:
+        if rows is views.rows_a:
+            scale = views.scale_a
+        elif rows is views.rows_b:
+            scale = views.scale_b
+        elif rows is views.rows:
+            scale = views.scale
+        else:
+            scale = None
+        if _matches_rows(scale, token_scale, rows.shape[0]):
+            return scale
+    return torch.index_select(token_scale, 0, rows)
+
+
+def half_steering_scales(
+    views: SteeringScaleViews | None,
+    token_scale: torch.Tensor,
+    half: int,
+) -> tuple[torch.Tensor, torch.Tensor]:
+    """Reuse the DMA half views when the source and split point match the gathered FFN."""
+    if (
+        views is not None
+        and views.token_scale is token_scale
+        and views.half == half
+        and _matches_rows(views.half_a, token_scale, half)
+        and _matches_rows(views.half_b, token_scale, token_scale.shape[0] - half)
+    ):
+        return views.half_a, views.half_b
+    return token_scale[:half], token_scale[half:]

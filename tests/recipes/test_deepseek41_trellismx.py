@@ -1970,6 +1970,179 @@ def test_direct_safetensors_loader_misaligned_weight_bank_clones_cleanly(tmp_pat
     assert all(mm.closed for mm in created_mmaps)
 
 
+def test_direct_safetensors_loader_rejects_malformed_layout_and_metadata(tmp_path):
+    """Direct safetensors reader matches safe_open layout and __metadata__ validation invariants."""
+    import json
+    import mmap
+    import os
+
+    import hyperflare_recipes.recipes.deepseek41.trellismx as tmx_mod
+
+    if os.name != "posix" or not hasattr(os, "preadv") or not hasattr(mmap, "MAP_ANONYMOUS"):
+        pytest.skip("requires POSIX os.preadv and MAP_ANONYMOUS")
+
+    def _write_raw_st(name: str, header_obj: dict[str, object], payload: bytes) -> Path:
+        raw_hdr = json.dumps(header_obj, separators=(",", ":")).encode("utf-8")
+        p = tmp_path / name
+        p.write_bytes(len(raw_hdr).to_bytes(8, "little") + raw_hdr + payload)
+        return p
+
+    # 1. Overlapping tensor data_offsets are rejected (both load_streams=True and False).
+    overlap_path = _write_raw_st(
+        "overlap.safetensors",
+        {
+            "a": {"dtype": "U8", "shape": [2], "data_offsets": [0, 2]},
+            "b": {"dtype": "U8", "shape": [2], "data_offsets": [0, 2]},
+        },
+        b"\x01\x02",
+    )
+    with pytest.raises(ValueError, match="data_offsets layout"):
+        tmx_mod._load_safetensors_direct_cpu(overlap_path, load_streams=True)
+
+    # 2. Overlapping unselected weight-bank tensor is still rejected when load_streams=False.
+    overlap_stream_path = _write_raw_st(
+        "overlap_stream.safetensors",
+        {
+            "meta_u8": {"dtype": "U8", "shape": [2], "data_offsets": [0, 2]},
+            "w13_trellis_k2": {"dtype": "U8", "shape": [2], "data_offsets": [1, 3]},
+        },
+        b"\x01\x02\x03",
+    )
+    with pytest.raises(ValueError, match="data_offsets layout"):
+        tmx_mod._load_safetensors_direct_cpu(overlap_stream_path, load_streams=False)
+
+    # 3. Uncovered gaps and trailing bytes are rejected.
+    gap_path = _write_raw_st(
+        "gap.safetensors",
+        {
+            "a": {"dtype": "U8", "shape": [2], "data_offsets": [0, 2]},
+            "b": {"dtype": "U8", "shape": [2], "data_offsets": [4, 6]},
+        },
+        b"\x01\x02\x00\x00\x03\x04",
+    )
+    with pytest.raises(ValueError, match="data_offsets layout"):
+        tmx_mod._load_safetensors_direct_cpu(gap_path, load_streams=True)
+
+    trailing_path = _write_raw_st(
+        "trailing.safetensors",
+        {"a": {"dtype": "U8", "shape": [2], "data_offsets": [0, 2]}},
+        b"\x01\x02\x00\x00",
+    )
+    with pytest.raises(ValueError, match="incomplete safetensors payload"):
+        tmx_mod._load_safetensors_direct_cpu(trailing_path, load_streams=True)
+
+    # 4. Zero-byte tensor placed inside another tensor's byte range is rejected,
+    #    while zero-byte tensors on valid boundaries succeed cleanly.
+    zero_inside_path = _write_raw_st(
+        "zero_inside.safetensors",
+        {
+            "a": {"dtype": "U8", "shape": [4], "data_offsets": [0, 4]},
+            "z": {"dtype": "U8", "shape": [0], "data_offsets": [2, 2]},
+        },
+        b"\x01\x02\x03\x04",
+    )
+    with pytest.raises(ValueError, match="data_offsets layout"):
+        tmx_mod._load_safetensors_direct_cpu(zero_inside_path, load_streams=True)
+
+    zero_ok_path = _write_raw_st(
+        "zero_ok.safetensors",
+        {
+            "z0": {"dtype": "U8", "shape": [0], "data_offsets": [0, 0]},
+            "a": {"dtype": "U8", "shape": [2], "data_offsets": [0, 2]},
+            "z1": {"dtype": "U8", "shape": [0], "data_offsets": [2, 2]},
+        },
+        b"\x07\x08",
+    )
+    got_zero, _ = tmx_mod._load_safetensors_direct_cpu(zero_ok_path, load_streams=True)
+    assert got_zero["z0"].numel() == 0 and got_zero["z1"].numel() == 0
+    assert torch.equal(got_zero["a"], torch.tensor([7, 8], dtype=torch.uint8))
+
+    # 5. Non-string __metadata__ values or non-mapping __metadata__ are rejected.
+    bad_meta_val = _write_raw_st(
+        "bad_meta_val.safetensors",
+        {
+            "__metadata__": {"tp_size": 2},
+            "a": {"dtype": "U8", "shape": [2], "data_offsets": [0, 2]},
+        },
+        b"\x01\x02",
+    )
+    with pytest.raises(ValueError, match="__metadata__"):
+        tmx_mod._load_safetensors_direct_cpu(bad_meta_val, load_streams=True)
+
+    bad_meta_type = _write_raw_st(
+        "bad_meta_type.safetensors",
+        {
+            "__metadata__": ["not", "a", "mapping"],
+            "a": {"dtype": "U8", "shape": [2], "data_offsets": [0, 2]},
+        },
+        b"\x01\x02",
+    )
+    with pytest.raises(ValueError, match="__metadata__"):
+        tmx_mod._load_safetensors_direct_cpu(bad_meta_type, load_streams=True)
+
+    # 6. Valid safetensors dtype on a skipped stream tensor succeeds when load_streams=False.
+    skipped_fnuz_path = _write_raw_st(
+        "skipped_fnuz.safetensors",
+        {
+            "meta_u8": {"dtype": "U8", "shape": [2], "data_offsets": [0, 2]},
+            "w13_trellis_k2": {"dtype": "F8_E4M3FNUZ", "shape": [2], "data_offsets": [2, 4]},
+        },
+        b"\x05\x06\xaa\xbb",
+    )
+    got_skipped, _ = tmx_mod._load_safetensors_direct_cpu(skipped_fnuz_path, load_streams=False)
+    assert set(got_skipped) == {"meta_u8"}
+    assert torch.equal(got_skipped["meta_u8"], torch.tensor([5, 6], dtype=torch.uint8))
+
+    # 7. Oversized shape dimensions (>= 2**64) and left-to-right usize multiplication overflow
+    #    before a zero dimension match safetensors.safe_open 1:1.
+    oversized_dim_path = _write_raw_st(
+        "oversized_dim.safetensors",
+        {
+            "meta_u8": {"dtype": "U8", "shape": [2], "data_offsets": [0, 2]},
+            "w13_trellis_k2": {
+                "dtype": "U8",
+                "shape": [0, 1 << 64],
+                "data_offsets": [2, 2],
+            },
+        },
+        b"\x05\x06",
+    )
+    with pytest.raises(ValueError, match="invalid safetensors metadata"):
+        tmx_mod._load_safetensors_direct_cpu(oversized_dim_path, load_streams=False)
+
+    overflow_prod_path = _write_raw_st(
+        "overflow_prod.safetensors",
+        {
+            "meta_u8": {"dtype": "U8", "shape": [2], "data_offsets": [0, 2]},
+            "w13_trellis_k2": {
+                "dtype": "U8",
+                "shape": [1 << 62, 4, 0],
+                "data_offsets": [2, 2],
+            },
+        },
+        b"\x05\x06",
+    )
+    with pytest.raises(ValueError, match="shape overflow"):
+        tmx_mod._load_safetensors_direct_cpu(overflow_prod_path, load_streams=False)
+
+    zero_before_large_path = _write_raw_st(
+        "zero_before_large.safetensors",
+        {
+            "meta_u8": {"dtype": "U8", "shape": [2], "data_offsets": [0, 2]},
+            "w13_trellis_k2": {
+                "dtype": "U8",
+                "shape": [0, 1 << 61],
+                "data_offsets": [2, 2],
+            },
+        },
+        b"\x05\x06",
+    )
+    got_zero_large, _ = tmx_mod._load_safetensors_direct_cpu(
+        zero_before_large_path, load_streams=False
+    )
+    assert torch.equal(got_zero_large["meta_u8"], torch.tensor([5, 6], dtype=torch.uint8))
+
+
 def test_load_ds41_trellis_experts_cuda_parity_and_tamper_detection(tmp_path):
     """Real CUDA parity check: load_ds41_trellis_experts matches reference P8 + prepare_trellismx_experts
     bit-for-bit, leaves zero file mmap VMAs pinned, handles TP=2->TP=1 reshard, and rejects tampered sha256."""

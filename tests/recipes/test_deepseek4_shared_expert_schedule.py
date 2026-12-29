@@ -356,3 +356,88 @@ def test_bootstrap_skips_uncompiled_or_empty_catalog(session, compile_decoder, r
         coordinator=None, config=None, core_storage=None, progress=None)
     assert not tuning
     assert has_shared_expert_schedule_targets(session) is register
+
+
+def test_trial_serial_residual_fusion_matches_serving_and_separates_cohorts(session, monkeypatch):
+    residual_calls: list[bool] = []
+    supports = {"value": True}
+    fused_addend = {"value": False}
+    orig_mlp_init = decoder.PreparedMLP.__init__
+
+    def _init_mlp(self, *args, **kwargs):
+        orig_mlp_init(self, *args, **kwargs)
+        self._test_supports_residual = bool(supports["value"])
+
+    def _call_mlp(op, x, *, residual=None):
+        residual_calls.append(residual is not None)
+        out = x * 2
+        return out if residual is None else torch.add(residual, out)
+
+    class _FakeAllReduce:
+        def __init__(self, *args, **kwargs):
+            self.single = not fused_addend["value"]
+            self.fused_addend = bool(fused_addend["value"])
+
+        def functional(self, *, session=None):
+            return self
+
+        def __call__(self, source, *, addend=None):
+            return source if addend is None else torch.add(source, addend)
+
+    monkeypatch.setattr(decoder.PreparedMLP, "__init__", _init_mlp)
+    monkeypatch.setattr(
+        decoder.PreparedMLP,
+        "supports_residual",
+        property(lambda self: getattr(self, "_test_supports_residual", False)),
+    )
+    monkeypatch.setattr(decoder.PreparedMLP, "__call__", _call_mlp)
+    monkeypatch.setattr(decoder, "PreparedAllReduce", _FakeAllReduce)
+
+    fused_layer = _layer(session)
+    fused_addend["value"] = True
+    unfused_layer = _layer(session)
+    fused_addend["value"] = False
+    supports["value"] = False
+    no_residual_layer = _layer(session)
+
+    # Verify trials before schedule binding (binding "serial" releases _overlap_owner).
+    trial_fused = fused_layer._build_schedule_trial()
+    trial_fused.produce_inputs[0]()
+    for schedule, expect_residual in zip(BASE_SHARED_EXPERT_SCHEDULES, (True, False, False), strict=True):
+        residual_calls.clear()
+        forward = trial_fused.build_candidate_forward(schedule)
+        source = forward.source_buf
+        expected = source / 2 + source * 2
+        trial_fused.output_tensor.fill_(float("nan"))
+        forward()
+        assert residual_calls == [expect_residual]
+        torch.testing.assert_close(trial_fused.output_tensor, expected, rtol=0, atol=0)
+
+    for layer in (unfused_layer, no_residual_layer):
+        trial = layer._build_schedule_trial()
+        trial.produce_inputs[0]()
+        residual_calls.clear()
+        forward = trial.build_candidate_forward("serial")
+        expected = forward.source_buf / 2 + forward.source_buf * 2
+        trial.output_tensor.fill_(float("nan"))
+        forward()
+        assert residual_calls == [False]
+        torch.testing.assert_close(trial.output_tensor, expected, rtol=0, atol=0)
+
+    _install_fake_race_harness(monkeypatch, winner="serial")
+    report = tune_shared_expert_schedules(session)
+    assert len(report) == 3
+    sigs = [record["geometry"]["routed_signature"] for record in report]
+    assert (sigs[0]["shared_supports_residual"], sigs[0]["fuse_residual"]) == (True, True)
+    assert (sigs[1]["shared_supports_residual"], sigs[1]["fuse_residual"]) == (True, False)
+    assert (sigs[2]["shared_supports_residual"], sigs[2]["fuse_residual"]) == (False, True)
+
+    # Verify serving __call__ matches each layer's serial trial residual-fusion policy.
+    serving_source = torch.ones(8, 16, dtype=torch.bfloat16)
+    serving_meta = _metadata(8)
+    for layer, expect_residual in ((fused_layer, True), (unfused_layer, False), (no_residual_layer, False)):
+        assert layer.shared_expert_schedule == "serial"
+        residual_calls.clear()
+        (out, *_), _ = layer((serving_source[:, None, :],), serving_meta, None)
+        assert residual_calls == [expect_residual]
+        torch.testing.assert_close(out, serving_source / 2 + serving_source * 2, rtol=0, atol=0)

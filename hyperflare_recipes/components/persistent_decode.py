@@ -90,6 +90,7 @@ __all__ = [
     "PersistentDecodePlanQuery",
     "PersistentDecodeSpec",
     "PreparedPersistentDecodeLayer",
+    "compile_max_tokens_bucket",
     "inspect_persistent_decode_layer",
     "link_persistent_decode_layers",
 ]
@@ -108,12 +109,12 @@ _CORE_PERSISTENT_SCRATCH: WeakKeyDictionary[object, dict[tuple, torch.Tensor]] =
 # ---------------------------------------------------------------------------
 
 
-def _compile_max_tokens_bucket(max_tokens: int, world_size: int) -> int:
+def compile_max_tokens_bucket(max_tokens: int, world_size: int) -> int:
     """Align compiled persistent decode cubin capacity to regime boundaries.
 
     Every compiled kernel accepts runtime ``rows <= max_tokens`` with zero overhead;
-    bucketing aligns with transport and occupancy regime boundaries (TP4: 2/8/16/32/64/96,
-    TP3: 2/4/8/16/32/64/96) to avoid compiling dozens of redundant cubins per export.
+    bucketing aligns with transport and occupancy regime boundaries (TP4: 2/8/16/32/64/96/128,
+    TP3: 2/4/8/16/32/64/96/128) to avoid compiling dozens of redundant cubins per export.
     """
     m = int(max_tokens)
     ws = int(world_size)
@@ -130,6 +131,9 @@ def _compile_max_tokens_bucket(max_tokens: int, world_size: int) -> int:
     if m <= 64:
         return 64
     return min(GB202_MID_M_MAX_TOKENS, max(96, ((m + 31) // 32) * 32))
+
+
+_compile_max_tokens_bucket = compile_max_tokens_bucket
 
 
 @dataclass(frozen=True, kw_only=True)

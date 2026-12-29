@@ -90,6 +90,15 @@ _SAFETENSORS_DTYPES: dict[str, torch.dtype] = {
     "F8_E5M2": torch.float8_e5m2,
     "F8_E8M0": torch.float8_e8m0fnu,
 }
+_SAFETENSORS_DTYPE_BITS: dict[str, int] = {
+    **{k: dt.itemsize * 8 for k, dt in _SAFETENSORS_DTYPES.items()},
+    "F4": 4,
+    "F6_E2M3": 6,
+    "F6_E3M2": 6,
+    "F8_E4M3FNUZ": 8,
+    "F8_E5M2FNUZ": 8,
+    "C64": 64,
+}
 _DIRECT_SPAN_GAP_BYTES = 1 << 20
 _DIRECT_CHUNK_BYTES = 16 << 20
 _MAX_SAFETENSORS_HEADER_BYTES = 100 << 20
@@ -698,41 +707,87 @@ def _load_safetensors_direct_cpu(
         if not isinstance(header, dict):
             raise ValueError(f"safetensors header in {path} must be a JSON object")
         raw_meta = header.pop("__metadata__", None)
-        metadata = dict(raw_meta) if isinstance(raw_meta, Mapping) else {}
-        if validate_metadata is not None:
-            validate_metadata(metadata)
+        if raw_meta is not None:
+            if not isinstance(raw_meta, Mapping) or any(
+                not isinstance(k, str) or not isinstance(v, str)
+                for k, v in raw_meta.items()
+            ):
+                raise ValueError(
+                    f"safetensors __metadata__ in {path} must map strings to strings"
+                )
+            metadata = dict(raw_meta)
+        else:
+            metadata = {}
 
         data_bytes = st_size - hdr_end
+        all_spans: list[tuple[int, int, str]] = []
         selected: list[tuple[str, torch.dtype, tuple[int, ...], int, int]] = []
         tensors: dict[str, torch.Tensor] = {}
         for name, info in header.items():
-            if not load_streams and _is_weight_bank_key(name):
-                continue
             if not isinstance(info, Mapping):
                 raise ValueError(f"invalid safetensors tensor entry {name!r} in {path}")
             dtype_key = info.get("dtype")
-            dt = _SAFETENSORS_DTYPES.get(dtype_key) if isinstance(dtype_key, str) else None
-            if dt is None:
+            bits = _SAFETENSORS_DTYPE_BITS.get(dtype_key) if isinstance(dtype_key, str) else None
+            if bits is None:
                 raise ValueError(f"unsupported safetensors dtype {dtype_key!r} for {name!r} in {path}")
             shape_raw = info.get("shape")
             offsets_raw = info.get("data_offsets")
             if (
                 not isinstance(shape_raw, list)
-                or any(type(d) is not int or d < 0 for d in shape_raw)
+                or any(type(d) is not int or d < 0 or d >= (1 << 64) for d in shape_raw)
                 or not isinstance(offsets_raw, list)
                 or len(offsets_raw) != 2
-                or any(type(o) is not int or o < 0 for o in offsets_raw)
+                or any(type(o) is not int or o < 0 or o >= (1 << 64) for o in offsets_raw)
             ):
                 raise ValueError(f"invalid safetensors metadata for {name!r} in {path}")
             shape = tuple(shape_raw)
             s0, s1 = offsets_raw[0], offsets_raw[1]
-            nbytes = math.prod(shape) * dt.itemsize
+            # Match safetensors 0.8.0 checked usize arithmetic: multiply dimensions
+            # left-to-right first, then multiply the resulting element count by dtype bits.
+            nelements = 1
+            for d in shape:
+                nelements *= d
+                if nelements >= (1 << 64):
+                    raise ValueError(
+                        f"safetensors shape overflow for {name!r} in {path}"
+                    )
+            total_bits = nelements * bits
+            if total_bits >= (1 << 64):
+                raise ValueError(
+                    f"safetensors shape overflow for {name!r} in {path}"
+                )
+            if total_bits % 8 != 0:
+                raise ValueError(f"invalid safetensors bit size for {name!r} in {path}")
+            nbytes = total_bits // 8
             if s0 < 0 or s1 < s0 or s1 > data_bytes or (s1 - s0) != nbytes:
                 raise ValueError(f"invalid safetensors data_offsets for {name!r} in {path}")
+            all_spans.append((s0, s1, name))
+            if not load_streams and _is_weight_bank_key(name):
+                continue
+            dt = _SAFETENSORS_DTYPES.get(dtype_key)
+            if dt is None:
+                raise ValueError(f"unsupported safetensors dtype {dtype_key!r} for {name!r} in {path}")
             if nbytes == 0:
                 tensors[name] = torch.empty(shape, dtype=dt)
             else:
                 selected.append((name, dt, shape, hdr_end + s0, hdr_end + s1))
+
+        all_spans.sort(key=lambda item: (item[0], item[1]))
+        cursor = 0
+        for s0, s1, name in all_spans:
+            if s0 != cursor:
+                raise ValueError(
+                    f"invalid safetensors data_offsets layout for {name!r} in {path}: "
+                    f"expected offset {cursor}, got [{s0}, {s1}]"
+                )
+            cursor = s1
+        if cursor != data_bytes:
+            raise ValueError(
+                f"incomplete safetensors payload in {path}: "
+                f"tensors cover {cursor} of {data_bytes} bytes"
+            )
+        if validate_metadata is not None:
+            validate_metadata(metadata)
 
         if not selected:
             return tensors, metadata

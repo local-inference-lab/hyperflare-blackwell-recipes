@@ -70,7 +70,10 @@ def test_reject_incompatible_target_geometry(checkpoint, name, value):
 def test_reject_wrong_activation_precision(checkpoint, name):
     raw = json.loads((checkpoint / "config.json").read_text())
     layer = raw["quantization_config"]["quantized_layers"][name]
-    layer["quant_algo"] = "W4A16_NVFP4" if layer["quant_algo"] != "W4A16_NVFP4" else "NVFP4"
+    if name == "model.language_model.embed_tokens":
+        layer["quant_algo"] = "MXFP8"
+    else:
+        layer["quant_algo"] = "W4A16_NVFP4" if layer["quant_algo"] != "W4A16_NVFP4" else "NVFP4"
     with pytest.raises(ValueError, match="requires ModelOpt"):
         ModelConfig.from_dict(raw)
 

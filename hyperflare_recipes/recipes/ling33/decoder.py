@@ -334,6 +334,11 @@ class PreparedLingDecoder:
         inputs_embeds: torch.Tensor | None = None,
     ) -> torch.Tensor:
         """Run embedding (unless ``inputs_embeds`` is supplied), decoder stack, and vocabulary-sharded ``lm_head``."""
+        if self.head is None:
+            raise RuntimeError(
+                "PreparedLingDecoder.__call__ called on a non-sampling decoder (sample=False); "
+                "use forward_hidden() instead"
+            )
         x = (
             F.embedding(input_ids.long(), self.weights.embedding)
             if inputs_embeds is None

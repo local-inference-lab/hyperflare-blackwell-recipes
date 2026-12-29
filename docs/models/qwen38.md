@@ -218,6 +218,15 @@ up to two active requests. Existing MTP and DFlash2 exports keep their defaults.
     attention/vocabulary head, FP32 norms. `--online-mxfp8` converts eligible
     BF16 target/DFlash2 projections; `--draft-head-quantization nvfp4|mxfp8`
     builds a separate proposal head while retaining the BF16 target head.
+- **Target KV storage:** FP8 by default. `--kv-cache-dtype nvfp4` stores each
+  block of 16 channels in eight data bytes and one scale byte. A 128-token
+  page and its saved partial page each use 2,359,296 bytes instead of
+  4,194,304. Recurrent state and DFlash2 draft rings retain their precision.
+  Planning and preparation restrict NVFP4 to SM120: qualification of the
+  256-channel writer, BF16 query path and separate output gate is specific
+  to each GPU architecture. Preparation checks both b12x readers before
+  loading weights. Neither checkpoint is GPU-qualified with NVFP4 target KV;
+  see [docs/TODO.txt](../TODO.txt).
 - **Speculation (`incoai/Qwen3.8-27B-DFlash2`):** BF16 draft tapping target
   layers 5/19/33/47/61 before final norm, sharing target embedding/head;
   defaults to 7 drafts (max 15 via `--mtp-draft-tokens`), 128 physical target

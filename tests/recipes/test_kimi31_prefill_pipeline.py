@@ -160,6 +160,7 @@ class _FakeLatentMoE(decoder.PreparedLatentMoE):
         )
         self.expert_reduce = SimpleNamespace(parts=[self.concurrent_expert_reduce])
         self.expert_call_rows = []
+        self.router_calls = []
 
     def router_projection(self, x):
         return (x @ self.w_router.T).float()
@@ -170,8 +171,12 @@ class _FakeLatentMoE(decoder.PreparedLatentMoE):
     def shared(self, x):
         return x @ self.w_shared.T
 
-    def router(self, logits):
+    def router(self, logits, *, num_valid_tokens):
+        live = num_valid_tokens.item()
+        self.router_calls.append((logits.shape[0], live))
         weights, ids = torch.topk(torch.sigmoid(logits), k=2, dim=-1)
+        weights[live:].zero_()
+        ids[live:].fill_(-1)
         return SimpleNamespace(ids=ids.to(torch.int32), weights=weights)
 
     def experts(self, latent, ids, weights):
@@ -189,16 +194,17 @@ class _FakeLatentMoE(decoder.PreparedLatentMoE):
         down = self.down(source)
         shared = self.shared(source)
         latent, full_logits = self.prefill_route_gather.transform(down, logits)
-        routes = self.router(full_logits)
+        routes = self.router(full_logits, num_valid_tokens=num_valid_tokens)
         partial = self.experts(latent, routes.ids, routes.weights)
         latent_sum = self.concurrent_expert_reduce.transform(partial)
         return self.post_moe(latent_sum, shared)
 
 
+@pytest.mark.parametrize("padding", [0, 3])
 @pytest.mark.parametrize("subchunks", [1, 2])
 @pytest.mark.parametrize("auxiliary_stream", ["attn_res", "prefix"])
 def test_pipelined_decoder_matches_serial_reference_across_dense_kda_and_dsa(
-    monkeypatch, subchunks, auxiliary_stream
+    monkeypatch, subchunks, auxiliary_stream, padding
 ):
     # Patch ResidualStream.mix to CPU PyTorch implementation for device-free verification.
     def cpu_mix(self, delta, mode, *, sources, write, score, norm, eps, output_eps, mixture=None,
@@ -214,6 +220,7 @@ def test_pipelined_decoder_matches_serial_reference_across_dense_kda_and_dsa(
     reduce_step, hidden, latent = 8, 32, 16
     h = reduce_step * subchunks
     tokens = 2 * h
+    live = tokens - padding
     layer_kinds = ("kda", "kda", "dsa", "kda")
     block_size = 2
     aux_layers = (1, 3)
@@ -285,9 +292,10 @@ def test_pipelined_decoder_matches_serial_reference_across_dense_kda_and_dsa(
         return dec, log
 
     meta = Metadata.allocate(tokens, 1, 4, "cpu")
-    meta.lengths.fill_(tokens)
-    meta.live_counts.copy_(torch.tensor([tokens, 1], dtype=torch.int32))
-    meta.sample_indices[0] = tokens - 1
+    meta.lengths.fill_(live)
+    meta.query_start_loc[1] = live
+    meta.live_counts.copy_(torch.tensor([live, 1], dtype=torch.int32))
+    meta.sample_indices[0] = live - 1
 
     ref_dec, _ = build_decoder(pipelined=False)
     pipe_dec, pipe_log = build_decoder(pipelined=True)
@@ -298,6 +306,10 @@ def test_pipelined_decoder_matches_serial_reference_across_dense_kda_and_dsa(
     torch.testing.assert_close(pipe_sampled, ref_sampled, rtol=0, atol=0)
     torch.testing.assert_close(pipe_logits, ref_logits, rtol=0, atol=0)
     torch.testing.assert_close(pipe_aux, ref_aux, rtol=0, atol=0)
+    for dec in (ref_dec, pipe_dec):
+        for _, _, mlp, _, _, _ in dec.layers:
+            if isinstance(mlp, _FakeLatentMoE):
+                assert mlp.router_calls == [(tokens, live)]
 
     # Every started collective must have been joined, and routed experts stay unsplit.
     starts = [entry for entry in pipe_log if entry[0] == "start"]

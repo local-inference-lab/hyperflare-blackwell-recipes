@@ -26,6 +26,7 @@ from ignition.parameters import (
 from ignition.preparation.bootstrap import common_preparation_kwargs
 
 from hyperflare_recipes.parameters import (
+    BpeShadowGuardParameters,
     ContextParallelParameters,
     ExpertScaleCompressionParameters,
     NativeDenseActivationsParameters,
@@ -54,6 +55,7 @@ class Kimi3Parameters(RecipeParameters):
         # (92 MoE layers x 896 latent MXFP4 experts; offloaded and shared slabs bypass CSF).
         offloaded_expert_bytes=1_446_106_255_360,
     )
+    bpe_shadow_guard: BpeShadowGuardParameters = BpeShadowGuardParameters()
     row_shard_prefill: bool = param(
         False,
         flag="--row-shard-prefill",

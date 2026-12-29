@@ -16,6 +16,8 @@ import math
 import weakref
 
 import torch
+from torch._subclasses.fake_tensor import FakeTensor
+from torch._subclasses.functional_tensor import FunctionalTensor
 import triton
 import triton.language as tl
 
@@ -345,9 +347,27 @@ def _compact_last_rank_source_for_op(
     return _compact_last_rank_source(source, compact_buf, compact_spec)
 
 
+def _is_byte_aligned(tensor: torch.Tensor, alignment: int) -> bool:
+    """Return True when ``tensor`` starts on an ``alignment``-byte boundary."""
+    if torch.compiler.is_compiling():
+        return True
+    offset = tensor.storage_offset()
+    if isinstance(offset, torch.SymInt):
+        return False
+    if (offset * tensor.element_size()) % alignment != 0:
+        return False
+    if isinstance(tensor, (FakeTensor, FunctionalTensor)) or torch._is_functional_tensor(tensor):
+        return True
+    if tensor.numel() == 0:
+        return True
+    return (tensor.data_ptr() % alignment) == 0
+
+
 def _slice_dst_for_op(op: _WeightGatherOp, dst: torch.Tensor) -> torch.Tensor:
     if not dst.is_contiguous():
         raise ValueError("weight gather destination buffer must be contiguous")
+    if not _is_byte_aligned(dst, 2):
+        raise ValueError("weight gather destination buffer must be 2-byte aligned")
     dst_n = 1
     for d in op.dst_shape:
         dst_n *= d
@@ -388,7 +408,26 @@ def _exec_gather(
             raise RuntimeError("asymmetric weight gather requires compact_buf on last rank")
         source = _compact_last_rank_source_for_op(op, source, compact_buf, op.compact_spec)
     src_bf16 = source.view(torch.bfloat16).reshape(op.src_shape)
-    dst_bf16 = _slice_dst_for_op(op, dst)
+    staged_dst: torch.Tensor | None = None
+    need_bytes = math.prod(op.dst_shape) * 2
+    if _is_byte_aligned(dst, 2):
+        dst_bf16 = _slice_dst_for_op(op, dst)
+    else:
+        if not dst.is_contiguous():
+            raise ValueError("weight gather destination buffer must be contiguous")
+        dst_bytes = dst.numel() * dst.element_size()
+        if dst_bytes < need_bytes:
+            raise ValueError(
+                f"weight gather destination buffer ({dst_bytes} B) smaller than required ({need_bytes} B)"
+            )
+        if dst.is_cuda:
+            with torch.cuda.device(dst.device):
+                if torch.cuda.is_current_stream_capturing():
+                    raise ValueError(
+                        "weight gather destination buffer must be 2-byte aligned"
+                    )
+        staged_dst = torch.empty(op.dst_shape, dtype=torch.bfloat16, device=dst.device)
+        dst_bf16 = staged_dst
     g = op.gather
     if g.single:
         dst_bf16.copy_(src_bf16)
@@ -404,6 +443,10 @@ def _exec_gather(
             g.runtime.all_gather(src_bf16, out=dst_out, plan=g.plan, **ag_kw)
     else:
         g.runtime.gather_shards(src_bf16, out=dst_bf16, plan=g.plan)
+    if staged_dst is not None:
+        dst.view(-1).view(torch.uint8)[:need_bytes].copy_(
+            staged_dst.view(torch.uint8).reshape(-1)
+        )
 
 
 def _exec_gather_to_scratch(
@@ -601,7 +644,7 @@ def _weight_gather_slice(
 ) -> None:
     """Run a synchronous weight shard gather on the current stream with total channel ordering."""
     op = _WEIGHT_OPS[op_handle]
-    _exec_gather(op, source, _slice_dst_for_op(op, output))
+    _exec_gather(op, source, output)
 
 
 @_weight_gather_slice.register_fake
@@ -1268,7 +1311,17 @@ def _copy_unpack_qb_views(
     last_v_bytes = (last_q_rows * q_lora_rank) if asym_last_rank else v_bytes
     last_sc_off = last_v_bytes if last_sc_offset_bytes is None else int(last_sc_offset_bytes)
     last_s_bytes = (last_q_m_tiles * q_k_tiles * 512) if asym_last_rank else s_bytes
-    if qb_vals_out.is_cuda and world == 3 and len(rank_views) == 3 and full_q_rows % 32 == 0 and q_lora_rank % 4 == 0:
+    if (
+        qb_vals_out.is_cuda
+        and qb_vals_out.is_contiguous()
+        and qb_sc_out.is_contiguous()
+        and _is_byte_aligned(qb_vals_out, 4)
+        and _is_byte_aligned(qb_sc_out, 4)
+        and world == 3
+        and len(rank_views) == 3
+        and full_q_rows % 32 == 0
+        and q_lora_rank % 4 == 0
+    ):
         rows_per_cta = 32
         block_i32 = 512 if vec_unpack_views3 else 256
         grid = (full_q_rows // rows_per_cta + full_q_m_tiles,)
@@ -1336,6 +1389,10 @@ def _copy_unpack_woa_views(
     last_sc_off = last_v_bytes if last_sc_offset_bytes is None else int(last_sc_offset_bytes)
     if (
         woa_vals_out.is_cuda
+        and woa_vals_out.is_contiguous()
+        and woa_sc_out.is_contiguous()
+        and _is_byte_aligned(woa_vals_out, 4)
+        and _is_byte_aligned(woa_sc_out, 4)
         and world == 3
         and len(rank_views) == 3
         and o_lora_rank % 16 == 0
@@ -1401,6 +1458,10 @@ def _copy_unpack_wob_views(
     last_v_bytes = hidden_size * last_o_cols
     if (
         wob_vals_out.is_cuda
+        and wob_vals_out.is_contiguous()
+        and wob_sc_out.is_contiguous()
+        and _is_byte_aligned(wob_vals_out, 4)
+        and _is_byte_aligned(wob_sc_out, 4)
         and world == 3
         and len(rank_views) == 3
         and local_o_cols % 4 == 0
@@ -1850,7 +1911,15 @@ def _copy_unpack_qb_packed(
     last_q_m_tiles = max(0, full_q_m_tiles - (world - 1) * local_q_m_tiles)
     last_v_bytes = (last_q_rows * q_lora_rank) if asym_last_rank else v_bytes
     last_s_bytes = (last_q_m_tiles * q_k_tiles * 512) if asym_last_rank else s_bytes
-    if qb_vals_out.is_cuda and full_q_rows % 32 == 0 and q_lora_rank % 4 == 0:
+    if (
+        qb_vals_out.is_cuda
+        and qb_vals_out.is_contiguous()
+        and qb_sc_out.is_contiguous()
+        and _is_byte_aligned(qb_vals_out, 4)
+        and _is_byte_aligned(qb_sc_out, 4)
+        and full_q_rows % 32 == 0
+        and q_lora_rank % 4 == 0
+    ):
         rows_per_cta = 32
         grid = (full_q_rows // rows_per_cta + full_q_m_tiles,)
         _fused_unpack_qb_kernel[grid](
@@ -1971,6 +2040,8 @@ def _copy_unpack_wo_a(
         woa_vals_out.is_cuda
         and woa_vals_out.is_contiguous()
         and woa_sc_out.is_contiguous()
+        and _is_byte_aligned(woa_vals_out, 4)
+        and _is_byte_aligned(woa_sc_out, 4)
         and single_w1
         and single_w2
         and o_lora_rank % 16 == 0
@@ -2224,6 +2295,10 @@ def _copy_unpack_wob(
     )
     if (
         wob_vals_out.is_cuda
+        and wob_vals_out.is_contiguous()
+        and wob_sc_out.is_contiguous()
+        and _is_byte_aligned(wob_vals_out, 4)
+        and _is_byte_aligned(wob_sc_out, 4)
         and len(wob_vals_bufs) == 1
         and (packed or len(wob_sc_bufs) == 1)
         and local_o_cols % 4 == 0
@@ -4426,6 +4501,8 @@ class DS41AttentionWeightGatherer:
             v_dst is not s_dst
             and v_dst.is_contiguous()
             and s_dst.is_contiguous()
+            and _is_byte_aligned(v_dst, 2)
+            and _is_byte_aligned(s_dst, 2)
             and v_dst.device == dev
             and s_dst.device == dev
             and v_dst.dtype == torch.float8_e4m3fn
@@ -4464,6 +4541,8 @@ class DS41AttentionWeightGatherer:
             v_dst is not s_dst
             and v_dst.is_contiguous()
             and s_dst.is_contiguous()
+            and _is_byte_aligned(v_dst, 2)
+            and _is_byte_aligned(s_dst, 2)
             and v_dst.device == dev
             and s_dst.device == dev
             and v_dst.dtype == torch.float8_e4m3fn

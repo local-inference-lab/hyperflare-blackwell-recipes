@@ -37,22 +37,18 @@ class Scratch:
     logits: torch.Tensor
 
     @classmethod
-    def allocate(cls, config, shard, tokens, samples, device, *, buffers=None):
-        from ignition.preparation.scratch import GraphBufferPool
-
+    def allocate(cls, config, shard, tokens, samples, device):
         c = config.text
-        if buffers is None:
-            buffers = GraphBufferPool(device, chunk_bytes=2 << 20).cursor()
-        def zeros(rows, columns, dtype=torch.bfloat16, *, cursor=buffers):
-            return cursor.zeros((rows, columns), dtype)
+
+        def zeros(rows, columns, dtype=torch.bfloat16):
+            return torch.zeros((rows, columns), dtype=dtype, device=device)
+
         embedding, normalized = zeros(tokens, c["hidden_size"]), zeros(tokens, c["hidden_size"])
         reduced = zeros(tokens, c["hidden_size"])
-        attn, ffn = buffers.fork(), buffers.fork()
-        attention = AttentionScratch.allocate(config, shard, tokens, device, requests=samples, buffers=attn)
-        dense = MLPScratch.allocate(tokens, c["hidden_size"], c["intermediate_size"] // shard.world_size, device, buffers=ffn)
-        router_logits = zeros(tokens, c["n_routed_experts"], torch.float32, cursor=ffn)
-        router = RouterScratch.allocate(tokens, device, experts=c["n_routed_experts"], top_k=c["num_experts_per_tok"], buffers=ffn)
-        buffers.join(attn, ffn)
+        attention = AttentionScratch.allocate(config, shard, tokens, device, requests=samples)
+        dense = MLPScratch.allocate(tokens, c["hidden_size"], c["intermediate_size"] // shard.world_size, device)
+        router_logits = zeros(tokens, c["n_routed_experts"], torch.float32)
+        router = RouterScratch.allocate(tokens, device, experts=c["n_routed_experts"], top_k=c["num_experts_per_tok"])
         return cls(embedding, normalized, attention, dense, router_logits, router, reduced,
             zeros(samples, c["hidden_size"]), zeros(samples, c["vocab_size"] // shard.world_size),
             zeros(samples, c["vocab_size"]))
@@ -167,6 +163,7 @@ class PreparedDecoder:
                  vocabulary_runtime, coordinator, session, name, workspace, scoring=None):
         layer_type, norm_type = environment.canonical
         self.weights, self.scratch, self.metadata, self.pool = weights, scratch, metadata, pool
+        self._session = session
         self.mode = mode
         # Verification rounds record every layer's projected rows so accepting a
         # prefix can write them into the requests' circular histories.
@@ -278,7 +275,7 @@ class PreparedDecoder:
 
     def release_outputs(self, *, session=None):
         """Speculative rounds call this after preparing; functionalization is idempotent."""
-        return self.functional(session=session)
+        return self.functional(session=self._session if session is None else session)
 
     def commit(self, counts, records, metadata):
         # Each layer committed its own projected rows during verification; the

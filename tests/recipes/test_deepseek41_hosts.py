@@ -469,6 +469,172 @@ def test_deepseek41_tight_integrated_preparation_scopes(monkeypatch):
         assert discrete_resources.capacity == 3
 
 
+def test_deepseek41_roce_sm121_tp2_trellismx_policy():
+    from hyperflare_recipes.recipes.deepseek41.tp3_policy import DeepSeek41TP3Policy
+
+    pol = DeepSeek41TP3Policy.resolve(
+        world_size=2,
+        prefill_chunk_size=8192,
+        row_shard_prefill=True,
+        row_shard_attention=True,
+        is_roce=True,
+        is_sm121=True,
+        trellismx=True,
+        tiered_offload=False,
+        vocabulary_parallel_sampling=True,
+        dspark=True,
+        is_dfly2=False,
+    )
+    assert pol.memory.tight_vram_export is True
+    assert pol.memory.scratch_pool_split == 8
+    assert pol.memory.examples_pool_flush_bytes == (16 << 20)
+    assert pol.memory.indexer_bench_mib == 32
+    assert pol.memory.tuning_growth_mib is None
+    assert pol.memory.compiler_worker_device_bytes is None
+    assert pol.memory.unmap_dynamic_during_compile is True
+    assert pol.memory.embed_host is False
+    assert pol.memory.peer_slab is False
+    assert pol.memory.zero_rep_attention is False
+    assert pol.memory.share_engram_token_map is True
+    assert pol.memory.trim_vocab_gather is True
+    assert pol.memory.skip_draft_vocab_gather is True
+    assert pol.memory.share_vocab_columns is True
+    assert pol.memory.engram_single_chunk_decode is True
+
+    assert pol.prefill.staged_compile is False
+    assert pol.prefill.engram_no_readiness_barrier is True
+    assert pol.prefill.engram_lookup_mode == "vec4"
+    assert pol.prefill.index_side_prefill is True
+    assert pol.prefill.prefill_shared_overlap is True
+    assert pol.prefill.prefill_shared_preinit_scatter is True
+    assert pol.prefill.prefill_strided_ffn_a is False
+    assert pol.prefill.async_csf_decode is False
+    assert pol.prefill.wo_micro_chunk is True
+
+    assert pol.decode.fuse_decode_prologue is True
+    assert pol.decode.roce_l2_prefetch is True
+    assert pol.decode.engram_side_layers == frozenset({1, 14})
+    assert pol.decode.engram_side_split is False
+    assert pol.decode.context_side_stream is True
+    assert pol.decode.vocab_fused_summary is True
+    assert pol.decode.logprob_single_exchange is True
+
+    # Non-VP / dfly2 toggle preserves option-gated flags.
+    pol_no_vp = DeepSeek41TP3Policy.resolve(
+        world_size=2,
+        prefill_chunk_size=8192,
+        row_shard_prefill=True,
+        row_shard_attention=True,
+        is_roce=True,
+        is_sm121=True,
+        trellismx=True,
+        vocabulary_parallel_sampling=False,
+        dspark=True,
+        is_dfly2=True,
+    )
+    assert pol_no_vp.memory.tight_vram_export is True
+    assert pol_no_vp.memory.trim_vocab_gather is False
+    assert pol_no_vp.memory.skip_draft_vocab_gather is False
+    assert pol_no_vp.decode.context_side_stream is False
+    assert pol_no_vp.decode.vocab_fused_summary is False
+
+    # Existing policies remain unchanged outside SM121 RoCE resident TP=2 TrellisMX.
+    pol_roce_tp4 = DeepSeek41TP3Policy.resolve(
+        world_size=4,
+        prefill_chunk_size=8192,
+        is_roce=True,
+        is_sm121=True,
+        trellismx=False,
+    )
+    assert pol_roce_tp4.memory.tight_vram_export is False
+    assert pol_roce_tp4.prefill.async_csf_decode is True
+
+    pol_pcie_tmx = DeepSeek41TP3Policy.resolve(
+        world_size=2,
+        prefill_chunk_size=8192,
+        row_shard_prefill=True,
+        row_shard_attention=True,
+        is_roce=False,
+        is_sm121=True,
+        trellismx=True,
+    )
+    assert pol_pcie_tmx.memory.peer_slab is True
+    assert pol_pcie_tmx.memory.tight_vram_export is False
+
+    pol_sm103 = DeepSeek41TP3Policy.resolve(
+        world_size=2,
+        prefill_chunk_size=8192,
+        is_roce=True,
+        is_sm121=True,
+        is_sm103=True,
+        trellismx=True,
+    )
+    assert pol_sm103.memory.tight_vram_export is False
+    assert pol_sm103.decode.roce_l2_prefetch is False
+
+    pol_offload = DeepSeek41TP3Policy.resolve(
+        world_size=2,
+        prefill_chunk_size=8192,
+        is_roce=True,
+        is_sm121=True,
+        trellismx=True,
+        tiered_offload=True,
+    )
+    assert pol_offload.memory.tight_vram_export is False
+
+
+def test_deepseek41_tuning_headroom_scope(monkeypatch):
+    import torch
+    from ignition.preparation import compile_pool, host_memory
+
+    gb10 = SimpleNamespace(is_integrated=True, total_memory=128 << 30)
+    small_soc = SimpleNamespace(is_integrated=True, total_memory=16 << 30)
+    discrete = SimpleNamespace(is_integrated=False, total_memory=96 << 30)
+
+    monkeypatch.setattr(torch.cuda, "empty_cache", lambda: None)
+    monkeypatch.setattr(bootstrap, "release_unused", lambda: None)
+    monkeypatch.setattr(host_memory, "device_memory_info", lambda _device: (7 << 30, 128 << 30))
+    monkeypatch.setattr(compile_pool, "device_memory_info", lambda _device: (7 << 30, 128 << 30))
+    monkeypatch.setattr(host_memory, "available_bytes", lambda: 7 << 30)
+
+    original_headroom = host_memory._HEADROOM_BYTES
+    assert original_headroom == (8 << 30)
+
+    # Without the scope, 7 GiB free on a > 64 GiB integrated host leaves 0 bytes for tuning scratch.
+    monkeypatch.setattr(torch.cuda, "get_device_properties", lambda _device: gb10)
+    with bootstrap._tuning_growth_scope(0, is_exl3=False, is_trellismx=True, world_size=2):
+        assert host_memory.candidate_scratch_limit(0) == 0
+        with bootstrap._tuning_headroom_scope(0, is_trellismx=True, world_size=2):
+            assert host_memory._HEADROOM_BYTES == (2 << 30)
+            assert host_memory.candidate_scratch_limit(0) == (5 << 30)
+            _, race = host_memory.tuning_limits(0, 1)
+            assert race == (5 << 30) // 4
+            with bootstrap._compile_worker_scope(0, is_exl3=False, is_trellismx=True, world_size=2):
+                resources = compile_pool.compiler_resources(0, compile_workers=4)
+                assert compile_pool.allocate_workers([resources], [10], ["spark"]) == [1]
+        assert host_memory._HEADROOM_BYTES == original_headroom
+        assert host_memory.candidate_scratch_limit(0) == 0
+
+    # Exception inside the scope still restores _HEADROOM_BYTES.
+    with pytest.raises(RuntimeError, match="boom"):
+        with bootstrap._tuning_headroom_scope(0, is_trellismx=True, world_size=2):
+            assert host_memory._HEADROOM_BYTES == (2 << 30)
+            raise RuntimeError("boom")
+    assert host_memory._HEADROOM_BYTES == original_headroom
+
+    # Non-matching devices, quantization modes, or world sizes leave _HEADROOM_BYTES untouched.
+    for props, is_tmx, world in (
+        (gb10, False, 2),
+        (gb10, True, 3),
+        (gb10, True, 1),
+        (small_soc, True, 2),
+        (discrete, True, 2),
+    ):
+        monkeypatch.setattr(torch.cuda, "get_device_properties", lambda _device, p=props: p)
+        with bootstrap._tuning_headroom_scope(0, is_trellismx=is_tmx, world_size=world):
+            assert host_memory._HEADROOM_BYTES == original_headroom
+
+
 def test_deepseek41_prepare_rank_releases_checkpoint_page_cache(tmp_path, monkeypatch):
     """prepare_rank drops checkpoint shard page cache after ModelWeights.load on integrated GPUs only."""
     import contextlib

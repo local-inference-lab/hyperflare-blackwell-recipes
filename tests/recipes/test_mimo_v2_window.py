@@ -278,12 +278,16 @@ class FakeReduction:
 class RecordingKernel:
     def __init__(self, *args, **kwargs):
         self.page_tables = []
+        self.kv_caches = []
+        self.unbound = {}
 
     def functional(self, *, session, **kwargs):
+        self.unbound = kwargs
         return self
 
-    def __call__(self, query, *, cache_seqlens, page_table, cu_seqlens_q):
+    def __call__(self, query, *, cache_seqlens, page_table, cu_seqlens_q, k_cache=None, v_cache=None):
         self.page_tables.append(page_table)
+        self.kv_caches.append((k_cache, v_cache))
         return torch.zeros((query.shape[0], query.shape[1], 64))
 
 
@@ -329,22 +333,27 @@ def verify_attention(*, rows=3, width=8, requests=4):
 
 
 def test_verify_forward_stages_into_the_bound_staging_rows():
-    """Verify staging writes the sliced staging rows and a page table inside their bound.
+    """Verify staging allocates invocation-local staging rows bounded per request.
 
-    The kernel binds the sliced staged_key/staged_value whose page count is one
-    staging page set per request; staging the unbounded scratch buffer would push
-    pages past that bound and stage many extra positions per layer per round.
+    The kernel unbinds k_cache/v_cache and receives invocation-local staged buffers
+    sized to one staging page set per request without mutating declaration scratch.
     """
     attention, scratch, metadata = verify_attention(rows=3, width=8, requests=4)
     reduced, record = attention(torch.zeros((24, 512)), metadata)
     staging_pages = (1024 + 8 + 127) // 128
-    assert attention.staged_key.shape[0] == 3 * staging_pages
+    assert attention.attention.unbound.get("k_cache") is None
+    assert attention.attention.unbound.get("v_cache") is None
+    assert attention.attention.unbound.get("cache_seqlens") is None
+    staged_key, staged_value = attention.attention.kv_caches[-1]
+    assert staged_key is not None and staged_value is not None
+    assert staged_key.shape[0] == 3 * staging_pages
+    assert staged_value.shape[0] == 3 * staging_pages
     kernel_pages = attention.attention.page_tables[-1]
     assert kernel_pages.shape == (3, staging_pages)
-    assert int(kernel_pages.max()) < attention.staged_key.shape[0]
+    assert int(kernel_pages.max()) < staged_key.shape[0]
     # The staged rows carry the invocation's projected keys and values.
-    assert torch.any(attention.staged_key.float() != 0)
-    assert torch.any(attention.staged_value.float() != 0)
-    # Staging stayed inside the bound slice: the shared buffer's tail is untouched.
-    assert torch.all(scratch.window_key[3 * staging_pages:].float() == 0)
-    assert torch.all(scratch.window_value[3 * staging_pages:].float() == 0)
+    assert torch.any(staged_key.float() != 0)
+    assert torch.any(staged_value.float() != 0)
+    # Declaration scratch is untouched: staging stays invocation-local.
+    assert torch.all(scratch.window_key.float() == 0)
+    assert torch.all(scratch.window_value.float() == 0)

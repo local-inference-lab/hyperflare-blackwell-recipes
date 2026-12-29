@@ -217,10 +217,10 @@ def merge_dcp_candidates(
 ) -> torch.Tensor:
     """Merge ``[rows, W * topk]`` global C4 pool candidates into deterministic global top-``topk`` pool IDs.
 
-    Invalid entries (``pool < 0``) receive ``-inf`` score and sort strictly last.
+    Invalid entries (``pool < 0`` or non-finite score) receive ``-inf`` score and sort strictly last.
     Returns ``[rows, topk]`` int32 global pool IDs (``-1`` for unfilled slots).
     """
-    valid = gathered_pools >= 0
+    valid = (gathered_pools >= 0) & torch.isfinite(gathered_scores)
     safe_scores = torch.where(
         valid,
         gathered_scores.to(torch.float32),
@@ -273,11 +273,10 @@ def expand_selected_pools_to_local_slots(
     )
 
     sub = torch.arange(GROUP, dtype=torch.int64, device=device)
+    # Invalid eff_pools entries (-1) expand to [-GROUP..-1], which remain negative
+    # and are filtered by global_tokens >= 0 and shards.token_slots.
     blk_tokens = (eff_pools.unsqueeze(-1) * GROUP + sub).reshape(
         rows, pool_topk * GROUP
-    )
-    blk_tokens = torch.where(
-        eff_pools.repeat_interleave(GROUP, dim=-1) >= 0, blk_tokens, -1
     )
 
     tail_base = complete_blocks * GROUP
@@ -330,11 +329,10 @@ def split_selected_blocks_and_tail(
     )
 
     sub = torch.arange(GROUP, dtype=torch.int64, device=device)
+    # Invalid eff_pools entries (-1) expand to [-GROUP..-1], which remain negative
+    # and are rejected as -1 by shards.token_slots.
     blk_tokens = (eff_pools.unsqueeze(-1) * GROUP + sub).reshape(
         rows, pool_topk * GROUP
-    )
-    blk_tokens = torch.where(
-        eff_pools.repeat_interleave(GROUP, dim=-1) >= 0, blk_tokens, -1
     )
     blk_slots_raw = shards.token_slots(blk_tokens, tables, requests=requests)
     blk_valid = blk_slots_raw >= 0
@@ -369,11 +367,20 @@ def merge_two_attention_lse(
     ln2 = math.log(2.0)
     la = lse_a.float() * ln2 if lse_base2 else lse_a.float()
     lb = lse_b.float() * ln2 if lse_base2 else lse_b.float()
-    max_l = torch.maximum(la, lb)
+    pos_a = torch.isposinf(la)
+    pos_b = torch.isposinf(lb)
+    any_pos = pos_a | pos_b
+    fin_a = torch.isfinite(la)
+    fin_b = torch.isfinite(lb)
+    la_fin = torch.where(fin_a, la, torch.full_like(la, float("-inf")))
+    lb_fin = torch.where(fin_b, lb, torch.full_like(lb, float("-inf")))
+    max_l = torch.maximum(la_fin, lb_fin)
     finite = torch.isfinite(max_l)
     base = torch.where(finite, max_l, torch.zeros_like(max_l))
-    wa = torch.where(torch.isfinite(la), torch.exp(la - base), torch.zeros_like(la))
-    wb = torch.where(torch.isfinite(lb), torch.exp(lb - base), torch.zeros_like(lb))
+    wa_fin = torch.exp(la_fin - base)
+    wb_fin = torch.exp(lb_fin - base)
+    wa = torch.where(any_pos, pos_a.to(la.dtype), wa_fin)
+    wb = torch.where(any_pos, pos_b.to(lb.dtype), wb_fin)
     denom = wa + wb
     safe_denom = torch.where(denom > 0.0, denom, torch.ones_like(denom))
     wa_u = wa.unsqueeze(-1)
@@ -382,9 +389,13 @@ def merge_two_attention_lse(
     term_b = torch.where(wb_u > 0.0, wb_u * out_b.float(), 0.0)
     merged_out = ((term_a + term_b) / safe_denom.unsqueeze(-1)).to(out_a.dtype)
     merged_lse_nat = torch.where(
-        denom > 0.0,
-        base + torch.log(safe_denom),
-        torch.full_like(base, float("-inf")),
+        any_pos,
+        torch.full_like(base, float("inf")),
+        torch.where(
+            denom > 0.0,
+            base + torch.log(safe_denom),
+            torch.full_like(base, float("-inf")),
+        ),
     )
     merged_lse = merged_lse_nat / ln2 if lse_base2 else merged_lse_nat
     return merged_out, merged_lse
@@ -399,14 +410,15 @@ def combine_dcp_attention(
     """Exact log-sum-exp combine of ``[W, rows, heads, dim]`` partial outputs and ``[W, rows, heads]`` LSEs."""
     ln2 = math.log(2.0)
     lse_nat = lses.float() * ln2 if lse_base2 else lses.float()
-    max_lse = lse_nat.max(dim=0, keepdim=True).values
+    pos_inf = torch.isposinf(lse_nat)
+    any_pos = pos_inf.any(dim=0, keepdim=True)
+    is_fin = torch.isfinite(lse_nat)
+    fin_lse = torch.where(is_fin, lse_nat, torch.full_like(lse_nat, float("-inf")))
+    max_lse = fin_lse.max(dim=0, keepdim=True).values
     has_any = torch.isfinite(max_lse)
     safe_max = torch.where(has_any, max_lse, torch.zeros_like(max_lse))
-    weights = torch.where(
-        torch.isfinite(lse_nat),
-        torch.exp(lse_nat - safe_max),
-        torch.zeros_like(lse_nat),
-    )
+    fin_weights = torch.exp(fin_lse - safe_max)
+    weights = torch.where(any_pos, pos_inf.to(lse_nat.dtype), fin_weights)
     total = weights.sum(dim=0, keepdim=True)
     safe_total = torch.where(total > 0.0, total, torch.ones_like(total))
     w_u = weights.unsqueeze(-1)

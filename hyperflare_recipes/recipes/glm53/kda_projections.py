@@ -14,7 +14,7 @@ from ignition.preparation.tensor_metadata import record_numeric_tensor
 
 
 def decode_fusion_max_rows(heads: int) -> int:
-    """Maximum decode token rows where fused SM120 gate projections outperform four GEMMs."""
+    """Maximum decode token rows where fused SM120/SM121 gate projections outperform four GEMMs."""
     if heads in (16, 32, 64):
         return 4
     return 0
@@ -25,7 +25,7 @@ def should_fuse_decode_projections(mode: str, tokens: int, heads: int, device: t
         mode == "decode"
         and 0 < tokens <= decode_fusion_max_rows(heads)
         and device.type == "cuda"
-        and torch.cuda.get_device_capability(device) == (12, 0)
+        and torch.cuda.get_device_capability(device) in ((12, 0), (12, 1))
     )
 
 

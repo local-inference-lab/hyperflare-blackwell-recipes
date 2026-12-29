@@ -190,13 +190,146 @@ class GDNScratch:
             *(getattr(self, field.name)[:tokens] for field in fields(self))
         )
 
+    def contiguous_qkvz_ba(self) -> GDNScratch:
+        """Return a view with contiguous ``projected_qkvz`` and ``projected_ba`` over the same backing.
+
+        When allocated with ``pack_ba=True``, ``projected_qkvz`` and ``projected_ba`` are strided
+        slices of a single ``(tokens, packed_width)`` buffer where ``packed_width >= qkvz_dim + ba_dim``.
+        Repartitioning that exact backing into contiguous ``(tokens, qkvz_dim)`` followed by
+        contiguous ``(tokens, ba_dim)`` adds zero scratch bytes while allowing split MXFP8 prefill
+        projections to write directly into contiguous destinations.
+        """
+        qkvz_dim = self.projected_qkvz.shape[1]
+        ba_dim = self.projected_ba.shape[1]
+        if (
+            self.projected_qkvz.stride() == (qkvz_dim, 1)
+            and self.projected_ba.stride() == (ba_dim, 1)
+        ):
+            return self
+        tokens = self.projected_qkvz.shape[0]
+        packed_width = self.projected_qkvz.stride(0)
+        elem_bytes = self.projected_qkvz.element_size()
+        if (
+            self.projected_qkvz.stride(1) != 1
+            or self.projected_ba.stride() != (packed_width, 1)
+            or self.projected_ba.data_ptr() != self.projected_qkvz.data_ptr() + elem_bytes * qkvz_dim
+            or packed_width < qkvz_dim + ba_dim
+        ):
+            raise ValueError("contiguous_qkvz_ba requires packed adjacent QKV/Z and B/A scratch views")
+        packed = self.projected_qkvz.as_strided((tokens, packed_width), (packed_width, 1))
+        flat = packed.view(-1)
+        qkvz_elems = tokens * qkvz_dim
+        align_elems = max(1, 16 // elem_bytes)
+        ba_start = (qkvz_elems + align_elems - 1) // align_elems * align_elems
+        ba_elems = tokens * ba_dim
+        if ba_start + ba_elems > flat.numel():
+            raise ValueError("packed QKV/Z + B/A scratch cannot hold aligned contiguous split views")
+        qkvz = flat[:qkvz_elems].view(tokens, qkvz_dim)
+        ba = flat[ba_start : ba_start + ba_elems].view(tokens, ba_dim)
+        conv_dim = self.projected_qkv.shape[1]
+        local_v = self.b.shape[1]
+        return GDNScratch(
+            projected_qkv=qkvz[:, :conv_dim],
+            convolved_qkv=self.convolved_qkv,
+            z=qkvz[:, conv_dim:],
+            a=ba[:, local_v:],
+            b=ba[:, :local_v],
+            recurrence=self.recurrence,
+            gated=self.gated,
+            output=self.output,
+            projected_qkvz=qkvz,
+            projected_ba=ba,
+            prefill_query=self.prefill_query,
+            prefill_key=self.prefill_key,
+            prefill_value=self.prefill_value,
+            prefill_decay=self.prefill_decay,
+            prefill_beta=self.prefill_beta,
+        )
+
 
 QKVZBA_ROW_ALIGNMENT = 32
+_PREFILL_SPLIT_QKVZBA_MIN_TOKENS = 4096
 
 
 def _aligned_qkvzba_dim(qkvz_dim: int, ba_dim: int, alignment: int = QKVZBA_ROW_ALIGNMENT) -> int:
     total = qkvz_dim + ba_dim
     return (total + alignment - 1) // alignment * alignment
+
+
+def _slice_mxfp8_weight_rows(weight, row_start: int, row_end: int):
+    """Return a zero-copy ``[row_start:row_end]`` row slice of an ``MXFP8LinearWeight``, or ``None``.
+
+    Requires ``row_start`` to be 128-row aligned (matching physical MMA scale tile boundaries) while
+    allowing ``row_end`` to end inside the final 128-row scale tile when that tile's trailing rows
+    are already unit-scale zero-padded (as produced by ``pack_weight`` for ``in_proj_qkvzba``).
+    """
+    if row_start < 0 or row_end <= row_start or row_start % 128 != 0:
+        return None
+    from b12x.gemm import blockscaled
+    from b12x.quantization import mxfp8
+
+    if not isinstance(weight, blockscaled.MXFP8LinearWeight):
+        return None
+    packed = weight.weight
+    if (
+        packed.values_tiled is not None
+        or row_end > weight.out_features
+        or packed.values.ndim != 2
+        or packed.values.shape != (weight.out_features, weight.padded_in_features)
+        or not packed.values.is_contiguous()
+        or packed.scale_mma.device.type != "cuda"
+    ):
+        return None
+    sub_rows = row_end - row_start
+    if weight.padded_in_features <= 0 or weight.padded_in_features % 64 != 0:
+        return None
+    k_alignment = 128 if weight.padded_in_features % 128 == 0 else 64
+    sub_values = packed.values[row_start:row_end]
+    if sub_values.data_ptr() % 16 or sub_values.stride() != (weight.padded_in_features, 1):
+        return None
+    physical = mxfp8.dense_scale_storage(packed.scale_mma)
+    t0 = row_start // 128
+    t1 = (row_end + 127) // 128
+    expected_mma_shape = mxfp8.dense_rows_storage_shapes(
+        sub_rows, weight.padded_in_features, k_alignment=k_alignment
+    )[2]
+    if (
+        physical.ndim != 6
+        or physical.shape[0] != 1
+        or tuple(physical.shape[2:]) != tuple(expected_mma_shape[2:])
+        or not physical.is_contiguous()
+        or t1 > physical.shape[1]
+    ):
+        return None
+    sub_phys = physical[:, t0:t1, :, :, :, :].view(expected_mma_shape)
+    if sub_phys.data_ptr() % 16:
+        return None
+    sub_scale_mma = mxfp8.dense_scale_view_from_storage(
+        sub_phys, sub_rows, weight.padded_in_features, k_alignment=k_alignment
+    )
+    sub_scale_rows = None
+    if packed.scale_rows is not None:
+        if (
+            packed.scale_rows.ndim != 3
+            or packed.scale_rows.shape[0] != 1
+            or packed.scale_rows.shape[1] < row_end
+            or not packed.scale_rows.is_contiguous()
+        ):
+            return None
+        sub_scale_rows = packed.scale_rows[:, row_start:row_end, :].view(
+            1, sub_rows, packed.scale_rows.shape[2]
+        )
+    return blockscaled.MXFP8LinearWeight(
+        weight=mxfp8.MXFP8Rows(
+            values=sub_values,
+            scale_rows=sub_scale_rows,
+            scale_mma=sub_scale_mma,
+            values_tiled=None,
+        ),
+        in_features=weight.in_features,
+        padded_in_features=weight.padded_in_features,
+        out_features=sub_rows,
+    )
 
 
 def _validate_geometry(module: torch.nn.Module) -> None:
@@ -377,12 +510,44 @@ class PreparedGDN:
 
         from b12x.gemm.blockscaled import MXFP8LinearWeight
 
+        # At large prefill token counts (M >= 4096), splitting the packed MXFP8 in_proj_qkvzba
+        # weight into zero-copy 128-row-aligned QKVZ and B/A views avoids the non-128-aligned
+        # combined output width without duplicating weight or scratch storage, while decode and
+        # small chunks keep the single fused launch.
+        base_scratch = scratch
+        effective_projections = dict(projections)
+        self.split_qkvzba_prefill = False
+        if (
+            prepare_projections
+            and self.fused_qkvzba
+            and mode == "prefill"
+            and partitions is None
+            and self.tokens >= _PREFILL_SPLIT_QKVZBA_MIN_TOKENS
+            and self.ba_dim % 8 == 0
+            and scratch.projected_qkvz.data_ptr() % 16 == 0
+            and not sm103.is_sm103(self.device)
+            and isinstance(projections["in_proj_qkvzba"], MXFP8LinearWeight)
+        ):
+            combined_weight = projections["in_proj_qkvzba"]
+            qkvz_view = _slice_mxfp8_weight_rows(combined_weight, 0, self.qkvz_dim)
+            ba_view = _slice_mxfp8_weight_rows(combined_weight, self.qkvz_dim, self.qkvzba_dim)
+            if qkvz_view is not None and ba_view is not None:
+                scratch = scratch.contiguous_qkvz_ba()
+                self.scratch = scratch
+                qkvz_stride, ba_stride = scratch.projected_qkvz.stride(0), scratch.projected_ba.stride(0)
+                effective_projections.pop("in_proj_qkvzba")
+                effective_projections["in_proj_qkvz"] = qkvz_view
+                effective_projections["in_proj_ba"] = ba_view
+                self.fused_qkvzba = False
+                self.fused_qkvz = True
+                self.split_qkvzba_prefill = True
+
         self.output_encoding = None
         if (prepare_projections and mode == "prefill" and partitions is None
                 and dense_activation_mode != "a16"
-                and not sm103.is_sm103(self.device) and isinstance(projections["out_proj"], MXFP8LinearWeight)):
-            self.output_encoding = (scratch.mxfp8_output if gdn_buffers is None
-                                   else scratch.allocate_mxfp8_output(buffers=gdn_buffers))
+                and not sm103.is_sm103(self.device) and isinstance(effective_projections["out_proj"], MXFP8LinearWeight)):
+            self.output_encoding = (base_scratch.mxfp8_output if gdn_buffers is None
+                                   else base_scratch.allocate_mxfp8_output(buffers=gdn_buffers))
 
         self.accepts_input_encoded = False
         self.all_inputs_encoded = False
@@ -412,16 +577,16 @@ class PreparedGDN:
                 input_encoded is not None
                 and dense_activation_mode != "a16"
                 and not sm103.is_sm103(self.device)
-                and all(isinstance(projections[key], MXFP8LinearWeight) for key in main_keys)
+                and all(isinstance(effective_projections[key], MXFP8LinearWeight) for key in main_keys)
             )
-            ba_is_mxfp8 = self.fused_qkvzba or isinstance(projections["in_proj_ba"], MXFP8LinearWeight)
-            ba_replicated = projections.get("in_proj_ba_replicated")
+            ba_is_mxfp8 = self.fused_qkvzba or isinstance(effective_projections["in_proj_ba"], MXFP8LinearWeight)
+            ba_replicated = effective_projections.get("in_proj_ba_replicated")
             can_ba_shard = (
                 can_encode_main
                 and not ba_is_mxfp8
                 and ba_shard_tokens is not None
-                and isinstance(projections.get("in_proj_ba"), torch.Tensor)
-                and projections["in_proj_ba"].dtype == source.dtype
+                and isinstance(effective_projections.get("in_proj_ba"), torch.Tensor)
+                and effective_projections["in_proj_ba"].dtype == source.dtype
                 and isinstance(ba_replicated, torch.Tensor)
                 and ba_replicated.ndim == 2
                 and (
@@ -446,7 +611,7 @@ class PreparedGDN:
                 self.accepts_input_encoded = True
 
         def projection(key, inputs, output):
-            weight = projections[key]
+            weight = effective_projections[key]
             options = dict(session=session, name=f"{name}.{key}")
             if isinstance(weight, TensorFP8Weight):
                 return TensorFP8Projection(inputs, weight, output, staging=projection_staging, **options)
@@ -462,7 +627,7 @@ class PreparedGDN:
 
         if prepare_projections:
             if self.fused_qkvzba:
-                weight = projections["in_proj_qkvzba"]
+                weight = effective_projections["in_proj_qkvzba"]
                 width = weight.out_features if hasattr(weight, "out_features") else weight.shape[0]
                 if width < self.qkvzba_dim:
                     raise ValueError("combined GDN projection weight is narrower than QKV/Z + B/A")
