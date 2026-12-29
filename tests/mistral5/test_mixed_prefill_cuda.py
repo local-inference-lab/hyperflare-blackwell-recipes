@@ -1698,6 +1698,7 @@ def _mistral5_tp2_mixed_parity_rank(rank: int, rendezvous: str) -> None:
     from hyperflare_recipes.recipes.mistral5.attention import DCP_COMM_STREAM_PURPOSE
     from hyperflare_recipes.recipes.mistral5.bootstrap import (
         _SIDE_STREAM_PURPOSE,
+        _coalesced_moe_all_reduce_tokens,
         _logprob_summary_columns,
         _sampling_summary_columns,
     )
@@ -1725,7 +1726,10 @@ def _mistral5_tp2_mixed_parity_rank(rank: int, rendezvous: str) -> None:
         weights = _synthetic_mistral5_weights_sharded(cfg, device, shard=shard, include_mtp=True, seed=53)
         coordinator = CollectivePreparation(dist.group.WORLD)
         ar_rt = create_all_reduce_runtime(
-            dist.group.WORLD, device, max_tokens=max(tokens_w4, 2 * batch), hidden_size=cfg.dim
+            dist.group.WORLD,
+            device,
+            max_tokens=_coalesced_moe_all_reduce_tokens(max(tokens_w4, 2 * batch), cfg),
+            hidden_size=cfg.dim,
         )
         vocab_rt = create_all_gather_runtime(
             dist.group.WORLD, device, max_rows=128, columns=2 * cfg.vocab_size

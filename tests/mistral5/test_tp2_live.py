@@ -438,6 +438,7 @@ def _tp2_live_worker(
     """Run full 40-block live TP2 backbone + MTP with real PCIe collectives and CUDA graphs."""
     from hyperflare_recipes.components.collectives import create_all_gather_runtime, create_all_reduce_runtime
     from hyperflare_recipes.components.parallel import TensorParallelShard
+    from hyperflare_recipes.recipes.mistral5.bootstrap import _coalesced_moe_all_reduce_tokens
     from hyperflare_recipes.recipes.mistral5.decoder import (
         DecoderWorkspaces,
         Mistral5Metadata,
@@ -498,7 +499,7 @@ def _tp2_live_worker(
             ar_rt = create_all_reduce_runtime(
                 dist.group.WORLD,
                 device,
-                max_tokens=prefill_cap,
+                max_tokens=_coalesced_moe_all_reduce_tokens(prefill_cap, cfg),
                 hidden_size=cfg.dim,
                 ipc=storage.peer_storage,
             )

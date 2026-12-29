@@ -1148,9 +1148,9 @@ def test_mistral5_overlapped_shortcut_moe_reserves_sms_and_registers_parallel(
         assert p["workspace"] is workspaces.moe
         assert p["activation_mode"] == "auto"
     if stream_overlap and world_size > 1:
-        assert layer.shared_all_reduce is not None
+        assert layer.combined_all_reduce is not None
         workspaces.moe.register_parallel(
-            layer.shared_all_reduce.plan,
+            SimpleNamespace(name="mixer_ar"),
             layer.experts.plan,
             reserve_sms=expected_reserve,
         )
