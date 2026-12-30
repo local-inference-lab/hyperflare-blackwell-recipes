@@ -1,14 +1,15 @@
 # MiniCPM-o 5.5 (`minicpmo`)
 
-MiniCPM-o 5.5 (`MiniCPMO` wrapping `Qwen3_5MoeForCausalLM` under `llm.*`)
-prepares the 40-layer hybrid Gated DeltaNet and gated full-attention sparse MoE
-language backbone on a single GPU (`TP1`) with a 262,144-token logical context,
-128-token KV pages, 4,096-token default prefill chunks, and default concurrency
-4 (`--max-concurrency` up to 32). Sampling defaults follow OpenBMB's turn-based
-generation documentation linked from the `openbmb/MiniCPM-o-5_5` model card
-(`docs/minicpm_o5dot5/transformers.md` and `vllm.md`): `temperature=0.7`
-(`0.1..1.0`), `top_p=0.8` (`0.8..0.95`), `top_k=100` (`20..100`), and
-`repetition_penalty=1.02` (`1.0..1.05`).
+MiniCPM-o 5.5 (`MiniCPMO` wrapping `Qwen3_5MoeForCausalLM` under `llm.*` and
+`MiniCPMWhisperEncoder` under `apm.*`) prepares the 40-layer hybrid Gated
+DeltaNet and gated full-attention sparse MoE language backbone alongside its
+captured 24-layer Whisper-medium audio encoder on a single GPU (`TP1`) with a
+262,144-token logical context, 128-token KV pages, 4,096-token default prefill
+chunks, and default concurrency 4 (`--max-concurrency` up to 32). Sampling
+defaults follow OpenBMB's turn-based generation documentation linked from the
+`openbmb/MiniCPM-o-5_5` model card (`docs/minicpm_o5dot5/transformers.md` and
+`vllm.md`): `temperature=0.7` (`0.1..1.0`), `top_p=0.8` (`0.8..0.95`),
+`top_k=100` (`20..100`), and `repetition_penalty=1.02` (`1.0..1.05`).
 
 ## Architecture summary
 
@@ -36,6 +37,25 @@ generation documentation linked from the `openbmb/MiniCPM-o-5_5` model card
   SwiGLU experts (`moe_intermediate_size=512`, `PreparedBF16Experts`) summed
   with 1 sigmoid-gated shared SwiGLU expert (`shared_expert_intermediate_size=512`,
   `PreparedMLP` scaled by `sigmoid(shared_expert_gate(x))`).
+- **Whisper-medium audio encoder and GPU log-mel frontend (`apm.*` +
+  `audio_projection_layer.*`, default enabled; `--no-audio` omits):** A
+  captured `audio_encode` (`AUDIO_ENCODE`) CUDA graph converts mono 16 kHz PCM
+  uploads (`up to 30 s` / `480,000` samples) into 80-bin Slaney Whisper log-mel
+  spectrograms (`n_fft=400`, `hop_length=160`, reflect-padded 400-sample
+  Hann-windowed cosine/sine DFT matrices with zero cuFFT dynamic allocations,
+  `log10` floor `1e-10`, dynamic `max - 8.0` clamp, and `(x + 4.0) / 4.0`
+  scaling), runs the 24-layer 1,024-dim `WhisperEncoder` (`apm.*`,
+  `585.97 MiB` across 367 BF16 tensors) with MiniCPM-o's `1.0 s` (`50`-frame)
+  block-causal self-attention mask (`audio_chunk_length=1.0`), projects through
+  `audio_projection_layer` (`1024 -> 2048 -> ReLU -> 2048`, `12.01 MiB` across 4
+  BF16 tensors), and pools 5× (`AvgPool1d(5, 5)`) into 10 Hz text-space BF16
+  soft tokens (`max 300` tokens for 30 s) stored in owner-bound `AudioState`
+  arenas. Prefill graphs validate ownership and contiguity and inject soft
+  tokens at `<|audio_pad|>` (`248076`, disjoint from vision `<unk>` `248077`)
+  inside `<|audio_start|>...<|audio_end|>` (`248070..248071`), serving
+  `/v1/audio/transcriptions` and `/v1/audio/translations` alongside
+  `/v1/chat/completions`, `/v1/responses`, `/v1/messages`, and
+  `/v1/completions`.
 - **KV and continuation storage:** Under default `--kv-cache-dtype fp8`, each
   128-token KV page occupies `1.25 MiB` (`1,310,720` B across 20 planes, encoded
   with `FP8_PAGE_512` for lossless Selene prefix checkpoint compression) and
@@ -47,21 +67,27 @@ generation documentation linked from the `openbmb/MiniCPM-o-5_5` model card
   annotates the pinned `openbmb/MiniCPM-o-5_5` `chat_template.jinja` with
   closed-turn message marks, `QWEN_CODER` structured tool-call parsing,
   `<think>...</think>` reasoning extraction (`wrapping_newlines=1`,
-  `terminal_markers=["<tool_call>"]`), end-of-sequence IDs `[248046, 248044]`,
-  and a `system`-only prefix boundary (`chat_template.jinja` rejects
-  `developer` role messages).
+  `terminal_markers=["<tool_call>"]`), end-of-sequence IDs
+  `[248046, 248044, 248101]` (`<|im_end|>`, `<|endoftext|>`, `<|tts_eos|>`),
+  `system`-only prefix boundary (`chat_template.jinja` rejects `developer` role
+  messages), and `<|tts_bos|>`-prefixed non-thinking Chinese/multilingual ASR
+  and English speech translation Jinja prompt templates when audio is enabled.
 
 ## Checkpoint precision and memory options
 
-| Alias | Repository | Revision | Total stored | Resident `llm.*` BF16 | `--online-mxfp8` |
-| --- | --- | --- | ---: | ---: | ---: |
-| `minicpm-o-5.5` | `openbmb/MiniCPM-o-5_5` | `b2edea784972888c43d42ce5c76d97ea5814d4b9` | `66.95 GiB` (`71,889,658,276` B) | `64.56 GiB` (`69,319,976,192` B) | `63.33 GiB` (`67,999,139,072` B) |
+| Alias | Repository | Revision | Total stored | Resident `llm.*` BF16 | Whisper audio (`apm.*` + projector) | `--online-mxfp8` (`llm.*`) |
+| --- | --- | --- | ---: | ---: | ---: | ---: |
+| `minicpm-o-5.5` | `openbmb/MiniCPM-o-5_5` | `b2edea784972888c43d42ce5c76d97ea5814d4b9` | `66.95 GiB` (`71,889,658,276` B) | `64.56 GiB` (`69,319,976,192` B) | `+597.98 MiB` (`627,023,872` B) | `63.33 GiB` (`67,999,139,072` B) |
 
+- **`--no-audio` (default audio enabled):** Omits the 24-layer Whisper-medium
+  audio tower (`597.98 MiB`), PCM upload buffer (`1.83 MiB`), per-slot audio
+  feature arena, `audio_encode` graph, and `/v1/audio/transcriptions` +
+  `/v1/audio/translations` endpoints.
 - **`--online-mxfp8` (default off):** Quantizes dense full-attention
   (`qgkv_proj`, `o_proj`), GDN (`in_proj_qkvz`, `out_proj`), and shared-expert
   (`gate_up`, `down`) BF16 projections to MXFP8 at load time (`1.23 GiB`
-  reduction) while keeping routed BF16 experts, routers, embeddings, norms, and
-  `lm_head` in BF16.
+  reduction) while keeping routed BF16 experts, routers, embeddings, norms,
+  `lm_head`, and the BF16 Whisper audio tower in BF16.
 - **`--kv-cache-dtype {fp8,bf16}` (default `fp8`):** Selects 8-bit E4M3 or
   16-bit BF16 paged KV storage across the 10 full-attention layers.
 - **`--packed-prefill` and `--prompt-logprobs`:** Opt-in packed multi-request
@@ -71,15 +97,17 @@ generation documentation linked from the `openbmb/MiniCPM-o-5_5` model card
 ## Qualification and limitations
 
 - **Qualified on NVIDIA RTX PRO 6000 Blackwell Server Edition (`SM120`, 96 GB):**
-  Full `openbmb/MiniCPM-o-5_5` (`b2edea78`) BF16 TP1 export (`26` graphs, `701`
-  kernels, `64.90 GiB` fixed device allocations, `276.00 MiB` shared graph pool,
-  zero `> 44`-bit external allocations) and live `flare run` serving verified
-  across factual chat, SSE streaming, `enable_thinking=True` reasoning
-  extraction, `QWEN_CODER` structured tool calls, `> 4,096`-token multi-chunk
-  prefill (`7,771` prompt tokens), and GDN+KV prefix cache reuse.
-- **Not implemented or unqualified:** Multimodal towers stored in the
-  checkpoint (`apm.*` Whisper audio encoder, `vpm.*` / `resampler.*` vision
-  encoder, and `tts.*` speech synthesizer), speculative decoding (`DSpark`
-  VL-only external drafter), multi-GPU tensor parallelism, `--online-mxfp8` /
-  `--kv-cache-dtype bf16` / `--packed-prefill` / `--prompt-logprobs` full-65 GiB
-  live `flare run` serving, and `SM103` / `SM121` hardware qualification.
+  Full `openbmb/MiniCPM-o-5_5` (`b2edea78`) BF16 TP1 export and live `flare run`
+  serving verified across factual chat, SSE streaming, `enable_thinking=True`
+  reasoning extraction, `QWEN_CODER` structured tool calls, `> 4,096`-token
+  multi-chunk prefill (`7,771` prompt tokens), GDN+KV prefix cache reuse,
+  Whisper-medium real-checkpoint WAV parity (`cos >= 0.99988`, `max_diff <= 0.03125`
+  across 16 kHz and resampled 48 kHz clips up to 30 s), and live
+  `/v1/audio/transcriptions` + `/v1/audio/translations` endpoints.
+- **Not implemented or unqualified:** Vision (`vpm.*` / `resampler.*` + canvas
+  M-RoPE), speech synthesis (`tts.*` + `Token2wav`), full-duplex 1 s TDM
+  streaming, multi-turn chat `input_audio` content parts, speculative decoding
+  (`DSpark` VL-only external drafter), multi-GPU tensor parallelism,
+  `--online-mxfp8` / `--kv-cache-dtype bf16` / `--packed-prefill` /
+  `--prompt-logprobs` full-65 GiB live `flare run` serving, and `SM103` /
+  `SM121` hardware qualification.

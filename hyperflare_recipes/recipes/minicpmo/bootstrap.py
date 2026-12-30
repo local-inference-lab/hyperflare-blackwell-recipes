@@ -55,7 +55,9 @@ from ignition.preparation.selection import BenchmarkSelection
 from ignition.preparation.tuning import RecordedPreparationSession, with_autotune_effort
 from ignition.progress import phase
 
-from .config import ModelConfig, PAGE_TOKENS, validate_kv_cache_dtype
+from .audio import PreparedAudioEncoder
+from .audio_state import AudioInputs, AudioState, PrefillAudioInputs, PreparedAudioEncode
+from .config import AUDIO_MAX_TOKENS, ModelConfig, PAGE_TOKENS, validate_kv_cache_dtype
 from .contract import prepare as prepare_contract
 from .decoder import PreparedDecoder, Scratch
 from .frontend import resolve_eos_token_ids, runtime_assets
@@ -90,6 +92,10 @@ class PreparationConfig(BasePreparationConfig):
     @property
     def packed_prefill(self) -> bool:
         return self.parameters.packed_prefill.enabled
+
+    @property
+    def audio_enabled(self) -> bool:
+        return self.parameters.audio.enabled
 
     @property
     def packed_prefill_shapes(self) -> tuple[tuple[int, int, int], ...]:
@@ -166,6 +172,7 @@ def session_identity(
     headers: list[str],
     online_mxfp8: bool,
     kv_cache_dtype: str = "fp8",
+    audio: bool = False,
 ) -> str:
     """Return a deterministic SHA-256 tuning identity for one MiniCPM-o preparation."""
     return hashlib.sha256(
@@ -174,6 +181,7 @@ def session_identity(
                 "config": config,
                 "headers": headers,
                 **({} if kv_cache_dtype == "fp8" else {"kv_cache_dtype": kv_cache_dtype}),
+                **({"audio": True} if audio else {}),
                 "online_mxfp8": online_mxfp8,
                 "contract": "minicpmo.graph-inputs.v1",
             },
@@ -183,12 +191,14 @@ def session_identity(
 
 
 def _declared_weight_roots(weights: ModelWeights):
-    """Group canonical layer modules, prepared projections, and MoE containers per decoder layer."""
+    """Group canonical layer modules, prepared projections, MoE containers, and audio weights."""
     roots: dict[str, object] = {
         "embedding": weights.tree.embed_tokens,
         "norm": weights.tree.norm,
         "head": weights.head,
     }
+    if getattr(weights, "audio", None) is not None:
+        roots["audio"] = weights.audio
     components = {name: name for name in roots}
     prepared = dict(weights.projections)
     for index, layer in enumerate(weights.tree.layers):
@@ -239,7 +249,18 @@ def prepare(snapshot, config: PreparationConfig, *, progress=None, core_storage)
             device,
             progress=progress,
             online_mxfp8=config.online_mxfp8,
+            include_audio=config.audio_enabled,
             config=model_config,
+        )
+    if config.audio_enabled and weights.audio is None:
+        raise ValueError(
+            "MiniCPM-o audio preparation requires the 24-layer 1024-dim Whisper-medium audio tower; "
+            "pass --no-audio for text-only checkpoints"
+        )
+    if weights.audio is not None and config.prefill_chunk_size < AUDIO_MAX_TOKENS:
+        raise ValueError(
+            f"MiniCPM-o audio requires a prefill chunk of at least {AUDIO_MAX_TOKENS} tokens "
+            f"(got {config.prefill_chunk_size})"
         )
     release_unused()
 
@@ -298,6 +319,7 @@ def prepare(snapshot, config: PreparationConfig, *, progress=None, core_storage)
             headers=[s.header_sha256 for s in manifest.shards],
             online_mxfp8=config.online_mxfp8,
             kv_cache_dtype=config.kv_cache_dtype,
+            audio=weights.audio is not None,
         )
         session = RecordedPreparationSession(
             compile_workers=config.compile_workers,
@@ -342,6 +364,20 @@ def prepare(snapshot, config: PreparationConfig, *, progress=None, core_storage)
             submission_sequence=sequence,
             **completion.buffers(),
         )
+        audio_state = audio_inputs = audio_prefill = None
+        audio_owners = []
+        if weights.audio is not None:
+            audio_inputs = AudioInputs.allocate(device)
+            audio_prefill = PrefillAudioInputs.allocate(slots, device)
+            audio_state = AudioState(
+                inputs,
+                audio_prefill,
+                requests,
+                audio_token_id=weights.config.audio_token_id,
+                hidden=weights.config.hidden,
+                feature_slots=slots,
+            )
+            buffers.update(audio_inputs.buffers(), **audio_prefill.buffers())
 
     scoring = PromptScoring.allocate(config, device, buffers, frame=frame)
     forwards, signatures = {}, {}
@@ -357,7 +393,17 @@ def prepare(snapshot, config: PreparationConfig, *, progress=None, core_storage)
     prefill_only = config.benchmark_selection is not None and bool(config.benchmark_selection.prefill_chunk)
 
     with phase(progress, "Construct graph catalog"):
-        def add(name: str, forward, kind: str, rows: int, tokens: int, fields, packed: int = 0):
+        def add(
+            name: str,
+            forward,
+            kind: str,
+            rows: int,
+            tokens: int,
+            fields,
+            *,
+            enabled: bool | None = False,
+            packed: int = 0,
+        ):
             if kind == "scored_prefill":
                 forward = PreparedScoredPrefill(forward, requests, inputs)
                 fields = (*fields, "prompt_target_tokens")
@@ -367,11 +413,41 @@ def prepare(snapshot, config: PreparationConfig, *, progress=None, core_storage)
                 rows,
                 tokens,
                 tuple(fields),
-                speculation_enabled=False,
+                speculation_enabled=enabled,
                 packed_token_capacity=packed,
             )
 
+        if weights.audio is not None:
+            from transformers.models.whisper.configuration_whisper import WhisperConfig
+            from transformers.models.whisper.modeling_whisper import WhisperEncoder
+
+            whisper_cfg = WhisperConfig.from_dict(weights.config.audio_config)
+            whisper_cfg._attn_implementation = "sdpa"
+            with torch.device("meta"):
+                audio_module = WhisperEncoder(whisper_cfg)
+            audio_module.eval().requires_grad_(False)
+            audio_encoder = PreparedAudioEncoder(audio_module, weights.audio, device=device)
+            audio_forward = PreparedAudioEncode(
+                audio_encoder,
+                audio_inputs,
+                audio_state,
+                completion,
+                frame,
+                sequence,
+            )
+            add(
+                "audio_encode",
+                audio_forward,
+                "audio_encode",
+                1,
+                1,
+                tuple(audio_inputs.buffers()),
+                enabled=None,
+            )
+            audio_owners.extend((audio_encoder, audio_forward))
+
         forward_inputs = non_mixed_forward_inputs(inputs, exclude=("prefill_positions",))
+        prefill_inputs = (*forward_inputs, "audio_feature_slots") if audio_state is not None else forward_inputs
         decode_inputs = forward_inputs
         for kind, mode, sizes in prefill_modes(
             prefill_sizes,
@@ -403,6 +479,7 @@ def prepare(snapshot, config: PreparationConfig, *, progress=None, core_storage)
                         workspace=arena,
                         sample=sample,
                         native_dense_activations=config.native_dense_activations,
+                        audio=audio_state if mode == "prefill" else None,
                     )
                     batch = prepare_batch(
                         inputs,
@@ -411,7 +488,9 @@ def prepare(snapshot, config: PreparationConfig, *, progress=None, core_storage)
                         mode=mode,
                         shard=weights.shard,
                         pool=pool,
-                        validate_prefill=None,
+                        validate_prefill=(
+                            audio_state.validate_prefill if (mode == "prefill" and audio_state is not None) else None
+                        ),
                     )
                     forward = PreparedGeneration(
                         decoder,
@@ -428,7 +507,7 @@ def prepare(snapshot, config: PreparationConfig, *, progress=None, core_storage)
                         sample=sample,
                         absorb_context=False,
                     )
-                    fields = forward_inputs if mode == "prefill" else decode_inputs
+                    fields = prefill_inputs if mode == "prefill" else decode_inputs
                     add(name, forward, graph_kind, rows, capacity if mode == "prefill" else 1, fields)
 
         for batch_rows, req_tokens, packed_tokens in config.packed_prefill_shapes:
@@ -604,7 +683,14 @@ def prepare(snapshot, config: PreparationConfig, *, progress=None, core_storage)
         frontend=frontend,
         sampling_defaults=_resolve_sampling_defaults(config),
         assets=assets,
-        model_contract=prepare_contract(signatures, buffers, pool, vocabulary=vocabulary),
+        model_contract=prepare_contract(
+            signatures,
+            buffers,
+            pool,
+            vocabulary=vocabulary,
+            audio=audio_state is not None,
+            audio_slots=slots if audio_state is not None else 0,
+        ),
     )
     if config.benchmark_selection is not None:
         pages = max(pages, config.benchmark_selection.physical_pages(PAGE_TOKENS))
@@ -690,6 +776,7 @@ def prepare(snapshot, config: PreparationConfig, *, progress=None, core_storage)
                 [
                     arena.tensor,
                     [f.scratch_tensors() for f in forwards.values() if hasattr(f, "scratch_tensors")],
+                    *(() if audio_state is None else audio_state.zero_tensors()),
                 ]
             ),
             *completion.zero_ranges(),
@@ -710,5 +797,9 @@ def prepare(snapshot, config: PreparationConfig, *, progress=None, core_storage)
             session,
             coordinator,
             observers,
+            audio_state,
+            audio_inputs,
+            audio_prefill,
+            audio_owners,
         ),
     )

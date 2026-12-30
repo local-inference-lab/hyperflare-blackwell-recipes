@@ -209,7 +209,7 @@ def test_cached_checkpoint_bytes_and_eos_ids():
     assert sum(t.nbytes for n, t in manifest.tensors.items() if n.startswith("llm.")) == LLM_DEVICE_BYTES
 
     cfg = ModelConfig.load(snap)
-    assert resolve_eos_token_ids(snap, cfg) == [248046, 248044]
+    assert resolve_eos_token_ids(snap, cfg) == [248046, 248044, 248101]
     assets = runtime_assets(snap)
     assert set(assets) == {"tokenizer", "chat_template"}
     assert assets["chat_template"]["sha256"] == "a9ffa477e9a4bfeb325609e9cd7dd2d2b0b60f9d0788d96617434ffade7aa7b5"
@@ -454,8 +454,11 @@ def test_annotated_chat_template_merges_tool_turns_and_matches_helios_frontend(t
         )
 
     # Also verify exact agreement with Helios's Rust frontend engine when available.
+    import shutil
+
     manifest_path = Path(ignition.__file__).resolve().parents[1] / "helios/Cargo.toml"
-    if manifest_path.is_file():
+    test_frontend_bin = None
+    if manifest_path.is_file() and shutil.which("cargo") is not None:
         subprocess.run(
             [
                 "cargo",
@@ -476,6 +479,11 @@ def test_annotated_chat_template_merges_tool_turns_and_matches_helios_frontend(t
                 text=True,
             )
         )["target_directory"]
+        test_frontend_bin = Path(target_dir) / "debug/test_frontend"
+    elif (manifest_path.parent / "target/debug/test_frontend").is_file():
+        test_frontend_bin = manifest_path.parent / "target/debug/test_frontend"
+
+    if test_frontend_bin is not None:
         assets_dir = tmp_path / "assets"
         assets_dir.mkdir()
         for fname in ("tokenizer.json", "tokenizer_config.json"):
@@ -495,7 +503,7 @@ def test_annotated_chat_template_merges_tool_turns_and_matches_helios_frontend(t
             encoding="utf-8",
         )
         res = subprocess.run(
-            [str(Path(target_dir) / "debug/test_frontend"), str(assets_dir), str(fixture)],
+            [str(test_frontend_bin), str(assets_dir), str(fixture)],
             capture_output=True,
             text=True,
             check=False,

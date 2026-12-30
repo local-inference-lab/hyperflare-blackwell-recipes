@@ -21,8 +21,15 @@ from hyperflare_recipes.components.weights import (
 from ignition.preparation.persistent import allocated_tensor_bytes
 from ignition.preparation.tensor_metadata import record_numeric_tensor
 
-from .config import LM_HEAD_PREFIX, ModelConfig, TEXT_PREFIX
+from .audio import AudioWeights
+from .config import LM_HEAD_PREFIX, ModelConfig, TEXT_PREFIX, supports_audio_config
 from .moe import BF16ExpertWeights, MiniCPMMoeWeights
+
+
+def should_load_audio(config: ModelConfig, tensor_names, *, include_audio: bool = True) -> bool:
+    """Return whether checkpoint preparation should load ``apm.*`` and ``audio_projection_layer.*``."""
+    del tensor_names
+    return bool(include_audio and supports_audio_config(config))
 
 
 class _MiniCPMOWeightLoader(DirectWeightLoader):
@@ -69,6 +76,7 @@ class ModelWeights:
     moe_layers: tuple[MiniCPMMoeWeights, ...]
     head: object
     allocated_bytes: int
+    audio: AudioWeights | None = None
     shard: TensorParallelShard = TensorParallelShard(0, 1)
 
     @classmethod
@@ -79,6 +87,7 @@ class ModelWeights:
         *,
         progress=None,
         online_mxfp8: bool = False,
+        include_audio: bool = True,
         config: ModelConfig | None = None,
     ) -> ModelWeights:
         from transformers import Qwen3_5MoeTextConfig, Qwen3_5MoeTextModel
@@ -95,14 +104,17 @@ class ModelWeights:
         if not config.tie_word_embeddings and not has_lm_head:
             raise ValueError("untied MiniCPM-o checkpoint is missing llm.lm_head weights")
 
+        load_audio = should_load_audio(config, manifest.tensors, include_audio=include_audio)
         text_prefixes = (TEXT_PREFIX + ".", LM_HEAD_PREFIX + ".") if has_lm_head_tensors else (TEXT_PREFIX + ".",)
+        prefixes = (*text_prefixes, "apm.", "audio_projection_layer.") if load_audio else text_prefixes
         before = allocated_tensor_bytes(device)
         moe_layers: list[MiniCPMMoeWeights] = []
+        audio_weights: AudioWeights | None = None
 
         with _MiniCPMOWeightLoader(
             manifest,
             device,
-            prefixes=text_prefixes,
+            prefixes=prefixes,
             quantization=config.quantization,
             progress=progress,
         ) as loader:
@@ -296,6 +308,15 @@ class ModelWeights:
             if head_shape != (config.vocabulary, config.hidden):
                 raise ValueError("MiniCPM-o vocabulary projection shape differs from the model")
 
+            if load_audio:
+                audio_weights = AudioWeights.from_checkpoint(
+                    loader,
+                    config.audio_config,
+                    config.hidden,
+                    pool_step=config.audio_pool_step,
+                    chunk_length=config.audio_chunk_length,
+                )
+
         return cls(
             config=config,
             tree=tree,
@@ -303,4 +324,5 @@ class ModelWeights:
             moe_layers=tuple(moe_layers),
             head=head,
             allocated_bytes=allocated_tensor_bytes(device) - before,
+            audio=audio_weights,
         )

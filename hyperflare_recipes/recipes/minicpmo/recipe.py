@@ -10,7 +10,7 @@ from dataclasses import dataclass, fields, replace
 import json
 from pathlib import Path
 from types import MappingProxyType
-from typing import Any
+from typing import Any, ClassVar
 
 from hyperflare_recipes.parameters import (
     KvCacheDtypeParameters,
@@ -19,6 +19,7 @@ from hyperflare_recipes.parameters import (
     PackedPrefillParameters,
     mxfp8_linear_bytes,
 )
+from ignition.components.capacity import request_capacity
 from ignition.declaration import (
     Checkpoint,
     RankCosts,
@@ -30,19 +31,45 @@ from ignition.declaration import (
 from ignition.errors import UsageError
 from ignition.parameters import (
     ParameterContext,
+    ParameterGroup,
+    ParameterScope,
     PromptLogprobsParameters,
     RecipeParameters,
+    param,
 )
 from ignition.preparation.bootstrap import common_preparation_kwargs
+
+from .config import (
+    AUDIO_MAX_TOKENS,
+    AUDIO_UPLOAD_BYTES,
+    PAGE_TOKENS,
+    audio_tower_bytes,
+)
 
 _CHECKPOINT_SUPPORTS_ONLINE_QUANTIZED_BYTES = any(
     item.name == "online_quantized_device_bytes" for item in fields(Checkpoint)
 )
 
+
+@dataclass(frozen=True)
+class MiniCPMOCheckpoint(Checkpoint):
+    """MiniCPM-o checkpoint carrying ``audio_hidden`` when a supported Whisper audio tower is present."""
+
+    audio_hidden: int | None = None
+
+
+def _checkpoint_audio_hidden(checkpoint: Any) -> int | None:
+    return getattr(checkpoint, "audio_hidden", None) if checkpoint is not None else None
+
+
+def _audio_supported(context: ParameterContext | None) -> bool:
+    if context is None or context.checkpoint is None:
+        return True
+    return _checkpoint_audio_hidden(context.checkpoint) is not None
+
 MODEL_ID = "openbmb/MiniCPM-o-5_5"
 REVISION = "b2edea784972888c43d42ce5c76d97ea5814d4b9"
 ARCHITECTURE = "MiniCPMO"
-PAGE_TOKENS = 128
 
 # Ten full-attention layers, each with two 256-channel K/V heads over 128-token pages.
 FP8_PAGE_BYTES = 10 * 2 * PAGE_TOKENS * 2 * 256  # 1,310,720
@@ -170,7 +197,7 @@ def _estimate_llm_device_bytes(config) -> int:
 
 def _inspect_replacement(metadata: Path, replacement: Checkpoint) -> Checkpoint | None:
     """Validate local or unpinned MiniCPMO metadata and derive geometry-exact RankCosts."""
-    from .config import ModelConfig, extract_text_config, kv_page_bytes, state_row_bytes
+    from .config import ModelConfig, extract_text_config, kv_page_bytes, state_row_bytes, supports_audio_config
 
     raw = json.loads((metadata / "config.json").read_text(encoding="utf-8"))
     if not isinstance(raw, dict):
@@ -202,17 +229,77 @@ def _inspect_replacement(metadata: Path, replacement: Checkpoint) -> Checkpoint 
         online_quant_kwargs["online_quantized_device_bytes"] = (
             MappingProxyType({"all": quantized_base}) if quantized_base is not None else {}
         )
-    updated = replace(
-        replacement,
-        device_bytes=device_bytes,
-        draft_bytes=0,
-        expansion_bytes=0,
-        ranks=ranks,
-        plain_ranks=ranks,
-        context=context,
-        **online_quant_kwargs,
-    )
+    audio_hidden = config.hidden if supports_audio_config(config) else None
+    if isinstance(replacement, MiniCPMOCheckpoint):
+        updated = replace(
+            replacement,
+            device_bytes=device_bytes,
+            draft_bytes=0,
+            expansion_bytes=0,
+            ranks=ranks,
+            plain_ranks=ranks,
+            context=context,
+            audio_hidden=audio_hidden,
+            **online_quant_kwargs,
+        )
+    else:
+        base_kwargs = {f.name: getattr(replacement, f.name) for f in fields(Checkpoint)}
+        base_kwargs.update(
+            device_bytes=device_bytes,
+            draft_bytes=0,
+            expansion_bytes=0,
+            ranks=ranks,
+            plain_ranks=ranks,
+            context=context,
+            audio_hidden=audio_hidden,
+            **online_quant_kwargs,
+        )
+        updated = MiniCPMOCheckpoint(**base_kwargs)
     return None if updated == replacement else updated
+
+
+@dataclass(frozen=True)
+class MiniCPMOAudioParameters(ParameterGroup):
+    """Preparation control for the MiniCPM-o 5.5 Whisper-medium audio encoder."""
+
+    default_group: ClassVar[str | None] = "advanced options"
+
+    enabled: bool = param(
+        True,
+        negated_flag="--no-audio",
+        manifest_key="audio_encoder",
+        dict_key="audio_encoder",
+        scope=ParameterScope.COMBINE,
+        default_label="enabled",
+        help="omit the MiniCPM-o 5.5 Whisper audio encoder and transcription endpoints",
+        status_label=lambda v: "no audio" if not v else None,
+    )
+
+    def capacity_relief_options(self, context: ParameterContext) -> list[str]:
+        if self.enabled and _audio_supported(context):
+            return ["--no-audio"]
+        return []
+
+    def status_parts(self, context: ParameterContext) -> list[str]:
+        if not _audio_supported(context):
+            return []
+        return super().status_parts(context)
+
+    def reproduction_args(self, context: ParameterContext) -> list[str]:
+        if not _audio_supported(context):
+            return []
+        return super().reproduction_args(context)
+
+    def adjust_rank_costs(self, costs: Any, context: ParameterContext) -> Any:
+        if not self.enabled:
+            return costs
+        hidden = _checkpoint_audio_hidden(context.checkpoint)
+        if hidden is None:
+            return costs
+        max_concurrency = context.root.max_concurrency if context.root is not None else 4
+        slots = request_capacity(max_concurrency)
+        extra = audio_tower_bytes(hidden) + AUDIO_UPLOAD_BYTES + slots * AUDIO_MAX_TOKENS * hidden * 2
+        return replace(costs, graph_bytes=costs.graph_bytes + extra)
 
 
 @dataclass(frozen=True)
@@ -227,6 +314,18 @@ class MiniCPMOParameters(RecipeParameters):
         supported_dtypes=("fp8", "bf16"),
         bf16_rank_costs_fn=_minicpmo_bf16_rank_costs,
     )
+    audio: MiniCPMOAudioParameters = MiniCPMOAudioParameters()
+
+    def _for_context(self, context: ParameterContext | None) -> MiniCPMOParameters:
+        if self.audio.enabled and not _audio_supported(context):
+            return replace(self, audio=replace(self.audio, enabled=False))
+        return self
+
+    def resolve(self, args: Any, configuration: Any, alias: str, context: ParameterContext) -> MiniCPMOParameters:
+        resolved = super().resolve(args, configuration, alias, context)
+        if resolved.audio.enabled and not _audio_supported(context):
+            resolved = replace(resolved, audio=replace(resolved.audio, enabled=False))
+        return resolved
 
     def validate(self, context: ParameterContext) -> None:
         if self.speculation is not None:
@@ -239,6 +338,18 @@ class MiniCPMOParameters(RecipeParameters):
             raise UsageError(
                 f"{context.alias}: ignition bench without --prefill requires speculative decoding; pass --prefill"
             )
+
+    def manifest_parameters(self, context: ParameterContext) -> list[tuple[str, ParameterScope, Any]]:
+        return super(MiniCPMOParameters, self._for_context(context)).manifest_parameters(context)
+
+    def reproduction_args(self, context: ParameterContext) -> list[str]:
+        return super(MiniCPMOParameters, self._for_context(context)).reproduction_args(context)
+
+    def to_dict(self, context: ParameterContext | None = None) -> dict[str, Any]:
+        return super(MiniCPMOParameters, self._for_context(context)).to_dict(context)
+
+    def status_parts(self, context: ParameterContext) -> list[str]:
+        return super(MiniCPMOParameters, self._for_context(context)).status_parts(context)
 
 
 def prepare(
@@ -264,7 +375,16 @@ def prepare(
         retain_graphs=retain_graphs,
     )
     if selection is not None:
-        kwargs["parameters"] = replace(kwargs["parameters"], max_concurrency=selection.max_batch)
+        kwargs["parameters"] = replace(
+            kwargs["parameters"],
+            max_concurrency=selection.max_batch,
+            audio=replace(kwargs["parameters"].audio, enabled=False),
+        )
+    elif not _audio_supported(plan.parameter_context) and kwargs["parameters"].audio.enabled:
+        kwargs["parameters"] = replace(
+            kwargs["parameters"],
+            audio=replace(kwargs["parameters"].audio, enabled=False),
+        )
     config = PreparationConfig(
         **kwargs,
         benchmark_selection=selection,
@@ -306,7 +426,7 @@ RECIPE = Recipe(
         },
     ),
     checkpoints=(
-        Checkpoint(
+        MiniCPMOCheckpoint(
             alias="minicpm-o-5.5",
             repository=MODEL_ID,
             revision=REVISION,
@@ -318,6 +438,7 @@ RECIPE = Recipe(
             **_online_mxfp8_kwargs(ONLINE_MXFP8_DEVICE_BYTES),
             ranks=_RANKS,
             plain_ranks=_RANKS,
+            audio_hidden=2048,
         ),
     ),
     context=262144,

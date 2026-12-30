@@ -64,16 +64,24 @@ def resolve_eos_token_ids(snapshot: Path, model_config) -> list[int]:
         if isinstance(gen_raw, dict):
             append_ids(gen_raw.get("eos_token_id"))
 
+    tok_path = snapshot_dir / "tokenizer.json"
+    tokenizer = Tokenizer.from_file(str(tok_path)) if tok_path.is_file() else None
     tok_config_path = snapshot_dir / "tokenizer_config.json"
-    if tok_config_path.is_file():
+    if tok_config_path.is_file() and tokenizer is not None:
         tok_raw = json.loads(tok_config_path.read_text(encoding="utf-8"))
         eos_text = tok_raw.get("eos_token") if isinstance(tok_raw, dict) else None
         if isinstance(eos_text, dict):
             eos_text = eos_text.get("content")
         if isinstance(eos_text, str) and eos_text:
-            token_id = Tokenizer.from_file(str(snapshot_dir / "tokenizer.json")).token_to_id(eos_text)
+            token_id = tokenizer.token_to_id(eos_text)
             if token_id is not None:
                 append_ids(int(token_id))
+    # MiniCPM-o terminates audio-conditioned and spoken assistant turns on `<|tts_eos|>`
+    # alongside `<|im_end|>` and `<|endoftext|>` (`MiniCPMOPreTrainedModel.terminators`).
+    if tokenizer is not None:
+        tts_eos_id = tokenizer.token_to_id("<|tts_eos|>")
+        if tts_eos_id is not None:
+            append_ids(int(tts_eos_id))
 
     if not collected:
         raise ValueError(f"no end-of-sequence token IDs declared in {snapshot_dir}")

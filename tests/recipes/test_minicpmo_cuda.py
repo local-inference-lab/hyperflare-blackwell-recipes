@@ -486,6 +486,7 @@ prep_cfg = PreparationConfig(
         prefill_chunk=256,
         autotune_effort="off",
         compile_workers=4,
+        audio=replace(RECIPE.parameters.audio, enabled=False),
     ),
     device=0,
     context=1024,

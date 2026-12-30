@@ -22,6 +22,98 @@ PAGE_TOKENS = 128
 DEFAULT_SECTIONS = (11, 11, 10)
 KV_CACHE_DTYPES = ("fp8", "bf16")
 
+# 24-layer 1024-dim Whisper-medium audio encoder (`apm.*`) + 2-layer ReLU MLP (`audio_projection_layer.*`).
+AUDIO_SAMPLE_RATE = 16_000
+AUDIO_CHANNELS = 1
+AUDIO_MAX_DURATION_S = 30
+AUDIO_MAX_SAMPLES = AUDIO_SAMPLE_RATE * AUDIO_MAX_DURATION_S
+AUDIO_N_FFT = 400
+AUDIO_HOP_LENGTH = 160
+AUDIO_NUM_MEL_BINS = 80
+AUDIO_DYNAMIC_RANGE_DB = 8.0
+AUDIO_MEL_FLOOR = 1e-10
+AUDIO_MAX_MEL_FRAMES = AUDIO_MAX_SAMPLES // AUDIO_HOP_LENGTH
+AUDIO_MAX_CNN_FRAMES = (AUDIO_MAX_MEL_FRAMES - 1) // 2 + 1
+AUDIO_POOL_STEP = 5
+AUDIO_CHUNK_LENGTH_S = 1.0
+AUDIO_ATTENTION_CHUNK_FRAMES = 50
+AUDIO_MAX_TOKENS = (AUDIO_MAX_CNN_FRAMES - AUDIO_POOL_STEP) // AUDIO_POOL_STEP + 1
+AUDIO_D_MODEL = 1024
+AUDIO_HEADS = 16
+AUDIO_FFN_DIM = 4096
+AUDIO_LAYERS = 24
+AUDIO_START_TOKEN_ID = 248_070
+AUDIO_END_TOKEN_ID = 248_071
+AUDIO_TOKEN_ID = 248_076
+# 367 BF16 `apm.*` parameters (614,432,768 B); projector bytes scale with `text_hidden` (12,591,104 B at 2048).
+AUDIO_APM_BYTES = 614_432_768
+AUDIO_UPLOAD_BYTES = AUDIO_CHANNELS * AUDIO_MAX_SAMPLES * 4 + 32
+
+
+def _matches_numeric(value: Any, expected: float) -> bool:
+    return type(value) in (int, float) and float(value) == expected
+
+
+def audio_projector_bytes(text_hidden: int) -> int:
+    """Return BF16 byte count for ``audio_projection_layer`` (Linear(1024, H) -> ReLU -> Linear(H, H))."""
+    return (text_hidden * AUDIO_D_MODEL + text_hidden + text_hidden * text_hidden + text_hidden) * 2
+
+
+def audio_tower_bytes(text_hidden: int = 2048) -> int:
+    """Return resident BF16 byte count for ``apm.*`` plus ``audio_projection_layer.*``."""
+    return AUDIO_APM_BYTES + audio_projector_bytes(text_hidden)
+
+
+def audio_token_count(num_samples: int) -> int:
+    """Return the exact 10 Hz pooled Whisper soft-token count for a 16 kHz mono clip length."""
+    if num_samples <= 0:
+        return 0
+    mel_frames = min((num_samples + AUDIO_HOP_LENGTH - 1) // AUDIO_HOP_LENGTH, AUDIO_MAX_MEL_FRAMES)
+    cnn_frames = (mel_frames - 1) // 2 + 1
+    if cnn_frames < AUDIO_POOL_STEP:
+        return 0
+    return (cnn_frames - AUDIO_POOL_STEP) // AUDIO_POOL_STEP + 1
+
+
+def matches_supported_audio_contract(
+    config: Any,
+    *,
+    pool_step: Any = AUDIO_POOL_STEP,
+    chunk_length: Any = AUDIO_CHUNK_LENGTH_S,
+) -> bool:
+    """Return whether ``config`` matches the 24-layer 1024-dim MiniCPM-o Whisper audio tower contract."""
+    if config is None:
+        return False
+    get = config.get if isinstance(config, dict) else (lambda key, default=None: getattr(config, key, default))
+    encoder_layers = get("encoder_layers", get("num_hidden_layers"))
+    return (
+        get("model_type", "whisper") == "whisper"
+        and get("d_model") == AUDIO_D_MODEL
+        and encoder_layers == AUDIO_LAYERS
+        and get("num_hidden_layers", encoder_layers) == AUDIO_LAYERS
+        and get("encoder_attention_heads") == AUDIO_HEADS
+        and get("encoder_ffn_dim") == AUDIO_FFN_DIM
+        and get("activation_function", "gelu") == "gelu"
+        and get("num_mel_bins", AUDIO_NUM_MEL_BINS) == AUDIO_NUM_MEL_BINS
+        and get("max_source_positions", AUDIO_MAX_CNN_FRAMES) == AUDIO_MAX_CNN_FRAMES
+        and bool(get("scale_embedding", False)) is False
+        and type(pool_step) is int
+        and pool_step == AUDIO_POOL_STEP
+        and _matches_numeric(chunk_length, AUDIO_CHUNK_LENGTH_S)
+    )
+
+
+def supports_audio_config(config: ModelConfig) -> bool:
+    """Return whether a parsed ``ModelConfig`` carries the supported Whisper audio tower contract."""
+    return bool(
+        config.init_audio
+        and matches_supported_audio_contract(
+            config.audio_config,
+            pool_step=config.audio_pool_step,
+            chunk_length=config.audio_chunk_length,
+        )
+    )
+
 _TEXT_CONFIG_KEYS = (
     "attention_bias",
     "attention_dropout",
@@ -184,6 +276,11 @@ class ModelConfig:
     text: dict[str, Any]
     quantization: dict[str, Any]
     kv_cache_dtype: str = "fp8"
+    audio_config: dict[str, Any] | None = None
+    init_audio: bool = False
+    audio_pool_step: int = AUDIO_POOL_STEP
+    audio_chunk_length: float = AUDIO_CHUNK_LENGTH_S
+    audio_token_id: int = AUDIO_TOKEN_ID
 
     @classmethod
     def from_dict(cls, raw: dict[str, Any], *, kv_cache_dtype: str = "fp8") -> ModelConfig:
@@ -261,7 +358,38 @@ class ModelConfig:
             raise ValueError("MiniCPM-o preparation requires default partial rotary embeddings (factor 0.25)")
         if not 0 < float(rope.get("rope_theta", 0)) or not 0 < float(text.get("rms_norm_eps", 0)):
             raise ValueError("MiniCPM-o rotary theta and normalization epsilon must be positive")
-        return cls(text=text, quantization=_parse_quantization(raw), kv_cache_dtype=kv_cache_dtype)
+
+        raw_audio = raw.get("audio_config")
+        if raw_audio is not None and not isinstance(raw_audio, dict):
+            raise ValueError("MiniCPM-o audio_config must be a JSON object when present")
+        audio_config = dict(raw_audio) if isinstance(raw_audio, dict) else None
+        raw_init_audio = raw.get("init_audio", audio_config is not None)
+        if type(raw_init_audio) is not bool:
+            raise ValueError(f"MiniCPM-o init_audio must be a boolean, got {raw_init_audio!r}")
+        pool_step = raw.get("audio_pool_step", AUDIO_POOL_STEP)
+        if type(pool_step) is not int or pool_step <= 0:
+            raise ValueError(f"MiniCPM-o audio_pool_step must be a positive integer, got {pool_step!r}")
+        chunk_length = raw.get("audio_chunk_length", AUDIO_CHUNK_LENGTH_S)
+        if type(chunk_length) not in (int, float) or float(chunk_length) <= 0:
+            raise ValueError(f"MiniCPM-o audio_chunk_length must be positive, got {chunk_length!r}")
+        raw_audio_tok = raw.get("audio_token_id", AUDIO_TOKEN_ID)
+        if type(raw_audio_tok) is not int or raw_audio_tok < 0:
+            raise ValueError(f"MiniCPM-o audio_token_id must be a non-negative integer, got {raw_audio_tok!r}")
+        if ("audio_token_id" in raw or (audio_config is not None and raw_init_audio)) and raw_audio_tok >= text["vocab_size"]:
+            raise ValueError(
+                f"MiniCPM-o audio_token_id ({raw_audio_tok}) must lie below vocab_size ({text['vocab_size']})"
+            )
+
+        return cls(
+            text=text,
+            quantization=_parse_quantization(raw),
+            kv_cache_dtype=kv_cache_dtype,
+            audio_config=audio_config,
+            init_audio=raw_init_audio,
+            audio_pool_step=pool_step,
+            audio_chunk_length=float(chunk_length),
+            audio_token_id=raw_audio_tok,
+        )
 
     @classmethod
     def load(cls, snapshot: Path | str, *, kv_cache_dtype: str = "fp8") -> ModelConfig:
