@@ -586,3 +586,130 @@ assert {{"prefill256", "decode1", "decode2"}}.issubset(graph_names), graph_names
         "layer-003.safetensors",
         "misc.safetensors",
     ]
+
+
+@pytest.mark.parametrize("expert_quantization,min_cos", [(None, 0.99), ("nvfp4", 0.95)])
+@torch.no_grad()
+def test_multilayer_online_mxfp8_and_nvfp4_experts_parity(
+    tmp_path,
+    expert_quantization: str | None,
+    min_cos: float,
+):
+    from hyperflare_recipes.components.paged_batch import Metadata
+    from hyperflare_recipes.recipes.minicpmo.config import ModelConfig
+    from hyperflare_recipes.recipes.minicpmo.decoder import PreparedDecoder, Scratch
+    from hyperflare_recipes.recipes.minicpmo.pool import ContinuationPool
+    from hyperflare_recipes.recipes.minicpmo.weights import ModelWeights
+    from ignition.preparation.checkpoint import inspect_indexed_checkpoint
+    from ignition.preparation.scratch import ScratchArena
+    from ignition.preparation.tuning import RecordedPreparationSession
+
+    device = torch.device("cuda", 0)
+    torch.cuda.set_device(device)
+    raw = _tiny_minicpmo_raw_config(num_experts=16, top_k=4)
+    ckpt_dir = tmp_path / f"ckpt_{expert_quantization or 'bf16'}"
+    ref_model, ref_lm_head = _write_tiny_checkpoint(ckpt_dir, raw, seed=5150)
+    ref_model = ref_model.to(device=device)
+    ref_lm_head = ref_lm_head.to(device=device)
+
+    manifest = inspect_indexed_checkpoint(ckpt_dir)
+    model_cfg = ModelConfig.load(ckpt_dir, kv_cache_dtype="fp8")
+    weights = ModelWeights.load(
+        manifest,
+        device,
+        online_mxfp8=True,
+        expert_quantization=expert_quantization,
+        config=model_cfg,
+    )
+    pool = ContinuationPool.for_model(weights.config, 4, 8, device)
+
+    session = RecordedPreparationSession(
+        compile_workers=1,
+        autotune_effort="off",
+        device=device,
+        checkpoint=f"test-minicpmo-decoder-mxfp8-{expert_quantization}",
+        workload_schema="minicpmo-test",
+        numerical_policy="default",
+        headroom_bytes=128 << 20,
+    )
+    with session:
+        arena = ScratchArena(device)
+        session.register_scratch(arena)
+        prefill_scratch = Scratch.allocate(128, 1, weights.config, device)
+        decode_scratch = Scratch.allocate(1, 1, weights.config, device)
+        m_term = Metadata.allocate(128, 1, 8, device)
+        m_dec = Metadata.allocate(1, 1, 8, device)
+
+        dec_terminal = PreparedDecoder(
+            weights,
+            prefill_scratch.rows(128, 1),
+            m_term,
+            pool,
+            mode="prefill",
+            vocabulary_runtime=None,
+            coordinator=None,
+            session=session,
+            name="terminal_prefill_quant",
+            workspace=arena,
+            sample=True,
+        )
+        dec_step = PreparedDecoder(
+            weights,
+            decode_scratch.rows(1, 1),
+            m_dec,
+            pool,
+            mode="decode",
+            vocabulary_runtime=None,
+            coordinator=None,
+            session=session,
+            name="decode1_quant",
+            workspace=arena,
+            sample=True,
+        )
+        dec_terminal.release_outputs()
+        dec_step.release_outputs()
+        del prefill_scratch, decode_scratch
+        session.tune(show_progress=False)
+        arena.release_preparation()
+        session.freeze()
+
+        torch.manual_seed(9191)
+        seq_tokens = torch.randint(0, raw["vocab_size"], (34,), device=device, dtype=torch.int64)
+        ref_hidden = ref_model(input_ids=seq_tokens.unsqueeze(0), use_cache=False).last_hidden_state.squeeze(0)
+        ref_logits = torch.nn.functional.linear(ref_hidden, ref_lm_head)
+
+        pool.clear_for_preparation()
+        pages = torch.arange(8, device=device, dtype=torch.int32).unsqueeze(0)
+        mp = Metadata.allocate(128, 1, 8, device)
+        mp.token_ids.zero_()
+        mp.token_ids[:32].copy_(seq_tokens[:32].to(mp.token_ids.dtype))
+        mp.positions.fill_(-1)
+        mp.positions[:32].copy_(torch.arange(32, device=device, dtype=torch.int64))
+        mp.starts.fill_(0)
+        mp.lengths.fill_(32)
+        mp.state_rows.fill_(1)
+        mp.sample_indices.fill_(31)
+        mp.query_start_loc.copy_(torch.tensor([0, 32], device=device, dtype=torch.int32))
+        mp.live_counts.copy_(torch.tensor([32, 1], device=device, dtype=torch.int32))
+        mp.page_table.copy_(pages)
+        _, prefill_logits, _, _ = dec_terminal(mp)
+        cos_prefill = torch.nn.functional.cosine_similarity(
+            prefill_logits[0].float(), ref_logits[31].float(), dim=0
+        ).item()
+        assert cos_prefill > min_cos, cos_prefill
+
+        md = Metadata.allocate(1, 1, 8, device)
+        md.token_ids.copy_(seq_tokens[32:33].to(md.token_ids.dtype))
+        md.positions.fill_(32)
+        md.starts.fill_(32)
+        md.lengths.fill_(1)
+        md.state_rows.fill_(1)
+        md.sample_indices.fill_(0)
+        md.query_start_loc.copy_(torch.tensor([0, 1], device=device, dtype=torch.int32))
+        md.live_counts.copy_(torch.tensor([1, 1], device=device, dtype=torch.int32))
+        md.page_table.copy_(pages)
+        _, dec_logits, _, _ = dec_step(md)
+        cos_dec = torch.nn.functional.cosine_similarity(
+            dec_logits[0].float(), ref_logits[32].float(), dim=0
+        ).item()
+        assert cos_dec > min_cos, cos_dec

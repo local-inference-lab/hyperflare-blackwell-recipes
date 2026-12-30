@@ -34,6 +34,7 @@ from hyperflare_recipes.recipes.minicpmo.recipe import (
     FP8_PAGE_BYTES,
     FP8_STATE_ROW_BYTES,
     LLM_DEVICE_BYTES,
+    NVFP4_EXPERTS_SAVED_BYTES,
     ONLINE_MXFP8_DEVICE_BYTES,
     RECIPE,
     STORED_BYTES,
@@ -115,6 +116,7 @@ with contextlib.redirect_stdout(io.StringIO()) as buf:
 out = " ".join(buf.getvalue().split())
 assert "--kv-cache-dtype DTYPE" in out and "choices: fp8, bf16; default: fp8" in out
 assert "--online-mxfp8" in out
+assert "--expert-quantization" in out
 assert "--packed-prefill" in out
 assert not {"torch", "transformers", "flare_heliopause", "huggingface_hub", "pynvml"} & set(sys.modules)
 """
@@ -209,6 +211,18 @@ def test_pool_meta_layouts_and_96gb_planning():
     mxfp8_plan = planning.fit(model.recipe, model.checkpoint, gpu, parameters=mxfp8_params, reserve_bytes=0)
     assert mxfp8_plan.fits
     assert mxfp8_plan.weights_bytes == ONLINE_MXFP8_DEVICE_BYTES
+
+    gpu_32gb = (planning.Gpu(0, "NVIDIA GeForce RTX 5090", "GPU-0", 32 << 30, 31 << 30, (12, 0)),)
+    bf16_32gb = planning.fit(model.recipe, model.checkpoint, gpu_32gb, parameters=RECIPE.parameters, reserve_bytes=0)
+    assert not bf16_32gb.fits
+    nvfp4_mxfp8_params = replace(
+        mxfp8_params,
+        expert_quantization="nvfp4",
+    )
+    nvfp4_32gb = planning.fit(model.recipe, model.checkpoint, gpu_32gb, parameters=nvfp4_mxfp8_params, reserve_bytes=0)
+    assert nvfp4_32gb.fits
+    assert nvfp4_32gb.weights_bytes == ONLINE_MXFP8_DEVICE_BYTES - NVFP4_EXPERTS_SAVED_BYTES
+    assert nvfp4_32gb.pages >= 64
 
 
 def test_cached_checkpoint_bytes_and_eos_ids():

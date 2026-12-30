@@ -57,9 +57,10 @@ _CHECKPOINT_SUPPORTS_ONLINE_QUANTIZED_BYTES = any(
 
 @dataclass(frozen=True)
 class MiniCPMOCheckpoint(Checkpoint):
-    """MiniCPM-o checkpoint carrying ``audio_hidden`` when a supported Whisper audio tower is present."""
+    """MiniCPM-o checkpoint carrying ``audio_hidden`` and online NVFP4 expert byte savings."""
 
     audio_hidden: int | None = None
+    expert_nvfp4_saved_bytes: int = 0
 
 
 def _checkpoint_audio_hidden(checkpoint: Any) -> int | None:
@@ -98,6 +99,15 @@ _GRAPH_BYTES = 4 << 30
 STORED_BYTES = 71_889_658_276
 LLM_DEVICE_BYTES = 69_319_976_192
 ONLINE_MXFP8_DEVICE_BYTES = 67_999_139_072
+NVFP4_EXPERTS_SAVED_BYTES = 40 * (256 * 3 * 2048 * 512 * 2 - (256 * 3 * 2048 * 512 * 9 // 16 + 256 * 8))
+
+
+def _expert_nvfp4_savings(config) -> int:
+    """Device bytes saved by online quantization of BF16 routed experts to NVFP4 W4A16."""
+    padded = (config.moe_intermediate + 127) // 128 * 128
+    bf16_layer = config.num_experts * 3 * config.hidden * config.moe_intermediate * 2
+    nvfp4_layer = config.num_experts * 3 * config.hidden * padded * 9 // 16 + config.num_experts * 8
+    return len(config.layers) * max(0, bf16_layer - nvfp4_layer)
 
 
 def _online_mxfp8_kwargs(quantized_device_bytes: int) -> dict[str, Any]:
@@ -267,6 +277,7 @@ def _inspect_replacement(metadata: Path, replacement: Checkpoint) -> Checkpoint 
             MappingProxyType({"all": quantized_base}) if quantized_base is not None else {}
         )
     audio_hidden = config.hidden if supports_audio_config(config) else None
+    nvfp4_saved = _expert_nvfp4_savings(config) if not config.quantization else 0
     if isinstance(replacement, MiniCPMOCheckpoint):
         updated = replace(
             replacement,
@@ -277,6 +288,7 @@ def _inspect_replacement(metadata: Path, replacement: Checkpoint) -> Checkpoint 
             plain_ranks=ranks,
             context=context,
             audio_hidden=audio_hidden,
+            expert_nvfp4_saved_bytes=nvfp4_saved,
             **online_quant_kwargs,
         )
     else:
@@ -289,6 +301,7 @@ def _inspect_replacement(metadata: Path, replacement: Checkpoint) -> Checkpoint 
             plain_ranks=ranks,
             context=context,
             audio_hidden=audio_hidden,
+            expert_nvfp4_saved_bytes=nvfp4_saved,
             **online_quant_kwargs,
         )
         updated = MiniCPMOCheckpoint(**base_kwargs)
@@ -351,7 +364,31 @@ class MiniCPMOParameters(RecipeParameters):
         supported_dtypes=("fp8", "bf16"),
         bf16_rank_costs_fn=_minicpmo_bf16_rank_costs,
     )
+    expert_quantization: str | None = param(
+        None,
+        flag="--expert-quantization",
+        choices=("nvfp4",),
+        group="capacity and compression",
+        scope=ParameterScope.TARGET_WEIGHT,
+        manifest_key="expert_quantization",
+        default_label="checkpoint precision",
+        help="quantize BF16 routed experts online to NVFP4 W4A16 (43.12 GiB weight reduction on 32 GiB GPUs)",
+        status_label=lambda v: f"experts {v.upper()}" if v else None,
+    )
     audio: MiniCPMOAudioParameters = MiniCPMOAudioParameters()
+
+    def capacity_relief_options(self, context: ParameterContext) -> list[str]:
+        options = super().capacity_relief_options(context)
+        if self.expert_quantization is None:
+            options.append("--expert-quantization nvfp4")
+        return options
+
+    def adjust_weights_bytes(self, weights_bytes: int, context: ParameterContext) -> int:
+        weights_bytes = super().adjust_weights_bytes(weights_bytes, context)
+        if self.expert_quantization == "nvfp4":
+            saved = getattr(context.checkpoint, "expert_nvfp4_saved_bytes", NVFP4_EXPERTS_SAVED_BYTES)
+            weights_bytes = max(1, weights_bytes - int(saved or NVFP4_EXPERTS_SAVED_BYTES))
+        return weights_bytes
 
     def _for_context(self, context: ParameterContext | None) -> MiniCPMOParameters:
         updated = self
@@ -522,6 +559,7 @@ RECIPE = Recipe(
             ranks=_RANKS,
             plain_ranks=_RANKS,
             audio_hidden=2048,
+            expert_nvfp4_saved_bytes=NVFP4_EXPERTS_SAVED_BYTES,
         ),
     ),
     context=262144,

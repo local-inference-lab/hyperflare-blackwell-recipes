@@ -112,6 +112,10 @@ class PreparationConfig(BasePreparationConfig):
         return self.parameters.online_mxfp8.enabled
 
     @property
+    def expert_quantization(self) -> str | None:
+        return self.parameters.expert_quantization
+
+    @property
     def packed_prefill(self) -> bool:
         return self.parameters.packed_prefill.enabled
 
@@ -201,6 +205,8 @@ class PreparationConfig(BasePreparationConfig):
             raise ValueError("snapshot budget must be positive and headroom nonnegative")
         if type(self.online_mxfp8) is not bool:
             raise TypeError("online MXFP8 selection must be a boolean")
+        if self.expert_quantization not in (None, "nvfp4"):
+            raise ValueError(f"unsupported MiniCPM-o expert_quantization: {self.expert_quantization!r}")
 
 
 def session_identity(
@@ -208,6 +214,7 @@ def session_identity(
     config: dict,
     headers: list[str],
     online_mxfp8: bool,
+    expert_quantization: str | None = None,
     kv_cache_dtype: str = "fp8",
     audio: bool = False,
     vision: dict | None = None,
@@ -219,6 +226,7 @@ def session_identity(
                 "config": config,
                 "headers": headers,
                 **({} if kv_cache_dtype == "fp8" else {"kv_cache_dtype": kv_cache_dtype}),
+                **({} if expert_quantization is None else {"expert_quantization": expert_quantization}),
                 **({"audio": True} if audio else {}),
                 **({} if vision is None else {"vision": vision}),
                 "online_mxfp8": online_mxfp8,
@@ -290,6 +298,7 @@ def prepare(snapshot, config: PreparationConfig, *, progress=None, core_storage)
             device,
             progress=progress,
             online_mxfp8=config.online_mxfp8,
+            expert_quantization=config.expert_quantization,
             include_audio=config.audio_enabled,
             include_vision=config.vision_enabled,
             config=model_config,
@@ -373,6 +382,7 @@ def prepare(snapshot, config: PreparationConfig, *, progress=None, core_storage)
             config=weights.config.text,
             headers=[s.header_sha256 for s in manifest.shards],
             online_mxfp8=config.online_mxfp8,
+            expert_quantization=config.expert_quantization,
             kv_cache_dtype=config.kv_cache_dtype,
             audio=weights.audio is not None,
             vision=(

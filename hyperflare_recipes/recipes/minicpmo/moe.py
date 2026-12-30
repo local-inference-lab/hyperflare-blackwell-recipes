@@ -13,7 +13,7 @@ import torch
 from hyperflare_recipes.components.bf16_experts import BF16ExpertScratch, PreparedBF16Experts
 from hyperflare_recipes.components.linear import UnquantizedProjection
 from hyperflare_recipes.components.mlp import MLPScratch, PreparedMLP
-from hyperflare_recipes.components.moe import PreparedRouter, RouterScratch
+from hyperflare_recipes.components.moe import PreparedRoutedExperts, PreparedRouter, RouterScratch
 from hyperflare_recipes.components.weights import MLPWeights
 from ignition.preparation.persistent import persistent_copy
 from ignition.preparation.rebuild_manifest import weight_container
@@ -34,12 +34,12 @@ class BF16ExpertWeights:
 @weight_container(("router", "shared_gate", "shared", "experts"))
 @dataclass(frozen=True)
 class MiniCPMMoeWeights:
-    """Per-layer router, sigmoid-gated shared SwiGLU expert, and BF16 routed SwiGLU experts."""
+    """Per-layer router, sigmoid-gated shared SwiGLU expert, and BF16 or NVFP4 routed SwiGLU experts."""
 
     router: torch.Tensor
     shared_gate: torch.Tensor
     shared: MLPWeights
-    experts: BF16ExpertWeights
+    experts: BF16ExpertWeights | object
 
 
 @dataclass(frozen=True)
@@ -51,6 +51,7 @@ class MiniCPMMoeScratch:
     shared: MLPScratch
     shared_gate_logits: torch.Tensor
     routes: torch.Tensor
+    routed: torch.Tensor
     bf16: BF16ExpertScratch
     output: torch.Tensor
 
@@ -73,6 +74,7 @@ class MiniCPMMoeScratch:
             shared=MLPScratch.allocate(tokens, hidden, shared_inter, device),
             shared_gate_logits=zeros((tokens, 1)),
             routes=zeros((tokens, top_k, hidden)),
+            routed=zeros((tokens, hidden)),
             bf16=BF16ExpertScratch.allocate(tokens, top_k, experts, moe_inter, device=device),
             output=zeros((tokens, hidden)),
         )
@@ -87,6 +89,7 @@ class MiniCPMMoeScratch:
             shared=self.shared.rows(tokens),
             shared_gate_logits=self.shared_gate_logits[:tokens],
             routes=self.routes[:tokens],
+            routed=self.routed[:tokens],
             bf16=self.bf16.rows(tokens, top_k),
             output=self.output[:tokens],
         )
@@ -136,24 +139,36 @@ class PreparedMiniCPMMoe(torch.nn.Module):
             raise ValueError("MiniCPM-o shared gate_up geometry disagrees with config")
         if _linear_geometry(weights.shared.down) != (hidden, shared_inter):
             raise ValueError("MiniCPM-o shared down geometry disagrees with config")
-        if tuple(weights.experts.gate_up.shape) != (num_experts, 2 * moe_inter, hidden):
-            raise ValueError("MiniCPM-o routed gate_up_proj geometry disagrees with config")
-        if tuple(weights.experts.down.shape) != (num_experts, hidden, moe_inter):
-            raise ValueError("MiniCPM-o routed down_proj geometry disagrees with config")
-
-        record_numeric_tensor(weights.experts.gate_up)
-        record_numeric_tensor(weights.experts.down)
+        self._is_bf16_experts = isinstance(weights.experts, BF16ExpertWeights)
+        if self._is_bf16_experts:
+            if tuple(weights.experts.gate_up.shape) != (num_experts, 2 * moe_inter, hidden):
+                raise ValueError("MiniCPM-o routed gate_up_proj geometry disagrees with config")
+            if tuple(weights.experts.down.shape) != (num_experts, hidden, moe_inter):
+                raise ValueError("MiniCPM-o routed down_proj geometry disagrees with config")
+            record_numeric_tensor(weights.experts.gate_up)
+            record_numeric_tensor(weights.experts.down)
+        else:
+            padded_inter = (moe_inter + 127) // 128 * 128
+            if (
+                getattr(weights.experts, "num_experts", None) != num_experts
+                or getattr(weights.experts, "hidden_size", None) != hidden
+                or getattr(weights.experts, "intermediate_size", None) != padded_inter
+            ):
+                raise ValueError("MiniCPM-o NVFP4 routed expert geometry disagrees with config")
 
         self._tokens = tokens
         self._device = source.device
         self._default_valid_tokens: torch.Tensor | None = None
-        if num_valid_tokens is None:
-            self._default_valid_tokens = persistent_copy(
-                torch.tensor([tokens], dtype=torch.int32, device=source.device)
-            )
-            bound_valid = self._default_valid_tokens
+        if self._is_bf16_experts:
+            if num_valid_tokens is None:
+                self._default_valid_tokens = persistent_copy(
+                    torch.tensor([tokens], dtype=torch.int32, device=source.device)
+                )
+                bound_valid = self._default_valid_tokens
+            else:
+                bound_valid = num_valid_tokens
         else:
-            bound_valid = num_valid_tokens
+            bound_valid = None
 
         self.source: torch.Tensor | None = source
         self.scratch: MiniCPMMoeScratch | None = scratch
@@ -173,16 +188,29 @@ class PreparedMiniCPMMoe(torch.nn.Module):
             renormalize=True,
             num_valid_tokens=num_valid_tokens,
         )
-        self.experts = PreparedBF16Experts(
-            source,
-            weights.experts.gate_up,
-            weights.experts.down,
-            scratch.router.ids,
-            scratch.router.weights,
-            scratch.routes,
-            bound_valid,
-            scratch=scratch.bf16,
-        )
+        if self._is_bf16_experts:
+            self.experts = PreparedBF16Experts(
+                source,
+                weights.experts.gate_up,
+                weights.experts.down,
+                scratch.router.ids,
+                scratch.router.weights,
+                scratch.routes,
+                bound_valid,
+                scratch=scratch.bf16,
+            )
+        else:
+            self.experts = PreparedRoutedExperts(
+                source,
+                weights.experts,
+                scratch.router.ids,
+                scratch.router.weights,
+                scratch.routed,
+                session=session,
+                name=f"{name}.experts",
+                workspace=workspace,
+                router_plan=self.routing.plan,
+            )
         self.shared = PreparedMLP(
             source,
             weights.shared,
@@ -223,9 +251,12 @@ class PreparedMiniCPMMoe(torch.nn.Module):
                 self.source.copy_(source)
             logits = self.router_projection(self.source)
             self.routing(logits)
-            raw_routes = self.experts()
-            route_weights = self.scratch.router.weights.to(torch.bfloat16).float()
-            routed = (raw_routes.float() * route_weights.unsqueeze(-1)).sum(dim=1).to(torch.bfloat16)
+            if self._is_bf16_experts:
+                raw_routes = self.experts()
+                route_weights = self.scratch.router.weights.to(torch.bfloat16).float()
+                routed = (raw_routes.float() * route_weights.unsqueeze(-1)).sum(dim=1).to(torch.bfloat16)
+            else:
+                routed = self.experts()
             shared = self.shared(self.source) * torch.sigmoid(self.shared_gate(self.source))
             torch.add(routed, shared, out=self.scratch.output)
             return self.scratch.output
@@ -236,9 +267,12 @@ class PreparedMiniCPMMoe(torch.nn.Module):
             if num_valid_tokens is None
             else self.routing(logits, num_valid_tokens=num_valid_tokens)
         )
-        valid = self._default_valid_tokens if num_valid_tokens is None else num_valid_tokens
-        raw_routes = self.experts.run(source, routes.ids, routes.weights, valid)
-        route_weights = routes.weights.to(torch.bfloat16).float()
-        routed = (raw_routes.float() * route_weights.unsqueeze(-1)).sum(dim=1).to(torch.bfloat16)
+        if self._is_bf16_experts:
+            valid = self._default_valid_tokens if num_valid_tokens is None else num_valid_tokens
+            raw_routes = self.experts.run(source, routes.ids, routes.weights, valid)
+            route_weights = routes.weights.to(torch.bfloat16).float()
+            routed = (raw_routes.float() * route_weights.unsqueeze(-1)).sum(dim=1).to(torch.bfloat16)
+        else:
+            routed = self.experts(source, routes.ids, routes.weights, num_valid_tokens=num_valid_tokens)
         shared = self.shared(source) * torch.sigmoid(self.shared_gate(source))
         return routed + shared

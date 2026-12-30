@@ -95,10 +95,13 @@ class ModelWeights:
         *,
         progress=None,
         online_mxfp8: bool = False,
+        expert_quantization: str | None = None,
         include_audio: bool = True,
         include_vision: bool = True,
         config: ModelConfig | None = None,
     ) -> ModelWeights:
+        if expert_quantization not in (None, "nvfp4"):
+            raise ValueError(f"unsupported MiniCPM-o expert_quantization: {expert_quantization!r}")
         from transformers import Qwen3_5MoeTextConfig, Qwen3_5MoeTextModel
 
         if config is None:
@@ -297,14 +300,23 @@ class ModelWeights:
                 if convert_down and isinstance(shared_down, torch.Tensor):
                     shared_down = quantize_bf16_linear_as_mxfp8(shared_down)
 
-                experts_gu = loader.load_tensor(f"{mlp_prefix}.experts.gate_up_proj")
-                if tuple(experts_gu.shape) != (config.num_experts, 2 * config.moe_intermediate, config.hidden):
-                    raise ValueError(f"{mlp_prefix}.experts.gate_up_proj: shape differs from model")
-                experts_down = loader.load_tensor(f"{mlp_prefix}.experts.down_proj")
-                if tuple(experts_down.shape) != (config.num_experts, config.hidden, config.moe_intermediate):
-                    raise ValueError(f"{mlp_prefix}.experts.down_proj: shape differs from model")
-                record_numeric_tensor(experts_gu)
-                record_numeric_tensor(experts_down)
+                if expert_quantization == "nvfp4":
+                    experts_payload: BF16ExpertWeights | object = loader.load_bf16_experts_as_nvfp4(
+                        f"{mlp_prefix}.experts",
+                        num_experts=config.num_experts,
+                        hidden_size=config.hidden,
+                        intermediate_size=config.moe_intermediate,
+                    )
+                else:
+                    experts_gu = loader.load_tensor(f"{mlp_prefix}.experts.gate_up_proj")
+                    if tuple(experts_gu.shape) != (config.num_experts, 2 * config.moe_intermediate, config.hidden):
+                        raise ValueError(f"{mlp_prefix}.experts.gate_up_proj: shape differs from model")
+                    experts_down = loader.load_tensor(f"{mlp_prefix}.experts.down_proj")
+                    if tuple(experts_down.shape) != (config.num_experts, config.hidden, config.moe_intermediate):
+                        raise ValueError(f"{mlp_prefix}.experts.down_proj: shape differs from model")
+                    record_numeric_tensor(experts_gu)
+                    record_numeric_tensor(experts_down)
+                    experts_payload = BF16ExpertWeights(gate_up=experts_gu, down=experts_down)
 
                 # Replace the canonical meta MLP submodule once weights are materialized in MiniCPMMoeWeights.
                 layer.mlp = None
@@ -313,7 +325,7 @@ class ModelWeights:
                         router=router,
                         shared_gate=shared_gate,
                         shared=MLPWeights(gate_up=shared_gu, down=shared_down),
-                        experts=BF16ExpertWeights(gate_up=experts_gu, down=experts_down),
+                        experts=experts_payload,
                     )
                 )
 
