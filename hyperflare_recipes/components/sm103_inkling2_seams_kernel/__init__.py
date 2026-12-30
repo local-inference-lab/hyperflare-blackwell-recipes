@@ -31,10 +31,11 @@ def initialize(kernel_cache: Path | None = None, device=None):
     import torch
 
     target = torch.device("cuda", torch.cuda.current_device()) if device is None else torch.device(device)
-    if not is_sm103(target):
+    if target.type != "cuda" or not is_sm103(target):
         raise ValueError("the SM103 Inkling-2 seam kernels require an SM103 device")
-    if torch.cuda.is_current_stream_capturing():
-        raise RuntimeError("the SM103 Inkling-2 seam kernels must be prepared before CUDA graph capture")
+    with torch.cuda.device(target):
+        if torch.cuda.is_current_stream_capturing():
+            raise RuntimeError("the SM103 Inkling-2 seam kernels must be prepared before CUDA graph capture")
     resolved = default_cache_dir() if kernel_cache is None else Path(kernel_cache).resolve()
     _LOADED_MODULE = _build(resolved)
     return _LOADED_MODULE
@@ -94,8 +95,9 @@ def loaded_if_ready(device=None):
     if not is_sm103(target):
         return None
     try:
-        if torch.cuda.is_current_stream_capturing():
-            return None
+        with torch.cuda.device(target):
+            if torch.cuda.is_current_stream_capturing():
+                return None
     except RuntimeError:
         return None
     return initialize(device=target)

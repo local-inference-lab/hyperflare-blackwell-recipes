@@ -1170,7 +1170,7 @@ def test_sm121_triton_gate_options_and_mxfp8_rejection(monkeypatch):
     monkeypatch.setattr(torch, "ones", _fake_alloc(orig_ones))
     monkeypatch.setattr(torch, "empty", _fake_alloc(orig_empty))
 
-    # SM121 rank<=320 uses BM=64 and EVICT_NORM=True while keeping emit_mxfp8 SM120-only.
+    # SM121 rank<=320 uses BM=64 and EVICT_NORM=True and supports emit_mxfp8.
     monkeypatch.setattr(torch.cuda, "get_device_capability", lambda _dev: (12, 1))
     for hidden, rank in ((2048, 128), (2048, 256), (2560, 320)):
         for rows in (64, 128, 256, 512, 4096):
@@ -1213,7 +1213,42 @@ def test_sm121_triton_gate_options_and_mxfp8_rejection(monkeypatch):
         assert len(warmed) == 0
         assert len(declared) == before + 1
 
-    with pytest.raises(ValueError, match="SM120"):
+    # SM121 rank <= 320 enables emit_mxfp8 packed gate; rank > 320 and non-SM120/SM121 reject it.
+    for hidden, rank in ((2048, 256), (2560, 320)):
+        warmed.clear()
+        packed_gate = gate_mod.PreparedHyperconnectionGate(
+            _FakeCudaTensor((128, rank)),
+            _FakeCudaTensor((4 * hidden, rank)),
+            _FakeCudaTensor((128, 4 * hidden)),
+            _FakeCudaTensor((128, hidden)),
+            workspace=None,
+            session=None,
+            name=f"sm121_mxfp8_r{rank}",
+            allow_triton_gate=True,
+            emit_mxfp8=True,
+            mxfp8_pack_bf16_cols=hidden,
+        )
+        assert packed_gate.implementation == "triton_bptr_4acc_mxfp8_packed"
+        assert packed_gate.plan is None
+        assert packed_gate._evict_mxfp8_norm is True
+        assert len(warmed) == 1
+
+    with pytest.raises(ValueError, match="SM120/SM121"):
+        gate_mod.PreparedHyperconnectionGate(
+            _FakeCudaTensor((128, 384)),
+            _FakeCudaTensor((4 * 3072, 384)),
+            _FakeCudaTensor((128, 4 * 3072)),
+            _FakeCudaTensor((128, 3072)),
+            workspace=None,
+            session=None,
+            name="sm121_mxfp8_reject_r384",
+            allow_triton_gate=True,
+            emit_mxfp8=True,
+            mxfp8_pack_bf16_cols=3072,
+        )
+
+    monkeypatch.setattr(torch.cuda, "get_device_capability", lambda _dev: (10, 3))
+    with pytest.raises(ValueError, match="SM120/SM121"):
         gate_mod.PreparedHyperconnectionGate(
             _FakeCudaTensor((128, 256)),
             _FakeCudaTensor((4 * 2048, 256)),
@@ -1221,7 +1256,7 @@ def test_sm121_triton_gate_options_and_mxfp8_rejection(monkeypatch):
             _FakeCudaTensor((128, 2048)),
             workspace=None,
             session=None,
-            name="sm121_mxfp8_reject",
+            name="sm103_mxfp8_reject",
             allow_triton_gate=True,
             emit_mxfp8=True,
             mxfp8_pack_bf16_cols=2048,

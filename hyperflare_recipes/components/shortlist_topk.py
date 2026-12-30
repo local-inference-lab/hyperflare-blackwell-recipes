@@ -6,7 +6,7 @@
 import torch
 import triton
 import triton.language as tl
-from b12x._lib.utils.device import get_active_sm_count
+from b12x.preparation import get_active_sm_count
 from triton.language.extra.cuda import libdevice
 
 _MAX_TOP_K = 32

@@ -1215,6 +1215,7 @@ def test_every_recipe_inherits_base_config_and_forwards_shared_plan_fields(monke
         "inkling2_mini": "inkling2",
         "qwen4_35b": "qwen38",
         "qwen35_dense": "qwen38_dense",
+        "qwen35_9b": "qwen38_dense",
         "qwen35_08b": "qwen38_dense",
     }.get(recipe.name, recipe.name)
     bootstrap = import_module(f"hyperflare_recipes.recipes.{bootstrap_name}.bootstrap")
@@ -1254,3 +1255,351 @@ def test_every_recipe_inherits_base_config_and_forwards_shared_plan_fields(monke
     assert forwarded.lock_gpu_clocks is True
     assert forwarded.max_concurrency == plan.concurrency
     assert forwarded.prefill_chunk == 8192
+
+
+def test_mxfp8_linear_bytes_matches_packed_and_handles_unaligned_rows_and_cols():
+    from hyperflare_recipes.parameters import mxfp8_linear_bytes, mxfp8_packed_bytes
+    from hyperflare_recipes.recipes.qwen38_dense.config import ModelConfig
+    from hyperflare_recipes.recipes.qwen38_dense.recipe import (
+        QWEN35_08B_RECIPE,
+        QWEN35_9B_RECIPE,
+        QWEN35_DENSE_RECIPE,
+        _online_mxfp8_device_bytes,
+    )
+
+    assert mxfp8_linear_bytes(4096, 4096) == mxfp8_packed_bytes(4096, 4096)
+    assert mxfp8_linear_bytes(12288, 4096) == mxfp8_packed_bytes(12288, 4096)
+    # Non-128-aligned rows (e.g. GDN in_proj_ba [64, 4096]) pad scale_mma rows up to 128.
+    assert mxfp8_linear_bytes(64, 4096) == 64 * 4096 + 64 * 128 + 128 * 128
+    assert mxfp8_linear_bytes(64, 4096, retain_scale_rows=False) == 64 * 4096 + 128 * 128
+    # 32-aligned non-128-aligned columns pad up to 128.
+    assert mxfp8_linear_bytes(128, 160) == 128 * 256 + 128 * 8 + 128 * 8
+
+    for rows, cols in ((0, 128), (-1, 128), (128, 0), (128, 48)):
+        with pytest.raises(ValueError, match="MXFP8 linear weights"):
+            mxfp8_linear_bytes(rows, cols)
+
+    # Verify all four pinned Qwen3.5 dense byte constants match _online_mxfp8_device_bytes directly.
+    by_alias = {
+        ckpt.alias: ckpt
+        for ckpt in (*QWEN35_9B_RECIPE.checkpoints, *QWEN35_DENSE_RECIPE.checkpoints, *QWEN35_08B_RECIPE.checkpoints)
+    }
+    geometries = (
+        ("qwen3.5-9b", 4096, 12288, 32, 16, 4, 16, 32, False, 11_421_712_896),
+        ("qwen3.5-4b", 2560, 9216, 32, 16, 4, 16, 32, True, 5_065_610_752),
+        ("qwen3.5-2b", 2048, 6144, 24, 8, 2, 16, 16, True, 2_476_843_712),
+        ("qwen3.5-0.8b", 1024, 3584, 24, 8, 2, 16, 16, True, 1_038_332_608),
+    )
+    for alias, hidden, inter, layers, nh, nkv, lkh, lvh, tie, expected in geometries:
+        cfg = ModelConfig.from_dict({
+            "architectures": ["Qwen3_5ForConditionalGeneration"],
+            "tie_word_embeddings": tie,
+            "text_config": {
+                "model_type": "qwen3_5_text",
+                "hidden_size": hidden,
+                "intermediate_size": inter,
+                "vocab_size": 248320,
+                "num_hidden_layers": layers,
+                "layer_types": ["full_attention" if i % 4 == 3 else "linear_attention" for i in range(layers)],
+                "num_attention_heads": nh,
+                "num_key_value_heads": nkv,
+                "head_dim": 256,
+                "linear_conv_kernel_dim": 4,
+                "linear_key_head_dim": 128,
+                "linear_value_head_dim": 128,
+                "linear_num_key_heads": lkh,
+                "linear_num_value_heads": lvh,
+                "hidden_act": "silu",
+                "attention_bias": False,
+                "max_position_embeddings": 262144,
+                "rms_norm_eps": 1e-6,
+                "rope_parameters": {"rope_type": "default", "rope_theta": 10000000, "partial_rotary_factor": 0.25},
+            },
+        })
+        assert _online_mxfp8_device_bytes(cfg, by_alias[alias].device_bytes - by_alias[alias].draft_bytes) == expected
+
+    # Non-32-aligned dimensions return None instead of raising ValueError during replacement inspection.
+    unaligned_cfg = ModelConfig.from_dict({
+        "architectures": ["Qwen3_5ForConditionalGeneration"],
+        "tie_word_embeddings": True,
+        "text_config": {
+            "model_type": "qwen3_5_text",
+            "hidden_size": 24,
+            "intermediate_size": 48,
+            "vocab_size": 256,
+            "num_hidden_layers": 4,
+            "layer_types": ["linear_attention", "linear_attention", "linear_attention", "full_attention"],
+            "num_attention_heads": 2,
+            "num_key_value_heads": 1,
+            "head_dim": 256,
+            "linear_conv_kernel_dim": 4,
+            "linear_key_head_dim": 128,
+            "linear_value_head_dim": 128,
+            "linear_num_key_heads": 1,
+            "linear_num_value_heads": 1,
+            "hidden_act": "silu",
+            "attention_bias": False,
+            "max_position_embeddings": 4096,
+            "rms_norm_eps": 1e-6,
+            "rope_parameters": {"rope_type": "default", "rope_theta": 10000000, "partial_rotary_factor": 0.25},
+        },
+    })
+    assert _online_mxfp8_device_bytes(unaligned_cfg, 1 * GIB) is None
+
+
+def test_qwen35_online_mxfp8_planning_and_replacements(monkeypatch, tmp_path):
+    from hyperflare_recipes.recipes.qwen38_dense.recipe import (
+        QWEN35_08B_RECIPE,
+        QWEN35_9B_RECIPE,
+        QWEN35_DENSE_RECIPE,
+        RECIPE as QWEN38_DENSE_RECIPE,
+        VISION_TOWER_BYTES_9B,
+        _CHECKPOINT_SUPPORTS_ONLINE_QUANTIZED_BYTES,
+        _inspect_replacement,
+    )
+
+    if not _CHECKPOINT_SUPPORTS_ONLINE_QUANTIZED_BYTES:
+        pytest.skip("requires ignition Checkpoint.online_quantized_device_bytes (NVIDIA/hyperflare-inference#1430)")
+
+    monkeypatch.setattr(planning, "HEADROOM_BYTES", 1 * GIB)
+
+    by_alias = {ckpt.alias: ckpt for ckpt in (*QWEN35_9B_RECIPE.checkpoints, *QWEN35_DENSE_RECIPE.checkpoints)}
+    ckpt_9b = by_alias["qwen3.5-9b"]
+    ckpt_4b = by_alias["qwen3.5-4b"]
+    ckpt_2b = by_alias["qwen3.5-2b"]
+    ckpt_08b = QWEN35_08B_RECIPE.checkpoints[0]
+
+    assert ckpt_9b.online_quantized_device_bytes == {"all": 11_421_712_896 + ckpt_9b.draft_bytes}
+    assert ckpt_4b.online_quantized_device_bytes == {"all": 5_065_610_752}
+    assert ckpt_2b.online_quantized_device_bytes == {"all": 2_476_843_712}
+    assert ckpt_08b.online_quantized_device_bytes == {"all": 1_038_332_608}
+
+    # 20 GB card with ~18.6 GiB free VRAM: BF16 Qwen3.5-9B (--no-mtp: 16.68 GiB + 4 GiB graphs + 1 GiB headroom)
+    # cannot fit, while --online-mxfp8 (10.64 GiB weights) fits both with vision and language-model-only.
+    tight_20gb = (planning.Gpu(0, "20GB GPU", "GPU-0000", 20 * GIB, int(18.6 * GIB), (12, 0)),)
+    plain_9b = replace(QWEN35_9B_RECIPE.parameters.without_speculation(), max_concurrency=4, prefill_chunk=4096)
+    with pytest.raises(CapacityError):
+        planning.plan(QWEN35_9B_RECIPE, ckpt_9b, tight_20gb, selected=(0,), parameters=plain_9b)
+
+    mxfp8_9b = replace(plain_9b, online_mxfp8=OnlineMXFP8Parameters(enabled=True))
+    planned_9b = planning.plan(QWEN35_9B_RECIPE, ckpt_9b, tight_20gb, selected=(0,), parameters=mxfp8_9b)
+    assert planned_9b.fits
+    assert planned_9b.weights_bytes == 11_421_712_896
+
+    mxfp8_9b_lm_only = replace(
+        mxfp8_9b,
+        vision=replace(mxfp8_9b.vision, language_model_only=True, image_concurrency=None),
+    )
+    planned_9b_lm = planning.plan(
+        QWEN35_9B_RECIPE, ckpt_9b, tight_20gb, selected=(0,), parameters=mxfp8_9b_lm_only,
+    )
+    assert planned_9b_lm.fits
+    assert planned_9b_lm.weights_bytes == 11_421_712_896
+    assert planned_9b_lm.pages > planned_9b.pages
+
+    # All four Qwen3.5 dense checkpoints reduce planned weights_bytes to their exact MXFP8 sizes.
+    big_gpu = (gpu(0, 48),)
+    for recipe_obj, ckpt_obj, expected_mxfp8 in (
+        (QWEN35_9B_RECIPE, ckpt_9b, 11_421_712_896 + ckpt_9b.draft_bytes),
+        (QWEN35_DENSE_RECIPE, ckpt_4b, 5_065_610_752),
+        (QWEN35_DENSE_RECIPE, ckpt_2b, 2_476_843_712),
+        (QWEN35_08B_RECIPE, ckpt_08b, 1_038_332_608),
+    ):
+        base_params = replace(recipe_obj.parameters, max_concurrency=4, prefill_chunk=4096)
+        quant_params = replace(base_params, online_mxfp8=OnlineMXFP8Parameters(enabled=True))
+        base_plan = planning.plan(recipe_obj, ckpt_obj, big_gpu, selected=(0,), parameters=base_params)
+        quant_plan = planning.plan(recipe_obj, ckpt_obj, big_gpu, selected=(0,), parameters=quant_params)
+        assert base_plan.weights_bytes == ckpt_obj.device_bytes
+        assert quant_plan.weights_bytes == expected_mxfp8
+
+    # Checkpoints without online_quantized_device_bytes (e.g. NVFP4 Qwen3.8-27B) stay unchanged.
+    ckpt_27b = QWEN38_DENSE_RECIPE.checkpoints[0]
+    ctx_27b = ParameterContext(
+        recipe=QWEN38_DENSE_RECIPE,
+        checkpoint=ckpt_27b,
+        world_size=1,
+        root=replace(QWEN38_DENSE_RECIPE.parameters, online_mxfp8=OnlineMXFP8Parameters(enabled=True)),
+    )
+    assert OnlineMXFP8Parameters(enabled=True).adjust_weights_bytes(ckpt_27b.device_bytes, ctx_27b) == ckpt_27b.device_bytes
+
+    # Additive deltas from earlier parameter adjustments are preserved (weights_bytes - base + reduced).
+    ctx_9b = ParameterContext(
+        recipe=QWEN35_9B_RECIPE,
+        checkpoint=ckpt_9b,
+        world_size=1,
+        root=mxfp8_9b,
+    )
+    extra_delta = 123_456
+    base_9b_no_spec = ckpt_9b.device_bytes - ckpt_9b.draft_bytes
+    assert OnlineMXFP8Parameters(enabled=True).adjust_weights_bytes(
+        base_9b_no_spec + extra_delta, ctx_9b,
+    ) == 11_421_712_896 + extra_delta
+    assert OnlineMXFP8Parameters(enabled=False).adjust_weights_bytes(
+        base_9b_no_spec + extra_delta, ctx_9b,
+    ) == base_9b_no_spec + extra_delta
+
+    # _inspect_replacement computes exact online_quantized_device_bytes for BF16 replacements
+    # and clears it for already-quantized (NVFP4) or tiny synthetic replacements.
+    bf16_cfg = {
+        "architectures": ["Qwen3_5ForConditionalGeneration"],
+        "model_type": "qwen3_5",
+        "tie_word_embeddings": False,
+        "text_config": {
+            "model_type": "qwen3_5_text",
+            "hidden_size": 4096,
+            "intermediate_size": 12288,
+            "vocab_size": 248320,
+            "num_hidden_layers": 32,
+            "layer_types": ["full_attention" if i % 4 == 3 else "linear_attention" for i in range(32)],
+            "num_attention_heads": 16,
+            "num_key_value_heads": 4,
+            "head_dim": 256,
+            "linear_conv_kernel_dim": 4,
+            "linear_key_head_dim": 128,
+            "linear_value_head_dim": 128,
+            "linear_num_key_heads": 16,
+            "linear_num_value_heads": 32,
+            "hidden_act": "silu",
+            "attention_bias": False,
+            "max_position_embeddings": 262144,
+            "rms_norm_eps": 1e-6,
+            "rope_parameters": {
+                "rope_type": "default",
+                "rope_theta": 10000000,
+                "partial_rotary_factor": 0.25,
+                "mrope_interleaved": True,
+                "mrope_section": [11, 11, 10],
+            },
+        },
+        "vision_config": {
+            "model_type": "qwen3_5",
+            "depth": 27,
+            "hidden_size": 1152,
+            "num_heads": 16,
+            "intermediate_size": 4304,
+            "out_hidden_size": 4096,
+            "num_position_embeddings": 2304,
+            "patch_size": 16,
+            "temporal_patch_size": 2,
+            "spatial_merge_size": 2,
+            "in_channels": 3,
+            "hidden_act": "gelu_pytorch_tanh",
+        },
+    }
+    bf16_dir = tmp_path / "bf16_9b"
+    bf16_dir.mkdir()
+    (bf16_dir / "config.json").write_text(json.dumps(bf16_cfg))
+    bf16_seed = replace(
+        ckpt_9b,
+        repository="example/qwen3.5-9b-custom",
+        stored_bytes=(ckpt_9b.device_bytes - ckpt_9b.draft_bytes) + VISION_TOWER_BYTES_9B,
+        online_quantized_device_bytes={},
+    )
+    inspected_bf16 = _inspect_replacement(bf16_dir, bf16_seed)
+    assert inspected_bf16 is not None
+    assert inspected_bf16.online_quantized_device_bytes == {"all": 11_421_712_896 + ckpt_9b.draft_bytes}
+
+    nvfp4_dir = tmp_path / "nvfp4_9b"
+    nvfp4_dir.mkdir()
+    nvfp4_cfg = {
+        **bf16_cfg,
+        "quantization_config": {
+            "quant_method": "modelopt",
+            "quant_algo": "MIXED_PRECISION",
+            "quantized_layers": {
+                "model.language_model.layers.0.mlp.gate_proj": {
+                    "quant_algo": "NVFP4",
+                    "group_size": 16,
+                },
+            },
+        },
+    }
+    (nvfp4_dir / "config.json").write_text(json.dumps(nvfp4_cfg))
+    nvfp4_seed = replace(
+        ckpt_9b,
+        repository="example/qwen3.5-9b-nvfp4",
+        stored_bytes=6 * GIB,
+        device_bytes=5 * GIB,
+    )
+    inspected_nvfp4 = _inspect_replacement(nvfp4_dir, nvfp4_seed)
+    assert inspected_nvfp4 is not None
+    assert inspected_nvfp4.online_quantized_device_bytes == {}
+
+    tiny_seed = replace(
+        ckpt_9b,
+        repository="example/qwen3.5-9b-tiny-fixture",
+        stored_bytes=1 * GIB,
+        device_bytes=1 * GIB,
+    )
+    inspected_tiny = _inspect_replacement(bf16_dir, tiny_seed)
+    assert inspected_tiny is not None
+    assert inspected_tiny.online_quantized_device_bytes == {}
+
+    # BF16 27B replacement with draft_bytes > 0 keeps draft_bytes in online_quantized_device_bytes
+    # so base_weights_bytes subtracts draft_bytes cleanly when speculation is off and retains it when on.
+    bf16_27b_dir = tmp_path / "bf16_27b"
+    bf16_27b_dir.mkdir()
+    bf16_27b_cfg = {
+        "architectures": ["Qwen3_5ForConditionalGeneration"],
+        "model_type": "qwen3_5",
+        "tie_word_embeddings": False,
+        "text_config": {
+            "model_type": "qwen3_5_text",
+            "hidden_size": 5120,
+            "intermediate_size": 17408,
+            "vocab_size": 248320,
+            "num_hidden_layers": 64,
+            "layer_types": ["full_attention" if i % 4 == 3 else "linear_attention" for i in range(64)],
+            "num_attention_heads": 24,
+            "num_key_value_heads": 4,
+            "head_dim": 256,
+            "linear_conv_kernel_dim": 4,
+            "linear_key_head_dim": 128,
+            "linear_value_head_dim": 128,
+            "linear_num_key_heads": 16,
+            "linear_num_value_heads": 48,
+            "hidden_act": "silu",
+            "attention_bias": False,
+            "max_position_embeddings": 262144,
+            "rms_norm_eps": 1e-6,
+            "rope_parameters": {
+                "rope_type": "default",
+                "rope_theta": 10000000,
+                "partial_rotary_factor": 0.25,
+                "mrope_interleaved": True,
+                "mrope_section": [11, 11, 10],
+            },
+        },
+    }
+    (bf16_27b_dir / "config.json").write_text(json.dumps(bf16_27b_cfg))
+    bf16_27b_seed = replace(
+        ckpt_27b,
+        repository="example/qwen3.8-27b-bf16",
+        stored_bytes=54 * GIB,
+        device_bytes=54 * GIB,
+    )
+    inspected_27b = _inspect_replacement(bf16_27b_dir, bf16_27b_seed)
+    assert inspected_27b is not None
+    assert inspected_27b.draft_bytes > 0
+    quant_27b_all = inspected_27b.online_quantized_device_bytes["all"]
+    assert inspected_27b.draft_bytes < quant_27b_all < inspected_27b.device_bytes
+    big_96gb = (gpu(0, 95),)
+    mxfp8_27b_spec = replace(
+        QWEN38_DENSE_RECIPE.parameters,
+        max_concurrency=4,
+        prefill_chunk=4096,
+        online_mxfp8=OnlineMXFP8Parameters(enabled=True),
+        vision=replace(QWEN38_DENSE_RECIPE.parameters.vision, language_model_only=True, image_concurrency=None),
+    )
+    plan_27b_spec = planning.plan(
+        QWEN38_DENSE_RECIPE, inspected_27b, big_96gb, selected=(0,), parameters=mxfp8_27b_spec,
+    )
+    plan_27b_plain = planning.plan(
+        QWEN38_DENSE_RECIPE,
+        inspected_27b,
+        big_96gb,
+        selected=(0,),
+        parameters=mxfp8_27b_spec.without_speculation(),
+    )
+    assert plan_27b_spec.weights_bytes == quant_27b_all
+    assert plan_27b_plain.weights_bytes == quant_27b_all - inspected_27b.draft_bytes

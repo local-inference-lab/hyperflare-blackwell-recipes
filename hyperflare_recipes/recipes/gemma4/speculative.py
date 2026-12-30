@@ -542,16 +542,17 @@ class PreparedMixedRound:
             session=o.session,
             name=name + ".validation",
         )
-        self.metadata = Metadata.allocate(tokens, b, blocks, device, samples=samples, max_query_tokens=max(prefill, w))
+        self.metadata = Metadata.allocate(
+            tokens, b, blocks, device, samples=samples, max_query_tokens=max(prefill, w), mixed_decode_width=w
+        )
         scratch = Scratch.allocate(tokens, samples, o.weights.config, shard=o.weights.shard, device=device, examples=o.examples)
-        # PreparedMixedRound uses mode="extend", where sliding commits inline rather than via deferred_sliding;
-        # keep --mixed-prefill rejected at admission while circular sliding KV requires post-verify commit.
         self.decoder = PreparedDecoder(
             o.weights,
             scratch,
             self.metadata,
             o.pool,
             mode="extend",
+            defer_sliding=True,
             session=o.session,
             name=name + ".target",
             workspace=o.workspace,
@@ -760,7 +761,7 @@ class PreparedMixedRound:
             live_rows=self.inputs.live_rows,
             build_partitions=False,
         )
-        hidden, logits, _, _ = self.decoder(combined)
+        hidden, logits, deferred_sliding, _ = self.decoder(combined)
         save_hidden(hidden[b * w :], self.pool.last_hidden, prompt_meta.state_rows, prompt_meta.lengths > 0)
         self.mixed_batch.prompt_batch.finish(prompt_meta, inputs=split.prompt_inputs)
         prompt_sampler.run(
@@ -811,10 +812,15 @@ class PreparedMixedRound:
             token_limits=d_limits,
         )
         counts = committed.emitted_count
-        selected = hidden[: b * w].view(b, w, self.hidden)[
-            torch.arange(b, device=slots.device),
-            (counts - 1).long().clamp_min(0),
-        ]
+        row_ids = torch.arange(b, device=slots.device)
+        if deferred_sliding is None:
+            raise RuntimeError("PreparedMixedRound requires deferred circular sliding KV commits")
+        if deferred_sliding:
+            # A decode-only step also uses row zero as the clamped prompt index.
+            is_prompt_row = (prompt_meta.lengths[0] > 0) & (row_ids == split.prompt_row)
+            sliding_counts = torch.where(is_prompt_row, prompt_meta.lengths[0], counts)
+            self.decoder.commit_sliding(deferred_sliding, combined, sliding_counts)
+        selected = hidden[: b * w].view(b, w, self.hidden)[row_ids, (counts - 1).long().clamp_min(0)]
         save_hidden(selected, self.pool.last_hidden, decode_meta.state_rows, counts > 0)
         self.completion.merge(
             self.prompt_completion,

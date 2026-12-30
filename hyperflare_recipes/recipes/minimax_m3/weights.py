@@ -158,25 +158,57 @@ class MiniMaxWeightLoader(DirectWeightLoader):
         qr, kr = (q0 * dimension, q1 * dimension), (k0 * dimension, k1 * dimension)
         projections = tuple(attention + "." + name + "_proj" for name in ("q", "k", "v"))
         rows = (qr, kr, kr)
-        index_q_norm = index_k_norm = None
-        if self.config.sparse(layer):
+        sparse = self.config.sparse(layer)
+        routed = self.config.routed(layer)
+        small_names = [
+            attention + ".q_norm.weight",
+            attention + ".k_norm.weight",
+            prefix + ".input_layernorm.weight",
+            prefix + ".post_attention_layernorm.weight",
+        ]
+        norm_checks = [
+            (attention + ".q_norm.weight", dimension),
+            (attention + ".k_norm.weight", dimension),
+            (prefix + ".input_layernorm.weight", c["hidden_size"]),
+            (prefix + ".post_attention_layernorm.weight", c["hidden_size"]),
+        ]
+        if sparse:
             projections += (attention + ".index_q_proj", attention + ".index_k_proj")
             rows += (kr, None)
-            index_q_norm = self.norm(attention + ".index_q_norm.weight", dimension)
-            index_k_norm = self.norm(attention + ".index_k_norm.weight", dimension)
-        qkv = self.load_linear_group(projections, row_ranges=rows)
-        routed = self.config.routed(layer)
-        ffn = prefix + (".block_sparse_moe.shared_experts" if routed else ".mlp")
-        mlp = self.mlp(ffn, c["shared_intermediate_size"] if routed else c["dense_intermediate_size"])
-        router = correction = experts = None
+            small_names.extend((attention + ".index_q_norm.weight", attention + ".index_k_norm.weight"))
+            norm_checks.extend(((attention + ".index_q_norm.weight", dimension),
+                                (attention + ".index_k_norm.weight", dimension)))
+        for name, width in norm_checks:
+            value = self._sources[name]
+            if value.shape != (width,) or value.dtype != torch.bfloat16:
+                raise ValueError(f"{name}: expected a {width}-element BF16 normalization parameter")
         if routed:
             block = prefix + ".block_sparse_moe"
-            router = self.load_tensor(block + ".gate.weight")
-            if router.shape != (c["num_local_experts"], c["hidden_size"]) or router.dtype != torch.float32:
+            router_name = block + ".gate.weight"
+            correction_name = block + ".e_score_correction_bias"
+            router_src = self._sources[router_name]
+            if router_src.shape != (c["num_local_experts"], c["hidden_size"]) or router_src.dtype != torch.float32:
                 raise ValueError("MiniMax M3 router weights must retain their FP32 checkpoint precision")
-            correction = self.load_tensor(block + ".e_score_correction_bias")
-            if correction.shape != (c["num_local_experts"],) or correction.dtype != torch.float32:
+            correction_src = self._sources[correction_name]
+            if correction_src.shape != (c["num_local_experts"],) or correction_src.dtype != torch.float32:
                 raise ValueError("MiniMax M3 correction bias must be one FP32 value per expert")
+            small_names.extend((router_name, correction_name))
+        loaded_small = iter(self.load_tensors(tuple(small_names)))
+        q_norm = next(loaded_small)
+        k_norm = next(loaded_small)
+        input_norm = next(loaded_small)
+        post_attention_norm = next(loaded_small)
+        index_q_norm = next(loaded_small) if sparse else None
+        index_k_norm = next(loaded_small) if sparse else None
+        router = next(loaded_small) if routed else None
+        correction = next(loaded_small) if routed else None
+
+        qkv = self.load_linear_group(projections, row_ranges=rows)
+        ffn = prefix + (".block_sparse_moe.shared_experts" if routed else ".mlp")
+        mlp = self.mlp(ffn, c["shared_intermediate_size"] if routed else c["dense_intermediate_size"])
+        experts = None
+        if routed:
+            block = prefix + ".block_sparse_moe"
             names = tuple(f"{block}.experts.{index}" for index in range(c["num_local_experts"]))
             if any(self.config.projection_format(name + "." + part) != "nvfp4"
                    for name in names for part in ("w1", "w2", "w3")):
@@ -203,6 +235,5 @@ class MiniMaxWeightLoader(DirectWeightLoader):
                 activation="swigluoai_uninterleave", swiglu_alpha=c["swiglu_alpha"], swiglu_beta=1.,
                 swiglu_limit=c["swiglu_limit"], activation_outer_scale="token")
         return LayerWeights(qkv, self.load_linear(attention + ".o_proj", columns=qr),
-            self.norm(attention + ".q_norm.weight", dimension), self.norm(attention + ".k_norm.weight", dimension),
-            index_q_norm, index_k_norm, self.norm(prefix + ".input_layernorm.weight", c["hidden_size"]),
-            self.norm(prefix + ".post_attention_layernorm.weight", c["hidden_size"]), mlp, router, correction, experts)
+            q_norm, k_norm, index_q_norm, index_k_norm, input_norm,
+            post_attention_norm, mlp, router, correction, experts)

@@ -10,6 +10,7 @@ from ignition.preparation import contract as c
 from ignition.preparation import runtime_core_pb2 as p
 
 from hyperflare_recipes.components.steering import bind_steering_contract
+from .tp3_policy import dcp_page_tokens
 
 VOCABULARY = 129280
 INPUT_VOCABULARY = 129284
@@ -41,14 +42,25 @@ def checkpoint_encoding(name, dtype, shape):
 
 
 def prepare(signatures, buffers, pool, *, image_slots=4, page_tokens, draft_lag, rows=1, embedding_tables=(),
-            regions=(), steering=False):
+            regions=(), steering=False, dcp_degree: int = 1):
+    if isinstance(dcp_degree, bool) or not isinstance(dcp_degree, int):
+        raise TypeError("dcp_degree must be an integer")
+    expected_page_tokens = dcp_page_tokens(dcp_degree)
+    if isinstance(page_tokens, bool) or not isinstance(page_tokens, int) or page_tokens != expected_page_tokens:
+        raise ValueError(
+            f"page_tokens ({page_tokens}) must equal PAGE_TOKENS * dcp_degree ({expected_page_tokens})"
+        )
+    # Without DCP (dcp_degree == 1), every TP rank writes identical paged latent/index bytes,
+    # so Helios can back each HistoryRegion with a single shared host-VMM mapping.
+    # Under DCP (dcp_degree > 1), ranks own disjoint token chunks so planes must stay per-rank.
+    is_replicated = dcp_degree == 1
     regions = list(regions)
     for name, tensor in pool.pages.items():
         layer = int(name.split(".")[0].removeprefix("layer"))
         ratio = (pool.geometry.layers[layer].ratio if hasattr(pool, "geometry")
                  else pool.config.text["compress_ratios"][layer])
         regions.append(c.history_region(buffers, "cache." + name, tensor, p.PAGED_LATENT,
-            tokens_per_record=ratio, replicated=True))
+            tokens_per_record=int(ratio) * dcp_degree, replicated=is_replicated))
     inputs = {kind: c.text_inputs(kind) for kind in {s.kind for s in signatures.values()} if kind != "vision"}
     core_parameters = bind_steering_contract(inputs, enabled=steering)
     inputs["vision"] = c.vision_inputs({field for s in signatures.values() if s.kind == "vision" for field in s.inputs})

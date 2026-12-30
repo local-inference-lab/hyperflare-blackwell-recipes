@@ -364,6 +364,14 @@ class Qwen38Parameters(RecipeParameters):
         weights_bytes = super().adjust_weights_bytes(weights_bytes, context)
         checkpoint = context.checkpoint
         g = _geometry_for_context(context)
+        if context.world_size is not None and context.world_size > 1:
+            # The base estimate shards all weights, but each decoder loads the full BF16 token embedding.
+            embedding_bytes = g.vocab_size * g.hidden_size * 2
+            shard_bytes = embedding_bytes // context.world_size
+            weights_bytes += embedding_bytes - shard_bytes
+            if self.speculation is not None and self.speculation.method in ("dflash2", "tether"):
+                # Parallel draft methods retain a contiguous copy of this rank's columns even with zero draft tokens.
+                weights_bytes += shard_bytes
         if (
             self.expert_scale_compression.encoding is not None
             and self.tiered_moe_offload.enabled

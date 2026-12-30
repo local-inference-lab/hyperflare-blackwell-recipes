@@ -119,6 +119,134 @@ def test_prefix_identity_separates_draft_context_and_target_arithmetic():
     ) == baseline
 
 
+def test_prefix_identity_uses_static_contract_without_hashing_python_sources(monkeypatch):
+    from dataclasses import replace
+    import hashlib
+    import json
+    from ignition.parameters import VisionParameters
+    from hyperflare_recipes.parameters import (
+        ExpertScaleCompressionParameters,
+        NativeDenseActivationsParameters,
+    )
+    from hyperflare_recipes.recipes.qwen38.bootstrap import _identity
+    from hyperflare_recipes.recipes.qwen38.geometry import QWEN38_GEOMETRY, QWEN4_35B_GEOMETRY
+    from hyperflare_recipes.recipes.qwen38.recipe import REVISION
+
+    manifest = SimpleNamespace(
+        geometry=QWEN38_GEOMETRY,
+        headers_sha256="headers-a",
+        metadata_sha256={"config.json": "config-a"},
+    )
+    qwen4_manifest = SimpleNamespace(
+        geometry=QWEN4_35B_GEOMETRY,
+        headers_sha256="headers-a",
+        metadata_sha256={"config.json": "config-a"},
+    )
+    headers_manifest = SimpleNamespace(
+        geometry=QWEN38_GEOMETRY,
+        headers_sha256="headers-b",
+        metadata_sha256={"config.json": "config-a"},
+    )
+    config_manifest = SimpleNamespace(
+        geometry=QWEN38_GEOMETRY,
+        headers_sha256="headers-a",
+        metadata_sha256={"config.json": "config-b"},
+    )
+    base_cfg = PreparationConfig()
+    dflash_cfg = replace(
+        base_cfg,
+        parameters=replace(base_cfg.parameters, speculation=replace(RECIPE.speculation, method="dflash2")),
+        draft_snapshot=Path("draft"),
+    )
+    draft_a = SimpleNamespace(text={"hidden_size": 2560, "sliding_window": 2048})
+    draft_b = SimpleNamespace(text={"hidden_size": 2560, "sliding_window": 1024})
+    force_moe_a16_cfg = replace(base_cfg, parameters=replace(base_cfg.parameters, force_moe_decode_a16=True))
+    moe_prefill_a16_cfg = replace(
+        base_cfg,
+        parameters=replace(
+            base_cfg.parameters,
+            force_moe_decode_a16=True,
+            moe_prefill_activation="a16",
+        ),
+    )
+    arithmetic_variants = (
+        replace(
+            base_cfg,
+            parameters=replace(
+                base_cfg.parameters,
+                native_dense_activations=NativeDenseActivationsParameters(enabled=True),
+            ),
+        ),
+        force_moe_a16_cfg,
+        moe_prefill_a16_cfg,
+        replace(base_cfg, parameters=replace(base_cfg.parameters, force_dense_a16=True)),
+        replace(
+            base_cfg,
+            parameters=replace(
+                base_cfg.parameters,
+                expert_scale_compression=ExpertScaleCompressionParameters(encoding="csf"),
+            ),
+        ),
+        replace(
+            base_cfg,
+            parameters=replace(base_cfg.parameters, vision=VisionParameters(language_model_only=True)),
+        ),
+        replace(
+            base_cfg,
+            parameters=replace(base_cfg.parameters, target_head_quantization="mxfp8"),
+        ),
+    )
+    tp2_cfg = replace(base_cfg, devices=(0, 1))
+    tp2_sharded_hc_cfg = replace(
+        tp2_cfg,
+        parameters=replace(tp2_cfg.parameters, shard_hyperconnections=True),
+    )
+
+    def _forbid_source_io(*_args, **_kwargs):
+        raise AssertionError("_identity must not glob or read Python source files")
+
+    expected_minimal = hashlib.sha256(
+        json.dumps(
+            {
+                "checkpoint": REVISION,
+                "headers": "headers-a",
+                "config": "config-a",
+                "contract": "qwen38.graph-inputs.v1",
+                "kv_dtype": "float8_e4m3fn",
+                "page_size": 64,
+                "world_size": 1,
+            },
+            sort_keys=True,
+            separators=(",", ":"),
+        ).encode()
+    ).hexdigest()
+
+    with monkeypatch.context() as mp:
+        mp.setattr(Path, "glob", _forbid_source_io)
+        mp.setattr(Path, "read_bytes", _forbid_source_io)
+
+        minimal = _identity(manifest, world_size=1)
+        assert minimal == expected_minimal
+        assert _identity(manifest, world_size=1) == minimal
+
+        baseline = _identity(manifest, world_size=1, config=base_cfg)
+        tp2_baseline = _identity(manifest, world_size=2, config=tp2_cfg)
+        assert _identity(qwen4_manifest, world_size=1, config=base_cfg) != baseline
+        assert _identity(headers_manifest, world_size=1, config=base_cfg) != baseline
+        assert _identity(config_manifest, world_size=1, config=base_cfg) != baseline
+        assert tp2_baseline != baseline
+        assert _identity(manifest, world_size=2, config=tp2_sharded_hc_cfg) != tp2_baseline
+        assert _identity(manifest, world_size=1, config=base_cfg, steering_sha256="ab" * 32) != baseline
+        variant_identities = [_identity(manifest, world_size=1, config=variant) for variant in arithmetic_variants]
+        assert baseline not in variant_identities
+        assert len(set(variant_identities)) == len(variant_identities)
+
+        dflash_a = _identity(manifest, world_size=1, config=dflash_cfg, draft_config=draft_a)
+        dflash_b = _identity(manifest, world_size=1, config=dflash_cfg, draft_config=draft_b)
+        assert dflash_a != baseline
+        assert dflash_b != dflash_a
+
+
 def test_qwen38_hybrid_pool_selects_rotary_batch_for_dflash_rounds(monkeypatch):
     from hyperflare_recipes.components import paged_batch
     from hyperflare_recipes.components.paged_batch import (

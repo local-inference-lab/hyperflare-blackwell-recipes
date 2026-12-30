@@ -14,8 +14,8 @@ from torch.fx.experimental.proxy_tensor import get_proxy_mode
 import triton
 import triton.language as tl
 
-from b12x._lib.utils.device import get_active_sm_count
 from b12x.preparation import (
+    get_active_sm_count,
     CandidateResourceIneligibleError,
     CompileJob,
     Knob,
@@ -33,6 +33,7 @@ from b12x.preparation import (
     scratch_buffer_spec,
 )
 from b12x.preparation.types import DeviceIdentity, plan_from_handle, require_prepared
+from hyperflare_recipes.components._cuda_device import cuda_device_context
 from hyperflare_recipes.components.native_operator import NativeConfig
 from ignition.preparation.triton import warmup_triton
 
@@ -41,6 +42,7 @@ from ignition.preparation.triton import warmup_triton
 _COMBINE_NORM_CONFIG = triton.Config({}, num_warps=4, num_stages=2)
 _TILED_DOWN_CONFIG = triton.Config({}, num_warps=8, num_stages=3)
 _TILED_DOWN_NO_NORM_CONFIG = triton.Config({}, num_warps=4, num_stages=3)
+_PLE_COMBINE_DOWN_STAGES2_CONFIG = triton.Config({}, num_warps=4, num_stages=2)
 _TILED_REDUCE_CONFIG = triton.Config({}, num_warps=4, num_stages=2)
 _EMBED_INIT_CONFIG = triton.Config({}, num_warps=4, num_stages=3)
 _COMBINE_ONLY_MLP_CONFIG = triton.Config({}, num_warps=4, num_stages=2)
@@ -1569,10 +1571,15 @@ def launch_tiled_combine_down_no_norm(
             *cn_tail_args,
             **cn_options,
         )
+    inj_out_arg = (
+        torch.empty((1,), dtype=bottleneck.dtype, device=bottleneck.device)
+        if next_injection is None
+        else next_injection
+    )
     torch.library.wrap_triton(red_kernel)[red_grid](
         partial,
         bottleneck,
-        bottleneck if next_injection is None else next_injection,
+        inj_out_arg,
         tokens,
         **red_options,
     )
@@ -1819,10 +1826,15 @@ def launch_tiled_combine_down(
         gate.stride(0),
         **cn_options,
     )
+    inj_out_arg = (
+        torch.empty((1,), dtype=bottleneck.dtype, device=bottleneck.device)
+        if next_injection is None
+        else next_injection
+    )
     torch.library.wrap_triton(_reduce_down_partial_silu)[red_grid](
         partial,
         bottleneck,
-        bottleneck if next_injection is None else next_injection,
+        inj_out_arg,
         tokens,
         **red_options,
     )
@@ -1846,8 +1858,12 @@ def _embed_broadcast_down_weff(
     BM: tl.constexpr,
     BK: tl.constexpr,
     CHECK_M: tl.constexpr,
+    R: tl.constexpr = 256,
 ):
-    """Single-pass Layer 0 embedding 4-stream broadcast + factored down projection + ScaledSilu."""
+    """Single-pass Layer 0 embedding 4-stream broadcast + factored down projection + ScaledSilu.
+
+    Supports R in (256, 320) with DOWN_ROWS = R + 4 (R bottleneck rows followed by 4 injection rows).
+    """
     pid_m = tl.program_id(0)
     m0 = pid_m * BM
     ms = m0 + tl.arange(0, BM)
@@ -1860,6 +1876,9 @@ def _embed_broadcast_down_weff(
     r2_ptr = tl.make_block_ptr(RESIDUAL + 2 * H, (ROWS, H), (S * H, 1), (m0, 0), (BM, BK), (1, 0))
     r3_ptr = tl.make_block_ptr(RESIDUAL + 3 * H, (ROWS, H), (S * H, 1), (m0, 0), (BM, BK), (1, 0))
     w_ptr = tl.make_block_ptr(W_EFF, (H, DOWN_ROWS), (1, H), (0, 0), (BK, 256), (0, 1))
+    if R > 256:
+        w1_ptr = tl.make_block_ptr(W_EFF, (H, DOWN_ROWS), (1, H), (0, 256), (BK, 64), (0, 1))
+        acc1 = tl.zeros((BM, 64), dtype=tl.float32)
 
     acc = tl.zeros((BM, 256), dtype=tl.float32)
     inj0 = tl.zeros((BM,), dtype=tl.float32)
@@ -1884,7 +1903,10 @@ def _embed_broadcast_down_weff(
         ef = e.to(tl.float32)
         sq += tl.sum(ef * ef, axis=1)
         acc = tl.dot(e, tl.load(w_ptr, eviction_policy="evict_last"), acc)
-        wb = 256 * H + k0 + k
+        if R > 256:
+            acc1 = tl.dot(e, tl.load(w1_ptr, eviction_policy="evict_last"), acc1)
+            w1_ptr = tl.advance(w1_ptr, (BK, 0))
+        wb = R * H + k0 + k
         inj0 += tl.sum(ef * tl.load(W_EFF + wb + 0 * H).to(tl.float32)[None, :], axis=1)
         inj1 += tl.sum(ef * tl.load(W_EFF + wb + 1 * H).to(tl.float32)[None, :], axis=1)
         inj2 += tl.sum(ef * tl.load(W_EFF + wb + 2 * H).to(tl.float32)[None, :], axis=1)
@@ -1901,7 +1923,12 @@ def _embed_broadcast_down_weff(
     c256 = tl.arange(0, 256)
     a0 = (acc * inv_rms[:, None]).to(tl.bfloat16).to(tl.float32)
     s0 = (a0 * (1.0 / S)).to(tl.bfloat16).to(tl.float32)
-    tl.store(BOTTLENECK + ms64[:, None] * 256 + c256[None, :], (s0 * tl.sigmoid(s0)).to(tl.bfloat16), mask=mm[:, None])
+    tl.store(BOTTLENECK + ms64[:, None] * R + c256[None, :], (s0 * tl.sigmoid(s0)).to(tl.bfloat16), mask=mm[:, None])
+    if R > 256:
+        c64 = 256 + tl.arange(0, 64)
+        a1 = (acc1 * inv_rms[:, None]).to(tl.bfloat16).to(tl.float32)
+        s1 = (a1 * (1.0 / S)).to(tl.bfloat16).to(tl.float32)
+        tl.store(BOTTLENECK + ms64[:, None] * R + c64[None, :], (s1 * tl.sigmoid(s1)).to(tl.bfloat16), mask=mm[:, None])
     tl.store(INJ_OUT + ms64 * 4 + 0, (inj0 * inv_rms).to(tl.bfloat16), mask=mm)
     tl.store(INJ_OUT + ms64 * 4 + 1, (inj1 * inv_rms).to(tl.bfloat16), mask=mm)
     tl.store(INJ_OUT + ms64 * 4 + 2, (inj2 * inv_rms).to(tl.bfloat16), mask=mm)
@@ -1918,13 +1945,19 @@ def warmup_embed_broadcast_down_weff(
 ) -> tuple[tuple[int, int, int], dict, int]:
     if tokens <= 0 or hidden <= 0 or hidden % 64 != 0:
         raise ValueError(f"embed_broadcast_down_weff requires positive tokens and hidden % 64 == 0, got {tokens}, {hidden}")
+    valid_down_rows = tuple(r + 4 for r in SM121_NO_NORM_RANKS)
     if (
         w_eff.ndim != 2
-        or tuple(w_eff.shape) != (260, hidden)
+        or int(w_eff.shape[0]) not in valid_down_rows
+        or int(w_eff.shape[1]) != hidden
         or w_eff.dtype != torch.bfloat16
         or not w_eff.is_contiguous()
     ):
-        raise ValueError(f"embed_broadcast_down_weff requires contiguous BF16 [260, {hidden}] w_eff, got {tuple(w_eff.shape)} {w_eff.dtype}")
+        raise ValueError(
+            f"embed_broadcast_down_weff requires contiguous BF16 [R+4 in {valid_down_rows}, {hidden}] w_eff, "
+            f"got {tuple(w_eff.shape)} {w_eff.dtype}"
+        )
+    lowrank = int(w_eff.shape[0]) - 4
     bm, bk = 32, 64
     grid = (triton.cdiv(tokens, bm), 1, 1)
     options = {
@@ -1932,6 +1965,7 @@ def warmup_embed_broadcast_down_weff(
         "H": hidden,
         "S": 4,
         "DOWN_ROWS": int(w_eff.shape[0]),
+        "R": lowrank,
         "BM": bm,
         "BK": bk,
         "CHECK_M": tokens % bm != 0,
@@ -1939,7 +1973,7 @@ def warmup_embed_broadcast_down_weff(
     emb = torch.empty((tokens, hidden), dtype=torch.bfloat16, device=device)
     res = torch.empty((tokens, 4 * hidden), dtype=torch.bfloat16, device=device)
     ir = torch.empty((tokens,), dtype=torch.float32, device=device)
-    bn = torch.empty((tokens, 256), dtype=torch.bfloat16, device=device)
+    bn = torch.empty((tokens, lowrank), dtype=torch.bfloat16, device=device)
     inj = torch.empty((tokens, 4), dtype=torch.bfloat16, device=device)
     warmup_triton(
         _embed_broadcast_down_weff.fn,
@@ -1961,6 +1995,7 @@ def launch_embed_broadcast_down_weff(
     grid, options, expected_tokens = spec
     hidden = options["H"]
     down_rows = options["DOWN_ROWS"]
+    lowrank = int(options.get("R", down_rows - 4))
     if (
         embedding.ndim != 2
         or tuple(embedding.shape) != (expected_tokens, hidden)
@@ -1985,7 +2020,7 @@ def launch_embed_broadcast_down_weff(
     dev = embedding.device
     residual = torch.empty((expected_tokens, 4 * hidden), dtype=embedding.dtype, device=dev)
     inv_rms = torch.empty((expected_tokens,), dtype=torch.float32, device=dev)
-    bottleneck = torch.empty((expected_tokens, 256), dtype=embedding.dtype, device=dev)
+    bottleneck = torch.empty((expected_tokens, lowrank), dtype=embedding.dtype, device=dev)
     injection = torch.empty((expected_tokens, 4), dtype=embedding.dtype, device=dev)
     torch.library.wrap_triton(_embed_broadcast_down_weff)[grid](
         embedding, w_eff, residual, inv_rms, bottleneck, injection, expected_tokens, **options,
@@ -2110,9 +2145,8 @@ def launch_combine_only_mlp(
     return combined
 
 
-@triton.autotune(configs=[_TILED_DOWN_NO_NORM_CONFIG], key=[])
 @triton.jit(do_not_specialize=["ROWS"])
-def _ple_combine_down_factored_split4(
+def _ple_combine_down_factored_split4_kernel(
     RESIDUAL,
     CONVOLVED,
     VALUE,
@@ -2131,12 +2165,14 @@ def _ple_combine_down_factored_split4(
     BM: tl.constexpr,
     BK: tl.constexpr,
     CHECK_M: tl.constexpr,
+    R: tl.constexpr = 256,
 ):
     """Single-pass PLE residual combine + factored layer-1 down projection without writing NEXT_NORM.
 
-    Specialized for S=4, R=256, OUT_ROWS=260 (accepting DOWN_ROWS >= 260, including 16-row padded
-    packed_down_projection = 272). Rounds ``(cf * g).to(bf16)`` before ``tl.dot`` and applies
-    ``inv_rms`` to the FP32 accumulator, matching the factored no-norm HC combine-down contract.
+    Specialized for S=4 and R in (256, 320), OUT_ROWS = R + 4 (accepting DOWN_ROWS >= R + 4,
+    including 16-row padded packed_down_projection). Rounds ``(cf * g).to(bf16)`` before
+    ``tl.dot`` and applies ``inv_rms`` to the FP32 accumulator, matching the factored no-norm
+    HC combine-down contract.
     """
     pid = tl.program_id(0)
     num_m = tl.cdiv(ROWS, BM)
@@ -2155,6 +2191,9 @@ def _ple_combine_down_factored_split4(
     val_ptr = tl.make_block_ptr(VALUE, (ROWS, H), (H, 1), (m0, 0), (BM, BK), (1, 0))
     out_ptr = tl.make_block_ptr(OUT + stream * H, (ROWS, H), (S * H, 1), (m0, 0), (BM, BK), (1, 0))
     w_ptr = tl.make_block_ptr(DOWN_W, (S * H, DOWN_ROWS), (1, S * H), (stream * H, 0), (BK, 256), (0, 1))
+    if R > 256:
+        w1_ptr = tl.make_block_ptr(DOWN_W, (S * H, DOWN_ROWS), (1, S * H), (stream * H, 256), (BK, 64), (0, 1))
+        acc1 = tl.zeros((BM, 64), dtype=tl.float32)
 
     acc = tl.zeros((BM, 256), dtype=tl.float32)
     inj0 = tl.zeros((BM,), dtype=tl.float32)
@@ -2188,8 +2227,11 @@ def _ple_combine_down_factored_split4(
         cg = (cf * g[None, :]).to(tl.bfloat16)
         acc = tl.dot(cg, tl.load(w_ptr, eviction_policy="evict_last"), acc)
         w_ptr = tl.advance(w_ptr, (BK, 0))
+        if R > 256:
+            acc1 = tl.dot(cg, tl.load(w1_ptr, eviction_policy="evict_last"), acc1)
+            w1_ptr = tl.advance(w1_ptr, (BK, 0))
         cgf = cg.to(tl.float32)
-        wb = 256 * row_stride_w + g_base + k0 + k
+        wb = R * row_stride_w + g_base + k0 + k
         inj0 += tl.sum(cgf * tl.load(DOWN_W + wb + 0 * row_stride_w).to(tl.float32)[None, :], axis=1)
         inj1 += tl.sum(cgf * tl.load(DOWN_W + wb + 1 * row_stride_w).to(tl.float32)[None, :], axis=1)
         inj2 += tl.sum(cgf * tl.load(DOWN_W + wb + 2 * row_stride_w).to(tl.float32)[None, :], axis=1)
@@ -2204,11 +2246,71 @@ def _ple_combine_down_factored_split4(
     pbase = (ms64 * S + stream)[:, None] * OUT_ROWS
     c256 = tl.arange(0, 256)
     tl.store(PARTIAL + pbase + c256[None, :], acc * inv_rms[:, None], mask=mm[:, None])
-    pbase_i = (ms64 * S + stream) * OUT_ROWS + 256
+    if R > 256:
+        c64 = 256 + tl.arange(0, 64)
+        tl.store(PARTIAL + pbase + c64[None, :], acc1 * inv_rms[:, None], mask=mm[:, None])
+    pbase_i = (ms64 * S + stream) * OUT_ROWS + R
     tl.store(PARTIAL + pbase_i + 0, inj0 * inv_rms, mask=mm)
     tl.store(PARTIAL + pbase_i + 1, inj1 * inv_rms, mask=mm)
     tl.store(PARTIAL + pbase_i + 2, inj2 * inv_rms, mask=mm)
     tl.store(PARTIAL + pbase_i + 3, inj3 * inv_rms, mask=mm)
+
+
+_ple_combine_down_factored_split4 = triton.autotune(
+    configs=[_TILED_DOWN_NO_NORM_CONFIG], key=[]
+)(_ple_combine_down_factored_split4_kernel)
+_ple_combine_down_factored_split4_s2 = triton.autotune(
+    configs=[_PLE_COMBINE_DOWN_STAGES2_CONFIG], key=[]
+)(_ple_combine_down_factored_split4_kernel)
+_PLE_COMBINE_DOWN_KERNELS: dict[int, tuple[object, triton.Config]] = {
+    3: (_ple_combine_down_factored_split4, _TILED_DOWN_NO_NORM_CONFIG),
+    2: (_ple_combine_down_factored_split4_s2, _PLE_COMBINE_DOWN_STAGES2_CONFIG),
+}
+
+
+def _device_max_shared_memory_optin(device: torch.device) -> int | None:
+    """Return the CUDA device's opt-in per-block shared memory limit in bytes, or None on CPU."""
+    dev = torch.device(device)
+    if dev.type != "cuda" or not torch.cuda.is_available():
+        return None
+    if dev.index is not None and not (0 <= dev.index < torch.cuda.device_count()):
+        return None
+    try:
+        props = torch.cuda.get_device_properties(dev)
+    except (AssertionError, RuntimeError):
+        return None
+    limit = getattr(props, "shared_memory_per_block_optin", None)
+    if limit is None or int(limit) <= 0:
+        limit = getattr(props, "shared_memory_per_block", 0)
+    return int(limit) if int(limit) > 0 else None
+
+
+def _ple_combine_down_block_m(lowrank: int) -> int:
+    """Return ``BM`` for ``_ple_combine_down_factored_split4``.
+
+    At ``R > 256`` (``R=320``), ``BM=32`` holds a 32x320 FP32 accumulator tile
+    that spills to local memory (255 regs, 120 B stack on SM121) and exceeds
+    SM120/SM121's 99 KiB per-block shared-memory limit at ``num_stages=3``
+    (111,104 B). Halving ``BM`` to 16 keeps registers spill-free (144 regs, 0 B
+    stack) and reduces 3-stage shared memory to 96,768 B (within 99 KiB).
+    """
+    return 16 if lowrank > 256 else 32
+
+
+def _ple_combine_down_stage_candidates(
+    lowrank: int,
+    max_shared_bytes: int | None,
+) -> tuple[int, ...]:
+    """Return candidate pipeline stages for ``_ple_combine_down_factored_split4``.
+
+    With ``_ple_combine_down_block_m(lowrank)`` (``BM=16`` for ``R > 256``,
+    ``BM=32`` for ``R <= 256``), ``num_stages=3`` fits within SM120/SM121's
+    99 KiB (101,376 B) per-block shared-memory limit, so warmup tries
+    ``(3, 2)`` and relies on the ``shared > hw_smem`` / ``_init_handles()``
+    fallback if a compiler build exceeds the device limit.
+    """
+    del lowrank, max_shared_bytes
+    return (3, 2)
 
 
 def warmup_ple_combine_down_no_norm(
@@ -2219,9 +2321,13 @@ def warmup_ple_combine_down_no_norm(
     *,
     eps: float,
     device: torch.device,
-) -> tuple[tuple[int, int, int], dict, tuple[int, int, int], dict, int]:
+    lowrank: int = 256,
+) -> tuple[tuple[int, int, int], dict, tuple[int, int, int], dict, int, int]:
     if tokens <= 0 or hidden <= 0 or hidden % 64 != 0:
         raise ValueError(f"ple_combine_down_no_norm requires positive tokens and hidden % 64 == 0, got {tokens}, {hidden}")
+    if lowrank not in SM121_NO_NORM_RANKS:
+        raise ValueError(f"ple_combine_down_no_norm requires lowrank in {SM121_NO_NORM_RANKS}, got {lowrank}")
+    out_rows = lowrank + 4
     if (
         norm_gain.shape != (4 * hidden,)
         or norm_gain.dtype != torch.float32
@@ -2230,14 +2336,13 @@ def warmup_ple_combine_down_no_norm(
         raise ValueError(f"ple_combine_down_no_norm requires contiguous FP32 [{4 * hidden}] norm_gain")
     if (
         down_weight.ndim != 2
-        or down_weight.shape[0] < 260
+        or down_weight.shape[0] < out_rows
         or down_weight.shape[1] != 4 * hidden
         or down_weight.dtype != torch.bfloat16
         or not down_weight.is_contiguous()
     ):
-        raise ValueError(f"ple_combine_down_no_norm requires contiguous BF16 [>=260, {4 * hidden}] down_weight")
-    bm, bk = 32, 64
-    out_rows = 260
+        raise ValueError(f"ple_combine_down_no_norm requires contiguous BF16 [>={out_rows}, {4 * hidden}] down_weight")
+    bm, bk = _ple_combine_down_block_m(lowrank), 64
     cn_grid = (triton.cdiv(tokens, bm) * 4, 1, 1)
     cn_options = {
         "EPS": float(eps),
@@ -2245,13 +2350,14 @@ def warmup_ple_combine_down_no_norm(
         "S": 4,
         "DOWN_ROWS": int(down_weight.shape[0]),
         "OUT_ROWS": out_rows,
+        "R": lowrank,
         "BM": bm,
         "BK": bk,
         "CHECK_M": tokens % bm != 0,
     }
     red_bm = 32
     red_grid = (triton.cdiv(tokens, red_bm), 1, 1)
-    red_options = {"OUT_ROWS": out_rows, "R": 256, "S": 4, "HAS_NEXT_INJ": True, "BM": red_bm}
+    red_options = {"OUT_ROWS": out_rows, "R": lowrank, "S": 4, "HAS_NEXT_INJ": True, "BM": red_bm}
     res = torch.empty((tokens, 4 * hidden), dtype=torch.bfloat16, device=device)
     cnv = torch.empty_like(res)
     val = torch.empty((tokens, hidden), dtype=torch.bfloat16, device=device)
@@ -2259,25 +2365,52 @@ def warmup_ple_combine_down_no_norm(
     out = torch.empty_like(res)
     ir = torch.empty((tokens, 4), dtype=torch.float32, device=device)
     part = torch.empty((tokens, 4, out_rows), dtype=torch.float32, device=device)
-    bn = torch.empty((tokens, 256), dtype=torch.bfloat16, device=device)
+    bn = torch.empty((tokens, lowrank), dtype=torch.bfloat16, device=device)
     inj = torch.empty((tokens, 4), dtype=torch.bfloat16, device=device)
-    warmup_triton(
-        _ple_combine_down_factored_split4.fn,
-        (res, cnv, val, sig, norm_gain, down_weight, out, ir, part, tokens),
-        cn_grid,
-        num_warps=_TILED_DOWN_NO_NORM_CONFIG.num_warps,
-        num_stages=_TILED_DOWN_NO_NORM_CONFIG.num_stages,
-        **cn_options,
-    )
-    warmup_triton(
-        _reduce_down_partial_silu.fn,
-        (part, bn, inj, tokens),
-        red_grid,
-        num_warps=_TILED_REDUCE_CONFIG.num_warps,
-        num_stages=_TILED_REDUCE_CONFIG.num_stages,
-        **red_options,
-    )
-    return cn_grid, cn_options, red_grid, red_options, int(tokens)
+    hw_smem = _device_max_shared_memory_optin(device)
+    selected_stages: int | None = None
+    last_oom: Exception | None = None
+    with cuda_device_context(device):
+        for stages in _ple_combine_down_stage_candidates(lowrank, hw_smem):
+            ple_kernel, ple_cfg = _PLE_COMBINE_DOWN_KERNELS[stages]
+            try:
+                compiled = warmup_triton(
+                    ple_kernel.fn,
+                    (res, cnv, val, sig, norm_gain, down_weight, out, ir, part, tokens),
+                    cn_grid,
+                    num_warps=ple_cfg.num_warps,
+                    num_stages=ple_cfg.num_stages,
+                    **cn_options,
+                )
+            except _TritonOutOfResources as exc:
+                last_oom = exc
+                continue
+            shared = int(getattr(getattr(compiled, "metadata", None), "shared", 0) or 0)
+            if hw_smem is not None and shared > hw_smem:
+                last_oom = _TritonOutOfResources(shared, hw_smem, "shared memory")
+                continue
+            init_handles = getattr(compiled, "_init_handles", None)
+            if callable(init_handles):
+                try:
+                    init_handles()
+                except _TritonOutOfResources as exc:
+                    last_oom = exc
+                    continue
+            selected_stages = stages
+            break
+        if selected_stages is None:
+            if last_oom is not None:
+                raise last_oom
+            raise RuntimeError("ple_combine_down_no_norm found no runnable pipeline stage configuration")
+        warmup_triton(
+            _reduce_down_partial_silu.fn,
+            (part, bn, inj, tokens),
+            red_grid,
+            num_warps=_TILED_REDUCE_CONFIG.num_warps,
+            num_stages=_TILED_REDUCE_CONFIG.num_stages,
+            **red_options,
+        )
+    return cn_grid, cn_options, red_grid, red_options, int(tokens), int(selected_stages)
 
 
 def launch_ple_combine_down_no_norm(
@@ -2288,12 +2421,30 @@ def launch_ple_combine_down_no_norm(
     norm_gain: torch.Tensor,
     down_weight: torch.Tensor,
     *,
-    spec: tuple[tuple[int, int, int], dict, tuple[int, int, int], dict, int],
+    spec: (
+        tuple[tuple[int, int, int], dict, tuple[int, int, int], dict, int]
+        | tuple[tuple[int, int, int], dict, tuple[int, int, int], dict, int, int]
+    ),
 ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
-    cn_grid, cn_options, red_grid, red_options, expected_tokens = spec
+    if len(spec) == 5:
+        cn_grid, cn_options, red_grid, red_options, expected_tokens = spec
+        cn_stages = (
+            2
+            if int(cn_options.get("R", red_options["R"])) > 256 and int(cn_options.get("BM", 32)) > 16
+            else _TILED_DOWN_NO_NORM_CONFIG.num_stages
+        )
+    elif len(spec) == 6:
+        cn_grid, cn_options, red_grid, red_options, expected_tokens, cn_stages = spec
+    else:
+        raise ValueError(f"ple_combine_down_no_norm requires a 5- or 6-element spec, got {len(spec)}")
+    if type(cn_stages) is not int or cn_stages not in _PLE_COMBINE_DOWN_KERNELS:
+        raise ValueError(
+            f"ple_combine_down_no_norm requires num_stages in {sorted(_PLE_COMBINE_DOWN_KERNELS)}, got {cn_stages!r}"
+        )
     hidden = cn_options["H"]
     residual_width = 4 * hidden
     expected_down_rows = cn_options["DOWN_ROWS"]
+    lowrank = int(red_options["R"])
     dev = residual.device
     if (
         residual.ndim != 2
@@ -2344,9 +2495,10 @@ def launch_ple_combine_down_no_norm(
     out = torch.empty_like(residual)
     inv_rms = torch.empty((expected_tokens, 4), dtype=torch.float32, device=dev)
     partial = torch.empty((expected_tokens, 4, cn_options["OUT_ROWS"]), dtype=torch.float32, device=dev)
-    bottleneck = torch.empty((expected_tokens, 256), dtype=torch.bfloat16, device=dev)
+    bottleneck = torch.empty((expected_tokens, lowrank), dtype=torch.bfloat16, device=dev)
     next_inj = torch.empty((expected_tokens, 4), dtype=torch.bfloat16, device=dev)
-    torch.library.wrap_triton(_ple_combine_down_factored_split4)[cn_grid](
+    ple_kernel = _ple_combine_down_factored_split4_s2 if cn_stages == 2 else _ple_combine_down_factored_split4
+    torch.library.wrap_triton(ple_kernel)[cn_grid](
         residual, convolved, value, sig_gate, norm_gain, down_weight, out, inv_rms, partial, expected_tokens, **cn_options,
     )
     torch.library.wrap_triton(_reduce_down_partial_silu)[red_grid](

@@ -19,7 +19,17 @@ from ignition.preparation.persistent import persistent_copy
 from ignition.preparation.tuning import declare
 
 
-_SELECT_ROWS = 512
+_SELECT_ROWS_MIN = 512
+_SELECT_ROWS_MAX = 2048
+# Keep prefill indexer selection scratch within ~284 MiB (well under the graph pool
+# peak): 2048 rows at TP2/TP4 1M context (<= 2048 pages), 1024 rows at TP1 1M context.
+_SELECT_ROW_PAGE_BUDGET = 2048 * 2048
+
+
+def _select_rows(page_table_width: int) -> int:
+    """Prefill query slice width for sparse index selection."""
+    budgeted = (_SELECT_ROW_PAGE_BUDGET // max(1, page_table_width)) // _SELECT_ROWS_MIN * _SELECT_ROWS_MIN
+    return max(_SELECT_ROWS_MIN, min(_SELECT_ROWS_MAX, budgeted))
 
 
 def gather_candidates(gathers, slices, candidates, shape):
@@ -175,6 +185,8 @@ class PreparedGlmIndexer:
     layers. Returned physical indices address a latent cache of 64-record pages.
     """
 
+    _select_step: int = _SELECT_ROWS_MIN
+
     def __init__(self, module, weights, source, query_residual, key_input, weight_input, scratch: IndexScratch,
                  state: IndexState, metadata: IndexMetadata, *, mode, session, name, workspace,
                  max_cache_pages=None, context=None, row_shard_queries=None):
@@ -248,8 +260,10 @@ class PreparedGlmIndexer:
         else:
             page_table = scratch.page_table.expand(rows, -1) if mode == "prefill" else scratch.page_table
             cache = state.cache.view(state.cache.shape[0], -1)
-        # Prefill selection scratch grows with query rows (about 140 KB each), so long chunks select in slices.
-        step = _SELECT_ROWS if mode == "prefill" else rows
+        # Prefill selection scratch scales with query slice width and page-table width;
+        # sizing slices to ~284 MiB minimizes repeated paged-supertile launches.
+        self._select_step = _select_rows(page_table.shape[1]) if mode == "prefill" else rows
+        step = self._select_step
         # SM103 selects through FlashInfer's paged FP8 logits and top-k; b12x's indexer serves SM120/SM121.
         selector = Sm103SparseIndexer if sm103.is_sm103(source.device) else PreparedSparseIndexer
         self.selectors = tuple(selector(scratch.query_fp8[start:end].view(end - start, 32, 128),
@@ -272,7 +286,7 @@ class PreparedGlmIndexer:
             self.gathers = tuple(PreparedAllGather(scratch.candidates[start:end].view(torch.bfloat16).view(-1, 2 * columns),
                 scratch.gathered[start:end].view(torch.bfloat16).view(-1, 2 * columns * world),
                 runtime=context.candidates, session=session, coordinator=context.coordinator,
-                name=f"{name}.candidates{start}") for start, end in context.slices(rows))
+                name=f"{name}.candidates{start}") for start, end in context.candidate_slices(rows))
         # SM103 prefill and row-sharded DCP prefill attend over a global slab, so they select global positions.
         self.logical = (
             self.row_shard_dcp
@@ -326,32 +340,44 @@ class PreparedGlmIndexer:
         s = IndexScratch.allocate(rows, self.blocks, self.mode, source.device,
             context_ranks=1 if self.context is None else self.context.shards.world, empty=True) if scratch is None else scratch
         query = self.query_projection(query_residual)
-        s.normalized_key.copy_(self.module.k_norm(key_input))
+        normalized_key = self.module.k_norm(key_input)
         gate = self.gate_projection(source)
-        s = replace(s, query=query, gate=gate)
-        s.weights.copy_(weight_input)
+        weights = weight_input.to(torch.float32)
+        s = replace(s, query=query, normalized_key=normalized_key, gate=gate, weights=weights)
         glm_pool.quantize_queries(query.view(-1, 128), s.query_fp8.view(-1, 128),
-            s.query_scales.view(-1), s.weights.view(-1), plan=self.query_plan)
+            s.query_scales.view(-1), weights.view(-1), plan=self.query_plan)
         glm_pool.update_pools(self.cache, self.state.tail, metadata.state_slots, metadata.query_start_loc,
-            s.normalized_key, gate, self.ape, metadata.token_slots, metadata.positions, plan=self.pool_plan)
+            normalized_key, gate, self.ape, metadata.token_slots, metadata.positions, plan=self.pool_plan)
         pools = (metadata.positions + 1) // 4
-        s.pool_lengths.copy_(pools if self.context is None else self.context.shards.local_pools(pools))
+        pool_lengths = (pools if self.context is None else self.context.shards.local_pools(pools)).to(torch.int32)
+        s = replace(s, pool_lengths=pool_lengths)
         if self.mode == "prefill":
-            s.page_table.copy_(metadata.block_table)
+            page_table = metadata.block_table.expand(rows, -1)
+            s = replace(s, page_table=metadata.block_table)
         else:
             s.page_table.copy_(metadata.block_table[metadata.requests.long()])
-        page_table = s.page_table.expand(rows, -1) if self.mode == "prefill" else s.page_table
-        for selector, (start, end) in zip(self.selectors,
-                ((start, min(rows, start + (_SELECT_ROWS if self.mode == "prefill" else rows)))
-                 for start in range(0, rows, _SELECT_ROWS if self.mode == "prefill" else rows)), strict=True):
-            result = selector(s.query_fp8[start:end].view(end - start, 32, 128), s.weights[start:end], page_table[start:end],
-                s.pool_lengths[start:end], None, cache=self.cache.view(self.cache.shape[0], -1))
+            page_table = s.page_table
+        step = self._select_step if self.mode == "prefill" else rows
+        if len(self.selectors) == 1:
+            result = self.selectors[0](s.query_fp8.view(rows, 32, 128), weights, page_table,
+                pool_lengths, None, cache=self.cache.view(self.cache.shape[0], -1))
             if isinstance(result, tuple):
                 selected, scores = result
-                s.scores[start:end].copy_(scores)
+                s = replace(s, pools=selected, scores=scores)
             else:
-                selected = result
-            s.pools[start:end].copy_(selected)
+                s = replace(s, pools=result)
+        else:
+            for selector, (start, end) in zip(self.selectors,
+                    ((start, min(rows, start + step)) for start in range(0, rows, step)), strict=True):
+                result = selector(s.query_fp8[start:end].view(end - start, 32, 128), weights[start:end],
+                    page_table[start:end], pool_lengths[start:end], None,
+                    cache=self.cache.view(self.cache.shape[0], -1))
+                if isinstance(result, tuple):
+                    selected, scores = result
+                    s.scores[start:end].copy_(scores)
+                else:
+                    selected = result
+                s.pools[start:end].copy_(selected)
         if self.logical:
             from .dcp import expand_tokens
 
@@ -366,7 +392,7 @@ class PreparedGlmIndexer:
 
         # Every rank merges identical global candidates, then keeps the records it owns.
         pack_candidates(s.pools, s.scores, s.candidates, self.context.shards)
-        s = replace(s, gathered=gather_candidates(self.gathers, self.context.slices(rows), s.candidates,
+        s = replace(s, gathered=gather_candidates(self.gathers, self.context.candidate_slices(rows), s.candidates,
                                                     s.gathered.shape))
         if self.mode == "prefill":
             # Prefill attends over gathered context blocks addressed by global position.
@@ -414,8 +440,9 @@ class PreparedGlmIndexer:
             page_table = self.global_page_table.expand(rows, -1)
             flat_cache = global_cache.view(self.global_pages, -1)
         pools = torch.empty((rows, 512), dtype=torch.int32, device=device)
-        for selector, start in zip(self.selectors, range(0, rows, _SELECT_ROWS), strict=True):
-            end = min(rows, start + _SELECT_ROWS)
+        step = self._select_step
+        for selector, start in zip(self.selectors, range(0, rows, step), strict=True):
+            end = min(rows, start + step)
             selected = selector(query_fp8[start:end].view(end - start, 32, 128), weights[start:end],
                 page_table[start:end], pool_lengths[start:end], None, cache=flat_cache)
             pools[start:end].copy_(selected)
@@ -447,8 +474,9 @@ class PreparedGlmIndexer:
         page_table = self.global_page_table.expand(rows, -1)
         flat_cache = global_cache.view(self.global_pages, -1)
         shared = scratches[0] if len(scratches) == 1 else None
-        for idx, (selector, start) in enumerate(zip(self.selectors, range(0, rows, _SELECT_ROWS), strict=True)):
-            end = min(rows, start + _SELECT_ROWS)
+        step = self._select_step
+        for idx, (selector, start) in enumerate(zip(self.selectors, range(0, rows, step), strict=True)):
+            end = min(rows, start + step)
             if shared is not None:
                 shape, dtype = selector.scratch_layout[0]
                 nbytes = 1

@@ -9,8 +9,7 @@ from functools import cache
 import torch
 import triton
 import triton.language as tl
-from b12x._lib.utils.device import get_active_sm_count
-from b12x.preparation import PreparedCall
+from b12x.preparation import PreparedCall, get_active_sm_count
 from b12x.preparation.types import plan_from_handle, require_prepared
 from b12x.sequence import mamba_ssd
 

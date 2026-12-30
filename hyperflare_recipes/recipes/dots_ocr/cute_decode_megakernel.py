@@ -55,7 +55,7 @@ from b12x._lib.intrinsics.memory import (
 )
 from b12x._lib.intrinsics.mma import bf16_mma_m16n8k16_f32
 from b12x._lib.intrinsics.sync import spin_wait_global_ge_i32, st_global_release_i32
-from b12x._lib.utils.device import current_cuda_stream, get_active_sm_count
+from b12x.preparation import current_cuda_stream, get_active_sm_count
 from b12x._lib.utils.pointers import make_ptr
 from b12x.gemm.blockscaled._mxfp8_tc_gemv import (
     _e4m3x4_scaled_to_bf16x2x2_sm120,

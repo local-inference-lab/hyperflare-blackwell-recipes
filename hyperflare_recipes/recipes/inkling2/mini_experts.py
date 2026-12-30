@@ -50,6 +50,15 @@ class MiniExperts:
     s2_prepared: object | None = None
 
 
+def _load_batch(loader, specs):
+    if getattr(loader, "_session", None) is not None and hasattr(loader, "_queue_tensor"):
+        loader._require_open()
+        targets = tuple(loader._queue_tensor(name, temporary=temporary) for name, temporary in specs)
+        loader._session.flush()
+        return targets
+    return tuple(loader.load_tensor(name, temporary=temporary) for name, temporary in specs)
+
+
 def load_experts(loader, layer, *, shard, scale_compression=None):
     from ignition.preparation.persistent import persistent_copy
 
@@ -64,12 +73,47 @@ def load_experts(loader, layer, *, shard, scale_compression=None):
     prefix = f"model.llm.layers.{layer}.mlp.experts."
     pack, block = (2, 16) if fmt == "nvfp4" else (1, 32)
     use_csf = fmt == "nvfp4" and scale_compression == "csf"
+    projections = (("w13", 2 * c.intermediate, c.hidden), ("w2", c.hidden, c.intermediate))
     values = []
     csf_extras = []
     prepared_scales = []
-    for projection, n, k in (("w13", 2 * c.intermediate, c.hidden), ("w2", c.hidden, c.intermediate)):
-        weight = loader.load_tensor(prefix + projection + "_weight")
-        scale = loader.load_tensor(prefix + projection + "_weight_scale", temporary=use_csf)
+
+    def _projection_specs(projection):
+        specs = [
+            (prefix + projection + "_weight", False),
+            (prefix + projection + "_weight_scale", use_csf),
+        ]
+        if fmt == "nvfp4":
+            specs.extend((
+                (prefix + projection + "_weight_amax", True),
+                (prefix + projection + "_weight_outer_scale_denominator", True),
+            ))
+        return specs
+
+    # When not using CSF, both projections' weights and scales are retained persistently,
+    # so all 4 (MXFP8) or 8 (NVFP4) tensors can flush together with zero extra peak VRAM.
+    # Under CSF, load one projection per flush so w13's temporary dense scale is compressed
+    # and freed before w2's temporary dense scale is allocated.
+    preloaded = None
+    if not use_csf:
+        all_specs = []
+        for projection, _, _ in projections:
+            all_specs.extend(_projection_specs(projection))
+        preloaded = iter(_load_batch(loader, all_specs))
+
+    for projection, n, k in projections:
+        if preloaded is not None:
+            weight = next(preloaded)
+            scale = next(preloaded)
+            amax = next(preloaded) if fmt == "nvfp4" else None
+            denominator = next(preloaded) if fmt == "nvfp4" else None
+        else:
+            batch = iter(_load_batch(loader, _projection_specs(projection)))
+            weight = next(batch)
+            scale = next(batch)
+            amax = next(batch) if fmt == "nvfp4" else None
+            denominator = next(batch) if fmt == "nvfp4" else None
+            del batch
         if weight.shape != (c.experts, n, k // pack) or scale.shape != (c.experts, n, k // block):
             raise ValueError(f"{prefix}{projection} has invalid expert storage geometry")
         if weight.dtype != (torch.uint8 if fmt == "nvfp4" else torch.float8_e4m3fn):
@@ -104,8 +148,6 @@ def load_experts(loader, layer, *, shard, scale_compression=None):
 
             prepared_scale = situ_moe.prepare_mxfp8_scale(scale, num_experts=c.experts, rows=n, k=k)
         if fmt == "nvfp4":
-            amax = loader.load_tensor(prefix + projection + "_weight_amax", temporary=True)
-            denominator = loader.load_tensor(prefix + projection + "_weight_outer_scale_denominator", temporary=True)
             if (amax.dtype != torch.float32 or denominator.dtype != torch.float32
                     or amax.shape != (c.experts,) or denominator.numel() != 1
                     or not bool(torch.isfinite(amax).all() & (amax > 0).all()

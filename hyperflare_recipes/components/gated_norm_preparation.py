@@ -51,6 +51,9 @@ def compile_norm(payload, warps, ordinal):
         return launch_triton(_gated_rms_norm, grid, *args, **options)
 
 
+_COMPILE_OPTIONS = frozenset({"num_warps", "launch_pdl"})
+
+
 @dataclass(frozen=True)
 class State:
     query: Query
@@ -59,7 +62,7 @@ class State:
 
     def run(self, tensors):
         args, options, grid = _launch_arguments(tensors, self.query, self.warps)
-        self.program[grid](*args, *(value for key, value in options.items() if key != "num_warps"))
+        self.program[grid](*args, *(value for key, value in options.items() if key not in _COMPILE_OPTIONS))
 
 
 @torch.library.custom_op("flare::gated_rms_norm", mutates_args=("output",))

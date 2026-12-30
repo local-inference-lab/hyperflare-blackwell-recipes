@@ -441,6 +441,10 @@ def test_load_qsa_projections_validates_kv_scales_and_sm103_disables_unscaled_sp
         def load_tensor(self, name, **kwargs):
             return self._sources[name]
 
+        def load_tensors(self, names, *, extents=None, temporary=False):
+            del extents
+            return tuple(self.load_tensor(name, temporary=temporary) for name in names)
+
     non_pos = _FakeLoader({
         f"{prefix}.k_proj.k_scale": torch.tensor([0.0], dtype=torch.float32),
         f"{prefix}.v_proj.v_scale": torch.tensor([0.5], dtype=torch.float32),

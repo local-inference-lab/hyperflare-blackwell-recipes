@@ -71,6 +71,32 @@ GLM53_IMAGE_SPEC = ImageProcessorSpec(
     default_preprocessor="processor_config.json",
 )
 
+GLM54_IMAGE_SPEC = ImageProcessorSpec(
+    profile=GLM53_IMAGE_SPEC.profile,
+    label=GLM53_IMAGE_SPEC.label,
+    processor_fields=GLM53_IMAGE_SPEC.processor_fields,
+    image_processor_key=GLM53_IMAGE_SPEC.image_processor_key,
+    image_processor_fields=GLM53_IMAGE_SPEC.image_processor_fields,
+    image_processor_optional_fields=GLM53_IMAGE_SPEC.image_processor_optional_fields,
+    model_fields={**GLM53_IMAGE_SPEC.model_fields, "model_type": "glm_loop"},
+    vision_fields=GLM53_IMAGE_SPEC.vision_fields,
+    default_preprocessor=GLM53_IMAGE_SPEC.default_preprocessor,
+)
+
+# GLM-5.4 video preprocessing defaults matching Glm5NextVideoProcessor (2 fps, 2..2048 frames,
+# 16..240,000 visual tokens at 2 * 28^2 = 1568 pixels/token, 2-frame chunks with timestamped
+# `<|begin_of_image|>`/`<|end_of_image|>` framing).
+GLM54_VIDEO_SPEC = VideoInputSpec(
+    temporal_patch_size=2,
+    chunk_frames=2,
+    fps=2.0,
+    min_frames=2,
+    max_frames=2048,
+    min_pixels=16 * 2 * 28 * 28,
+    max_pixels=240_000 * 2 * 28 * 28,
+    framing="timestamped_bracketed",
+)
+
 NEMOTRON_RADIO_IMAGE_SPEC = ImageProcessorSpec(
     profile="radio",
     label="RADIO",

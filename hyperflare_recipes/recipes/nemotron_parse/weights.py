@@ -298,14 +298,11 @@ class ModelWeights:
         shard = TensorParallelShard(0, 1)
         before = torch.cuda.memory_allocated(device)
 
-        def load_bf16(loader, key: str, *, temporary: bool = False) -> torch.Tensor:
-            t = loader.load_tensor(key, temporary=True)
+        def to_bf16(t: torch.Tensor, *, temporary: bool = False) -> torch.Tensor:
             if temporary:
-                out = t.to(torch.bfloat16).contiguous()
-            else:
-                out = persistent_empty(tuple(t.shape), dtype=torch.bfloat16, device=device)
-                out.copy_(t.to(torch.bfloat16))
-            del t
+                return t.to(torch.bfloat16).contiguous()
+            out = persistent_empty(tuple(t.shape), dtype=torch.bfloat16, device=device)
+            out.copy_(t.to(torch.bfloat16))
             return out
 
         def maybe_quantize_vit(mat_bf16: torch.Tensor, quantize: bool) -> torch.Tensor | MXFP8LinearWeight:
@@ -325,11 +322,28 @@ class ModelWeights:
             progress=progress,
             progress_label="Load Nemotron-3.5-Parse decoder weights",
         ) as loader:
-            embedding = load_bf16(loader, "decoder.embed_tokens.weight")
-            ln_emb_w = load_bf16(loader, "decoder.layernorm_embedding.weight")
-            ln_emb_b = load_bf16(loader, "decoder.layernorm_embedding.bias")
-            final_ln_w = load_bf16(loader, "decoder.layer_norm.weight")
-            final_ln_b = load_bf16(loader, "decoder.layer_norm.bias")
+            top_keys = [
+                "decoder.embed_tokens.weight",
+                "decoder.layernorm_embedding.weight",
+                "decoder.layernorm_embedding.bias",
+                "decoder.layer_norm.weight",
+                "decoder.layer_norm.bias",
+            ]
+            if effective_mtp:
+                top_keys.extend(
+                    (
+                        "decoder.extra_proj.0.weight",
+                        "decoder.extra_proj.0.bias",
+                        "decoder.extra_heads.0.weight",
+                        "decoder.extra_heads.0.bias",
+                    )
+                )
+            top_raw = loader.load_tensors(tuple(top_keys), temporary=True)
+            embedding = to_bf16(top_raw[0])
+            ln_emb_w = to_bf16(top_raw[1])
+            ln_emb_b = to_bf16(top_raw[2])
+            final_ln_w = to_bf16(top_raw[3])
+            final_ln_b = to_bf16(top_raw[4])
 
             if config.mxfp8_head:
                 head = quantize_bf16_linear_as_mxfp8(embedding)
@@ -340,11 +354,12 @@ class ModelWeights:
             draft = None
             if effective_mtp:
                 draft = MTPHeadWeights(
-                    extra_proj_w=load_bf16(loader, "decoder.extra_proj.0.weight"),
-                    extra_proj_b=load_bf16(loader, "decoder.extra_proj.0.bias"),
-                    extra_head_w=load_bf16(loader, "decoder.extra_heads.0.weight"),
-                    extra_head_b=load_bf16(loader, "decoder.extra_heads.0.bias"),
+                    extra_proj_w=to_bf16(top_raw[5]),
+                    extra_proj_b=to_bf16(top_raw[6]),
+                    extra_head_w=to_bf16(top_raw[7]),
+                    extra_head_b=to_bf16(top_raw[8]),
                 )
+            del top_raw
 
             ln1_w_all = persistent_empty((NUM_LAYERS, HIDDEN), dtype=torch.bfloat16, device=device)
             ln1_b_all = persistent_empty((NUM_LAYERS, HIDDEN), dtype=torch.bfloat16, device=device)
@@ -394,37 +409,97 @@ class ModelWeights:
             dec_layers: list[DecoderLayerWeights] = []
             for i in range(NUM_LAYERS):
                 p = f"decoder.layers.{i}"
-                ln1_w_all[i].copy_(load_bf16(loader, f"{p}.self_attn_layer_norm.weight", temporary=True))
-                ln1_b_all[i].copy_(load_bf16(loader, f"{p}.self_attn_layer_norm.bias", temporary=True))
-                ln2_w_all[i].copy_(load_bf16(loader, f"{p}.final_layer_norm.weight", temporary=True))
-                ln2_b_all[i].copy_(load_bf16(loader, f"{p}.final_layer_norm.bias", temporary=True))
+                (
+                    ln1_w_r,
+                    ln1_b_r,
+                    ln2_w_r,
+                    ln2_b_r,
+                    qw_r,
+                    kw_r,
+                    vw_r,
+                    qb_r,
+                    kb_r,
+                    vb_r,
+                    ow_r,
+                    ob_r,
+                    f1w_r,
+                    f1b_r,
+                    f2w_r,
+                    f2b_r,
+                ) = loader.load_tensors(
+                    (
+                        f"{p}.self_attn_layer_norm.weight",
+                        f"{p}.self_attn_layer_norm.bias",
+                        f"{p}.final_layer_norm.weight",
+                        f"{p}.final_layer_norm.bias",
+                        f"{p}.self_attn.q_proj.weight",
+                        f"{p}.self_attn.k_proj.weight",
+                        f"{p}.self_attn.v_proj.weight",
+                        f"{p}.self_attn.q_proj.bias",
+                        f"{p}.self_attn.k_proj.bias",
+                        f"{p}.self_attn.v_proj.bias",
+                        f"{p}.self_attn.out_proj.weight",
+                        f"{p}.self_attn.out_proj.bias",
+                        f"{p}.fc1.weight",
+                        f"{p}.fc1.bias",
+                        f"{p}.fc2.weight",
+                        f"{p}.fc2.bias",
+                    ),
+                    temporary=True,
+                )
+                ln1_w_all[i].copy_(ln1_w_r.to(torch.bfloat16))
+                ln1_b_all[i].copy_(ln1_b_r.to(torch.bfloat16))
+                ln2_w_all[i].copy_(ln2_w_r.to(torch.bfloat16))
+                ln2_b_all[i].copy_(ln2_b_r.to(torch.bfloat16))
 
-                qw = load_bf16(loader, f"{p}.self_attn.q_proj.weight", temporary=True)
-                kw = load_bf16(loader, f"{p}.self_attn.k_proj.weight", temporary=True)
-                vw = load_bf16(loader, f"{p}.self_attn.v_proj.weight", temporary=True)
-                qkv_w = store_proj(torch.cat((qw, kw, vw), dim=0), w_qkv_all, sr_qkv_all, sm_qkv_all, i)
-                del qw, kw, vw
+                qkv_cat = torch.cat(
+                    (
+                        to_bf16(qw_r, temporary=True),
+                        to_bf16(kw_r, temporary=True),
+                        to_bf16(vw_r, temporary=True),
+                    ),
+                    dim=0,
+                )
+                qkv_w = store_proj(qkv_cat, w_qkv_all, sr_qkv_all, sm_qkv_all, i)
+                del qkv_cat
 
-                qb = load_bf16(loader, f"{p}.self_attn.q_proj.bias", temporary=True)
-                kb = load_bf16(loader, f"{p}.self_attn.k_proj.bias", temporary=True)
-                vb = load_bf16(loader, f"{p}.self_attn.v_proj.bias", temporary=True)
-                b_qkv_all[i].copy_(torch.cat((qb, kb, vb), dim=0))
-                del qb, kb, vb
+                b_qkv_all[i].copy_(
+                    torch.cat(
+                        (
+                            qb_r.to(torch.bfloat16),
+                            kb_r.to(torch.bfloat16),
+                            vb_r.to(torch.bfloat16),
+                        ),
+                        dim=0,
+                    )
+                )
 
-                ow = load_bf16(loader, f"{p}.self_attn.out_proj.weight", temporary=True)
-                o_proj = store_proj(ow, w_o_all, sr_o_all, sm_o_all, i)
-                del ow
-                b_o_all[i].copy_(load_bf16(loader, f"{p}.self_attn.out_proj.bias", temporary=True))
+                o_proj = store_proj(to_bf16(ow_r, temporary=True), w_o_all, sr_o_all, sm_o_all, i)
+                b_o_all[i].copy_(ob_r.to(torch.bfloat16))
 
-                f1w = load_bf16(loader, f"{p}.fc1.weight", temporary=True)
-                fc1 = store_proj(f1w, w_fc1_all, sr_fc1_all, sm_fc1_all, i)
-                del f1w
-                b_fc1_all[i].copy_(load_bf16(loader, f"{p}.fc1.bias", temporary=True))
+                fc1 = store_proj(to_bf16(f1w_r, temporary=True), w_fc1_all, sr_fc1_all, sm_fc1_all, i)
+                b_fc1_all[i].copy_(f1b_r.to(torch.bfloat16))
 
-                f2w = load_bf16(loader, f"{p}.fc2.weight", temporary=True)
-                fc2 = store_proj(f2w, w_fc2_all, sr_fc2_all, sm_fc2_all, i)
-                del f2w
-                b_fc2_all[i].copy_(load_bf16(loader, f"{p}.fc2.bias", temporary=True))
+                fc2 = store_proj(to_bf16(f2w_r, temporary=True), w_fc2_all, sr_fc2_all, sm_fc2_all, i)
+                b_fc2_all[i].copy_(f2b_r.to(torch.bfloat16))
+                del (
+                    ln1_w_r,
+                    ln1_b_r,
+                    ln2_w_r,
+                    ln2_b_r,
+                    qw_r,
+                    kw_r,
+                    vw_r,
+                    qb_r,
+                    kb_r,
+                    vb_r,
+                    ow_r,
+                    ob_r,
+                    f1w_r,
+                    f1b_r,
+                    f2w_r,
+                    f2b_r,
+                )
 
                 dec_layers.append(
                     DecoderLayerWeights(
@@ -478,34 +553,69 @@ class ModelWeights:
                 progress=progress,
                 progress_label="Load Nemotron-3.5-Parse RADIO vision weights",
             ) as loader:
-                cls_token = load_bf16(loader, f"{rp}.model.patch_generator.cls_token.token")
-                embedder_w = load_bf16(loader, f"{rp}.model.patch_generator.embedder.weight")
-                pos_raw = loader.load_tensor(f"{rp}.model.patch_generator.pos_embed", temporary=True).float()
+                cls_raw, emb_raw, pos_raw = loader.load_tensors(
+                    (
+                        f"{rp}.model.patch_generator.cls_token.token",
+                        f"{rp}.model.patch_generator.embedder.weight",
+                        f"{rp}.model.patch_generator.pos_embed",
+                    ),
+                    temporary=True,
+                )
+                cls_token = to_bf16(cls_raw)
+                embedder_w = to_bf16(emb_raw)
+                pos_f32 = pos_raw.float()
+                del cls_raw, emb_raw, pos_raw
                 pos_t = persistent_empty(
                     (VISION_POS_GRID, VISION_HIDDEN, VISION_POS_GRID), dtype=torch.float32, device=device
                 )
-                pos_t.copy_(pos_raw.view(VISION_POS_GRID, VISION_POS_GRID, VISION_HIDDEN).permute(0, 2, 1))
-                del pos_raw
+                pos_t.copy_(pos_f32.view(VISION_POS_GRID, VISION_POS_GRID, VISION_HIDDEN).permute(0, 2, 1))
+                del pos_f32
 
                 v_blocks: list[VisionBlockWeights] = []
                 for b in range(VISION_DEPTH):
                     bp = f"{rp}.model.blocks.{b}"
-                    n1_w = load_bf16(loader, f"{bp}.norm1.weight")
-                    n1_b = load_bf16(loader, f"{bp}.norm1.bias")
-                    qkv_w = maybe_quantize_vit(
-                        load_bf16(loader, f"{bp}.attn.qkv.weight", temporary=True), config.mxfp8_vision
+                    (
+                        n1_w_r,
+                        n1_b_r,
+                        qkv_w_r,
+                        qkv_b_r,
+                        proj_w_r,
+                        proj_b_r,
+                        n2_w_r,
+                        n2_b_r,
+                        fc1_w_r,
+                        fc1_b_r,
+                        fc2_w_r,
+                        fc2_b_r,
+                    ) = loader.load_tensors(
+                        (
+                            f"{bp}.norm1.weight",
+                            f"{bp}.norm1.bias",
+                            f"{bp}.attn.qkv.weight",
+                            f"{bp}.attn.qkv.bias",
+                            f"{bp}.attn.proj.weight",
+                            f"{bp}.attn.proj.bias",
+                            f"{bp}.norm2.weight",
+                            f"{bp}.norm2.bias",
+                            f"{bp}.mlp.fc1.weight",
+                            f"{bp}.mlp.fc1.bias",
+                            f"{bp}.mlp.fc2.weight",
+                            f"{bp}.mlp.fc2.bias",
+                        ),
+                        temporary=True,
                     )
-                    qkv_b = load_bf16(loader, f"{bp}.attn.qkv.bias")
-                    proj_w = maybe_quantize_vit(
-                        load_bf16(loader, f"{bp}.attn.proj.weight", temporary=True), config.mxfp8_vision
-                    )
-                    proj_b = load_bf16(loader, f"{bp}.attn.proj.bias")
-                    n2_w = load_bf16(loader, f"{bp}.norm2.weight")
-                    n2_b = load_bf16(loader, f"{bp}.norm2.bias")
+                    n1_w = to_bf16(n1_w_r)
+                    n1_b = to_bf16(n1_b_r)
+                    qkv_w = maybe_quantize_vit(to_bf16(qkv_w_r, temporary=True), config.mxfp8_vision)
+                    qkv_b = to_bf16(qkv_b_r)
+                    proj_w = maybe_quantize_vit(to_bf16(proj_w_r, temporary=True), config.mxfp8_vision)
+                    proj_b = to_bf16(proj_b_r)
+                    n2_w = to_bf16(n2_w_r)
+                    n2_b = to_bf16(n2_b_r)
 
-                    fc1_raw = load_bf16(loader, f"{bp}.mlp.fc1.weight", temporary=True)
-                    fc1_b_raw = load_bf16(loader, f"{bp}.mlp.fc1.bias", temporary=True)
-                    fc2_raw = load_bf16(loader, f"{bp}.mlp.fc2.weight", temporary=True)
+                    fc1_raw = to_bf16(fc1_w_r, temporary=True)
+                    fc1_b_raw = to_bf16(fc1_b_r, temporary=True)
+                    fc2_raw = to_bf16(fc2_w_r, temporary=True)
                     if config.mxfp8_vision:
                         # Zero-pad 4304 -> 4352 (34*128) for 32-aligned MXFP8; mathematically lossless.
                         fc1_pad = torch.zeros(
@@ -532,7 +642,21 @@ class ModelWeights:
                         fc1_b.copy_(fc1_b_raw)
                         del fc1_b_raw
                         fc2_w = maybe_quantize_vit(fc2_raw, False)
-                    fc2_b = load_bf16(loader, f"{bp}.mlp.fc2.bias")
+                    fc2_b = to_bf16(fc2_b_r)
+                    del (
+                        n1_w_r,
+                        n1_b_r,
+                        qkv_w_r,
+                        qkv_b_r,
+                        proj_w_r,
+                        proj_b_r,
+                        n2_w_r,
+                        n2_b_r,
+                        fc1_w_r,
+                        fc1_b_r,
+                        fc2_w_r,
+                        fc2_b_r,
+                    )
 
                     v_blocks.append(
                         VisionBlockWeights(
@@ -552,17 +676,45 @@ class ModelWeights:
                     )
 
                 # Neck projections (~15 MB total) always lossless BF16
-                c1_raw = load_bf16(loader, "encoder.conv1.weight", temporary=True).squeeze(-1).contiguous()
+                (
+                    c1_w_r,
+                    c1_b_r,
+                    ln1_w_r,
+                    ln1_b_r,
+                    c2_w_r,
+                    ln2_w_r,
+                    ln2_b_r,
+                    sum_w_r,
+                    sum_b_r,
+                    ln3_w_r,
+                    ln3_b_r,
+                ) = loader.load_tensors(
+                    (
+                        "encoder.conv1.weight",
+                        "encoder.conv1.bias",
+                        "encoder.layer_norm1.weight",
+                        "encoder.layer_norm1.bias",
+                        "encoder.conv2.weight",
+                        "encoder.layer_norm2.weight",
+                        "encoder.layer_norm2.bias",
+                        "encoder.sum_proj.weight",
+                        "encoder.sum_proj.bias",
+                        "encoder.layer_norm3.weight",
+                        "encoder.layer_norm3.bias",
+                    ),
+                    temporary=True,
+                )
+                c1_raw = to_bf16(c1_w_r, temporary=True).squeeze(-1).contiguous()
                 conv1_w = persistent_empty((HIDDEN, VISION_HIDDEN), dtype=torch.bfloat16, device=device)
                 conv1_w.copy_(c1_raw)
                 del c1_raw
-                conv1_b = load_bf16(loader, "encoder.conv1.bias")
-                ln1_w = load_bf16(loader, "encoder.layer_norm1.weight")
-                ln1_b = load_bf16(loader, "encoder.layer_norm1.bias")
+                conv1_b = to_bf16(c1_b_r)
+                ln1_w = to_bf16(ln1_w_r)
+                ln1_b = to_bf16(ln1_b_r)
 
                 # Fold conv2 [1024, 1024, 1, 4] -> [1024, 4096] (bit-exact linear over 4 horizontal tokens!)
                 c2_raw = (
-                    load_bf16(loader, "encoder.conv2.weight", temporary=True)
+                    to_bf16(c2_w_r, temporary=True)
                     .squeeze(2)
                     .permute(0, 2, 1)
                     .reshape(HIDDEN, VISION_NECK_CONV2_IN)
@@ -571,13 +723,26 @@ class ModelWeights:
                 conv2_w = persistent_empty((HIDDEN, VISION_NECK_CONV2_IN), dtype=torch.bfloat16, device=device)
                 conv2_w.copy_(c2_raw)
                 del c2_raw
-                ln2_w = load_bf16(loader, "encoder.layer_norm2.weight")
-                ln2_b = load_bf16(loader, "encoder.layer_norm2.bias")
+                ln2_w = to_bf16(ln2_w_r)
+                ln2_b = to_bf16(ln2_b_r)
 
-                sum_w = load_bf16(loader, "encoder.sum_proj.weight")
-                sum_b = load_bf16(loader, "encoder.sum_proj.bias")
-                ln3_w = load_bf16(loader, "encoder.layer_norm3.weight")
-                ln3_b = load_bf16(loader, "encoder.layer_norm3.bias")
+                sum_w = to_bf16(sum_w_r)
+                sum_b = to_bf16(sum_b_r)
+                ln3_w = to_bf16(ln3_w_r)
+                ln3_b = to_bf16(ln3_b_r)
+                del (
+                    c1_w_r,
+                    c1_b_r,
+                    ln1_w_r,
+                    ln1_b_r,
+                    c2_w_r,
+                    ln2_w_r,
+                    ln2_b_r,
+                    sum_w_r,
+                    sum_b_r,
+                    ln3_w_r,
+                    ln3_b_r,
+                )
 
                 vision_weights = VisionWeights(
                     config=config.vision,

@@ -244,6 +244,14 @@ def test_vision_tp8_and_tp16_scratch_and_weight_sharding(monkeypatch):
             tensor = fake_tensors[name]
             return tensor[extent].clone() if extent is not None else tensor.clone()
 
+        def load_tensors(self, names, *, extents=None, temporary=False):
+            if extents is None:
+                extents = (None,) * len(names)
+            return tuple(
+                self.load_tensor(name, extent=extent, temporary=temporary)
+                for name, extent in zip(names, extents, strict=True)
+            )
+
     monkeypatch.setattr(vision_mod, "DirectWeightLoader", FakeLoader)
     monkeypatch.setattr(vision_mod, "persistent_copy", lambda tensor: tensor.clone())
 

@@ -271,3 +271,84 @@ def test_mistral5_quantize_draft_head_forwards_norm_importance(monkeypatch) -> N
     assert load_calls[0][1] == "nvfp4"
     assert load_calls[0][2] is norm_w
     assert loaded.mtp is not None and loaded.mtp.draft_head == "quantized-draft-head"
+
+
+def test_nvfp4_draft_projection_tensor_fp8_recovers_weight_scale_and_validates(monkeypatch) -> None:
+    """nvfp4_draft_projection dequantizes TensorFP8Weight via output_scale / input_scale without BF16 materialization."""
+    import b12x.gemm.blockscaled as bs
+    import b12x.quantization as bq
+    from hyperflare_recipes.components.tensor_fp8 import TensorFP8Weight
+    from hyperflare_recipes.components.vocabulary import nvfp4_draft_projection
+
+    monkeypatch.setattr(bq, "swizzle_block_scale", lambda scales, allocate=None: scales.clone())
+    monkeypatch.setattr(
+        bs,
+        "pack_weight",
+        lambda values, scales, *, recipe, global_scale, global_scale_kind, allocate=None: SimpleNamespace(
+            values=values,
+            scales=scales,
+            global_scale=global_scale,
+            recipe=recipe,
+            out_features=values.shape[0],
+            in_features=values.shape[1] * 2,
+        ),
+    )
+
+    rows, cols = 64, 128
+    gen = torch.Generator().manual_seed(17)
+    vals_fp8 = (torch.randn((rows, cols), generator=gen) * 1.5).clamp(-6.0, 6.0).to(torch.float8_e4m3fn)
+    weight_scale = 0.00488
+    input_scale = 0.145
+    output_scale = torch.tensor([weight_scale * input_scale], dtype=torch.float32)
+    packed = SimpleNamespace(
+        values=vals_fp8,
+        output_scale=output_scale,
+        in_features=cols,
+        padded_in_features=cols,
+        out_features=rows,
+    )
+    weight = TensorFP8Weight(packed=packed, input_scale=torch.tensor(input_scale, dtype=torch.float32))
+
+    # Quantize with channel importance and verify scale recovery against true W = vals_fp8 * weight_scale.
+    norm_w = torch.full((cols,), 2.0, dtype=torch.bfloat16)
+    norm_w[[3, 19, 35, 67]] = 12.0
+    imp = norm_channel_importance(norm_w)
+
+    q_uniform = nvfp4_draft_projection(weight, rows_per_chunk=32)
+    q_weighted = nvfp4_draft_projection(weight, rows_per_chunk=32, channel_importance=imp)
+    ref = vals_fp8.float() * weight_scale
+
+    deq_uniform = _dequantize_packed_nvfp4(q_uniform.values, q_uniform.scales, q_uniform.global_scale).view(rows, cols)
+    deq_weighted = _dequantize_packed_nvfp4(q_weighted.values, q_weighted.scales, q_weighted.global_scale).view(rows, cols)
+
+    # Confirm weight_scale (not combined output_scale) was recovered: cosine and relative norm match closely.
+    cos = torch.nn.functional.cosine_similarity(deq_uniform.flatten(), ref.flatten(), dim=0).item()
+    assert cos > 0.99
+    assert abs(deq_uniform.norm().item() / ref.norm().item() - 1.0) < 0.05
+    # Importance-weighted MSE does not worsen weighted error vs uniform search.
+    wmse_u = ((deq_uniform - ref).pow(2) * imp.unsqueeze(0)).mean().item()
+    wmse_w = ((deq_weighted - ref).pow(2) * imp.unsqueeze(0)).mean().item()
+    assert wmse_w <= wmse_u
+
+    # Negative validation checks: unsupported weight type, non-64 rows, and non-positive scales.
+    with pytest.raises(ValueError, match="BF16, MXFP8LinearWeight, BlockFP8Weight, or TensorFP8Weight"):
+        nvfp4_draft_projection(SimpleNamespace(out_features=rows, in_features=cols))
+    bad_rows = TensorFP8Weight(
+        packed=SimpleNamespace(
+            values=torch.zeros((32, cols), dtype=torch.float8_e4m3fn),
+            output_scale=output_scale,
+            in_features=cols,
+            padded_in_features=cols,
+            out_features=32,
+        ),
+        input_scale=torch.tensor(input_scale, dtype=torch.float32),
+    )
+    with pytest.raises(ValueError, match="64-aligned rows"):
+        nvfp4_draft_projection(bad_rows)
+
+    bad_scale = TensorFP8Weight(
+        packed=packed,
+        input_scale=torch.tensor(0.0, dtype=torch.float32),
+    )
+    with pytest.raises(ValueError, match="finite positive tensor-FP8 scales"):
+        nvfp4_draft_projection(bad_scale)

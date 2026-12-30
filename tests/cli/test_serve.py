@@ -324,8 +324,10 @@ def test_diagnostic_admission_uses_backed_rows_without_changing_export(
 
 
 def test_diagnostic_admission_rejects_insufficient_execution_backing():
+    # Four requests need 16 execution rows. The backing leaves no room for reserved row zero.
     model = types.SimpleNamespace(max_active=4,
-        server_config={"model_contract": {"graphs": [{"state_rows_per_request": 4}]}},
+        server_config={"pages": 160, "snapshots": 4, "state_rows": 21,
+                       "model_contract": {"graphs": [{"state_rows_per_request": 4}]}},
         buffers={"memory_capacity": types.SimpleNamespace(cpu=lambda: types.SimpleNamespace(
             tolist=lambda: [16, 160]))})
     with pytest.raises(serve.PreparationError, match="cannot hold"):

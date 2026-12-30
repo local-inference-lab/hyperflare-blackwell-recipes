@@ -20,7 +20,6 @@ from hyperflare_recipes.components.prompt_logprobs import (
     terminal_prefill_capacities as _terminal_prefill_capacities,
 )
 
-from hyperflare_recipes.components.dflash2 import PreparedContext
 from ignition.components.capacity import (
     parallel_speculative_shapes, batch_capacities, prefill_capacities,
     request_capacity, speculative_token_capacity, serving_modes,
@@ -48,6 +47,7 @@ from hyperflare_recipes.components.grammar_delivery import attach_recipe_grammar
 from hyperflare_recipes.components.paged_generation import PreparedGeneration
 from hyperflare_recipes.components.paged_maintenance import PreparedMaintenance
 from hyperflare_recipes.components.paged_resume import PreparedResume
+from hyperflare_recipes.components.paged_state import validate_kv_cache_dtype
 from ignition.components.sampling import AdmissionBuffers, DeviceRequestState
 from ignition.components.state_transfer import StateCommands
 from ignition.preparation.capture import capture_forwards
@@ -72,7 +72,7 @@ from ignition.progress import phase
 from ignition.components.vision_state import PrefillVisionInputs, VisionState
 from hyperflare_recipes.recipes.qwen38.vision import PreparedVision, VisionMetadata, VisionScratch
 
-from .config import PAGE_TOKENS
+from .config import ModelConfig, PAGE_TOKENS
 from .contract import PATCH_CAPACITIES, prepare as prepare_contract
 from .decoder import PreparedDecoder, Scratch
 from .frontend import chat_template_asset, chat_template_patch
@@ -81,8 +81,8 @@ from .vision_state import (
     FEATURES, IMAGE_TOKEN_ID, VIDEO_TOKEN_ID, PreparedVisionGeneration, VisionInputs, vision_math_mode,
 )
 from .weights import ModelWeights
-from .dflash import SpeculativePreparation
-from .recipe import Qwen38DenseParameters, RECIPE
+from .dflash import SpeculativePreparation, context_factory
+from .recipe import FP8_PAGE_BYTES, Qwen38DenseParameters, RECIPE
 from ignition.parameters import VisionParameters
 from ignition.preparation.bootstrap import BasePreparationConfig
 
@@ -101,6 +101,10 @@ class PreparationConfig(BasePreparationConfig):
     benchmark_selection: BenchmarkSelection | None = None
     draft_snapshot: Path | None = None
     sampling_defaults: SamplingDefaults | dict | None = None
+
+    @property
+    def kv_cache_dtype(self) -> str:
+        return "fp8" if self.parameters.kv_cache_dtype is None else self.parameters.kv_cache_dtype.dtype
 
     @property
     def native_dense_activations(self) -> bool:
@@ -169,6 +173,7 @@ class PreparationConfig(BasePreparationConfig):
             raise TypeError("Qwen 3.8 Dense PreparationConfig requires Qwen38DenseParameters")
         if self.sampling_defaults is not None and not isinstance(self.sampling_defaults, (SamplingDefaults, dict)):
             raise TypeError("Qwen dense PreparationConfig requires SamplingDefaults or dict")
+        validate_kv_cache_dtype(self.kv_cache_dtype)
         if self.mtp_only and (not self.mtp
                 or max(self.speculative_widths, default=1) <= 1 or self.speculative_fixed_width == 1):
             raise ValueError("--mtp-only requires enabled learned speculation with positive draft depth")
@@ -215,9 +220,9 @@ class PreparationConfig(BasePreparationConfig):
         if self.draft_head_quantization not in (None, "mxfp8", "nvfp4"):
             raise ValueError("draft head quantization must be mxfp8 or nvfp4")
         if self.draft_head_quantization is not None and not self.mtp:
-            raise ValueError("draft head quantization requires DFlash2")
+            raise ValueError("draft head quantization requires DFlash or DFlash2")
         if self.mtp and self.draft_snapshot is None:
-            raise ValueError("Qwen DFlash2 preparation requires a draft checkpoint")
+            raise ValueError("Qwen DFlash/DFlash2 preparation requires a draft checkpoint")
         parallel_speculative_shapes(self.max_active, self.speculative_widths, self.speculative_token_capacity,
             self.speculative_graph_budget or 64, fixed_width=self.speculative_fixed_width)
         if self.speculative_fixed_width is not None and self.speculative_fixed_width not in self.speculative_widths:
@@ -260,7 +265,7 @@ class PreparationConfig(BasePreparationConfig):
 
 
 def session_identity(*, config, headers, draft, draft_headers, draft_block_size, study_widths,
-                     online_mxfp8, draft_head_quantization, vision=None):
+                     online_mxfp8, draft_head_quantization, vision=None, kv_cache_dtype="fp8"):
     """Tuning identity of one preparation.
 
     ``vision`` is the prepared image declaration, or ``None`` for a text-only
@@ -271,6 +276,7 @@ def session_identity(*, config, headers, draft, draft_headers, draft_block_size,
     """
     return hashlib.sha256(json.dumps({
         "config": config, "headers": headers,
+        **({} if kv_cache_dtype == "fp8" else {"kv_cache_dtype": kv_cache_dtype}),
         "draft": draft,
         "draft_headers": draft_headers,
         "draft_block_size": draft_block_size,
@@ -329,7 +335,7 @@ _weight_aliases = _declared_weight_aliases
 
 
 def _resolve_sampling_defaults(config: PreparationConfig, model_config) -> dict:
-    """Resolve explicit sampling defaults or match canonical 27B/0.8B geometry fail-closed."""
+    """Resolve explicit sampling defaults or match canonical 27B/9B/4B/2B/0.8B geometry fail-closed."""
     if config.sampling_defaults is not None:
         if isinstance(config.sampling_defaults, SamplingDefaults):
             return config.sampling_defaults.as_dict()
@@ -337,16 +343,36 @@ def _resolve_sampling_defaults(config: PreparationConfig, model_config) -> dict:
     from .recipe import (
         CANONICAL_08B_GEOMETRY,
         CANONICAL_27B_GEOMETRY,
+        CANONICAL_2B_GEOMETRY,
+        CANONICAL_4B_GEOMETRY,
+        CANONICAL_9B_GEOMETRY,
         QWEN35_08B_RECIPE,
+        QWEN35_DENSE_RECIPE,
         _text_config_geometry,
     )
 
     geometry = _text_config_geometry(model_config.text)
     if geometry == CANONICAL_27B_GEOMETRY:
         return RECIPE.sampling_defaults.as_dict()
+    if geometry in (CANONICAL_2B_GEOMETRY, CANONICAL_4B_GEOMETRY, CANONICAL_9B_GEOMETRY):
+        return QWEN35_DENSE_RECIPE.sampling_defaults.as_dict()
     if geometry == CANONICAL_08B_GEOMETRY:
         return QWEN35_08B_RECIPE.sampling_defaults.as_dict()
     raise ValueError(f"sampling_defaults must be provided for non-canonical Qwen dense geometry {geometry}")
+
+
+def validate_nvfp4_readers(model, *, prefill_tokens, widths):
+    """Require both b12x readers for the checkpoint's full-attention geometry."""
+    from b12x.attention import paged_decode, paged_nvfp4
+
+    text = model.text
+    geometry = dict(num_q_heads=text["num_attention_heads"], num_kv_heads=text["num_key_value_heads"],
+                    head_dim_qk=text["head_dim"], head_dim_vo=text["head_dim"], page_size=PAGE_TOKENS)
+    if not paged_nvfp4.supports(kv_format="nvfp4_4o6k", max_q_per_req=prefill_tokens, **geometry):
+        raise ValueError(f"Qwen dense requires b12x NVFP4 prefill/extend reads for {geometry}")
+    for width in widths:
+        if not paged_decode.supports(kv_dtype="nvfp4_4o6k", max_q_per_req=width, **geometry):
+            raise ValueError(f"Qwen dense requires b12x NVFP4 decode/verify reads for width={width}, {geometry}")
 
 
 @torch.no_grad()
@@ -356,24 +382,39 @@ def prepare(snapshot, config, *, progress=None, core_storage):
 
     snapshot = Path(snapshot).resolve()
     device = torch.device("cuda", config.device)
+    study_widths = (() if config.benchmark_selection is None
+                    else config.benchmark_selection.selected_study_widths)
+    shapes = config.speculative_shapes
+    model_config = None
+    if config.kv_cache_dtype == "nvfp4":
+        model_config = ModelConfig.load(snapshot, vision=config.image_concurrency > 0)
+        validate_nvfp4_readers(
+            model_config,
+            prefill_tokens=max(config.prefill_chunk_size, config.mixed_max_tokens, config.packed_prefill_max_tokens),
+            widths=sorted({1, *study_widths, *(width for _, width in shapes)}),
+        )
+        if page_bytes(model_config) != FP8_PAGE_BYTES:
+            raise ValueError("Qwen dense checkpoint KV geometry differs from the NVFP4 page budget")
+        if torch.cuda.get_device_capability(device) not in ((12, 0), (12, 1)):
+            raise ValueError("Qwen dense --kv-cache-dtype nvfp4 requires SM120 or SM121")
+        model_config = replace(model_config, kv_cache_dtype=config.kv_cache_dtype)
     torch.cuda.set_device(device)
     draft_snapshot = Path(config.draft_snapshot).resolve() if config.mtp else None
     with phase(progress, "Inspect checkpoint"):
         manifest = inspect_indexed_checkpoint(snapshot)
         validate_max_position_embeddings(snapshot, config.context, recipe="Qwen3.8 Dense")
         if config.mtp:
-            validate_max_position_embeddings(draft_snapshot, config.context, recipe="Qwen3.8 Dense DFlash2")
+            validate_max_position_embeddings(draft_snapshot, config.context, recipe="Qwen Dense Draft")
         draft_headers = ([s.header_sha256 for s in inspect_indexed_checkpoint(draft_snapshot).shards]
                          if config.mtp else [])
     with core_storage.transient():
         weights = ModelWeights.load(manifest, device, progress=progress, mtp=config.mtp,
             draft_snapshot=draft_snapshot, online_mxfp8=config.online_mxfp8,
             draft_head_quantization=config.draft_head_quantization,
-            vision=config.image_concurrency > 0)
+            vision=config.image_concurrency > 0, config=model_config)
     release_unused()
-    study_widths = (() if config.benchmark_selection is None
-                    else config.benchmark_selection.selected_study_widths)
     verification_width = max((config.verification_width, *study_widths))
+    bytes_per_page = page_bytes(weights.config, mtp=config.mtp)
     patches = PATCH_CAPACITIES if config.image_concurrency else ()
     layout = continuation_layout(weights.config, mtp=config.mtp,
         verification_width=verification_width, rotary_offset=bool(patches))
@@ -381,7 +422,6 @@ def prepare(snapshot, config, *, progress=None, core_storage):
     if snapshots < 1:
         raise ValueError("snapshot budget must hold a complete Qwen dense continuation")
     slots, blocks = request_capacity(config.max_active), config.context // PAGE_TOKENS
-    shapes = config.speculative_shapes
     decode_tokens = config.decode_tokens
     state_rows = slots + snapshots
     pages = config.prefill_chunk_size // PAGE_TOKENS + 2 * slots
@@ -389,7 +429,7 @@ def prepare(snapshot, config, *, progress=None, core_storage):
     with phase(progress, "Allocate model state"):
         pool = ContinuationPool.for_model(weights.config, state_rows + 1, pages, device,
             mtp=config.mtp, verification_width=verification_width, rotary_offset=bool(patches),
-            storage=core_storage, maximum_pages=total_memory // page_bytes(weights.config, mtp=config.mtp),
+            storage=core_storage, maximum_pages=total_memory // bytes_per_page,
             maximum_rows=total_memory // layout.row_bytes, backed_slots=min(state_rows + 1, 1 + 2 * slots))
         vocabulary = weights.config.vocabulary
         requests = DeviceRequestState.allocate(device, vocab_size=vocabulary, capacity=slots)
@@ -414,6 +454,7 @@ def prepare(snapshot, config, *, progress=None, core_storage):
             draft_headers=draft_headers,
             draft_block_size=config.verification_width if config.mtp else None,
             study_widths=study_widths, online_mxfp8=config.online_mxfp8,
+            kv_cache_dtype=config.kv_cache_dtype,
             draft_head_quantization=config.draft_head_quantization,
             vision=(None if not patches else {"image_slots": config.image_concurrency,
                                               "patch_capacities": patches}))
@@ -510,8 +551,8 @@ def prepare(snapshot, config, *, progress=None, core_storage):
                             vision_state=prefill_vision, sample=sample)
                         batch = prepare_batch(inputs, requests, m, mode=mode, shard=weights.shard, pool=pool,
                             validate_prefill=None if prefill_vision is None else prefill_vision.validate_prefill)
-                        context = (partial(PreparedContext, runtime=None, coordinator=None,
-                            compact_prefill=mode == "prefill") if enabled else None)
+                        context = (context_factory(mode_weights, compact_prefill=mode == "prefill")
+                            if enabled else None)
                         # Retain DFlash2 prefill absorption on non-terminal chunks so draft KV rings
                         # remain complete at any dynamically selected prefix checkpoint cut.
                         forward = PreparedGeneration(decoder, batch, completion, frame, sequence, runtime=None,
@@ -555,7 +596,7 @@ def prepare(snapshot, config, *, progress=None, core_storage):
                     pool=pool,
                     validate_prefill=None,
                 )
-                context = partial(PreparedContext, runtime=None, coordinator=None, compact_prefill=False) if enabled else None
+                context = context_factory(mode_weights, compact_prefill=False) if enabled else None
                 forward = PreparedGeneration(
                     decoder,
                     batch,
@@ -776,8 +817,9 @@ def prepare(snapshot, config, *, progress=None, core_storage):
         mapped_host_bytes=0, offloaded_bytes=0, continuation_bytes=pool.backing.nbytes, state_rows=state_rows,
         preparation_state_rows=int(pool.memory_capacity[0].item()),
         preparation_state_bytes=int(pool.memory_capacity[0].item()) * layout.row_bytes,
-        pages=pages, page_bytes=page_bytes(weights.config, mtp=config.mtp), page_tokens=PAGE_TOKENS,
-        kv_bytes=pages * page_bytes(weights.config, mtp=config.mtp), completion_output_bytes=completion.nbytes, operator_scratch_bytes=arena.nbytes, graphs=len(graphs),
+        pages=pages, page_bytes=bytes_per_page, page_tokens=PAGE_TOKENS,
+        kv_dtype="nvfp4_4o6k" if config.kv_cache_dtype == "nvfp4" else "float8_e4m3fn",
+        kv_bytes=pages * bytes_per_page, completion_output_bytes=completion.nbytes, operator_scratch_bytes=arena.nbytes, graphs=len(graphs),
         prefill_capacities=prefill_sizes, free_device_bytes=free, total_device_bytes=total,
         headroom_bytes=config.headroom_bytes, tuning=tuning, compiled_decoder=config.compile_decoder,
         speculative_shapes=shapes, speculative_round_shapes=config.speculative_round_shapes,

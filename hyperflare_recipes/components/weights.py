@@ -252,7 +252,20 @@ for _container, _fields in (
      ('packed', 'w13_scales', 'w2_scales')),
     ('b12x.moe.fused_moe._impl.B12XFP4ExpertWeights',
      ('a1_gscale', 'w1_fp4', 'w1_blockscale', 'w1_alphas',
-      'a2_gscale', 'w2_fp4', 'w2_blockscale', 'w2_alphas')),
+      'a2_gscale', 'w2_fp4', 'w2_blockscale', 'w2_alphas',
+      'nvfp4_csf')),
+    ('b12x._lib.quant.nvfp4_csf.Nvfp4CsfDecoder',
+     ('first', 'second', 'indexed_scales')),
+    ('b12x._lib.quant.nvfp4_csf.Nvfp4CsfBatch',
+     ('fixed', 'exceptions', 'task_offsets', 'value_lut')),
+    ('b12x._lib.quant.csf_blocks.Nvfp4CompactBlockPlane',
+     ('scales', 'value_lut')),
+    ('b12x._lib.quant.csf_blocks.CsfBlockPayload',
+     ('storage',)),
+    ('b12x._lib.quant.csf_blocks.CsfBlockScales',
+     ('storage',)),
+    ('b12x._lib.quant.nvfp4_csf_indexed.IndexedNvfp4Scales',
+     ('storage',)),
     ('b12x.moe.fused_moe.weights.PreparedExperts', ('_impl',)),
     ('b12x.moe._shared.kernels.w4a16.prepare.TrellisWeightState',
      ('gate_suh', 'up_suh', 'intermediate_rotations', 'intermediate_sign_table',
@@ -977,19 +990,21 @@ def quantize_bf16_linear_as_q8_0(weight, *, chunk_rows=8192, allocate=None):
                          f" and an 8-aligned output row count, got {tuple(weight.shape)}")
     if type(chunk_rows) is not int or chunk_rows < 1:
         raise ValueError("Q8_0 conversion requires a positive integer chunk_rows")
-    if not bool(torch.isfinite(weight).all()):
-        raise ValueError("Q8_0 conversion requires finite BF16 weights")
     rows, columns = weight.shape
     per_row = columns // 32
     blocks = torch.empty((rows, per_row, 34), dtype=torch.uint8, device=weight.device)
+    all_source_finite = torch.ones((), dtype=torch.bool, device=weight.device)
+    all_scale_finite = torch.ones((), dtype=torch.bool, device=weight.device)
     for start in range(0, rows, chunk_rows):
         stop = min(start + chunk_rows, rows)
         count = stop - start
         source = weight[start:stop].float().reshape(count, per_row, 32)
         amax = source.abs().amax(-1)
+        # torch.amax propagates both NaN and +Inf, so checking the 32x-smaller amax
+        # avoids a full-matrix HBM pass over weight while preserving exact nonfinite detection.
+        all_source_finite = all_source_finite & torch.isfinite(amax).all()
         scale = (amax / 127).to(torch.float16)
-        if not bool(torch.isfinite(scale).all()):
-            raise ValueError("Q8_0 conversion requires block scales representable in FP16")
+        all_scale_finite = all_scale_finite & torch.isfinite(scale).all()
         stored = scale.float()
         divisor = torch.where(stored > 0, stored, torch.ones_like(stored))
         scaled = source / divisor[..., None]
@@ -997,6 +1012,11 @@ def quantize_bf16_linear_as_q8_0(weight, *, chunk_rows=8192, allocate=None):
         values = torch.where(stored[..., None] > 0, values, torch.zeros_like(values))
         blocks[start:stop, ..., :2] = scale.view(torch.uint8).reshape(count, per_row, 2)
         blocks[start:stop, ..., 2:] = values.to(torch.int8).view(torch.uint8)
+    source_ok, scale_ok = torch.stack((all_source_finite, all_scale_finite)).tolist()
+    if not source_ok:
+        raise ValueError("Q8_0 conversion requires finite BF16 weights")
+    if not scale_ok:
+        raise ValueError("Q8_0 conversion requires block scales representable in FP16")
     return pack_weight(blocks, recipe="q8_0", allocate=persistent_empty if allocate is None else allocate)
 
 
@@ -1046,6 +1066,36 @@ def _release_unused_contexts(device):
                 and driver.cuDevicePrimaryCtxGetState(handle, ctypes.byref(flags), ctypes.byref(active)) == 0
                 and active.value):
             driver.cuDevicePrimaryCtxReset_v2(handle)
+
+
+_BF16_NVFP4_STAGE_BUDGET_BYTES = 128 << 20
+_BF16_NVFP4_MAX_BATCH_EXPERTS = 16
+
+
+def _bf16_nvfp4_stage_batch_size(
+    count: int,
+    hidden_size: int,
+    local: int,
+    padded: int,
+) -> int:
+    """Choose the number of BF16 experts staged per transfer batch within the staging budget."""
+    if count <= 0:
+        return 0
+    # When local == padded, down transfers directly into the contiguous down buffer;
+    # otherwise an extra (hidden_size, local) staging slice avoids strided copies.
+    stage_cols = 3 * padded + (local if local < padded else 0)
+    per_expert_bytes = 2 * hidden_size * stage_cols
+    if per_expert_bytes <= 0:
+        return min(count, _BF16_NVFP4_MAX_BATCH_EXPERTS)
+    return min(count, _BF16_NVFP4_MAX_BATCH_EXPERTS, max(1, _BF16_NVFP4_STAGE_BUDGET_BYTES // per_expert_bytes))
+
+
+def _bf16_batch_amax(tensor):
+    """Per-expert abs-max without allocating a full-batch ``.abs()`` temporary."""
+    import torch
+
+    lo, hi = torch.aminmax(tensor.flatten(1), dim=1)
+    return torch.maximum(hi, -lo).float()
 
 
 class DirectWeightLoader:
@@ -1378,7 +1428,9 @@ class DirectWeightLoader:
             bits.append(int(scalar.reshape(()).view(torch.int32).item()))
         return tuple(bits)
 
-    def _load_tensor_fp8_group(self, prefixes, *, row_ranges=None, columns=None, temporary=False):
+    def _load_tensor_fp8_group(self, prefixes, *, row_ranges=None, columns=None, temporary=False, row_alignment=1):
+        if type(row_alignment) is not int or row_alignment <= 0:
+            raise ValueError("row_alignment must be a positive integer")
         import torch
         from b12x.gemm.blockscaled import pack_weight
         from hyperflare_recipes.components.tensor_fp8 import TensorFP8Weight
@@ -1403,11 +1455,16 @@ class DirectWeightLoader:
             elif c1 - c0 != logical_k:
                 raise ValueError("fused tensor-FP8 projections must share input width")
             parts.append((prefix, source, r0, r1, c0, c1))
-        total_rows = sum(r1 - r0 for _, _, r0, r1, _, _ in parts)
+        raw_rows = sum(r1 - r0 for _, _, r0, r1, _, _ in parts)
+        total_rows = (raw_rows + row_alignment - 1) // row_alignment * row_alignment
         empty = torch.empty if temporary else persistent_empty
+        zeros = torch.zeros if temporary else persistent_zeros
         allocate = None if temporary else persistent_empty
-        values = (torch.empty if logical_k % 128 else empty)(
-            (total_rows, logical_k), dtype=torch.float8_e4m3fn, device=self.device)
+        if logical_k % 128:
+            values_alloc = torch.zeros if total_rows > raw_rows else torch.empty
+        else:
+            values_alloc = zeros if total_rows > raw_rows else empty
+        values = values_alloc((total_rows, logical_k), dtype=torch.float8_e4m3fn, device=self.device)
         offset = 0
         provenance_sources = []
         for prefix, source, r0, r1, c0, c1 in parts:
@@ -1418,16 +1475,12 @@ class DirectWeightLoader:
         scales = []
         for suffix in ("weight_scale", "input_scale"):
             scalar = self._sources[f"{prefixes[0]}.{suffix}"]
-            if scalar.dtype != torch.float32 or scalar.numel() != 1:
-                raise ValueError(f"{prefixes[0]}.{suffix} must be a positive finite FP32 scalar")
             scale = (torch.empty if suffix == "weight_scale" else empty)(
                 scalar.shape, dtype=torch.float32, device=self.device)
             self._copy(scale, scalar)
             scales.append(scale)
         self._session.flush()
-        for suffix, scale in zip(("weight_scale", "input_scale"), scales, strict=True):
-            if not bool((torch.isfinite(scale) & (scale > 0)).all()):
-                raise ValueError(f"{prefixes[0]}.{suffix} must be a positive finite FP32 scalar")
+        # _tensor_fp8_calibration(prefixes[0]) already validated finite positive FP32 scalars on CPU.
         weight_scale, input_scale = (scale.reshape(()) for scale in scales)
         from ignition.preparation import provenance
 
@@ -1617,8 +1670,8 @@ class DirectWeightLoader:
         if type(row_alignment) is not int or row_alignment <= 0:
             raise ValueError("row_alignment must be a positive integer")
         fmt = formats[0]
-        if row_alignment != 1 and fmt not in ("mxfp8", "mxfp4", "nvfp4"):
-            raise ValueError("row_alignment is only supported for MXFP8, MXFP4, and NVFP4 linear groups")
+        if row_alignment != 1 and fmt not in ("mxfp8", "mxfp4", "nvfp4", "tensor_fp8"):
+            raise ValueError("row_alignment is only supported for MXFP8, MXFP4, NVFP4, and tensor-FP8 linear groups")
         import torch
         from b12x.gemm.blockscaled import pack_weight
         empty = torch.empty if temporary else persistent_empty
@@ -1673,8 +1726,13 @@ class DirectWeightLoader:
                 concatenation_axis=0 if len(sources) > 1 else None, statistics_domain="tensor")
             return values if scales is None else BlockFP8Weight(values, scales)
         if fmt == "tensor_fp8":
-            return self._load_tensor_fp8_group(prefixes, row_ranges=tuple(row_ranges), columns=column_range,
-                                               temporary=temporary)
+            return self._load_tensor_fp8_group(
+                prefixes,
+                row_ranges=tuple(row_ranges),
+                columns=column_range,
+                temporary=temporary,
+                row_alignment=row_alignment,
+            )
         if fmt == "nvfp4":
             return self._load_nvfp4_group(
                 prefixes,
@@ -1814,13 +1872,13 @@ class DirectWeightLoader:
         Supports both separate ``{up,gate,down}_proj.weight`` and fused
         ``gate_up_proj`` (``[E, 2*I, H]`` with ``[gate, up]``) + ``down_proj``
         (``[E, H, I]``) layouts. Gate and up share one global scale per expert
-        shard; down has its own. Staging holds one expert. Zero intermediate
-        channels align packed W4A16 tiles without changing the live channels or
-        their TP partition. CSF compression requires two caller-owned scale
-        expansion buffers.
+        shard; down has its own. Staging batches experts within a 128 MiB
+        budget to amortize direct-transfer flushes and host finiteness checks.
+        Zero intermediate channels align packed W4A16 tiles without changing the
+        live channels or their TP partition. CSF compression requires two
+        caller-owned scale expansion buffers.
         """
         import torch
-        from flashinfer import fp4_quantize
         from b12x.moe import fused_moe as moe
         from ignition.preparation.tensor_metadata import record_numeric_tensor
 
@@ -1869,43 +1927,126 @@ class DirectWeightLoader:
         s13 = scale_empty((count, 2 * padded, hidden_size // 16), dtype=torch.float8_e4m3fn, device=self.device)
         s2 = scale_empty((count, hidden_size, padded // 16), dtype=torch.float8_e4m3fn, device=self.device)
         g13, g2 = (scale_empty((count,), dtype=torch.float32, device=self.device) for _ in range(2))
-        up_gate = torch.zeros((2 * padded, hidden_size), dtype=torch.bfloat16, device=self.device)
-        down = torch.zeros((hidden_size, padded), dtype=torch.bfloat16, device=self.device)
-        down_stage = torch.empty((hidden_size, local), dtype=torch.bfloat16, device=self.device)
-        stream = torch.cuda.current_stream(self.device)
-        stream.synchronize()
-        for out_index, expert in enumerate(ids):
+        def _copy_expert(b: int, expert_idx: int, up_gate, down, down_stage) -> None:
+            expert = ids[expert_idx]
             if fused:
                 # Fused gate_up_proj stores [gate, up]; w13_layout="w13" expects [up, gate].
-                self._copy(up_gate[:local], sources["gate_up"][expert, intermediate_size + first:intermediate_size + last])
-                self._copy(up_gate[padded:padded + local], sources["gate_up"][expert, first:last])
+                self._copy(up_gate[b, :local], sources["gate_up"][expert, intermediate_size + first:intermediate_size + last])
+                self._copy(up_gate[b, padded:padded + local], sources["gate_up"][expert, first:last])
             else:
-                self._copy(up_gate[:local], sources["up"][expert, first:last])
-                self._copy(up_gate[padded:padded + local], sources["gate"][expert, first:last])
-            self._copy(down_stage, sources["down"][expert, :, first:last])
-            self._session.flush()
-            down[:, :local].copy_(down_stage)
-            for source, values, scales, gains in ((up_gate, w13, s13, g13), (down, w2, s2, g2)):
-                # Per-expert gain uses the local TP shard's amax because each rank transfers
-                # only its intermediate slice; multi-TP exports treat these experts as Opaque.
-                amax = source.abs().amax().float()
-                if not bool(torch.isfinite(amax)):
-                    raise ValueError(f"{prefix}: expert {expert} contains nonfinite BF16 weights")
-                gain = torch.where(amax > 0, (amax / (448 * 6)).clamp_min(torch.finfo(torch.float32).tiny), 1.)
-                packed, blocks = fp4_quantize(source, gain.reciprocal().reshape(1),
-                    sf_vec_size=16, sf_use_ue8m0=False, is_sf_swizzled_layout=True,
-                    nvfp4_4over6=None)
-                values[out_index].copy_(packed)
-                scales[out_index].copy_(blocks.view(torch.float8_e4m3fn))
-                gains[out_index].copy_(gain)
-            # Direct transfers may use another stream; finish quantization before reusing staging.
-            stream.synchronize()
-        del up_gate, down, down_stage, source, packed, blocks
+                self._copy(up_gate[b, :local], sources["up"][expert, first:last])
+                self._copy(up_gate[b, padded:padded + local], sources["gate"][expert, first:last])
+            self._copy(
+                down[b] if down_stage is None else down_stage[b],
+                sources["down"][expert, :, first:last],
+            )
+
+        self._stage_and_quantize_bf16_experts_as_nvfp4(
+            count=count,
+            hidden_size=hidden_size,
+            local=local,
+            padded=padded,
+            w13=w13,
+            w2=w2,
+            s13=s13,
+            s2=s2,
+            g13=g13,
+            g2=g2,
+            copy_expert=_copy_expert,
+            is_sf_swizzled_layout=True,
+            nonfinite_error=lambda bad_index: f"{prefix}: expert {ids[bad_index]} contains nonfinite BF16 weights",
+        )
         for tensor in (w13, w2, s13, s2, g13, g2):
             record_numeric_tensor(tensor)
         return prepare_experts_weights(plan=plan, weights=moe.PackedWeights(
             w13=w13, w2=w2, w13_block_scales=s13, w2_block_scales=s2,
             w13_global_scales=g13, w2_global_scales=g2), scale_scratch=scale_scratch, allocate=persistent_empty)
+
+    def _stage_and_quantize_bf16_experts_as_nvfp4(
+        self,
+        *,
+        count: int,
+        hidden_size: int,
+        local: int,
+        padded: int,
+        w13,
+        w2,
+        s13,
+        s2,
+        g13,
+        g2,
+        copy_expert,
+        is_sf_swizzled_layout: bool,
+        nonfinite_error,
+    ) -> None:
+        """Stage BF16 experts in bounded batches and quantize directly into NVFP4 buffers."""
+        import torch
+        from flashinfer import fp4_quantize
+
+        batch_size = _bf16_nvfp4_stage_batch_size(count, hidden_size, local, padded)
+        if batch_size <= 0:
+            return
+        up_gate = torch.empty((batch_size, 2 * padded, hidden_size), dtype=torch.bfloat16, device=self.device)
+        down = torch.empty((batch_size, hidden_size, padded), dtype=torch.bfloat16, device=self.device)
+        if local < padded:
+            up_gate[:, local:padded].zero_()
+            up_gate[:, padded + local:].zero_()
+            down[:, :, local:].zero_()
+            down_stage = torch.empty((batch_size, hidden_size, local), dtype=torch.bfloat16, device=self.device)
+        else:
+            down_stage = None
+        amaxes = torch.empty((count, 2), dtype=torch.float32, device=self.device)
+        tiny = torch.finfo(torch.float32).tiny
+        stream = torch.cuda.current_stream(self.device)
+        stream.synchronize()
+        for start in range(0, count, batch_size):
+            end = min(count, start + batch_size)
+            n = end - start
+            for b in range(n):
+                copy_expert(b, start + b, up_gate, down, down_stage)
+            self._session.flush()
+            if down_stage is not None:
+                down[:n, :, :local].copy_(down_stage[:n])
+            # Per-expert gain uses the local TP shard's amax because each rank transfers
+            # only its intermediate slice; multi-TP exports treat these experts as Opaque.
+            amax13 = _bf16_batch_amax(up_gate[:n])
+            amax2 = _bf16_batch_amax(down[:n])
+            amaxes[start:end, 0].copy_(amax13)
+            amaxes[start:end, 1].copy_(amax2)
+            gain13 = torch.where(amax13 > 0, (amax13 / (448 * 6)).clamp_min(tiny), 1.)
+            gain2 = torch.where(amax2 > 0, (amax2 / (448 * 6)).clamp_min(tiny), 1.)
+            inv13 = gain13.reciprocal()
+            inv2 = gain2.reciprocal()
+            g13[start:end].copy_(gain13)
+            g2[start:end].copy_(gain2)
+            for b in range(n):
+                out_index = start + b
+                packed, blocks = fp4_quantize(
+                    up_gate[b],
+                    inv13[b:b + 1],
+                    sf_vec_size=16,
+                    sf_use_ue8m0=False,
+                    is_sf_swizzled_layout=is_sf_swizzled_layout,
+                    nvfp4_4over6=None,
+                )
+                w13[out_index].copy_(packed)
+                s13[out_index].copy_(blocks.view(torch.float8_e4m3fn))
+                packed, blocks = fp4_quantize(
+                    down[b],
+                    inv2[b:b + 1],
+                    sf_vec_size=16,
+                    sf_use_ue8m0=False,
+                    is_sf_swizzled_layout=is_sf_swizzled_layout,
+                    nvfp4_4over6=None,
+                )
+                w2[out_index].copy_(packed)
+                s2[out_index].copy_(blocks.view(torch.float8_e4m3fn))
+            # Direct transfers may use another stream; finish quantization before reusing staging.
+            if end < count:
+                stream.synchronize()
+        if not bool(torch.isfinite(amaxes).all()):
+            bad_index = int((~torch.isfinite(amaxes).all(dim=1)).nonzero(as_tuple=False)[0].item())
+            raise ValueError(nonfinite_error(bad_index))
 
     def load_mxfp8_experts(self, prefixes, *, hidden_size, intermediate_size,
                            intermediate_range=None, swiglu_limit=None,

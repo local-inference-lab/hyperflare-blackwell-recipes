@@ -917,11 +917,12 @@ def cute_vision_qkv_rope_split_fp8(
 
 
 def validate_fp8_vision_attn_support(device: torch.device) -> None:
-    """Fail closed when SM120 FP8 ragged vision FMHA is unavailable."""
+    """Fail closed when SM120/SM121 FP8 ragged vision FMHA is unavailable."""
     cap = torch.cuda.get_device_capability(device)
-    if cap != (12, 0):
+    if cap not in ((12, 0), (12, 1)):
         raise ValueError(
-            f"OvisOCR3 FP8 vision attention (*-fp8vit scopes) requires SM120 (12, 0), got SM{cap[0]}{cap[1]}; "
+            f"OvisOCR3 FP8 vision attention (*-fp8vit scopes) requires SM120 or SM121 ((12, 0) or (12, 1)), "
+            f"got SM{cap[0]}{cap[1]}; "
             "use a BF16-attention vision scope such as llm-bf16kv-bf16vit or llm-bf16kv-mxfp8vit"
         )
     try:

@@ -82,13 +82,18 @@ class VisionWeights:
     @classmethod
     def load(cls, module, loader):
         parameters, projections = {}, {}
+        parameter_paths = []
         for path, _ in module.named_parameters():
-            prefix = "model.visual." + path.removesuffix(".weight")
             parent, _, attribute = path.rpartition(".")
             if attribute == "weight" and isinstance(module.get_submodule(parent), torch.nn.Linear):
+                prefix = "model.visual." + path.removesuffix(".weight")
                 projections[path.removesuffix(".weight")] = loader.load_linear(prefix)
             else:
-                parameters[path] = loader.load_tensor("model.visual." + path)
+                parameter_paths.append(path)
+        if parameter_paths:
+            loaded_params = loader.load_tensors(tuple("model.visual." + path for path in parameter_paths))
+            for path, tensor in zip(parameter_paths, loaded_params, strict=True):
+                parameters[path] = tensor
         # Patch rows are ordered [merge_h, merge_w, channel]. Conv2d stores
         # weights as [out, channel, merge_h, merge_w]; transpose once at load.
         downsample = persistent_copy(parameters["downsample.weight"].permute(0, 2, 3, 1).reshape(4096, 4096))

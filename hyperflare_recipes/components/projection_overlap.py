@@ -232,13 +232,16 @@ def _fake_start_flags(
 
 @torch.library.custom_op("flare::join_projection_chain", mutates_args=("outputs", "workspace"))
 def _join(source: torch.Tensor, dependency: torch.Tensor, outputs: list[torch.Tensor],
-          workspace: torch.Tensor, stream: int) -> None:
+          workspace: torch.Tensor | None, stream: int) -> None:
     torch.cuda.current_stream(source.device).wait_stream(torch.cuda.ExternalStream(stream, device=source.device))
 
 
 @_join.register_fake
 def _fake_join(source, dependency, outputs, workspace, stream):
     pass
+
+
+join_projection_chain = _join
 
 
 @torch.library.custom_op("flare::join_projection_chain_flags", mutates_args=("outputs", "workspace", "flags"))

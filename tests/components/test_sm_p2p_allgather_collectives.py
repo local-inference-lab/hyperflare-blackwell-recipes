@@ -234,6 +234,7 @@ def test_owned_row_allgather_and_dcp_ops_use_native_b12x_preparation(monkeypatch
     dcp_declared = []
     assert not hasattr(dcp_mod, "register_finalizer")
     monkeypatch.setattr(dcp_mod, "declare", lambda sess, reqs, **kw: dcp_declared.extend(reqs))
+    monkeypatch.setattr(col_mod, "declare", lambda sess, reqs, **kw: dcp_declared.extend(reqs))
 
     monkeypatch.setattr(dist, "get_process_group_ranks", lambda grp: [0, 1, 2])
     kvg_rt = _cpu_kv_gather(rank=0, world_size=3, max_rows=8)
@@ -357,6 +358,7 @@ def test_sm_p2p_reserve_sms_subclass_isinstance_and_fail_closed_capture(monkeypa
     monkeypatch.setattr(dist, "get_process_group_ranks", lambda _grp: [0, 1, 2, 3])
     monkeypatch.setattr(ro_mod, "declare", lambda *_a, **_kw: None)
     monkeypatch.setattr(dcp_mod, "declare", lambda *_a, **_kw: None)
+    monkeypatch.setattr(col_mod, "declare", lambda *_a, **_kw: None)
     finalizers = []
     monkeypatch.setattr(ro_mod, "register_finalizer", lambda _s, cb, **_kw: finalizers.append(cb))
 

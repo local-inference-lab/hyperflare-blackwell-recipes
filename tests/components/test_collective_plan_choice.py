@@ -312,8 +312,8 @@ def test_roce_prepared_all_reduce_fused_addend_capability(monkeypatch, case, exp
 def test_roce_supports_addend_matches_live_ring2_contract(
     world_size, ring, ring_open, shape, dtype, pipe_threshold, slot_bytes, expect_fused
 ):
-    from ignition.components.roce import _preparation as roce_prep
-    from ignition.components.roce.roce_oneshot import RoceOneshotAllReduce
+    from b12x.comm.roce import _preparation as roce_prep
+    from b12x.comm.roce.roce_oneshot import RoceOneshotAllReduce
     from hyperflare_recipes.components import collectives
 
     if not hasattr(RoceOneshotAllReduce, "_uses_ring2"):

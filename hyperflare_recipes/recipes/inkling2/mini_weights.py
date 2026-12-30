@@ -93,20 +93,33 @@ class MiniWeightLoader(InklingWeightLoader):
         controllers, queries = None, None
         if c.loop is not None and c.loop.core_start <= index < c.loop.core_end:
             prefix = f"model.llm.layers.{index}.controllers"
+            start = 2 * (index - c.loop.core_start)
+            self._require_open()
+            queued_streams = tuple(
+                (
+                    self._queue_tensor(f"{prefix}.{stream}.down_weight"),
+                    self._queue_tensor(f"{prefix}.{stream}.gain_weight", temporary=True),
+                    self._queue_tensor(f"{prefix}.{stream}.forget_weight", temporary=True),
+                )
+                for stream in STREAMS
+            )
+            q = self._queue_tensor(
+                "model.llm.middle_cycle_cross_pass_queries", extent=slice(start, start + 2), temporary=True
+            )
+            kv = self._queue_tensor(
+                "model.llm.middle_cycle_cross_pass_kv_queries", extent=slice(start, start + 2), temporary=True
+            )
+            self._session.flush()
             gates = []
-            for stream in STREAMS:
-                down = self.load_tensor(f"{prefix}.{stream}.down_weight")
-                gain = self.load_tensor(f"{prefix}.{stream}.gain_weight", temporary=True)
-                forget = self.load_tensor(f"{prefix}.{stream}.forget_weight", temporary=True)
+            for down, gain, forget in queued_streams:
                 gates.append(GateWeights(
                     down=down,
                     forget_gain=persistent_copy(torch.cat((forget, gain), dim=0).contiguous()),
                     forget_t=persistent_copy(forget.t().contiguous()),
                     gain_t=persistent_copy(gain.t().contiguous()),
                 ))
+            del queued_streams
             controllers = LayerControllers(*gates)
-            start = 2 * (index - c.loop.core_start)
-            q = self.load_tensor("model.llm.middle_cycle_cross_pass_queries", extent=slice(start, start + 2), temporary=True)
-            kv = self.load_tensor("model.llm.middle_cycle_cross_pass_kv_queries", extent=slice(start, start + 2), temporary=True)
             queries = persistent_copy(torch.stack((q[0], kv[0], kv[1], q[1])).float() * c.hidden ** -0.5)
+            del q, kv
         return replace(layer, controllers=controllers, message_queries=queries)

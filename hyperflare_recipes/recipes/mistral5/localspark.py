@@ -29,9 +29,11 @@ from __future__ import annotations
 from dataclasses import dataclass
 
 import torch
+from torch._subclasses.fake_tensor import is_fake
+from torch.fx.experimental.proxy_tensor import get_proxy_mode
 import triton
 import triton.language as tl
-from b12x.preparation import PreparationSession
+from b12x.preparation import PreparationSession, get_active_sm_count
 
 from hyperflare_recipes.components.linear import UnquantizedProjection
 from ignition.preparation.rebuild_manifest import weight_container
@@ -156,6 +158,23 @@ class LocalMTPPool:
             raise ValueError(
                 f"LocalMTPPool requires unit head-dimension stride, got stride {self.local_k.stride()}"
             )
+        if self.local_k.stride(0) % 16 != 0 or self.local_k.stride(1) % 16 != 0:
+            raise ValueError(
+                f"LocalMTPPool requires 16-element-aligned row and slot strides, "
+                f"got stride {self.local_k.stride()}"
+            )
+        if not torch.compiler.is_compiling() and get_proxy_mode() is None:
+            for name, tensor in (("local_k", self.local_k), ("local_v", self.local_v)):
+                if (
+                    not tensor.is_meta
+                    and not is_fake(tensor)
+                    and tensor.numel() > 0
+                    and tensor.data_ptr() % 16 != 0
+                ):
+                    raise ValueError(
+                        f"LocalMTPPool {name} requires 16-byte-aligned storage, "
+                        f"got data_ptr={tensor.data_ptr()}"
+                    )
         if int(self.local_k.shape[0]) < 1:
             raise ValueError("LocalMTPPool requires at least one state row")
         if int(self.local_k.shape[1]) != self.window_size:
@@ -406,8 +425,16 @@ def _gkv_fp8_splitk_attn_kernel(
         tl.store(partial_m_ptr + out_ml_base + h, neg_inf)
         tl.store(partial_l_ptr + out_ml_base + h, zeros_16)
         zeros_o = tl.zeros((16, 128), dtype=tl.float32)
-        tl.store(partial_o_ptr + out_o_base + h[:, None] * 256 + d[None, :], zeros_o)
-        tl.store(partial_o_ptr + out_o_base + h[:, None] * 256 + (128 + d[None, :]), zeros_o)
+        tl.store(
+            partial_o_ptr + out_o_base + h[:, None] * 256 + d[None, :],
+            zeros_o,
+            eviction_policy="evict_first",
+        )
+        tl.store(
+            partial_o_ptr + out_o_base + h[:, None] * 256 + (128 + d[None, :]),
+            zeros_o,
+            eviction_policy="evict_first",
+        )
         return
 
     split_end = tl.minimum(split_start + CHUNK_K, k_limit)
@@ -518,7 +545,12 @@ def _gkv_sink_reduce_kernel(
     inv_l = tl.where(l_total > 0.0, 1.0 / l_total, 0.0)
 
     o_base = (b * SPLITS + s_idx[:, None]) * (16 * HEAD_DIM) + h * HEAD_DIM + d[None, :]
-    o_partials = tl.load(partial_o_ptr + o_base, mask=valid_s[:, None], other=0.0)
+    o_partials = tl.load(
+        partial_o_ptr + o_base,
+        mask=valid_s[:, None],
+        other=0.0,
+        eviction_policy="evict_first",
+    )
     o_sum = tl.sum(o_partials * ws[:, None], axis=0)
     tl.store(out_ptr + (b * 16 + h) * HEAD_DIM + d, (o_sum * inv_l).to(tl.bfloat16))
 
@@ -635,7 +667,11 @@ def _pack_absorb_local_batch_kernel(
     tl.store(dst_hidden_ptr + flat * DIM + cols, tl.where(active, h, 0.0).to(tl.bfloat16), mask=d_mask)
 
 
-@triton.jit(do_not_specialize=["lk_row_stride", "lk_slot_stride"])
+# ``LocalMTPPool`` enforces 16-element-aligned ``lk_row_stride`` and
+# ``lk_slot_stride`` plus 16-byte-aligned K/V base pointers, allowing Triton
+# divisibility specialization to emit zero-SMEM coalesced vector stores instead
+# of scalar ``st.global.b16`` through a 512 B SMEM bounce buffer.
+@triton.jit
 def _write_local_ring_kv_kernel(
     qkv_ptr,
     state_rows_ptr,
@@ -660,13 +696,19 @@ def _write_local_ring_kv_kernel(
     d = tl.arange(0, BLOCK_D)
     mask = d < HEAD_DIM
     dst_off = state_row * lk_row_stride + slot * lk_slot_stride + d
-    k = tl.load(qkv_ptr + row * qkv_stride + Q_SIZE + d, mask=mask, other=0.0)
-    v = tl.load(qkv_ptr + row * qkv_stride + Q_SIZE + HEAD_DIM + d, mask=mask, other=0.0)
+    k = tl.load(qkv_ptr + row * qkv_stride + Q_SIZE + d, mask=mask, other=0.0, eviction_policy="evict_first")
+    v = tl.load(qkv_ptr + row * qkv_stride + Q_SIZE + HEAD_DIM + d, mask=mask, other=0.0, eviction_policy="evict_first")
     tl.store(local_k_ptr + dst_off, k, mask=mask)
     tl.store(local_v_ptr + dst_off, v, mask=mask)
 
 
-@triton.jit(do_not_specialize=["step_idx", "lk_row_stride", "lk_slot_stride"])
+# Keep only ``step_idx`` unspecialized (varies 0..MAX_DEPTH-1 across launches);
+# ``LocalMTPPool`` enforces 16-element-aligned ``lk_row_stride`` and
+# ``lk_slot_stride`` (covering both contiguous buffers and 128-element / 256-byte
+# row-strided ``Mistral5StatePool`` views) plus 16-byte-aligned base pointers, so
+# ``tt.divisibility=16`` enables 128-bit pipelined ``cp.async.cg.shared.global``
+# loads instead of 16-bit scalar ``ld.global.b16``.
+@triton.jit(do_not_specialize=["step_idx"])
 def _local_window_mqa_bf16_kernel(
     qkv_ptr,             # [B, Q_SIZE + 512] BF16 (reads Q and K/V for step_idx)
     local_k_ptr,         # [state_rows, WINDOW_SIZE, 256] BF16
@@ -831,11 +873,40 @@ def _local_window_mqa_bf16_kernel(
 # ---------------------------------------------------------------------------
 
 
-def _select_gkv_splits(rows: int) -> int:
-    # Split-K sweep on SM120 for B=1..16 and K=2048 selects 32 splits through B=16 and 16 above.
-    if rows <= 16:
-        return 32
-    return 16
+_GKV_LARGE_SM_FLOOR = 96
+_GKV_MIN_SPLITS = 4
+_GKV_MAX_SPLITS = 32
+
+
+def _resolve_gkv_active_sms(device: torch.device, session=None) -> int | None:
+    if device.type == "cuda":
+        return int(get_active_sm_count(device))
+    identity = getattr(session, "device_identity", None)
+    sm_count = getattr(identity, "sm_count", None)
+    if sm_count is not None and not isinstance(sm_count, bool) and int(sm_count) > 0:
+        return int(sm_count)
+    return None
+
+
+def _select_gkv_splits(rows: int, *, active_sms: int | None = None) -> int:
+    """Select power-of-two Split-K count dividing ``DONOR_TOPK`` for ``rows`` and ``active_sms``."""
+    if isinstance(rows, bool) or not isinstance(rows, int) or rows <= 0:
+        raise ValueError(f"rows must be a positive integer, got {rows!r}")
+    if active_sms is not None and (
+        isinstance(active_sms, bool) or not isinstance(active_sms, int) or active_sms <= 0
+    ):
+        raise ValueError(f"active_sms must be a positive integer, got {active_sms!r}")
+    # Split-K sweep on SM120 (>=96 SMs) for B=1..16 and K=2048 selects 32 splits through B=16 and 16 above.
+    if active_sms is None or active_sms >= _GKV_LARGE_SM_FLOOR:
+        return 32 if rows <= 16 else 16
+    # On smaller SM-count GPUs (e.g. 40-48 SM GB10 or Green Context partitions), target
+    # at least one full SM wave (rows * splits >= active_sms) with a floor of 4 splits so
+    # both disjoint-KV and shared-prefix workloads avoid excessive partial_o traffic.
+    needed = (active_sms + rows - 1) // rows
+    splits = min(_GKV_MAX_SPLITS, max(_GKV_MIN_SPLITS, 1 << (needed - 1).bit_length()))
+    while splits > 1 and DONOR_TOPK % splits != 0:
+        splits //= 2
+    return splits
 
 
 def _validate_donor_kv(donor_kv: SparseMQACacheView, *, device: torch.device | None = None) -> None:
@@ -943,7 +1014,7 @@ class PreparedMistral5GlobalKVTap:
         self.num_heads = LOCALSPARK_NUM_HEADS
         self.head_dim = LOCALSPARK_HEAD_DIM
         self.softmax_scale = self.head_dim**-0.5
-        self.splits = _select_gkv_splits(self.rows)
+        self.splits = _select_gkv_splits(self.rows, active_sms=_resolve_gkv_active_sms(device, session))
         self.chunk_k = DONOR_TOPK // self.splits
         if DONOR_TOPK % self.splits != 0:
             raise ValueError(f"DONOR_TOPK={DONOR_TOPK} must be divisible by splits={self.splits}")

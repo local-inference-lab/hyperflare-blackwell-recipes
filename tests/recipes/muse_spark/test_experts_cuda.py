@@ -88,3 +88,80 @@ def test_bf16_experts_raw_silu():
         run()
     graph.replay()
     torch.testing.assert_close(output, expected, rtol=.025, atol=.002)
+
+
+@pytest.mark.parametrize("functional", [False, True])
+def test_bf16_experts_single_token_raw_silu(functional):
+    from hyperflare_recipes.components.bf16_experts import PreparedBF16Experts
+    from ignition.preparation.compilation import compile_forward
+    from ignition.preparation.scratch import GraphBufferPool
+
+    torch.manual_seed(172)
+    count, hidden, inter, top_k = 16, 128, 64, 4
+    source = torch.randn((1, hidden), device="cuda", dtype=torch.bfloat16)
+    gate_up = (torch.randn((count, 2 * inter, hidden), device="cuda") * .05).bfloat16()
+    down = (torch.randn((count, hidden, inter), device="cuda") * .05).bfloat16()
+    ids = torch.tensor([[15, 2, 7, 0]], device="cuda", dtype=torch.int32)
+    weights = torch.rand((1, top_k), device="cuda", dtype=torch.float32)
+    valid = torch.tensor([1], device="cuda", dtype=torch.int32)
+    output = torch.empty((1, top_k, hidden), device="cuda", dtype=torch.bfloat16)
+
+    prepared = PreparedBF16Experts(
+        source, gate_up, down, ids, weights, output, valid,
+        buffers=GraphBufferPool("cuda").cursor(),
+    )
+    assert prepared.single_token is True
+    assert len(prepared.bins) == 1
+
+    def reference(x, route_ids, live):
+        expected = torch.zeros((1, top_k, hidden), device="cuda", dtype=torch.bfloat16)
+        if live > 0:
+            for route in range(top_k):
+                expert = route_ids[0, route].item()
+                if 0 <= expert < count:
+                    gate, up = torch.nn.functional.linear(x[0], gate_up[expert]).chunk(2)
+                    expected[0, route] = torch.nn.functional.linear(
+                        torch.nn.functional.silu(gate) * up, down[expert]
+                    )
+        return expected
+
+    if functional:
+        prepared.functional()
+        compiled = compile_forward(lambda: prepared.run(source, ids, weights, valid))
+        compiled()
+        captured_out = torch.empty_like(output)
+        graph = torch.cuda.CUDAGraph()
+        with torch.cuda.graph(graph):
+            captured_out.copy_(compiled())
+        for route_ids, live in (
+            ([15, 2, 7, 0], 1),
+            ([15, 2, 7, 0], 0),
+            ([3, -1, count, 11], 1),
+            ([5, 5, 9, 9], 1),
+        ):
+            ids.copy_(torch.tensor([route_ids], device="cuda", dtype=torch.int32))
+            valid.fill_(live)
+            captured_out.fill_(1.0)
+            graph.replay()
+            expected = reference(source, ids, live)
+            torch.testing.assert_close(captured_out, expected, rtol=.025, atol=.002)
+    else:
+        prepared()
+        torch.testing.assert_close(output, reference(source, ids, 1), rtol=.025, atol=.002)
+        compiled = compile_forward(prepared)
+        compiled()
+        graph = torch.cuda.CUDAGraph()
+        with torch.cuda.graph(graph):
+            compiled()
+        for route_ids, live in (
+            ([15, 2, 7, 0], 1),
+            ([15, 2, 7, 0], 0),
+            ([3, -1, count, 11], 1),
+            ([5, 5, 9, 9], 1),
+        ):
+            ids.copy_(torch.tensor([route_ids], device="cuda", dtype=torch.int32))
+            valid.fill_(live)
+            output.fill_(1.0)
+            graph.replay()
+            expected = reference(source, ids, live)
+            torch.testing.assert_close(output, expected, rtol=.025, atol=.002)

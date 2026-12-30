@@ -11,7 +11,7 @@ from dataclasses import dataclass
 import torch
 import triton
 import triton.language as tl
-from b12x.preparation import PreparationSession
+from b12x.preparation import PreparationSession, get_active_sm_count
 
 from hyperflare_recipes.components import side_streams, sm103_projection
 from hyperflare_recipes.components.collectives import PreparedAllReduce, _collective_reserve_sms
@@ -20,12 +20,17 @@ from hyperflare_recipes.components.dense_epilogues import (
     uses_quantized_dense_activation,
 )
 from hyperflare_recipes.components.embedding import PreparedEmbedding
+from hyperflare_recipes.components.pdl_compile import supports_triton_pdl
 from hyperflare_recipes.components.steering import LayerSteeringV2, project_subspace_steering
 from hyperflare_recipes.components.vocabulary import PreparedVocabularyProjection
 from ignition.preparation.scratch import ScratchArena
 from ignition.preparation.triton import launch_triton, prepare_triton
 
-from .attention import PreparedSparseMQA, SparseMQAMetadata, SparseMQAScratch
+from .attention import (
+    PreparedSparseMQA,
+    SparseMQAMetadata,
+    SparseMQAScratch,
+)
 from .config import FusedBlockSpec, Mistral5Config
 from .dcp import ContextParallel, ContextShards
 from .gdp import (
@@ -36,8 +41,8 @@ from .gdp import (
     PreparedGDP,
     run_gdp_multi_layer_commit,
 )
-from .mlp import PreparedUngatedMLP, UngatedMLPScratch, UngatedMLPWeights, w2_weight_supports_fused_mxfp8
-from .moe import LatentMoEScratch, PreparedLatentMoE
+from .mlp import PreparedUngatedMLP, UngatedMLPScratch, UngatedMLPWeights
+from .moe import LatentMoEScratch, PreparedLatentMoE, can_fuse_moe_all_reduce
 from .pool import PAGE_TOKENS, Mistral5StatePool
 from .weights import BlockWeights, LatentMoEWeights, Mistral5Weights
 from .wide_residual import (
@@ -47,6 +52,7 @@ from .wide_residual import (
     _num_warps_for_block,
     allocate_mxfp8_activation,
     should_emit_fused_mxfp8 as _should_emit_fused_mxfp8,
+    weight_supports_fused_mxfp8,
 )
 
 
@@ -60,14 +66,19 @@ def _gather_rows_bf16_kernel(
     SRC_ROWS: tl.constexpr,
     HIDDEN: tl.constexpr,
     BLOCK: tl.constexpr,
+    ENABLE_PDL: tl.constexpr = False,
 ):
     row = tl.program_id(0).to(tl.int64)
-    idx = tl.load(indices_ptr + row).to(tl.int64)
     cols = tl.arange(0, BLOCK)
     mask = cols < HIDDEN
+    if ENABLE_PDL:
+        tl.extra.cuda.gdc_wait()
+    idx = tl.load(indices_ptr + row).to(tl.int64)
     valid = (idx >= 0) & (idx < SRC_ROWS)
     val = tl.load(src_ptr + idx * src_row_stride + cols, mask=mask & valid, other=0.0)
     tl.store(dst_ptr + row * dst_row_stride + cols, val, mask=mask)
+    if ENABLE_PDL:
+        tl.extra.cuda.gdc_launch_dependents()
 
 
 @dataclass(frozen=True)
@@ -312,6 +323,8 @@ class DecoderScratch:
         gather_logits: bool = True,
         include_mxfp8_gdp_gated: bool = False,
         include_bf16_gdp_gated: bool = True,
+        include_mxfp8_indexer_q: bool = False,
+        include_bf16_indexer_q: bool = True,
         allocate_mxfp8: bool = True,
         allocate_tiered_scratch: bool = False,
         allocate_tiered_prefill_acc: bool = False,
@@ -382,6 +395,9 @@ class DecoderScratch:
             tokens, config, device, world_size=world_size, has_indexer=True,
             context_parallel=context_parallel, remote=remote, buffers=probe,
             dedicated_selected_positions=dedicated_selected_positions,
+            include_mxfp8_indexer_q=include_mxfp8_indexer_q,
+            include_bf16_indexer_q=include_bf16_indexer_q,
+            indexer_q_mx=ffn_mx if include_mxfp8_indexer_q else None,
         )
         probe.reset(0)
         UngatedMLPScratch.allocate(
@@ -395,10 +411,15 @@ class DecoderScratch:
             include_mxfp8_gated=include_mxfp8_gdp_gated, include_bf16_gated=include_bf16_gdp_gated,
         )
         pool.reset(0)
+        # Sparse MQA executes strictly before mixer_write_ffn_read populates ffn_mx,
+        # and neither the routed MoE nor KV-write side stream touches ffn_mx.
         sparse_mqa = SparseMQAScratch.allocate(
             tokens, config, device, world_size=world_size, has_indexer=True,
             context_parallel=context_parallel, remote=remote, buffers=pool,
             dedicated_selected_positions=dedicated_selected_positions,
+            include_mxfp8_indexer_q=include_mxfp8_indexer_q,
+            include_bf16_indexer_q=include_bf16_indexer_q,
+            indexer_q_mx=ffn_mx if include_mxfp8_indexer_q else None,
         )
         pool.reset(0)
         dense_ffn = UngatedMLPScratch.allocate(
@@ -507,10 +528,10 @@ def decoder_weights_support_fused_w2_mxfp8(
     for block in weights.blocks:
         ffn = block.ffn
         if isinstance(ffn, UngatedMLPWeights):
-            if not w2_weight_supports_fused_mxfp8(ffn.w2, device, dense_width):
+            if not weight_supports_fused_mxfp8(ffn.w2, device, dense_width):
                 return False
         elif isinstance(ffn, LatentMoEWeights):
-            if not w2_weight_supports_fused_mxfp8(ffn.shared_experts.w2, device, shared_width):
+            if not weight_supports_fused_mxfp8(ffn.shared_experts.w2, device, shared_width):
                 return False
     return True
 
@@ -545,6 +566,40 @@ def decoder_gdp_gated_scratch_flags(
     return include_mxfp8, not all_fused
 
 
+def decoder_indexer_q_scratch_flags(
+    weights: Mistral5Weights,
+    min_tokens: int,
+    max_tokens: int,
+    *,
+    activation_mode: str,
+    session: PreparationSession | None,
+    device: torch.device | str | None,
+) -> tuple[bool, bool]:
+    """Return ``(include_mxfp8_indexer_q, include_bf16_indexer_q)`` for a shared decoder scratch."""
+    mqa_blocks = [
+        b for b in weights.blocks
+        if not b.spec.is_gdp and getattr(b.mixer, "indexer", None) is not None
+    ]
+    if not mqa_blocks or device is None:
+        return False, True
+    hidden = int(weights.config.dim)
+    any_mxfp8 = any(weight_supports_fused_mxfp8(b.mixer.indexer.wq_b, device, hidden) for b in mqa_blocks)
+    all_mxfp8 = all(weight_supports_fused_mxfp8(b.mixer.indexer.wq_b, device, hidden) for b in mqa_blocks)
+    include_mxfp8 = any_mxfp8 and _should_emit_fused_mxfp8(
+        max_tokens,
+        activation_mode=activation_mode,
+        session=session,
+        device=device,
+    )
+    all_fused = all_mxfp8 and _should_emit_fused_mxfp8(
+        min_tokens,
+        activation_mode=activation_mode,
+        session=session,
+        device=device,
+    )
+    return include_mxfp8, not all_fused
+
+
 def _decoder_moe_reserve_sms(
     *,
     stream_overlap: bool,
@@ -554,7 +609,7 @@ def _decoder_moe_reserve_sms(
 ) -> int:
     """Return SMs reserved from overlapped routed MoE for collectives and concurrent mixers."""
     if stream_overlap and mode not in ("prefill", "mixed") and device.type == "cuda":
-        sm_count = int(torch.cuda.get_device_properties(device).multi_processor_count)
+        sm_count = int(get_active_sm_count(device))
         return max(collective_sms, max(4, sm_count // 4))
     return collective_sms
 
@@ -575,6 +630,40 @@ class _PreparedBlock:
     next_emit_mixer_mxfp8: bool
     next_has_shortcut: bool
     steering: LayerSteeringV2 | None = None
+
+
+def _should_fuse_moe_all_reduce(
+    *,
+    world_size: int,
+    stream_overlap: bool,
+    mode: str,
+    tokens: int,
+    latent_dim: int,
+    hidden: int,
+    runtime,
+    scratch: LatentMoEScratch,
+) -> bool:
+    """Return True when routed and shared MoE outputs should share one fused all-reduce.
+
+    Fusing is always beneficial when ``stream_overlap=False`` (serial execution) or during
+    small-batch ``decode``/``verify`` steps where routed experts finish before or close to
+    the mixer + shared MLP and two back-to-back collectives waste a round-trip barrier per
+    layer. On overlapped ``prefill``/``mixed`` steps, keeping ``shared_all_reduce`` separate
+    lets the large shared-output reduction overlap with the concurrent routed MoE side stream.
+    """
+    if world_size <= 1:
+        return False
+    if stream_overlap and mode in ("prefill", "mixed"):
+        return False
+    if scratch.fused_ar_in is None or scratch.fused_ar_out is None:
+        return False
+    return can_fuse_moe_all_reduce(
+        world_size=world_size,
+        tokens=tokens,
+        latent_dim=latent_dim,
+        hidden=hidden,
+        runtime=runtime,
+    )
 
 
 def decoder_weights_have_mxfp8_inputs(weights: Mistral5Weights) -> bool:
@@ -633,7 +722,9 @@ def decoder_needs_tiered_prefill_acc(
 
 
 def _is_mxfp8_weight(weight) -> bool:
-    return not isinstance(weight, torch.Tensor)
+    from b12x.gemm.blockscaled import MXFP8LinearWeight
+
+    return isinstance(weight, MXFP8LinearWeight)
 
 
 def _steer_residual_update(
@@ -799,6 +890,17 @@ class PreparedMistral5Decoder:
             and bool(gdp_blocks)
             and all(_is_mxfp8_weight(b.mixer.wo) for b in gdp_blocks)
         )
+        if scratch is None and workspace is not None:
+            use_mxfp8_idx_q, use_bf16_idx_q = decoder_indexer_q_scratch_flags(
+                weights,
+                self.tokens,
+                self.tokens,
+                activation_mode=activation_mode,
+                session=session,
+                device=self.device,
+            )
+        else:
+            use_mxfp8_idx_q, use_bf16_idx_q = False, True
         self.scratch = (
             DecoderScratch.allocate(
                 self.tokens,
@@ -813,6 +915,8 @@ class PreparedMistral5Decoder:
                 gather_logits=self.gather_logits,
                 include_mxfp8_gdp_gated=use_mxfp8_gdp_wo,
                 include_bf16_gdp_gated=not all_gdp_wo_mxfp8,
+                include_mxfp8_indexer_q=use_mxfp8_idx_q,
+                include_bf16_indexer_q=use_bf16_idx_q,
                 allocate_mxfp8=any_mxfp8,
                 allocate_tiered_scratch=has_tiered_moe,
                 allocate_tiered_prefill_acc=decoder_needs_tiered_prefill_acc(weights, self.tokens, mode=mode),
@@ -854,14 +958,18 @@ class PreparedMistral5Decoder:
             name=f"{name}.embedding",
             num_rows=metadata.gdp.num_tokens,
         )
+        use_pdl = supports_triton_pdl(self.device)
         expand_block = triton.next_power_of_2(config.dim)
         self._expand_grid = (self.tokens, 1, 1)
         self._expand_options = dict(
             HIDDEN_SIZE=config.dim,
             NUM_STREAMS=config.wide_residual.num_residuals,
             BLOCK_SIZE=expand_block,
+            ENABLE_PDL=use_pdl,
             num_warps=_num_warps_for_block(expand_block, self.tokens),
         )
+        if use_pdl:
+            self._expand_options["launch_pdl"] = True
         self._expand_compiled = prepare_triton(
             _expand_embedding_kernel,
             (
@@ -885,8 +993,11 @@ class PreparedMistral5Decoder:
                 SRC_ROWS=self.tokens,
                 HIDDEN=config.dim,
                 BLOCK=gather_block,
+                ENABLE_PDL=use_pdl,
                 num_warps=_num_warps_for_block(gather_block),
             )
+            if use_pdl:
+                self._gather_options["launch_pdl"] = True
             self._gather_compiled = prepare_triton(
                 _gather_rows_bf16_kernel,
                 (
@@ -934,6 +1045,7 @@ class PreparedMistral5Decoder:
             eps_2=eps,
             store_normed_2=True,
             emit_mxfp8_2=False,
+            write_scale_rows=False,
         )
 
         mqa_mode = "prefill" if mode in ("prefill", "mixed") else "decode"
@@ -1038,6 +1150,7 @@ class PreparedMistral5Decoder:
                         eps_1=eps,
                         store_normed_1=not ffn_emit_mxfp8,
                         emit_mxfp8_1=ffn_emit_mxfp8,
+                        write_scale_rows=False,
                     )
                     dense_ffn = PreparedUngatedMLP(
                         self.scratch.ffn_in,
@@ -1077,6 +1190,17 @@ class PreparedMistral5Decoder:
                         eps_1=eps,
                         store_normed_1=not ffn_emit_mxfp8,
                         emit_mxfp8_1=ffn_emit_mxfp8,
+                        write_scale_rows=False,
+                    )
+                    fuse_moe_ar = _should_fuse_moe_all_reduce(
+                        world_size=self.world_size,
+                        stream_overlap=self.stream_overlap,
+                        mode=self.mode,
+                        tokens=self.tokens,
+                        latent_dim=config.moe.expert_latent_dim,
+                        hidden=config.dim,
+                        runtime=runtime,
+                        scratch=self.scratch.moe,
                     )
                     moe_layer = PreparedLatentMoE(
                         block_w.ffn,
@@ -1096,6 +1220,7 @@ class PreparedMistral5Decoder:
                         reserve_sms=moe_reserve_sms,
                         runtime=runtime,
                         coordinator=coordinator,
+                        fuse_all_reduce=fuse_moe_ar,
                     )
                     if self.stream_overlap:
                         if isinstance(moe_workspace, ScratchArena):
@@ -1172,6 +1297,7 @@ class PreparedMistral5Decoder:
                 eps_2=eps,
                 store_normed_2=True,
                 emit_mxfp8_2=False,
+                write_scale_rows=False,
             )
             prepared_blocks.append(
                 _PreparedBlock(
@@ -1321,6 +1447,8 @@ class PreparedMistral5Decoder:
                         scratch.moe.expert_out if block.moe.has_routed_collective else scratch.moe.routed_output
                     ]
                     block.routed_task.launch(streams, side_inputs, side_outputs)
+                elif getattr(block.moe, "has_fused_collective", False):
+                    local_routed = block.moe.run_routed_local(shortcut_in)
                 else:
                     routed_out = block.moe.run_routed(shortcut_in)
 
@@ -1368,17 +1496,28 @@ class PreparedMistral5Decoder:
                     end_extra = None
                 else:
                     assert block.moe is not None
-                    shared_out = block.moe.run_shared(
-                        ffn_source,
-                        encoded_bases=None if ffn_mx is None else ffn_mx.bases,
-                    )
-                    if block.routed_task is not None:
-                        assert side_inputs is not None and side_outputs is not None
-                        block.routed_task.join(shared_out, side_inputs, side_outputs)
-                        if block.moe.has_routed_collective:
-                            routed_out = block.moe.finish_routed(side_outputs[0])
-                        else:
-                            routed_out = side_outputs[0]
+                    if getattr(block.moe, "has_fused_collective", False):
+                        local_shared = block.moe.run_shared_local(
+                            ffn_source,
+                            encoded_bases=None if ffn_mx is None else ffn_mx.bases,
+                        )
+                        if block.routed_task is not None:
+                            assert side_inputs is not None and side_outputs is not None
+                            block.routed_task.join(local_shared, side_inputs, side_outputs)
+                            local_routed = side_outputs[0]
+                        routed_out, shared_out = block.moe.finish_fused(local_routed, local_shared)
+                    else:
+                        shared_out = block.moe.run_shared(
+                            ffn_source,
+                            encoded_bases=None if ffn_mx is None else ffn_mx.bases,
+                        )
+                        if block.routed_task is not None:
+                            assert side_inputs is not None and side_outputs is not None
+                            block.routed_task.join(shared_out, side_inputs, side_outputs)
+                            if block.moe.has_routed_collective:
+                                routed_out = block.moe.finish_routed(side_outputs[0])
+                            else:
+                                routed_out = side_outputs[0]
                     end_update = routed_out
                     end_extra = shared_out
                 if block.steering is not None:

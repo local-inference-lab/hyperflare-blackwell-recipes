@@ -7,7 +7,7 @@ import math
 from dataclasses import dataclass
 
 import torch
-from b12x._lib.utils.device import get_active_sm_count
+from b12x.preparation import get_active_sm_count
 
 from hyperflare_recipes.components.megamoe_weights import (
     MegaMoeCsfScales, MegaMoeWeights, allocate_mxfp4_weights, load_mxfp4_weights_into,

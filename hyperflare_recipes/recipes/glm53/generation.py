@@ -34,11 +34,13 @@ class PreparedGeneration:
 
     def __init__(self, decoder: PreparedDecoder, batch: PreparedBatch, completion,
                  frame_index, submission_sequence, *, pool, runtime, coordinator, session, name,
-                 sample=True):
+                 result_runtime=None, sample=True):
         if decoder.metadata is not batch.metadata or decoder.weights.shard != batch.shard:
             raise ValueError("GLM generation requires the decoder's metadata and rank")
         if decoder.state is not pool.decoder:
             raise ValueError("GLM generation requires the decoder's continuation pool")
+        if sample and not getattr(decoder, "sample", True):
+            raise ValueError("GLM sampling generation requires a sampling decoder")
         self.decoder, self.batch, self.pool = decoder, batch, pool
         self.sequence = submission_sequence
         self._rows = batch.rows
@@ -60,7 +62,8 @@ class PreparedGeneration:
         if self.sample:
             from hyperflare_recipes.components.collectives import prepare_sampling_broadcast
 
-            prepare_sampling_broadcast(self.completion, runtime=decoder.lm_head.gather.runtime, session=session,
+            broadcast_runtime = decoder.lm_head.gather.runtime if result_runtime is None else result_runtime
+            prepare_sampling_broadcast(self.completion, runtime=broadcast_runtime, session=session,
                 coordinator=coordinator, name=name + ".sampling")
         self.validation.functional(session=session)
         self.completion.functional(session=session)
@@ -79,9 +82,17 @@ class PreparedGeneration:
     def __call__(self):
         self.forward()
 
-    def forward(self):
-        validation_input, present = self.batch.validate()
-        metadata = self.batch.begin(self.validation(validation_input), present)
+    def _finish_step(self, metadata, hidden, logits):
+        if hidden is not None:
+            save_hidden(hidden, self.pool.last_hidden, metadata.recurrent.convolution_slots,
+                        metadata.recurrent.convolution_slots >= 0)
+        self.batch.finish(metadata)
+        if self.sample:
+            self.completion.run(logits)
+        else:
+            self.completion.record_completion()
+
+    def _publish_grammar_proposals(self):
         if self.sample:
             b = self.batch.inputs
             publish_single_token_grammar_proposals(
@@ -91,16 +102,11 @@ class PreparedGeneration:
                 b.live_rows,
                 self.sequence,
             )
+
+    def forward(self):
+        validation_input, present = self.batch.validate()
+        metadata = self.batch.begin(self.validation(validation_input), present)
+        self._publish_grammar_proposals()
         hidden, logits, feedback, _ = self.decoder(metadata)
-        if self.sample:
-            save_hidden(hidden, self.pool.last_hidden, metadata.recurrent.convolution_slots,
-                        metadata.recurrent.convolution_slots >= 0)
-            self.batch.finish(metadata)
-            self.completion.run(logits)
-        else:
-            if hidden is not None:
-                save_hidden(hidden, self.pool.last_hidden, metadata.recurrent.convolution_slots,
-                            metadata.recurrent.convolution_slots >= 0)
-            self.batch.finish(metadata)
-            self.completion.record_completion()
+        self._finish_step(metadata, hidden, logits)
         return GenerationOutput(metadata, hidden, logits, feedback)

@@ -38,7 +38,7 @@ def test_collectives_only_wait_for_their_own_replica():
     values = [ready, ready, state(), state()]
     assert authorization(values, replica=0, rank=0, tensor_parallel=2, ranks=(0, 1)) == {"collective_key": "sum"}
     assert authorization(values, replica=1, rank=0, tensor_parallel=2, ranks=(0, 1)) == {"collective_key": None}
-    with pytest.raises(ValueError, match="serving TP group"):
+    with pytest.raises(ValueError, match="subgroup containing the local rank"):
         authorization(values, replica=0, rank=0, tensor_parallel=2, ranks=(0, 2))
 
 

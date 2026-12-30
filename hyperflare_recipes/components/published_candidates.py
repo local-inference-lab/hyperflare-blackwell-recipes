@@ -16,12 +16,21 @@ class PublishedCandidateStorage:
     """One reusable peer-visible score and ID array per rank in a context group."""
 
     def __init__(self, group, device, rows, topk, *, ipc):
+        self._closed = False
+        # Allocate local signaling buffers before creating collective SharedPages so a
+        # local allocation failure never leaks CUDA IPC mappings or forces a rank-local
+        # collective teardown.
+        zero = torch.zeros((1, 8), device=device, dtype=torch.bfloat16)
+        ready = torch.zeros_like(zero)
         self.pages = SharedPages(group, device, rows * topk * 8, ipc=ipc)
-        self.zero = torch.zeros((1, 8), device=device, dtype=torch.bfloat16)
-        self.ready = torch.zeros_like(self.zero)
+        self.zero = zero
+        self.ready = ready
 
     def close(self):
+        if self._closed:
+            return
         self.pages.close()
+        self._closed = True
 
 
 @torch.library.custom_op("flare::publish_candidate_rows", mutates_args=("stage", "ready"))

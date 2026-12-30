@@ -111,3 +111,58 @@ def test_calibrated_experts_reject_missing_activation_scale():
     del sources[f"{TEXT_PREFIX}.layers.0.mlp.experts.5.down_proj.input_scale"]
     with pytest.raises(ValueError, match="input_scale is required for calibrated NVFP4 activations"):
         _expert_scale_vectors(sources, 0, (3, 5))
+
+
+def test_qwen38_kv_scales_batch_load_tensors_and_reject_invalid_values():
+    """k_scale/v_scale load through one load_tensors call and reject non-finite or non-positive values."""
+    from types import SimpleNamespace
+    import torch
+    from ignition.preparation.checkpoint import CheckpointError
+
+    class _StubAttentionLoader(QwenWeightLoader):
+        def __init__(self, sources):
+            self._sources = sources
+            self.load_tensors_calls = []
+            self.online_mxfp8 = False
+            self.geometry = SimpleNamespace(
+                head_dim=256,
+                num_key_value_heads=2,
+                qsa_q_proj_width=4096,
+                qsa_o_proj_width=2048,
+            )
+            self.shard = SimpleNamespace(
+                partition=lambda n: (0, n),
+                replicated_partition=lambda n: (0, n),
+            )
+
+        def load_linear_group(self, *args, **kwargs):
+            return "group"
+
+        def load_linear(self, *args, **kwargs):
+            return "linear"
+
+        def load_tensors(self, names, *, extents=None, temporary=False):
+            del extents, temporary
+            self.load_tensors_calls.append(tuple(names))
+            return tuple(self._sources[n] for n in names)
+
+    prefix = f"{TEXT_PREFIX}.layers.3.self_attn"
+    k_name = f"{prefix}.k_proj.k_scale"
+    v_name = f"{prefix}.v_proj.v_scale"
+    base_sources = {
+        k_name: torch.tensor(0.25, dtype=torch.float32),
+        v_name: torch.tensor(0.5, dtype=torch.float32),
+    }
+    loader = _StubAttentionLoader(base_sources)
+
+    out = loader.load_qsa_projections(prefix)
+    assert loader.load_tensors_calls == [(k_name, v_name)]
+    assert torch.equal(out["k_scale"], torch.tensor([0.25], dtype=torch.float32))
+    assert torch.equal(out["v_scale"], torch.tensor([0.5], dtype=torch.float32))
+
+    for bad_name, bad_val in ((k_name, 0.0), (k_name, float("nan")), (v_name, -1.0), (v_name, float("inf"))):
+        bad_sources = dict(base_sources)
+        bad_sources[bad_name] = torch.tensor(bad_val, dtype=torch.float32)
+        bad_loader = _StubAttentionLoader(bad_sources)
+        with pytest.raises(CheckpointError, match=bad_name.replace(".", r"\.")):
+            bad_loader.load_qsa_projections(prefix)

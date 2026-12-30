@@ -13,7 +13,7 @@ import torch
 
 from b12x.attention.paged.schedule import schedule_nbytes
 from hyperflare_recipes.components import paged_attention
-from hyperflare_recipes.components.paged_attention import PreparedPagedAttention
+from hyperflare_recipes.components.paged_attention import PreparedPagedAttention, PreparedPagedKVWriter
 from hyperflare_recipes.components.paged_schedule import PreparedPagedSchedules
 
 
@@ -152,3 +152,135 @@ def test_msa_decode_and_verify_preserve_split_kv_budgets_and_schedule_gate(
     else:
         assert schedules.components == []
         assert op.schedule_storage is None
+
+
+@pytest.mark.parametrize("cache_dtype", [torch.float8_e4m3fn, torch.bfloat16], ids=["fp8", "bf16"])
+@pytest.mark.parametrize("caller_owned_placeholders", [False, True], ids=["plan_owned", "caller_owned"])
+def test_kv_writer_dummy_scale_only_for_bf16_caller_owned_placeholders(
+    monkeypatch, cache_dtype, caller_owned_placeholders
+):
+    captured = {}
+    recorded_prepare_calls = []
+    recorded_runs = []
+
+    class _FakePlan:
+        def request(self, *, name, prepare_call):
+            captured["request_name"] = name
+            captured["prepare_call"] = prepare_call
+            return SimpleNamespace(name=name, prepare_call=prepare_call)
+
+    fake_plan = _FakePlan()
+
+    def record_plan(caps):
+        captured["caps"] = caps
+        return fake_plan
+
+    monkeypatch.setattr(paged_attention.paged_kv_write, "plan", record_plan)
+    monkeypatch.setattr(paged_attention, "declare", lambda session, requests: None)
+    monkeypatch.setattr(
+        paged_attention.paged_kv_write,
+        "run",
+        lambda plan, **kwargs: recorded_runs.append((plan, kwargs)),
+    )
+
+    key = torch.zeros((4, 2, 128), dtype=torch.bfloat16)
+    value = torch.zeros((4, 2, 128), dtype=torch.bfloat16)
+    key_cache = torch.zeros((2, 16, 2, 128), dtype=cache_dtype)
+    value_cache = torch.zeros((2, 16, 2, 128), dtype=cache_dtype)
+    slots = torch.arange(4, dtype=torch.int64)
+
+    writer = PreparedPagedKVWriter(
+        key,
+        value,
+        key_cache,
+        value_cache,
+        slots,
+        session=None,
+        name="kv_write.test",
+        caller_owned_placeholders=caller_owned_placeholders,
+    )
+
+    expect_dummy = caller_owned_placeholders and cache_dtype == torch.bfloat16
+    assert captured["caps"].kv_dtype == cache_dtype
+    assert captured["caps"].caller_owned_placeholders is caller_owned_placeholders
+    assert ("dummy_scale" in writer.arguments) is expect_dummy
+    if expect_dummy:
+        assert writer.arguments["dummy_scale"].shape == (1,)
+        assert writer.arguments["dummy_scale"].dtype == torch.float32
+
+    fake_state = SimpleNamespace(run=lambda **kwargs: recorded_prepare_calls.append(kwargs))
+    captured["prepare_call"](fake_state).run()
+    assert len(recorded_prepare_calls) == 1
+    assert ("dummy_scale" in recorded_prepare_calls[0]) is expect_dummy
+
+    writer()
+    assert len(recorded_runs) == 1
+    assert recorded_runs[0][0] is fake_plan
+    assert ("dummy_scale" in recorded_runs[0][1]) is expect_dummy
+
+    functional = writer.functional()
+    functional(key, value, slots)
+    assert len(recorded_runs) == 2
+    assert recorded_runs[1][0] is fake_plan
+    if expect_dummy:
+        fn_dummy = recorded_runs[1][1]["dummy_scale"]
+        assert isinstance(fn_dummy, torch.Tensor)
+        assert fn_dummy.shape == (1,) and fn_dummy.dtype == torch.float32
+        assert fn_dummy.data_ptr() != writer.arguments["dummy_scale"].data_ptr()
+    else:
+        assert recorded_runs[1][1]["dummy_scale"] is None
+
+
+@pytest.mark.parametrize("caller_owned_placeholders", [False, True], ids=["plan_owned", "caller_owned"])
+def test_kv_writer_nvfp4_never_passes_dummy_scale(monkeypatch, caller_owned_placeholders):
+    captured = {}
+    recorded_prepare_calls = []
+    recorded_runs = []
+
+    class _FakePlan:
+        def request(self, *, name, prepare_call):
+            captured["prepare_call"] = prepare_call
+            return SimpleNamespace(name=name, prepare_call=prepare_call)
+
+    fake_plan = _FakePlan()
+    monkeypatch.setattr(paged_attention.paged_kv_write, "plan", lambda caps: (captured.setdefault("caps", caps), fake_plan)[1])
+    monkeypatch.setattr(paged_attention, "declare", lambda session, requests: None)
+    monkeypatch.setattr(
+        paged_attention.paged_kv_write,
+        "run",
+        lambda plan, **kwargs: recorded_runs.append((plan, kwargs)),
+    )
+
+    key = torch.zeros((4, 2, 128), dtype=torch.bfloat16)
+    value = torch.zeros((4, 2, 128), dtype=torch.bfloat16)
+    key_cache = torch.zeros((2, 16, 2, 64), dtype=torch.uint8)
+    value_cache = torch.zeros((2, 16, 2, 64), dtype=torch.uint8)
+    k_scales = torch.zeros((2, 16, 2, 8), dtype=torch.uint8)
+    v_scales = torch.zeros((2, 16, 2, 8), dtype=torch.uint8)
+    slots = torch.arange(4, dtype=torch.int64)
+
+    writer = PreparedPagedKVWriter(
+        key,
+        value,
+        key_cache,
+        value_cache,
+        slots,
+        k_scales=k_scales,
+        v_scales=v_scales,
+        session=None,
+        name="kv_write.nvfp4",
+        caller_owned_placeholders=caller_owned_placeholders,
+    )
+
+    assert captured["caps"].kv_dtype == "nvfp4_4o6k"
+    assert "dummy_scale" not in writer.arguments
+
+    fake_state = SimpleNamespace(run=lambda **kwargs: recorded_prepare_calls.append(kwargs))
+    captured["prepare_call"](fake_state).run()
+    assert "dummy_scale" not in recorded_prepare_calls[0]
+
+    writer()
+    writer.functional()(key, value, slots)
+    assert len(recorded_runs) == 2
+    assert "dummy_scale" not in recorded_runs[0][1]
+    assert "dummy_scale" not in recorded_runs[1][1]

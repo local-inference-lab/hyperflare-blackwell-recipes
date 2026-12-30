@@ -12,9 +12,12 @@ from __future__ import annotations
 
 from dataclasses import dataclass, fields, replace
 import itertools
+import math
 import weakref
 
 import torch
+from torch._subclasses.fake_tensor import FakeTensor
+from torch._subclasses.functional_tensor import FunctionalTensor
 import triton
 import triton.language as tl
 
@@ -231,7 +234,7 @@ def _compact_wob_last_rank_kernel(
         for off in tl.static_range(0, LAST_COLS_I32, BLOCK_I32):
             idx = off + tl.arange(0, BLOCK_I32)
             mask = idx < LAST_COLS_I32
-            v = tl.load(SRC + src_base + idx, mask=mask)
+            v = tl.load(SRC + src_base + idx, mask=mask, eviction_policy="evict_first")
             tl.store(DST + dst_base + idx, v, mask=mask)
     else:
         tile = pid - HIDDEN
@@ -243,7 +246,7 @@ def _compact_wob_last_rank_kernel(
             for off in tl.static_range(0, last_sc_i32, BLOCK_I32):
                 idx = off + tl.arange(0, BLOCK_I32)
                 mask = idx < last_sc_i32
-                v = tl.load(SRC + src_base + idx, mask=mask)
+                v = tl.load(SRC + src_base + idx, mask=mask, eviction_policy="evict_first")
                 tl.store(DST + dst_base + idx, v, mask=mask)
 
 
@@ -286,7 +289,7 @@ def _compact_last_rank_source(
                 LAST_KTILES=last_k_tiles,
                 FULL_VALS_I32=full_v_bytes // 4,
                 LAST_VALS_I32=last_v_bytes // 4,
-                BLOCK_I32=256,
+                BLOCK_I32=512,
                 num_warps=4,
             )
         else:
@@ -344,11 +347,37 @@ def _compact_last_rank_source_for_op(
     return _compact_last_rank_source(source, compact_buf, compact_spec)
 
 
+def _is_byte_aligned(tensor: torch.Tensor, alignment: int) -> bool:
+    """Return True when ``tensor`` starts on an ``alignment``-byte boundary."""
+    if torch.compiler.is_compiling():
+        return True
+    offset = tensor.storage_offset()
+    if isinstance(offset, torch.SymInt):
+        return False
+    if (offset * tensor.element_size()) % alignment != 0:
+        return False
+    if isinstance(tensor, (FakeTensor, FunctionalTensor)) or torch._is_functional_tensor(tensor):
+        return True
+    if tensor.numel() == 0:
+        return True
+    return (tensor.data_ptr() % alignment) == 0
+
+
 def _slice_dst_for_op(op: _WeightGatherOp, dst: torch.Tensor) -> torch.Tensor:
+    if not dst.is_contiguous():
+        raise ValueError("weight gather destination buffer must be contiguous")
+    if not _is_byte_aligned(dst, 2):
+        raise ValueError("weight gather destination buffer must be 2-byte aligned")
     dst_n = 1
     for d in op.dst_shape:
         dst_n *= d
-    return dst.view(torch.bfloat16).reshape(-1)[:dst_n].view(op.dst_shape)
+    need_bytes = dst_n * 2
+    dst_bytes = dst.numel() * dst.element_size()
+    if dst_bytes < need_bytes:
+        raise ValueError(
+            f"weight gather destination buffer ({dst_bytes} B) smaller than required ({need_bytes} B)"
+        )
+    return dst.view(-1).view(torch.uint8)[:need_bytes].view(torch.bfloat16).view(op.dst_shape)
 
 
 def _pair_prefix_segments(source: torch.Tensor, compact_spec: tuple) -> tuple[torch.Tensor, ...]:
@@ -379,7 +408,26 @@ def _exec_gather(
             raise RuntimeError("asymmetric weight gather requires compact_buf on last rank")
         source = _compact_last_rank_source_for_op(op, source, compact_buf, op.compact_spec)
     src_bf16 = source.view(torch.bfloat16).reshape(op.src_shape)
-    dst_bf16 = _slice_dst_for_op(op, dst)
+    staged_dst: torch.Tensor | None = None
+    need_bytes = math.prod(op.dst_shape) * 2
+    if _is_byte_aligned(dst, 2):
+        dst_bf16 = _slice_dst_for_op(op, dst)
+    else:
+        if not dst.is_contiguous():
+            raise ValueError("weight gather destination buffer must be contiguous")
+        dst_bytes = dst.numel() * dst.element_size()
+        if dst_bytes < need_bytes:
+            raise ValueError(
+                f"weight gather destination buffer ({dst_bytes} B) smaller than required ({need_bytes} B)"
+            )
+        if dst.is_cuda:
+            with torch.cuda.device(dst.device):
+                if torch.cuda.is_current_stream_capturing():
+                    raise ValueError(
+                        "weight gather destination buffer must be 2-byte aligned"
+                    )
+        staged_dst = torch.empty(op.dst_shape, dtype=torch.bfloat16, device=dst.device)
+        dst_bf16 = staged_dst
     g = op.gather
     if g.single:
         dst_bf16.copy_(src_bf16)
@@ -395,6 +443,10 @@ def _exec_gather(
             g.runtime.all_gather(src_bf16, out=dst_out, plan=g.plan, **ag_kw)
     else:
         g.runtime.gather_shards(src_bf16, out=dst_bf16, plan=g.plan)
+    if staged_dst is not None:
+        dst.view(-1).view(torch.uint8)[:need_bytes].copy_(
+            staged_dst.view(torch.uint8).reshape(-1)
+        )
 
 
 def _exec_gather_to_scratch(
@@ -592,7 +644,7 @@ def _weight_gather_slice(
 ) -> None:
     """Run a synchronous weight shard gather on the current stream with total channel ordering."""
     op = _WEIGHT_OPS[op_handle]
-    _exec_gather(op, source, _slice_dst_for_op(op, output))
+    _exec_gather(op, source, output)
 
 
 @_weight_gather_slice.register_fake
@@ -763,14 +815,14 @@ def _fused_unpack_wob_kernel(
                 for off in tl.static_range(0, LAST_COLS_I32, BLOCK_I32):
                     idx = off + tl.arange(0, BLOCK_I32)
                     mask = (idx < LAST_COLS_I32) & ((c0 + idx) < FULL_COLS_I32)
-                    v = tl.load(SRC_VALS + src_base + idx, mask=mask)
+                    v = tl.load(SRC_VALS + src_base + idx, mask=mask, eviction_policy="evict_first")
                     tl.store(DST_VALS + dst_base + idx, v, mask=mask)
             else:
                 src_base = r * RANK_VALS_STRIDE_I32 + row * LOCAL_COLS_I32
                 for off in tl.static_range(0, LOCAL_COLS_I32, BLOCK_I32):
                     idx = off + tl.arange(0, BLOCK_I32)
                     mask = (idx < LOCAL_COLS_I32) & ((c0 + idx) < FULL_COLS_I32)
-                    v = tl.load(SRC_VALS + src_base + idx, mask=mask)
+                    v = tl.load(SRC_VALS + src_base + idx, mask=mask, eviction_policy="evict_first")
                     tl.store(DST_VALS + dst_base + idx, v, mask=mask)
     else:
         tile = pid - HIDDEN
@@ -786,14 +838,14 @@ def _fused_unpack_wob_kernel(
                     for off in tl.static_range(0, last_sc_i32, BLOCK_I32):
                         idx = off + tl.arange(0, BLOCK_I32)
                         mask = (idx < last_sc_i32) & ((k0_i32 + idx) < full_sc_i32)
-                        v = tl.load(SRC_SC + src_base + idx, mask=mask)
+                        v = tl.load(SRC_SC + src_base + idx, mask=mask, eviction_policy="evict_first")
                         tl.store(DST_SC + dst_base + idx, v, mask=mask)
                 else:
                     src_base = r * RANK_SC_STRIDE_I32 + tile * local_sc_i32
                     for off in tl.static_range(0, local_sc_i32, BLOCK_I32):
                         idx = off + tl.arange(0, BLOCK_I32)
                         mask = (idx < local_sc_i32) & ((k0_i32 + idx) < full_sc_i32)
-                        v = tl.load(SRC_SC + src_base + idx, mask=mask)
+                        v = tl.load(SRC_SC + src_base + idx, mask=mask, eviction_policy="evict_first")
                         tl.store(DST_SC + dst_base + idx, v, mask=mask)
 
 
@@ -841,7 +893,7 @@ def _fused_unpack_woa_kernel(
             for off in tl.static_range(0, total_i32, BLOCK_I32):
                 idx = off + tl.arange(0, BLOCK_I32)
                 mask = idx < total_i32
-                v = tl.load(W1_VALS + src_base + idx, mask=mask)
+                v = tl.load(W1_VALS + src_base + idx, mask=mask, eviction_policy="evict_first")
                 tl.store(DST_VALS + dst_base + idx, v, mask=mask)
         else:
             lg2 = lg - W1_GROUPS
@@ -849,7 +901,7 @@ def _fused_unpack_woa_kernel(
             for off in tl.static_range(0, total_i32, BLOCK_I32):
                 idx = off + tl.arange(0, BLOCK_I32)
                 mask = idx < total_i32
-                v = tl.load(W2_VALS + src_base + idx, mask=mask)
+                v = tl.load(W2_VALS + src_base + idx, mask=mask, eviction_policy="evict_first")
                 tl.store(DST_VALS + dst_base + idx, v, mask=mask)
     else:
         sc_idx = pid - vals_ctas
@@ -867,7 +919,7 @@ def _fused_unpack_woa_kernel(
                 for off in tl.static_range(0, tile_i32, BLOCK_I32):
                     idx = off + tl.arange(0, BLOCK_I32)
                     mask = idx < tile_i32
-                    v = tl.load(W1_SC + src_base + idx, mask=mask)
+                    v = tl.load(W1_SC + src_base + idx, mask=mask, eviction_policy="evict_first")
                     tl.store(DST_SC + dst_base + idx, v, mask=mask)
             else:
                 lg2 = lg - W1_GROUPS
@@ -876,7 +928,7 @@ def _fused_unpack_woa_kernel(
                 for off in tl.static_range(0, tile_i32, BLOCK_I32):
                     idx = off + tl.arange(0, BLOCK_I32)
                     mask = idx < tile_i32
-                    v = tl.load(W2_SC + src_base + idx, mask=mask)
+                    v = tl.load(W2_SC + src_base + idx, mask=mask, eviction_policy="evict_first")
                     tl.store(DST_SC + dst_base + idx, v, mask=mask)
 
 
@@ -912,7 +964,7 @@ def _fused_unpack_qb_kernel(
             for off in tl.static_range(0, Q_K_I32, BLOCK_I32):
                 idx = off + tl.arange(0, BLOCK_I32)
                 mask = idx < Q_K_I32
-                v = tl.load(SRC_PACKED + src_base + idx, mask=mask)
+                v = tl.load(SRC_PACKED + src_base + idx, mask=mask, eviction_policy="evict_first")
                 tl.store(DST_VALS + dst_base + idx, v, mask=mask)
     else:
         mt = pid - vals_ctas
@@ -926,7 +978,7 @@ def _fused_unpack_qb_kernel(
             for off in tl.static_range(0, tile_i32, BLOCK_I32):
                 idx = off + tl.arange(0, BLOCK_I32)
                 mask = idx < tile_i32
-                v = tl.load(SRC_PACKED + src_base + idx, mask=mask)
+                v = tl.load(SRC_PACKED + src_base + idx, mask=mask, eviction_policy="evict_first")
                 tl.store(DST_SC + dst_base + idx, v, mask=mask)
 
 
@@ -1259,7 +1311,17 @@ def _copy_unpack_qb_views(
     last_v_bytes = (last_q_rows * q_lora_rank) if asym_last_rank else v_bytes
     last_sc_off = last_v_bytes if last_sc_offset_bytes is None else int(last_sc_offset_bytes)
     last_s_bytes = (last_q_m_tiles * q_k_tiles * 512) if asym_last_rank else s_bytes
-    if qb_vals_out.is_cuda and world == 3 and len(rank_views) == 3 and full_q_rows % 32 == 0 and q_lora_rank % 4 == 0:
+    if (
+        qb_vals_out.is_cuda
+        and qb_vals_out.is_contiguous()
+        and qb_sc_out.is_contiguous()
+        and _is_byte_aligned(qb_vals_out, 4)
+        and _is_byte_aligned(qb_sc_out, 4)
+        and world == 3
+        and len(rank_views) == 3
+        and full_q_rows % 32 == 0
+        and q_lora_rank % 4 == 0
+    ):
         rows_per_cta = 32
         block_i32 = 512 if vec_unpack_views3 else 256
         grid = (full_q_rows // rows_per_cta + full_q_m_tiles,)
@@ -1327,6 +1389,10 @@ def _copy_unpack_woa_views(
     last_sc_off = last_v_bytes if last_sc_offset_bytes is None else int(last_sc_offset_bytes)
     if (
         woa_vals_out.is_cuda
+        and woa_vals_out.is_contiguous()
+        and woa_sc_out.is_contiguous()
+        and _is_byte_aligned(woa_vals_out, 4)
+        and _is_byte_aligned(woa_sc_out, 4)
         and world == 3
         and len(rank_views) == 3
         and o_lora_rank % 16 == 0
@@ -1392,6 +1458,10 @@ def _copy_unpack_wob_views(
     last_v_bytes = hidden_size * last_o_cols
     if (
         wob_vals_out.is_cuda
+        and wob_vals_out.is_contiguous()
+        and wob_sc_out.is_contiguous()
+        and _is_byte_aligned(wob_vals_out, 4)
+        and _is_byte_aligned(wob_sc_out, 4)
         and world == 3
         and len(rank_views) == 3
         and local_o_cols % 4 == 0
@@ -1841,7 +1911,15 @@ def _copy_unpack_qb_packed(
     last_q_m_tiles = max(0, full_q_m_tiles - (world - 1) * local_q_m_tiles)
     last_v_bytes = (last_q_rows * q_lora_rank) if asym_last_rank else v_bytes
     last_s_bytes = (last_q_m_tiles * q_k_tiles * 512) if asym_last_rank else s_bytes
-    if qb_vals_out.is_cuda and full_q_rows % 32 == 0 and q_lora_rank % 4 == 0:
+    if (
+        qb_vals_out.is_cuda
+        and qb_vals_out.is_contiguous()
+        and qb_sc_out.is_contiguous()
+        and _is_byte_aligned(qb_vals_out, 4)
+        and _is_byte_aligned(qb_sc_out, 4)
+        and full_q_rows % 32 == 0
+        and q_lora_rank % 4 == 0
+    ):
         rows_per_cta = 32
         grid = (full_q_rows // rows_per_cta + full_q_m_tiles,)
         _fused_unpack_qb_kernel[grid](
@@ -1859,7 +1937,7 @@ def _copy_unpack_qb_packed(
             LAST_VALS_I32=last_v_bytes // 4,
             RANK_STRIDE_I32=(v_bytes + s_bytes) // 4,
             ROWS_PER_CTA=rows_per_cta,
-            BLOCK_I32=256,
+            BLOCK_I32=512,
             num_warps=4,
         )
         return
@@ -1958,7 +2036,17 @@ def _copy_unpack_wo_a(
     last_groups = max(0, o_groups - (world - 1) * local_groups)
     last_w1_groups = min(last_groups, w1_groups)
     last_w2_groups = max(0, last_groups - w1_groups)
-    if woa_vals_out.is_cuda and single_w1 and single_w2 and o_lora_rank % 16 == 0 and group_width % 4 == 0:
+    if (
+        woa_vals_out.is_cuda
+        and woa_vals_out.is_contiguous()
+        and woa_sc_out.is_contiguous()
+        and _is_byte_aligned(woa_vals_out, 4)
+        and _is_byte_aligned(woa_sc_out, 4)
+        and single_w1
+        and single_w2
+        and o_lora_rank % 16 == 0
+        and group_width % 4 == 0
+    ):
         w1_v_i32 = (w1_groups * o_lora_rank * group_width) // 4
         w1_s_i32 = (w1_groups * wo_a_m_tiles * wo_a_k_tiles * 512) // 4
         w1_v_ptr = w1_vals_bufs[0].view(torch.uint8).reshape(-1).view(torch.int32)
@@ -2061,7 +2149,7 @@ def _copy_unpack_wo_a(
             )
         return v, s
 
-    dst_v = woa_vals_out.view(torch.uint8)
+    dst_v_dtype = woa_vals_out.dtype
     g_v_bytes = o_lora_rank * group_width
     g_s_bytes = wo_a_m_tiles * wo_a_k_tiles * 512
     if w1_sc_in_w2:
@@ -2077,14 +2165,14 @@ def _copy_unpack_wo_a(
             r_w2_vb = last_w2_groups * g_v_bytes if is_last else w2_vb
             r_w1_sb = last_w1_groups * g_s_bytes if is_last else w1_sb
             if lg < w1_groups:
-                dst_v[g].copy_(w1_v[r, lg])
+                woa_vals_out[g].copy_(w1_v[r, lg].view(dst_v_dtype))
                 off = r_w2_vb + lg * g_s_bytes
                 woa_sc_out[g].copy_(per_rank[r, off:off + g_s_bytes].view(wo_a_m_tiles, wo_a_k_tiles, 32, 4, 4))
             else:
                 lg2 = lg - w1_groups
                 v_off = lg2 * g_v_bytes
                 s_off = r_w2_vb + r_w1_sb + lg2 * g_s_bytes
-                dst_v[g].copy_(per_rank[r, v_off:v_off + g_v_bytes].view(o_lora_rank, group_width))
+                woa_vals_out[g].copy_(per_rank[r, v_off:v_off + g_v_bytes].view(o_lora_rank, group_width).view(dst_v_dtype))
                 woa_sc_out[g].copy_(per_rank[r, s_off:s_off + g_s_bytes].view(wo_a_m_tiles, wo_a_k_tiles, 32, 4, 4))
         return
     if asym_last_rank and w2_groups == 0 and w1_packed:
@@ -2098,7 +2186,7 @@ def _copy_unpack_wo_a(
             r_vb = (last_w1_groups * g_v_bytes) if (r == world - 1) else full_vb
             v_off = lg * g_v_bytes
             s_off = r_vb + lg * g_s_bytes
-            dst_v[g].copy_(per_rank[r, v_off:v_off + g_v_bytes].view(o_lora_rank, group_width))
+            woa_vals_out[g].copy_(per_rank[r, v_off:v_off + g_v_bytes].view(o_lora_rank, group_width).view(dst_v_dtype))
             woa_sc_out[g].copy_(per_rank[r, s_off:s_off + g_s_bytes].view(wo_a_m_tiles, wo_a_k_tiles, 32, 4, 4))
         return
     w1_v, w1_s = _window_views(w1_vals_bufs, w1_sc_bufs, w1_groups, w1_packed)
@@ -2107,10 +2195,10 @@ def _copy_unpack_wo_a(
         r = g // local_groups
         lg = g - r * local_groups
         if lg < w1_groups:
-            dst_v[g].copy_(w1_v[r, lg])
+            woa_vals_out[g].copy_(w1_v[r, lg].view(dst_v_dtype))
             woa_sc_out[g].copy_(w1_s[r, lg])
         else:
-            dst_v[g].copy_(w2_v[r, lg - w1_groups])
+            woa_vals_out[g].copy_(w2_v[r, lg - w1_groups].view(dst_v_dtype))
             woa_sc_out[g].copy_(w2_s[r, lg - w1_groups])
 
 
@@ -2207,6 +2295,10 @@ def _copy_unpack_wob(
     )
     if (
         wob_vals_out.is_cuda
+        and wob_vals_out.is_contiguous()
+        and wob_sc_out.is_contiguous()
+        and _is_byte_aligned(wob_vals_out, 4)
+        and _is_byte_aligned(wob_sc_out, 4)
         and len(wob_vals_bufs) == 1
         and (packed or len(wob_sc_bufs) == 1)
         and local_o_cols % 4 == 0
@@ -2615,6 +2707,7 @@ class PendingDS41QbGather:
     qb_vals_out: torch.Tensor | None = None
     qb_sc_out: torch.Tensor | None = None
     pack_bufs: tuple[torch.Tensor, ...] = ()
+    copy_out_qb: tuple[torch.Tensor, torch.Tensor] | None = None
 
     @property
     def all_buffers(self) -> list[torch.Tensor]:
@@ -2674,6 +2767,7 @@ class PendingDS41QbWoaGather:
     qb_vals_out: torch.Tensor | None = None
     qb_sc_out: torch.Tensor | None = None
     pack_bufs: tuple[torch.Tensor, ...] = ()
+    copy_out_qb: tuple[torch.Tensor, torch.Tensor] | None = None
 
     @property
     def all_buffers(self) -> list[torch.Tensor]:
@@ -2950,6 +3044,8 @@ def _unpack_qb(
     qb_vals_bufs: tuple[torch.Tensor, ...],
     qb_sc_bufs: tuple[torch.Tensor, ...],
     geom: _DS41Geometry,
+    *,
+    out: tuple[torch.Tensor, torch.Tensor] | None = None,
 ):
     if len(qb_vals_bufs) == 1:
         qb_vals = qb_vals_bufs[0].view(torch.float8_e4m3fn)[:geom.full_q_rows]
@@ -2976,6 +3072,31 @@ def _unpack_qb(
             .contiguous()
             .view(1, geom.full_q_m_tiles, geom.q_k_tiles, 32, 4, 4)
         )
+    if out is not None:
+        dst_vals, dst_sc = out
+        if (
+            tuple(dst_vals.shape) != tuple(qb_vals.shape)
+            or dst_vals.dtype != qb_vals.dtype
+            or dst_vals.device != qb_vals.device
+        ):
+            raise ValueError(
+                f"_unpack_qb destination values expected shape {tuple(qb_vals.shape)}, dtype "
+                f"{qb_vals.dtype}, and device {qb_vals.device}, got {tuple(dst_vals.shape)}, "
+                f"{dst_vals.dtype}, and {dst_vals.device}"
+            )
+        if (
+            tuple(dst_sc.shape) != tuple(qb_sc_phys.shape)
+            or dst_sc.dtype != qb_sc_phys.dtype
+            or dst_sc.device != qb_sc_phys.device
+        ):
+            raise ValueError(
+                f"_unpack_qb destination scales expected shape {tuple(qb_sc_phys.shape)}, dtype "
+                f"{qb_sc_phys.dtype}, and device {qb_sc_phys.device}, got {tuple(dst_sc.shape)}, "
+                f"{dst_sc.dtype}, and {dst_sc.device}"
+            )
+        dst_vals.copy_(qb_vals)
+        dst_sc.copy_(qb_sc_phys)
+        qb_vals, qb_sc_phys = dst_vals, dst_sc
     return _mxfp8_from_parts(
         qb_vals, qb_sc_phys,
         in_features=geom.q_lora_rank,
@@ -4351,6 +4472,87 @@ class DS41AttentionWeightGatherer:
         del asym
         return self._layer_slot(layer_index).prepacked.get(pkey)
 
+    def _can_direct_gather_qb(
+        self,
+        out_qb: tuple[torch.Tensor, torch.Tensor],
+        *,
+        device: torch.device | None = None,
+    ) -> bool:
+        """Return True when uncoalesced ``q_b`` slices map byte-for-byte into ``out_qb``."""
+        g = self.geom
+        v_ops = self._tensor_ops.get("qb_vals", ())
+        s_ops = self._tensor_ops.get("qb_sc", ())
+        if (
+            len(v_ops) != 1
+            or len(s_ops) != 1
+            or v_ops[0][0] != 0
+            or v_ops[0][1] != g.local_q_rows
+            or s_ops[0][0] != 0
+            or s_ops[0][1] != g.local_q_m_tiles
+            or g.world * g.local_q_rows != g.full_q_rows
+            or g.world * g.local_q_m_tiles != g.full_q_m_tiles
+        ):
+            return False
+        v_dst, s_dst = out_qb
+        v_op = v_ops[0][2]
+        s_op = s_ops[0][2]
+        dev = self.device if device is None else device
+        return (
+            v_dst is not s_dst
+            and v_dst.is_contiguous()
+            and s_dst.is_contiguous()
+            and _is_byte_aligned(v_dst, 2)
+            and _is_byte_aligned(s_dst, 2)
+            and v_dst.device == dev
+            and s_dst.device == dev
+            and v_dst.dtype == torch.float8_e4m3fn
+            and s_dst.dtype == torch.uint8
+            and tuple(v_dst.shape) == (g.full_q_rows, g.q_lora_rank)
+            and tuple(s_dst.shape) == (1, g.full_q_m_tiles, g.q_k_tiles, 32, 4, 4)
+            and v_dst.numel() * v_dst.element_size() == math.prod(v_op.dst_shape) * 2
+            and s_dst.numel() * s_dst.element_size() == math.prod(s_op.dst_shape) * 2
+        )
+
+    def _can_direct_gather_woa(
+        self,
+        out_woa: tuple[torch.Tensor, torch.Tensor],
+        *,
+        device: torch.device | None = None,
+    ) -> bool:
+        """Return True when uncoalesced ``wo_a`` slices map byte-for-byte into ``out_woa``."""
+        g = self.geom
+        v_ops = self._tensor_ops.get("woa_vals", ())
+        s_ops = self._tensor_ops.get("woa_sc", ())
+        if (
+            len(v_ops) != 1
+            or len(s_ops) != 1
+            or v_ops[0][0] != 0
+            or v_ops[0][1] != g.local_groups * g.o_lora_rank
+            or s_ops[0][0] != 0
+            or s_ops[0][1] != g.local_groups * g.wo_a_m_tiles
+            or g.world * g.local_groups != g.o_groups
+        ):
+            return False
+        v_dst, s_dst = out_woa
+        v_op = v_ops[0][2]
+        s_op = s_ops[0][2]
+        dev = self.device if device is None else device
+        return (
+            v_dst is not s_dst
+            and v_dst.is_contiguous()
+            and s_dst.is_contiguous()
+            and _is_byte_aligned(v_dst, 2)
+            and _is_byte_aligned(s_dst, 2)
+            and v_dst.device == dev
+            and s_dst.device == dev
+            and v_dst.dtype == torch.float8_e4m3fn
+            and s_dst.dtype == torch.uint8
+            and tuple(v_dst.shape) == (g.o_groups, g.o_lora_rank, g.group_width)
+            and tuple(s_dst.shape) == (g.o_groups, g.wo_a_m_tiles, g.wo_a_k_tiles, 32, 4, 4)
+            and v_dst.numel() * v_dst.element_size() == math.prod(v_op.dst_shape) * 2
+            and s_dst.numel() * s_dst.element_size() == math.prod(s_op.dst_shape) * 2
+        )
+
     def _launch_group(
         self,
         layer_index: int,
@@ -4360,6 +4562,7 @@ class DS41AttentionWeightGatherer:
         channel_token: torch.Tensor,
         done_ev: StreamEventSlot | None,
         packed_pairs: tuple[tuple[str, str, str], ...] = (),
+        dst_overrides: dict[str, tuple[torch.Tensor, ...]] | None = None,
     ) -> tuple[dict[str, tuple[torch.Tensor, ...]], set[str], tuple[torch.Tensor, ...]]:
         """Allocate all destination/pack buffers first, then enqueue every slice or packed pair on ``aux``.
 
@@ -4377,6 +4580,12 @@ class DS41AttentionWeightGatherer:
                 used_packed.add(pkey)
                 pair_by_vkey[vkey] = (pkey, skey)
                 skip_skeys.add(skey)
+        if dst_overrides:
+            for okey in dst_overrides:
+                if okey in pair_by_vkey or okey in skip_skeys:
+                    raise ValueError(
+                        f"dst_overrides[{okey!r}] is incompatible with coalesced pair gather"
+                    )
 
         # Allocate all destination and pack buffers before the first main->aux handoff event so no
         # main-stream op can run between allocation and the handoff event.
@@ -4423,9 +4632,19 @@ class DS41AttentionWeightGatherer:
                     launches.append(("packed", src_v, src_s, pack_buf, dst_buf, op))
                 continue
             src_full = views[view_idx]
+            overrides = None if dst_overrides is None else dst_overrides.get(key)
+            ops = self._tensor_ops[key]
+            if overrides is not None and len(overrides) != len(ops):
+                raise ValueError(
+                    f"dst_overrides[{key!r}] length {len(overrides)} != slice count {len(ops)}"
+                )
             bufs = []
-            for r0, r1, op in self._tensor_ops[key]:
-                buf = torch.empty(op.dst_shape, dtype=torch.bfloat16, device=src_full.device)
+            for slice_idx, (r0, r1, op) in enumerate(ops):
+                buf = (
+                    overrides[slice_idx]
+                    if overrides is not None
+                    else torch.empty(op.dst_shape, dtype=torch.bfloat16, device=src_full.device)
+                )
                 bufs.append(buf)
                 launches.append(("slice", src_full[r0:r1], buf, op))
             allocated[key] = tuple(bufs)
@@ -4551,6 +4770,14 @@ class DS41AttentionWeightGatherer:
                 qb_sc_out=qb_sc_out,
                 pack_bufs=pack_bufs,
             )
+        direct_out_qb = bool(
+            not qb_coalesced and eff_out_qb is not None and self._can_direct_gather_qb(eff_out_qb, device=dev)
+        )
+        dst_overrides = (
+            {"qb_vals": (eff_out_qb[0],), "qb_sc": (eff_out_qb[1],)}
+            if direct_out_qb
+            else None
+        )
         allocated, used_packed, pack_bufs = self._launch_group(
             layer_index,
             (("qb_vals", 0), ("qb_sc", 1)),
@@ -4558,6 +4785,7 @@ class DS41AttentionWeightGatherer:
             channel_token=channel_token,
             done_ev=None if qb_coalesced else done_ev,
             packed_pairs=(("qb", "qb_vals", "qb_sc"),),
+            dst_overrides=dst_overrides,
         )
         if qb_coalesced:
             _weight_dma_unpack_qb(
@@ -4575,6 +4803,17 @@ class DS41AttentionWeightGatherer:
                 done_ev.handle if self.use_aux_stream else -1,
                 "qb" in self._asym_packed_keys,
             )
+        if direct_out_qb:
+            return PendingDS41QbGather(
+                layer_index=layer_index,
+                qb_vals_bufs=(),
+                qb_sc_bufs=(),
+                done_ev=done_ev,
+                qb_packed=False,
+                qb_vals_out=eff_out_qb[0],
+                qb_sc_out=eff_out_qb[1],
+                pack_bufs=pack_bufs,
+            )
         return PendingDS41QbGather(
             layer_index=layer_index,
             qb_vals_bufs=allocated["qb_vals"],
@@ -4584,6 +4823,7 @@ class DS41AttentionWeightGatherer:
             qb_vals_out=qb_vals_out,
             qb_sc_out=qb_sc_out,
             pack_bufs=pack_bufs,
+            copy_out_qb=None if qb_coalesced else eff_out_qb,
         )
 
     def finish_qb(
@@ -4606,7 +4846,7 @@ class DS41AttentionWeightGatherer:
                 out_features=self.geom.full_q_rows,
                 scale_rows=None,
             )
-        return _unpack_qb(pending.qb_vals_bufs, pending.qb_sc_bufs, self.geom)
+        return _unpack_qb(pending.qb_vals_bufs, pending.qb_sc_bufs, self.geom, out=pending.copy_out_qb)
 
     def start_wo_a(
         self,
@@ -4688,20 +4928,102 @@ class DS41AttentionWeightGatherer:
                 woa_sc_out=woa_sc_out,
                 pack_bufs=pack_bufs,
             )
+        woa_coalesced = "woa" in self._packed_ops
+        direct_out_woa = bool(
+            not woa_coalesced and eff_out_woa is not None and self._can_direct_gather_woa(eff_out_woa, device=dev)
+        )
+        dst_overrides = (
+            {"woa_vals": (eff_out_woa[0],), "woa_sc": (eff_out_woa[1],)}
+            if direct_out_woa
+            else None
+        )
+        unpack_into_out_woa = bool(eff_out_woa is not None and not direct_out_woa)
+        if unpack_into_out_woa:
+            woa_vals_out, woa_sc_out = eff_out_woa
+            expected_v_shape = (g.o_groups, g.o_lora_rank, g.group_width)
+            expected_s_shape = (g.o_groups, g.wo_a_m_tiles, g.wo_a_k_tiles, 32, 4, 4)
+            if (
+                tuple(woa_vals_out.shape) != expected_v_shape
+                or woa_vals_out.dtype != torch.float8_e4m3fn
+                or woa_vals_out.device != dev
+            ):
+                raise ValueError(
+                    f"start_wo_a out_woa values expected shape {expected_v_shape}, dtype "
+                    f"{torch.float8_e4m3fn}, and device {dev}, got {tuple(woa_vals_out.shape)}, "
+                    f"{woa_vals_out.dtype}, and {woa_vals_out.device}"
+                )
+            if (
+                tuple(woa_sc_out.shape) != expected_s_shape
+                or woa_sc_out.dtype != torch.uint8
+                or woa_sc_out.device != dev
+            ):
+                raise ValueError(
+                    f"start_wo_a out_woa scales expected shape {expected_s_shape}, dtype "
+                    f"{torch.uint8}, and device {dev}, got {tuple(woa_sc_out.shape)}, "
+                    f"{woa_sc_out.dtype}, and {woa_sc_out.device}"
+                )
         allocated, used_packed, pack_bufs = self._launch_group(
             layer_index,
             (("woa_vals", 2), ("woa_sc", 3)),
             dependencies,
             channel_token=channel_token,
-            done_ev=done_ev,
+            done_ev=None if unpack_into_out_woa else done_ev,
             packed_pairs=(("woa", "woa_vals", "woa_sc"),),
+            dst_overrides=dst_overrides,
         )
+        if direct_out_woa:
+            return PendingDS41WoaGather(
+                layer_index=layer_index,
+                woa_vals_bufs=(),
+                woa_sc_bufs=(),
+                done_ev=done_ev,
+                woa_packed=False,
+                woa_vals_out=eff_out_woa[0],
+                woa_sc_out=eff_out_woa[1],
+                pack_bufs=pack_bufs,
+            )
+        woa_packed = "woa" in used_packed
+        if unpack_into_out_woa:
+            _weight_dma_unpack_wo_a(
+                list(allocated["woa_vals"]),
+                list(allocated["woa_sc"]),
+                [],
+                [],
+                woa_vals_out,
+                woa_sc_out,
+                g.world,
+                g.o_groups,
+                g.local_groups,
+                g.local_groups,
+                0,
+                g.o_lora_rank,
+                g.group_width,
+                g.wo_a_m_tiles,
+                g.wo_a_k_tiles,
+                woa_packed,
+                False,
+                self.stream_handle,
+                done_ev.handle if self.use_aux_stream else -1,
+                woa_packed and ("woa" in self._asym_packed_keys),
+                -1,
+                self.policy.vec_unpack_views3,
+            )
+            return PendingDS41WoaGather(
+                layer_index=layer_index,
+                woa_vals_bufs=allocated["woa_vals"],
+                woa_sc_bufs=allocated["woa_sc"],
+                done_ev=done_ev,
+                woa_packed=woa_packed,
+                woa_vals_out=woa_vals_out,
+                woa_sc_out=woa_sc_out,
+                pack_bufs=pack_bufs,
+            )
         return PendingDS41WoaGather(
             layer_index=layer_index,
             woa_vals_bufs=allocated["woa_vals"],
             woa_sc_bufs=allocated["woa_sc"],
             done_ev=done_ev,
-            woa_packed="woa" in used_packed,
+            woa_packed=woa_packed,
             pack_bufs=pack_bufs,
         )
 
@@ -5824,6 +6146,14 @@ class DS41AttentionWeightGatherer:
         else:
             launch_keys = (("qb_vals", 0), ("qb_sc", 1), (woa_v_key, 2), (woa_s_key, 3))
             launch_pairs = (("qb", "qb_vals", "qb_sc"), (woa_pkey, woa_v_key, woa_s_key))
+        direct_out_qb = bool(
+            not qb_coalesced and eff_out_qb is not None and self._can_direct_gather_qb(eff_out_qb, device=dev)
+        )
+        dst_overrides = (
+            {"qb_vals": (eff_out_qb[0],), "qb_sc": (eff_out_qb[1],)}
+            if direct_out_qb
+            else None
+        )
         allocated, used_packed, pack_bufs = self._launch_group(
             layer_index,
             launch_keys,
@@ -5831,6 +6161,7 @@ class DS41AttentionWeightGatherer:
             channel_token=channel_token,
             done_ev=None if qb_coalesced else done_ev,
             packed_pairs=launch_pairs,
+            dst_overrides=dst_overrides,
         )
         if qb_coalesced:
             _weight_dma_unpack_qb(
@@ -5848,6 +6179,20 @@ class DS41AttentionWeightGatherer:
                 done_ev.handle if self.use_aux_stream else -1,
                 "qb" in self._asym_packed_keys,
             )
+        if direct_out_qb:
+            return PendingDS41QbWoaGather(
+                layer_index=layer_index,
+                qb_vals_bufs=(),
+                qb_sc_bufs=(),
+                woa_vals_bufs=allocated[woa_v_key],
+                woa_sc_bufs=allocated.get(woa_s_key, ()),
+                done_ev=done_ev,
+                qb_packed=False,
+                woa_packed=woa_pkey in used_packed,
+                qb_vals_out=eff_out_qb[0],
+                qb_sc_out=eff_out_qb[1],
+                pack_bufs=pack_bufs,
+            )
         return PendingDS41QbWoaGather(
             layer_index=layer_index,
             qb_vals_bufs=allocated["qb_vals"],
@@ -5860,6 +6205,7 @@ class DS41AttentionWeightGatherer:
             qb_vals_out=qb_vals_out,
             qb_sc_out=qb_sc_out,
             pack_bufs=pack_bufs,
+            copy_out_qb=None if qb_coalesced else eff_out_qb,
         )
 
     def wait_qb_woa(
@@ -6139,7 +6485,12 @@ class DS41AttentionWeightGatherer:
                 scale_rows=None,
             )
         else:
-            q_b = _unpack_qb(pending_qb_woa.qb_vals_bufs, pending_qb_woa.qb_sc_bufs, g)
+            q_b = _unpack_qb(
+                pending_qb_woa.qb_vals_bufs,
+                pending_qb_woa.qb_sc_bufs,
+                g,
+                out=pending_qb_woa.copy_out_qb,
+            )
         if pending_wob.woa_vals_out is not None and pending_wob.woa_sc_out is not None:
             wo_a = MXFP8Rows(
                 values=pending_wob.woa_vals_out.permute(1, 2, 0),

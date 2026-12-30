@@ -258,8 +258,31 @@ def test_pcie_offload_skips_dma_all_reduce_and_sizes_collective(monkeypatch):
         resident_cfg, None, torch.device("cpu"),
         coordinator=coord, core_storage=storage, verification_samples=64,
     )
-    assert collective == ("all_reduce_rt", resident_cfg.pcie_all_reduce_tokens)
+    # TP=4 resident enables persistent_decode at max_tokens=128 (two-shot RS+AG,
+    # 2 regions/bank), raising the oneshot buffer from pcie_all_reduce_tokens (640)
+    # to the 3-bank Lamport floor (3 * 2 * 128 = 768 tokens).
+    assert resident_cfg.pcie_all_reduce_tokens == 640
+    assert resident_cfg.policy is not None and resident_cfg.policy.decode.persistent_decode is True
+    assert collective == ("all_reduce_rt", 768)
     assert prefill is not None
+    assert any(kind == "dma_all_reduce" for kind, *_ in calls)
+
+    calls.clear()
+    resident_no_pd_cfg = PreparationConfig(
+        parameters=replace(RECIPE.parameters, prefill_chunk=4096),
+        devices=(0, 1, 2, 3),
+        policy=replace(
+            resident_cfg.policy,
+            decode=replace(resident_cfg.policy.decode, persistent_decode=False),
+        ),
+    )
+    collective_no_pd, prefill_no_pd, _, _, _ = _collective_runtimes(
+        resident_no_pd_cfg, None, torch.device("cpu"),
+        coordinator=coord, core_storage=storage, verification_samples=64,
+    )
+    assert collective_no_pd == ("all_reduce_rt", resident_no_pd_cfg.pcie_all_reduce_tokens)
+    assert collective_no_pd == ("all_reduce_rt", 640)
+    assert prefill_no_pd is not None
     assert any(kind == "dma_all_reduce" for kind, *_ in calls)
 
 

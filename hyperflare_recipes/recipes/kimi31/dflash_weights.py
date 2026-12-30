@@ -49,37 +49,108 @@ class DraftWeights:
         pack = (partial(quantize_bf16_linear_as_mxfp8, retain_scale_rows=False)
                 if online_mxfp8 else lambda weight: weight)
         cat = torch.cat if online_mxfp8 else persistent_cat
+        fc_rows = shard.partition(h, alignment=64)
         with DirectWeightLoader(manifest, device, progress=progress, progress_label="Load draft weights") as loader:
-            def matrix(name, rows=None, columns=None, *, temporary=False):
-                return loader.load_tensor(name + ".weight", extent=(slice(*(rows or (None, None))),
-                    slice(*(columns or (None, None)))), temporary=temporary)
-            project = pack(matrix("fc", rows=shard.partition(h, alignment=64), temporary=online_mxfp8))
-            hidden_norm, norm = loader.load_tensors(("hidden_norm.weight", "norm.weight"))
+            def matrix_extent(rows=None, columns=None):
+                return slice(*(rows or (None, None))), slice(*(columns or (None, None)))
+
+            persistent_specs = [
+                ("hidden_norm.weight", None),
+                ("norm.weight", None),
+                ("candidate_selector.hidden_projection.weight", None),
+                ("candidate_selector.predecessor_codebook", None),
+                ("candidate_selector.successor_codebook", None),
+            ]
+            if not online_mxfp8:
+                persistent_specs.append(("fc.weight", matrix_extent(rows=fc_rows)))
+            for i in range(d.layers):
+                p = f"layers.{i}"
+                a = p + ".self_attn"
+                persistent_specs.extend((
+                    (a + ".q_a_layernorm.weight", None),
+                    (a + ".kv_a_layernorm.weight", None),
+                    (p + ".input_layernorm.weight", None),
+                    (p + ".post_attention_layernorm.weight", None),
+                    (p + ".attention_conv.base_kernel", None),
+                    (p + ".attention_conv.kernel_projection.weight", matrix_extent(rows=conv_range)),
+                    (p + ".mlp_conv.base_kernel", None),
+                    (p + ".mlp_conv.kernel_projection.weight", matrix_extent(rows=conv_range)),
+                ))
+                if not online_mxfp8:
+                    persistent_specs.extend((
+                        (a + ".q_b_proj.weight", matrix_extent(rows=(h0 * 192, h1 * 192))),
+                        (a + ".o_proj.weight", matrix_extent(columns=(h0 * 128, h1 * 128))),
+                        (p + ".mlp.down_proj.weight", matrix_extent(columns=intermediate)),
+                    ))
+            pers_iter = iter(loader.load_tensors(
+                tuple(name for name, _ in persistent_specs),
+                extents=tuple(ext for _, ext in persistent_specs),
+                temporary=False,
+            ))
+            hidden_norm = next(pers_iter)
+            norm = next(pers_iter)
+            values = (next(pers_iter), next(pers_iter), next(pers_iter))
+            if online_mxfp8:
+                project = pack(loader.load_tensor("fc.weight", extent=matrix_extent(rows=fc_rows), temporary=True))
+            else:
+                project = next(pers_iter)
             layers, context = [], []
             for i in range(d.layers):
                 p = f"layers.{i}"
                 a = p + ".self_attn"
-                qa = matrix(a + ".q_a_proj", rows=q_range, temporary=True)
-                ka = matrix(a + ".kv_a_proj_with_mqa", rows=kv_range, temporary=True)
+                q_a_norm = next(pers_iter)
+                kv_a_norm = next(pers_iter)
+                input_norm = next(pers_iter)
+                post_norm = next(pers_iter)
+                attn_conv = dict(base=next(pers_iter), projection=next(pers_iter))
+                mlp_conv = dict(base=next(pers_iter), projection=next(pers_iter))
+                if not online_mxfp8:
+                    q_b_w = next(pers_iter)
+                    o_w = next(pers_iter)
+                    down_w = next(pers_iter)
+                temp_specs = [
+                    (a + ".q_a_proj.weight", matrix_extent(rows=q_range)),
+                    (a + ".kv_a_proj_with_mqa.weight", matrix_extent(rows=kv_range)),
+                    (a + ".kv_b_proj.weight", matrix_extent(rows=(h0 * 256, h1 * 256))),
+                    (p + ".mlp.gate_proj.weight", matrix_extent(rows=intermediate)),
+                    (p + ".mlp.up_proj.weight", matrix_extent(rows=intermediate)),
+                ]
+                if online_mxfp8:
+                    temp_specs.extend((
+                        (a + ".q_b_proj.weight", matrix_extent(rows=(h0 * 192, h1 * 192))),
+                        (a + ".o_proj.weight", matrix_extent(columns=(h0 * 128, h1 * 128))),
+                        (p + ".mlp.down_proj.weight", matrix_extent(columns=intermediate)),
+                    ))
+                temp_iter = iter(loader.load_tensors(
+                    tuple(name for name, _ in temp_specs),
+                    extents=tuple(ext for _, ext in temp_specs),
+                    temporary=True,
+                ))
+                qa = next(temp_iter)
+                ka = next(temp_iter)
+                kv = next(temp_iter).view(h1 - h0, 256, 512)
+                gate_w = next(temp_iter)
+                up_w = next(temp_iter)
+                if online_mxfp8:
+                    q_b_w = next(temp_iter)
+                    o_w = next(temp_iter)
+                    down_w = next(temp_iter)
+                del temp_iter
                 context.append(ka)
                 fused = cat((qa, ka, qa.new_zeros((-(qa.shape[0] + ka.shape[0]) % 8, h))))
-                kv = matrix(a + ".kv_b_proj", rows=(h0 * 256, h1 * 256), temporary=True).view(h1 - h0, 256, 512)
-                attention = dict(latent_gate=pack(fused), q_b=pack(matrix(a + ".q_b_proj", rows=(h0*192, h1*192), temporary=online_mxfp8)),
+                attention = dict(
+                    latent_gate=pack(fused),
+                    q_b=pack(q_b_w),
                     key=persistent_empty((h1 - h0, 128, 512), dtype=kv.dtype, device=kv.device).copy_(kv[:, :128]),
                     value=persistent_empty((h1 - h0, 512, 128), dtype=kv.dtype, device=kv.device).copy_(kv[:, 128:].transpose(1, 2)),
-                    query_norm=loader.load_tensor(a + ".q_a_layernorm.weight"),
-                    kv_norm=loader.load_tensor(a + ".kv_a_layernorm.weight"),
-                    output=pack(matrix(a + ".o_proj", columns=(h0*128, h1*128), temporary=online_mxfp8)))
-                mlp = MLPWeights(pack(cat([matrix(p + ".mlp." + n, rows=intermediate, temporary=True)
-                    for n in ("gate_proj", "up_proj")])), pack(matrix(p + ".mlp.down_proj", columns=intermediate, temporary=online_mxfp8)))
-                def conv(kind):
-                    return dict(base=loader.load_tensor(p + "." + kind + ".base_kernel"),
-                        projection=matrix(p + "." + kind + ".kernel_projection", rows=conv_range))
-                layers.append(LayerWeights(attention, loader.load_tensor(p + ".input_layernorm.weight"),
-                    loader.load_tensor(p + ".post_attention_layernorm.weight"), mlp,
-                    conv("attention_conv"), conv("mlp_conv")))
-            values = loader.load_tensors(("candidate_selector.hidden_projection.weight",
-                "candidate_selector.predecessor_codebook", "candidate_selector.successor_codebook"))
+                    query_norm=q_a_norm,
+                    kv_norm=kv_a_norm,
+                    output=pack(o_w),
+                )
+                mlp = MLPWeights(pack(cat((gate_w, up_w))), pack(down_w))
+                layers.append(LayerWeights(attention, input_norm, post_norm, mlp, attn_conv, mlp_conv))
+                del qa, kv, gate_w, up_w, q_b_w, o_w, down_w
+            del pers_iter
         head = None
         if draft_head_quantization is not None:
             from hyperflare_recipes.components.vocabulary import mxfp8_draft_head, nvfp4_draft_head

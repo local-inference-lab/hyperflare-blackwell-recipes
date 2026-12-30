@@ -61,6 +61,101 @@ def pack_persistent_flags(
     return tensors, indices
 
 
+def slice_linear_weight_rows(weight, row_start: int, row_end: int):
+    """Return a zero-copy ``[row_start:row_end]`` row slice of a BF16 or MXFP8 linear weight, or ``None`` if unsupported."""
+    if row_start < 0 or row_end <= row_start:
+        return None
+    if isinstance(weight, torch.Tensor):
+        if weight.ndim != 2 or row_end > weight.shape[0] or not weight.is_contiguous():
+            return None
+        sliced = weight[row_start:row_end]
+        if sliced.device.type == "cuda" and sliced.data_ptr() % 16:
+            return None
+        return sliced
+    from b12x.gemm import blockscaled
+    from b12x.quantization import mxfp8
+
+    if not isinstance(weight, blockscaled.MXFP8LinearWeight):
+        return None
+    packed = weight.weight
+    if (
+        packed.values_tiled is not None
+        or row_start % 128 != 0
+        or row_end % 128 != 0
+        or row_end > weight.out_features
+        or packed.values.ndim != 2
+        or packed.values.shape != (weight.out_features, weight.padded_in_features)
+        or not packed.values.is_contiguous()
+        or packed.scale_mma.device.type != "cuda"
+    ):
+        return None
+    sub_rows = row_end - row_start
+    sub_values = packed.values[row_start:row_end]
+    if sub_values.data_ptr() % 16:
+        return None
+    try:
+        physical = mxfp8.dense_scale_storage(packed.scale_mma)
+    except ValueError:
+        return None
+    t0, t1 = row_start // 128, row_end // 128
+    if (
+        physical.ndim != 6
+        or physical.shape[0] != 1
+        or t1 > physical.shape[1]
+        or physical.shape[3:] != (32, 4, 4)
+    ):
+        return None
+    sub_phys = physical[:, t0:t1, :, :, :, :].view(
+        1, t1 - t0, physical.shape[2], 32, 4, 4
+    )
+    try:
+        sub_scale_mma = mxfp8.dense_scale_view_from_storage(
+            sub_phys, sub_rows, weight.padded_in_features
+        )
+    except ValueError:
+        return None
+    sub_scale_rows = None
+    if packed.scale_rows is not None:
+        if (
+            packed.scale_rows.ndim != 3
+            or packed.scale_rows.shape[0] != 1
+            or packed.scale_rows.shape[1] < row_end
+            or not packed.scale_rows.is_contiguous()
+        ):
+            return None
+        sub_scale_rows = packed.scale_rows[:, row_start:row_end, :].view(
+            1, sub_rows, packed.scale_rows.shape[2]
+        )
+    return blockscaled.MXFP8LinearWeight(
+        weight=mxfp8.MXFP8Rows(
+            values=sub_values,
+            scale_rows=sub_scale_rows,
+            scale_mma=sub_scale_mma,
+            values_tiled=None,
+        ),
+        in_features=weight.in_features,
+        padded_in_features=weight.padded_in_features,
+        out_features=sub_rows,
+    )
+
+
+def projection_activation_mode(weight) -> str:
+    """Use A16 activations for uncalibrated W4A16 NVFP4 weights and auto for calibrated/MXFP8 weights."""
+    from b12x.gemm.blockscaled import NVFP4LinearWeight
+    from .weights import GroupedLinearWeights
+
+    if isinstance(weight, GroupedLinearWeights):
+        if any(
+            isinstance(part, NVFP4LinearWeight) and part.activation_global_scale is None
+            for part in weight.parts
+        ):
+            return "a16"
+        return "auto"
+    if isinstance(weight, NVFP4LinearWeight) and weight.activation_global_scale is None:
+        return "a16"
+    return "auto"
+
+
 def prepare_projection(source, weight, output, *, session, name, workspace, activation_mode="auto", staging=None,
                        bias=None, source_activation="identity", compute_sms: int | None = None, encoded=None):
     """Bind a projection without changing its checkpoint weight representation."""
@@ -83,6 +178,12 @@ def prepare_projection(source, weight, output, *, session, name, workspace, acti
         return BlockFP8Projection(source, weight, output, session=session, name=name)
     if isinstance(weight, TensorFP8Weight):
         return TensorFP8Projection(source, weight, output, session=session, name=name)
+    from hyperflare_recipes.components.bf12_csr import is_bf12_csr_weight
+
+    if is_bf12_csr_weight(weight):
+        raise TypeError(
+            f"{name}: BF12CSRLinearWeight must be prepared through BF12CSRProjection or PreparedVocabularyProjection"
+        )
     return QuantizedProjection(source, weight, output, session=session, name=name,
                                workspace=workspace, activation_mode=activation_mode,
                                source_activation=source_activation, bias=bias,

@@ -79,3 +79,79 @@ def test_probability_writes_preserve_reference_aliases(alias,limited):
     for a,b in zip([expected[0],*expected[1]],[actual[0],*actual[1]],strict=True):
         for x,y in zip(a,b,strict=True):
             assert torch.equal(x.contiguous().view(torch.uint8),y.contiguous().view(torch.uint8)), (alias,limited,x.shape,x.dtype)
+
+
+def test_mask_probabilities_evict_first_ptx_parity_and_cudagraph():
+    import triton
+    from hyperflare_recipes.components import probability_mask as pm
+
+    device = torch.device("cuda", 0)
+    torch.manual_seed(668)
+    batch, cols, vocab = 4, 4, 8192
+    source = torch.rand((batch, cols, vocab), dtype=torch.float32, device=device)
+    destination = torch.full_like(source, float("nan"))
+    valid = torch.tensor([True, True, False, True], dtype=torch.bool, device=device)
+    limits = torch.tensor([4, 2, 4, 1], dtype=torch.int32, device=device)
+    dummy = torch.zeros((vocab,), dtype=torch.float32, device=device)
+    dummy[0] = 1.0
+    grid = (batch * cols, triton.cdiv(vocab, pm._MASK_BLOCK))
+
+    compiled = pm._mask_probabilities[grid](
+        source, destination, valid, limits, dummy,
+        COLUMNS=cols, VOCAB=vocab, LIMITED=True, LIMIT_OFFSET=0,
+        BLOCK=pm._MASK_BLOCK, num_warps=8,
+    )
+    torch.cuda.synchronize(device)
+
+    ptx = compiled.asm["ptx"]
+    assert compiled.n_spills == 0
+    assert any("evict_first" in line and "ld.global" in line for line in ptx.splitlines())
+
+    # Exact bit-level parity across valid, limit-clipped, and invalid rows.
+    col_idx = torch.arange(cols, dtype=torch.int32, device=device)[None, :]
+    admitted = (valid[:, None] & (col_idx < limits[:, None]))[:, :, None]
+    expected = torch.where(admitted, source, dummy[None, None, :])
+    assert torch.equal(destination.view(torch.int32), expected.view(torch.int32))
+
+    # Exercise PreparedProbabilityMask through prepare(), __call__(), run_disjoint(),
+    # and overlapping snapshot staging + zero-allocation CUDAGraph replay.
+    destination.fill_(float("nan"))
+    mask_disjoint = pm.PreparedProbabilityMask(
+        source, destination, valid, limits, dummy, limit_offset=0, outputs=(destination,),
+    )
+    assert mask_disjoint.snapshot is None
+    mask_disjoint.prepare()
+    mask_disjoint()
+    torch.cuda.synchronize(device)
+    assert torch.equal(destination.view(torch.int32), expected.view(torch.int32))
+
+    alt_dst = torch.full_like(source, float("nan"))
+    mask_disjoint.run_disjoint(source, alt_dst, valid, limits, dummy)
+    torch.cuda.synchronize(device)
+    assert torch.equal(alt_dst.view(torch.int32), expected.view(torch.int32))
+
+    overlap_buf = source.clone()
+    mask_overlap = pm.PreparedProbabilityMask(
+        overlap_buf, overlap_buf, valid, limits, dummy, limit_offset=0, outputs=(overlap_buf,),
+    )
+    assert mask_overlap.snapshot is not None
+    mask_overlap.prepare()
+    mask_overlap.stage()
+    mask_overlap()
+    torch.cuda.synchronize(device)
+    assert torch.equal(overlap_buf.view(torch.int32), expected.view(torch.int32))
+
+    destination.fill_(float("nan"))
+    graph = torch.cuda.CUDAGraph()
+    try:
+        with torch.cuda.graph(graph):
+            mask_disjoint()
+        destination.fill_(float("nan"))
+        alloc_before = torch.cuda.memory_stats(device)["allocation.all.allocated"]
+        graph.replay()
+        torch.cuda.synchronize(device)
+        alloc_after = torch.cuda.memory_stats(device)["allocation.all.allocated"]
+        assert alloc_after == alloc_before
+        assert torch.equal(destination.view(torch.int32), expected.view(torch.int32))
+    finally:
+        graph.reset()

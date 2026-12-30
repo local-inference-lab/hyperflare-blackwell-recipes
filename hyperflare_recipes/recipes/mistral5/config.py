@@ -9,6 +9,7 @@ from collections.abc import Mapping
 from dataclasses import dataclass
 import json
 from pathlib import Path
+from types import MappingProxyType
 from typing import Any, Literal
 
 from hyperflare_recipes.components.parallel import TensorParallelShard
@@ -327,9 +328,9 @@ class QuantizationConfig:
         converted: Mapping[str, Any] | None = None,
     ) -> QuantizationConfig:
         cfg = cls(
-            qscheme_act=str(raw["qscheme_act"]),
-            qformat_act=str(raw["qformat_act"]),
-            qdynamic_act=_require_bool(raw, "qdynamic_act"),
+            qscheme_act=str(raw.get("qscheme_act", "BLOCK")),
+            qformat_act=str(raw.get("qformat_act", "fp8_e4m3")),
+            qdynamic_act=_require_bool(raw, "qdynamic_act", default=True),
             qscheme_weight=str(raw["qscheme_weight"]),
             qformat_weight=str(raw["qformat_weight"]),
             use_ue8m0_for_qscales=_require_bool(raw, "use_ue8m0_for_qscales"),
@@ -341,7 +342,10 @@ class QuantizationConfig:
             pack_mxfp4_routed_experts=bool((converted or {}).get("PackMxfp4RoutedExperts", False)),
         )
         if (
-            cfg.qscheme_weight != "BLOCK"
+            cfg.qscheme_act != "BLOCK"
+            or cfg.qformat_act != "fp8_e4m3"
+            or cfg.qdynamic_act is not True
+            or cfg.qscheme_weight != "BLOCK"
             or cfg.qformat_weight != "fp8_e4m3"
             or not cfg.use_ue8m0_for_qscales
             or cfg.block_size_out != 1
@@ -574,6 +578,7 @@ class Mistral5Config:
     mtp: MTPConfig | None
     blocks: tuple[FusedBlockSpec, ...]
     pack_mxfp4_routed_experts: bool = False
+    pruned_expert_hidden_dims: Mapping[int, int] = MappingProxyType({})
 
     @classmethod
     def load(cls, snapshot: str | Path) -> Mistral5Config:
@@ -623,6 +628,51 @@ class Mistral5Config:
         mtp_raw = raw.get("mtp")
         mtp = None if mtp_raw is None else MTPConfig.from_dict(mtp_raw)
         blocks = _build_fused_blocks(pattern, dsa, moe)
+        pruned_raw = raw.get("mxfp4_pruned_experts")
+        pruned_expert_hidden_dims: dict[int, int] = {}
+        if pruned_raw is not None:
+            if not isinstance(pruned_raw, Mapping):
+                raise ValueError("Mistral 5 mxfp4_pruned_experts must be a mapping")
+            if pruned_raw.get("format") != "ml5_mxfp4_pruned_v1":
+                raise ValueError(
+                    f"Unsupported mxfp4_pruned_experts.format: {pruned_raw.get('format')!r}"
+                )
+            blocks_raw = pruned_raw.get("blocks")
+            if not isinstance(blocks_raw, Mapping) or not blocks_raw:
+                raise ValueError("mxfp4_pruned_experts.blocks must be a nonempty mapping")
+            for raw_bid, buckets in blocks_raw.items():
+                if not isinstance(raw_bid, str) or not raw_bid.isdigit():
+                    raise ValueError(f"Invalid pruned block key: {raw_bid!r}")
+                bid = int(raw_bid)
+                if not (0 <= bid < len(blocks)) or not blocks[bid].is_moe:
+                    raise ValueError(
+                        f"mxfp4_pruned_experts block {bid} does not refer to a trunk MoE block"
+                    )
+                if (
+                    not isinstance(buckets, list)
+                    or len(buckets) != 1
+                    or not isinstance(buckets[0], list)
+                    or len(buckets[0]) != 2
+                ):
+                    raise ValueError(
+                        f"Unsupported pruned bucket spec for block {bid}: {buckets!r}"
+                    )
+                b_experts, b_width = buckets[0]
+                if type(b_experts) is not int or b_experts != moe.num_experts:
+                    raise ValueError(
+                        f"mxfp4_pruned_experts block {bid} expert count {b_experts!r} "
+                        f"does not match moe.num_experts={moe.num_experts}"
+                    )
+                if (
+                    type(b_width) is not int
+                    or not (0 < b_width <= moe.expert_hidden_dim)
+                    or b_width % 128 != 0
+                ):
+                    raise ValueError(
+                        f"mxfp4_pruned_experts block {bid} width {b_width!r} must be a positive "
+                        f"multiple of 128 <= moe.expert_hidden_dim={moe.expert_hidden_dim}"
+                    )
+                pruned_expert_hidden_dims[bid] = b_width
 
         cfg = cls(
             dim=_require_pos_int(raw, "dim"),
@@ -651,6 +701,7 @@ class Mistral5Config:
             mtp=mtp,
             blocks=blocks,
             pack_mxfp4_routed_experts=pack_mxfp4_routed_experts,
+            pruned_expert_hidden_dims=MappingProxyType(pruned_expert_hidden_dims),
         )
         if cfg.n_kv_heads != 1:
             raise ValueError(f"Mistral 5 sparse MQA requires n_kv_heads=1, got {cfg.n_kv_heads}")
@@ -704,9 +755,44 @@ class Mistral5Config:
         world = 1 if shard is None else shard.world_size
         return self.moe.shared_intermediate_dim // world
 
-    def local_expert_intermediate(self, shard: TensorParallelShard | None = None) -> int:
-        world = 1 if shard is None else shard.world_size
-        return self.moe.expert_hidden_dim // world
+    def expert_hidden_dim_for_block(self, block_idx: int | None) -> int:
+        if block_idx is None:
+            return self.moe.expert_hidden_dim
+        return self.pruned_expert_hidden_dims.get(block_idx, self.moe.expert_hidden_dim)
+
+    def partition_routed_experts(
+        self,
+        block_idx: int | None,
+        shard: TensorParallelShard | None = None,
+        *,
+        expert_hidden_dim: int | None = None,
+    ) -> tuple[int, int, int]:
+        """Return ``(first, last, valid)`` routed expert bounds for one TP shard.
+
+        Unpruned checkpoints whose width divides ``world_size * 128`` keep exact
+        128-row sharding (preserving baseline Flash TP8 8x896 balance). Pruned
+        heterogeneous-width checkpoints use 256-row ``padded_partition``.
+        """
+        active_shard = TensorParallelShard(0, 1) if shard is None else shard
+        inter = self.expert_hidden_dim_for_block(block_idx) if expert_hidden_dim is None else expert_hidden_dim
+        if not self.pruned_expert_hidden_dims and inter % (active_shard.world_size * 128) == 0:
+            first, last = active_shard.partition(inter, alignment=128)
+        elif inter % (active_shard.world_size * 256) == 0:
+            first, last = active_shard.partition(inter, alignment=256)
+        elif inter % 128 == 0:
+            first, last = active_shard.padded_partition(inter, alignment=256)
+        else:
+            raise ValueError(
+                f"expert_hidden_dim={inter} must be divisible by 128 for MXFP4 TP sharding"
+            )
+        valid = max(0, min(last, inter) - first)
+        return first, last, valid
+
+    def local_expert_intermediate_for_block(
+        self, block_idx: int | None, shard: TensorParallelShard | None = None
+    ) -> int:
+        first, last, _ = self.partition_routed_experts(block_idx, shard)
+        return last - first
 
     def local_vocab_size(self, shard: TensorParallelShard | None = None) -> int:
         world = 1 if shard is None else shard.world_size
@@ -786,8 +872,10 @@ class Mistral5Config:
         *,
         with_wide_residual: bool,
         with_shortcut: bool,
+        expert_hidden_dim: int | None = None,
     ) -> None:
         moe = self.moe
+        expert_inter = moe.expert_hidden_dim if expert_hidden_dim is None else expert_hidden_dim
         specs[f"{prefix}.ffn_norm.weight"] = ("BF16", (self.dim,))
         if with_wide_residual:
             n_res = self.wide_residual.num_residuals
@@ -817,13 +905,13 @@ class Mistral5Config:
         for e in range(moe.num_experts):
             ep = f"{prefix}.experts.{e}"
             if packed:
-                specs[f"{ep}.w1.weight"] = ("U8", (moe.expert_hidden_dim, moe.expert_latent_dim // 2))
-                specs[f"{ep}.w1.weight_scale"] = ("U8", (moe.expert_hidden_dim, moe.expert_latent_dim // 32))
-                specs[f"{ep}.w2.weight"] = ("U8", (moe.expert_latent_dim, moe.expert_hidden_dim // 2))
-                specs[f"{ep}.w2.weight_scale"] = ("U8", (moe.expert_latent_dim, moe.expert_hidden_dim // 32))
+                specs[f"{ep}.w1.weight"] = ("U8", (expert_inter, moe.expert_latent_dim // 2))
+                specs[f"{ep}.w1.weight_scale"] = ("U8", (expert_inter, moe.expert_latent_dim // 32))
+                specs[f"{ep}.w2.weight"] = ("U8", (moe.expert_latent_dim, expert_inter // 2))
+                specs[f"{ep}.w2.weight_scale"] = ("U8", (moe.expert_latent_dim, expert_inter // 32))
             else:
-                specs[f"{ep}.w1.weight"] = ("BF16", (moe.expert_hidden_dim, moe.expert_latent_dim))
-                specs[f"{ep}.w2.weight"] = ("BF16", (moe.expert_latent_dim, moe.expert_hidden_dim))
+                specs[f"{ep}.w1.weight"] = ("BF16", (expert_inter, moe.expert_latent_dim))
+                specs[f"{ep}.w2.weight"] = ("BF16", (moe.expert_latent_dim, expert_inter))
 
     def expected_backbone_tensors(self) -> dict[str, tuple[str, tuple[int, ...]]]:
         """Return expected ``name -> (dtype, shape)`` for every text backbone tensor."""
@@ -872,7 +960,11 @@ class Mistral5Config:
                 fp = block.ffn_prefix
                 assert fp is not None
                 self._add_moe_spec(
-                    specs, fp, with_wide_residual=True, with_shortcut=block.has_shortcut_moe
+                    specs,
+                    fp,
+                    with_wide_residual=True,
+                    with_shortcut=block.has_shortcut_moe,
+                    expert_hidden_dim=self.expert_hidden_dim_for_block(block.block_idx),
                 )
         return specs
 

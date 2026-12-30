@@ -5,6 +5,7 @@
 
 import torch
 
+from hyperflare_recipes.components.bf12_csr import with_bf12_csr_compilation_variant
 from hyperflare_recipes.components.collectives import PreparedAllReduce
 from hyperflare_recipes.components.draft_sampling import PreparedDraftDistribution
 from hyperflare_recipes.components.paged_batch import Metadata, PreparedBatch
@@ -103,11 +104,20 @@ class PreparedCausalDraftRound:
         self.probabilities = self.valid = self.seed = self.offset = self.base_offset = self.sampled = None
         self.sampling_scratch = None
         self.operations = target, proposals, verify, commit
-        self.compilation_variant = (
+        base_variant = (
             "grammar"
             if getattr(target, "grammar_delivery", None) is not None
             or getattr(commit, "grammar_delivery", None) is not None
             else "shared"
+        )
+        decoder_head = getattr(self.decoder, "head", None)
+        if decoder_head is None:
+            decoder_head = getattr(self.decoder, "lm_head", None)
+        draft_head = getattr(self.draft, "head", None)
+        if draft_head is None:
+            draft_head = getattr(self.draft, "lm_head", None)
+        self.compilation_variant = with_bf12_csr_compilation_variant(
+            base_variant, decoder_head, draft_head
         )
 
     def __call__(self):

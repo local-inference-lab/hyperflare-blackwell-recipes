@@ -27,6 +27,7 @@ from datetime import timedelta
 import gc
 import os
 from pathlib import Path
+import re
 import sys
 
 import pytest
@@ -1453,7 +1454,8 @@ def test_multimodal_vision_to_decoder_full_40block_parity() -> None:
                 meta_pre.populate_single_sequence(prompt_ids, start_pos=0, state_slot=2)
                 logits_vstate, _ = dec_pre.forward_embeddings(emb_vstate)
                 assert logits_vstate is not None and torch.isfinite(logits_vstate).all()
-                cos_vstate = _cosine(prefill_logits_prep, logits_vstate[0])
+                prefill_logits_vstate = logits_vstate[0].detach().clone()
+                cos_vstate = _cosine(prefill_logits_prep, prefill_logits_vstate)
 
                 # Prefill via reference SDPA and eager vision features to measure reference parity and spread.
                 pool.clear_for_preparation()
@@ -1478,7 +1480,7 @@ def test_multimodal_vision_to_decoder_full_40block_parity() -> None:
                 cos_prep_vs_noimg = _cosine(prefill_logits_prep, logits_noimg[0])
                 top1_prep = int(prefill_logits_prep.argmax().item())
                 top1_ref = int(prefill_logits_ref.argmax().item())
-                top1_vstate = int(logits_vstate[0].argmax().item())
+                top1_vstate = int(prefill_logits_vstate.argmax().item())
                 decoded_text = tokenizer.decode(generated)
                 print(
                     f"\n[Multimodal {label} ({h}x{w}, {n_merged} merged tokens, prompt={plen} tok)] "
@@ -1540,11 +1542,27 @@ def test_multimodal_vision_to_decoder_full_40block_parity() -> None:
         assert r["unique_tokens"] >= min(4, int(r["num_tokens"])), (
             f"{label}: collapsed multimodal generation {r['decoded_text']!r}"
         )
-        lower_text = str(r["decoded_text"]).lower()
+        decoded_text = str(r["decoded_text"])
         for kw in expected_keywords[label]:
-            assert kw in lower_text, (
-                f"{label}: expected multimodal response to mention {kw!r}, got {r['decoded_text']!r}"
+            assert _mentions_keyword(decoded_text, kw), (
+                f"{label}: expected multimodal response to mention whole word {kw!r}, got {decoded_text!r}"
             )
+
+
+def _mentions_keyword(text: str, keyword: str) -> bool:
+    """Match a color keyword on ASCII letter boundaries rather than as a substring (e.g. 'red' in 'colored')."""
+    return re.search(rf"(?<![a-zA-Z]){re.escape(keyword)}(?![a-zA-Z])", text, flags=re.IGNORECASE) is not None
+
+
+def test_mentions_keyword_requires_whole_word_boundaries() -> None:
+    assert _mentions_keyword("Left half is red, right half is blue.", "red")
+    assert _mentions_keyword("A bright-RED and blue-tinted split.", "red")
+    assert _mentions_keyword("Top: green; bottom: yellow.", "yellow")
+    assert not _mentions_keyword("A blue colored square.", "red")
+    assert not _mentions_keyword("A centered blue square.", "red")
+    assert not _mentions_keyword("A checkered blue pattern.", "red")
+    assert not _mentions_keyword("A blueish square.", "blue")
+    assert not _mentions_keyword("A reddish square.", "red")
 
 
 # ---------------------------------------------------------------------------

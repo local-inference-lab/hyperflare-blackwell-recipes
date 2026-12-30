@@ -72,6 +72,7 @@ class PreparedVocabularyProjection:
                 or row_indices.device != source.device or row_indices.shape != (output.shape[0],)
                 or output.shape[0] < rows):
             raise ValueError("vocabulary row indices require one device int64 index per expanded output row")
+        from .bf12_csr import BF12CSRProjection, is_bf12_csr_weight
         from .tensor_fp8 import TensorFP8Projection, TensorFP8Weight
 
         self.row_indices = row_indices
@@ -80,6 +81,9 @@ class PreparedVocabularyProjection:
                 raise ValueError("vocabulary projection plan_override requires a quantized head weight")
             self.projection = UnquantizedProjection(source, weight, local_output,
                 session=session, name=f"{name}.projection")
+        elif is_bf12_csr_weight(weight):
+            self.projection = BF12CSRProjection(source, weight, local_output,
+                session=session, name=f"{name}.projection", plan_override=plan_override)
         elif isinstance(weight, TensorFP8Weight):
             if plan_override is not None:
                 raise ValueError("vocabulary projection plan_override is not supported for TensorFP8Weight")
@@ -381,9 +385,10 @@ def nvfp4_draft_projection(
     rows_per_chunk: int = 1024,
     channel_importance: torch.Tensor | None = None,
 ):
-    """Quantize a BF16, MXFP8, or block-FP8 draft projection weight to NVFP4 without full BF16 materialization."""
+    """Quantize a BF16, MXFP8, block-FP8, or tensor-FP8 draft projection weight to NVFP4 without full BF16 materialization."""
     from b12x.gemm.blockscaled import MXFP8LinearWeight
     from .block_fp8 import BlockFP8Weight
+    from .tensor_fp8 import TensorFP8Weight
 
     if rows_per_chunk < 1:
         raise ValueError("NVFP4 draft projection conversion requires a positive chunk size")
@@ -464,8 +469,58 @@ def nvfp4_draft_projection(
             ),
             _col_weights=col_weights,
         )
+    if isinstance(weight, TensorFP8Weight):
+        packed = weight.packed
+        vals_fp8 = packed.values
+        if vals_fp8.ndim != 2:
+            raise ValueError("NVFP4 draft projection requires 2D tensor-FP8 values")
+        rows, columns = vals_fp8.shape
+        device = vals_fp8.device
+        if (
+            vals_fp8.dtype != torch.float8_e4m3fn
+            or columns % 128
+            or rows % 64
+            or not vals_fp8.is_contiguous()
+            or packed.padded_in_features != columns
+            or packed.in_features != columns
+        ):
+            raise ValueError(
+                "NVFP4 draft projection requires contiguous tensor-FP8 storage of 64-aligned rows and 128-aligned columns"
+            )
+        output_scale = packed.output_scale
+        input_scale = weight.input_scale
+        if (
+            output_scale.dtype != torch.float32
+            or output_scale.numel() != 1
+            or input_scale.dtype != torch.float32
+            or input_scale.numel() != 1
+        ):
+            raise ValueError("NVFP4 draft projection requires scalar FP32 tensor-FP8 scales")
+        out_s = output_scale.reshape(()).to(device=device, dtype=torch.float32)
+        in_s = input_scale.reshape(()).to(device=device, dtype=torch.float32)
+        if not bool((torch.isfinite(out_s) & (out_s > 0) & torch.isfinite(in_s) & (in_s > 0)).all()):
+            raise ValueError("NVFP4 draft projection requires finite positive tensor-FP8 scales")
+        # packed.output_scale stores weight_scale * input_scale; divide to recover exact weight_scale.
+        weight_scale = out_s / in_s
+        if not bool((torch.isfinite(weight_scale) & (weight_scale > 0)).all()):
+            raise ValueError("NVFP4 draft projection requires finite positive tensor-FP8 weight scale")
+        col_weights = _validate_channel_importance(channel_importance, columns, device)
+        max_abs = torch.zeros((), dtype=torch.float32, device=device)
+        for start in range(0, rows, rows_per_chunk):
+            end = min(start + rows_per_chunk, rows)
+            max_abs = torch.maximum(max_abs, vals_fp8[start:end].float().abs().amax() * weight_scale)
+        return _quantize_nvfp4_blocks(
+            rows,
+            columns,
+            device=device,
+            rows_per_chunk=rows_per_chunk,
+            max_abs=max_abs,
+            read_chunk=lambda start, end: vals_fp8[start:end].float() * weight_scale,
+            _col_weights=col_weights,
+        )
     raise ValueError(
-        f"NVFP4 draft projection requires BF16, MXFP8LinearWeight, or BlockFP8Weight; got {type(weight).__name__}"
+        "NVFP4 draft projection requires BF16, MXFP8LinearWeight, BlockFP8Weight, or TensorFP8Weight; "
+        f"got {type(weight).__name__}"
     )
 
 

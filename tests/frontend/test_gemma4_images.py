@@ -259,37 +259,13 @@ def test_prepare_contract_with_vision_emits_patch_features_and_bracketed_spans()
     assert text_only["frontend"]["image_tokens"] is None
 
 
-def test_unsupported_vision_configs_are_gated_for_e2b_and_12b():
-    tensors = {"model.vision_tower.patch_embedder.input_proj.weight"}
-    supported_vision = {
-        "model_type": "gemma4_vision",
-        "hidden_size": 1152,
-        "num_attention_heads": 16,
-        "num_key_value_heads": 16,
-        "head_dim": 72,
-        "intermediate_size": 4304,
-        "num_hidden_layers": 27,
-        "patch_size": 16,
-        "pooling_kernel_size": 3,
-        "standardize": True,
-        "use_clipped_linears": False,
-    }
-    e2b_vision = {
-        "model_type": "gemma4_vision",
-        "hidden_size": 768,
-        "num_attention_heads": 12,
-        "num_key_value_heads": 12,
-        "head_dim": 64,
-        "intermediate_size": 3072,
-        "num_hidden_layers": 16,
-        "patch_size": 16,
-        "pooling_kernel_size": 3,
-        "standardize": False,
-        "use_clipped_linears": True,
-    }
+def test_vision_loading_requires_supported_config_and_tower_weights():
+    from tests.recipes.test_gemma4 import _vision_raw
 
+    tensors = {"model.vision_tower.patch_embedder.input_proj.weight"}
+    supported_vision = _vision_raw(clipped=False)
     cfg_31b = ModelConfig.from_dict(_minimal_model_raw(vision_config=supported_vision))
-    cfg_e2b = ModelConfig.from_dict(_minimal_model_raw(vision_config=e2b_vision))
+    cfg_e2b = ModelConfig.from_dict(_minimal_model_raw(vision_config=_vision_raw(clipped=True)))
     cfg_12b = ModelConfig.from_dict(
         _minimal_model_raw(
             architecture="Gemma4UnifiedForConditionalGeneration",
@@ -298,13 +274,14 @@ def test_unsupported_vision_configs_are_gated_for_e2b_and_12b():
         )
     )
 
-    assert should_load_vision(cfg_31b, tensors)
-    assert not should_load_vision(cfg_31b, tensors, language_model_only=True)
-    assert not should_load_vision(cfg_e2b, tensors)
+    for config in (cfg_31b, cfg_e2b):
+        assert should_load_vision(config, tensors)
+        assert not should_load_vision(config, tensors, language_model_only=True)
+        assert not should_load_vision(config, set())
     assert not should_load_vision(cfg_12b, tensors)
 
 
-@pytest.mark.parametrize("alias", ("gemma-4-e2b", "gemma-4-e4b", "gemma-4-e4b-nvfp4", "gemma-4-12b", "gemma-4-12b-nvfp4"))
+@pytest.mark.parametrize("alias", ("gemma-4-12b", "gemma-4-12b-nvfp4"))
 def test_unsupported_vision_checkpoints_resolve_as_text_only_and_reject_image_concurrency(alias):
     model = resolve(alias)
     gpu = planning.Gpu(0, "NVIDIA RTX PRO 6000 Blackwell", "GPU-0", 96 << 30, 95 << 30, (12, 0))
@@ -334,7 +311,9 @@ def test_unsupported_vision_checkpoints_resolve_as_text_only_and_reject_image_co
         resolve_parameters(model, bad_args)
 
 
-@pytest.mark.parametrize("alias", ("gemma-4-26b-a4b", "gemma-4-31b-nvfp4"))
+@pytest.mark.parametrize("alias", (
+    "gemma-4-e2b", "gemma-4-e4b", "gemma-4-e4b-nvfp4", "gemma-4-26b-a4b", "gemma-4-31b-nvfp4",
+))
 def test_supported_vision_checkpoints_keep_vision_plan_and_concurrency(alias):
     model = resolve(alias)
     gpu = planning.Gpu(0, "NVIDIA RTX PRO 6000 Blackwell", "GPU-0", 96 << 30, 95 << 30, (12, 0))
@@ -355,10 +334,7 @@ def test_supported_vision_checkpoints_keep_vision_plan_and_concurrency(alias):
 def test_structural_rank_costs_gate_vision_without_alias_substrings():
     for cp in RECIPE.checkpoints:
         has_vision = any(cost.vision_bytes > 0 for cost in cp.ranks.values())
-        if cp.alias.startswith(("gemma-4-26b", "gemma-4-31b")):
-            assert has_vision
-        else:
-            assert not has_vision
+        assert has_vision == (cp.architecture == "Gemma4ForConditionalGeneration")
 
 
 def test_vision_generation_uses_functional_metadata_and_bounds_positions():
@@ -440,7 +416,7 @@ def test_prepare_rank_fails_closed_when_vision_requested_without_tower(monkeypat
         ),
     )
 
-    with pytest.raises(ValueError, match="27-layer 1152-dim standardized vision tower"):
+    with pytest.raises(ValueError, match="27-layer 1152-dim standardized.*16-layer 768-dim clipped-linear"):
         bootstrap.prepare_rank(tmp_path, bootstrap.PreparationConfig(draft_checkpoint=None))
 
 
@@ -449,23 +425,9 @@ def test_unregistered_gemma4_checkpoints_inspect_geometry_vision_and_context(tmp
     import torch
 
     from hyperflare_recipes.recipes.gemma4.recipe import _31B_RANKS, _26B_RANKS, _E4B_RANKS
-    from tests.recipes.test_gemma4 import _dense_31b_raw, _e4b_raw, _moe_26b_raw
+    from tests.recipes.test_gemma4 import _dense_31b_raw, _e4b_raw, _moe_26b_raw, _vision_raw
 
-    supported_vision = {
-        "model_type": "gemma4_vision",
-        "hidden_size": 1152,
-        "num_attention_heads": 16,
-        "num_key_value_heads": 16,
-        "head_dim": 72,
-        "intermediate_size": 4304,
-        "num_hidden_layers": 27,
-        "patch_size": 16,
-        "pooling_kernel_size": 3,
-        "attention_bias": False,
-        "hidden_activation": "gelu_pytorch_tanh",
-        "standardize": True,
-        "use_clipped_linears": False,
-    }
+    supported_vision = _vision_raw(clipped=False)
     gpu = planning.Gpu(0, "NVIDIA RTX PRO 6000 Blackwell", "GPU-0", 96 << 30, 95 << 30, (12, 0))
 
     def write_checkpoint(name: str, raw: dict) -> Path:
@@ -484,7 +446,7 @@ def test_unregistered_gemma4_checkpoints_inspect_geometry_vision_and_context(tmp
             reserve_bytes=0,
         )
 
-    # Unregistered 31B with supported vision must not inherit E2B's text-only ranks.
+    # Unregistered 31B uses the standardized tower and its own text geometry.
     raw_31b = _dense_31b_raw()
     raw_31b["vision_config"] = supported_vision
     dir_31b = write_checkpoint("custom-31b", raw_31b)
@@ -505,10 +467,13 @@ def test_unregistered_gemma4_checkpoints_inspect_geometry_vision_and_context(tmp
     params_26b = resolve_parameters(model_26b, parse_args(["export", str(dir_26b)], recipes=(RECIPE,)))
     assert params_26b.vision is not None and params_26b.vision.language_model_only is True
 
-    # Unregistered E4B preserves max_position_embeddings=131072 context override and E4B ranks.
+    # A text-only E4B replacement keeps the text geometry but omits all image storage.
     dir_e4b = write_checkpoint("custom-e4b", _e4b_raw())
     model_e4b = resolve(str(dir_e4b))
-    assert model_e4b.checkpoint.ranks == _E4B_RANKS
+    for tp, cost in model_e4b.checkpoint.ranks.items():
+        assert cost.state_row_bytes == _E4B_RANKS[tp].state_row_bytes
+        assert cost.page_bytes == _E4B_RANKS[tp].page_bytes
+        assert cost.vision_bytes == cost.vision_slot_bytes == 0
     assert model_e4b.checkpoint.context == 131072
     plan_e4b = fit_plan(dir_e4b, model_e4b)
     assert plan_e4b.context == 131072
@@ -578,7 +543,7 @@ def test_gemma4_vision_planning_accounting_and_replacement_device_bytes(tmp_path
     )
     from hyperflare_recipes.recipes.gemma4.recipe import _26B_RANKS, _31B_RANKS
     from hyperflare_recipes.recipes.gemma4.vision_state import VisionInputs
-    from tests.recipes.test_gemma4 import _dense_31b_raw
+    from tests.recipes.test_gemma4 import _dense_31b_raw, _vision_raw
 
     assert VISION_TOWER_BYTES == 1_139_100_768
     assert VISION_UPLOAD_BYTES >= sum(t.nbytes for t in VisionInputs.allocate("meta").buffers().values())
@@ -640,21 +605,7 @@ def test_gemma4_vision_planning_accounting_and_replacement_device_bytes(tmp_path
     meta_dir = tmp_path / "meta-31b-vision"
     meta_dir.mkdir()
     raw_31b = _dense_31b_raw(nvfp4=True)
-    raw_31b["vision_config"] = {
-        "model_type": "gemma4_vision",
-        "hidden_size": 1152,
-        "num_attention_heads": 16,
-        "num_key_value_heads": 16,
-        "head_dim": 72,
-        "intermediate_size": 4304,
-        "num_hidden_layers": 27,
-        "patch_size": 16,
-        "pooling_kernel_size": 3,
-        "attention_bias": False,
-        "hidden_activation": "gelu_pytorch_tanh",
-        "standardize": True,
-        "use_clipped_linears": False,
-    }
+    raw_31b["vision_config"] = _vision_raw(clipped=False)
     (meta_dir / "config.json").write_text(json.dumps(raw_31b))
     registered_31b = next(cp for cp in RECIPE.checkpoints if cp.alias == "gemma-4-31b-nvfp4")
     inspected = RECIPE.inspect_replacement(

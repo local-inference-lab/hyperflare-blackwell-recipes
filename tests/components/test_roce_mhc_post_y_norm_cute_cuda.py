@@ -14,8 +14,8 @@ from types import SimpleNamespace
 import pytest
 import torch
 
+from b12x.comm.roce.roce_oneshot import DEFAULT_BLOCKS, RoceOneshotAllReduce
 from ignition.components.roce._proxy import Layout
-from ignition.components.roce.roce_oneshot import DEFAULT_BLOCKS, RoceOneshotAllReduce
 
 from hyperflare_recipes.components._roce_mhc_post_y_norm_cute import (
     _mhc_grid_blocks,
@@ -191,6 +191,48 @@ def _unfused_mhc_post_y_norm_reference(
         stream=torch.cuda.current_stream(device),
     )
     return out, y, a_values, a_scales
+
+
+def _compile_matched_sinkhorn_reference(
+    ordinal: int,
+    hidden: int,
+    rms_eps: float,
+    hc_eps: float,
+    sinkhorn_iters: int,
+):
+    """Compile a non-signaling Sinkhorn reference with the concurrent-consumer CTA grid.
+
+    For token counts up to 8, the fused read-only Sinkhorn kernel
+    (``ReadOnlyFnFusedM18``) reduces ``hidden // 32`` K-tiles across its launch
+    grid. When GPU completion-flag signaling (``has_done_flag=True``) is enabled
+    on GPUs with 40 to 127 active SMs (such as 48-SM SM121), the SM-budget grid
+    heuristic (``readonly_fn_fused_m18_grid_ctas`` with
+    ``concurrent_consumer=True``) reserves 16 SMs instead of 8, which can
+    select fewer CTAs and more K-tiles per CTA (for example, 32 instead of 40
+    CTAs at ``hidden = 5120`` on 48-SM SM121). Passing that CTA count as
+    ``m8_grid_ctas`` keeps the FP32 K-reduction tree identical between the
+    non-signaling reference and the signaling kernel under test so bit-exact
+    ``torch.equal`` assertions remain valid across all active SM counts.
+    """
+    from b12x.norm.mhc import (
+        compile_readonly_fn_sinkhorn,
+        readonly_fn_fused_m18_grid_ctas,
+    )
+    from b12x.preparation import get_active_sm_count
+
+    active_sms = int(get_active_sm_count(ordinal))
+    concurrent_m8_ctas = readonly_fn_fused_m18_grid_ctas(
+        hidden, active_sms, concurrent_consumer=True
+    )
+    return compile_readonly_fn_sinkhorn(
+        ordinal,
+        hidden,
+        rms_eps,
+        hc_eps,
+        sinkhorn_iters,
+        m8_grid_ctas=concurrent_m8_ctas,
+        has_done_flag=False,
+    )
 
 
 def _build_mock_roce_runtime(
@@ -1688,7 +1730,7 @@ def test_roce_fused_mhc_concurrent_sinkhorn_flag_graph_100_replays(
     if torch.cuda.get_device_capability(0)[0] < 12:
         pytest.skip("fused mHC all-reduce requires SM120 or newer")
 
-    from b12x.norm.mhc import compile_readonly_fn_sinkhorn, split_lagged_partials_shape
+    from b12x.norm.mhc import split_lagged_partials_shape
     from b12x.preparation import PreparationSession, load_programs
     from b12x.quantization.mxfp8 import quantize_mxfp8_rows_torch
     from hyperflare_recipes.components.mhc_overlap import SplitLaggedMHC
@@ -1732,8 +1774,8 @@ def test_roce_fused_mhc_concurrent_sinkhorn_flag_graph_100_replays(
     dummy_post = torch.ones((tokens, 4), dtype=torch.float32, device=device)
     dummy_comb = torch.eye(4, dtype=torch.float32, device=device).expand(tokens, -1, -1).contiguous()
 
-    ref_sink_runner = compile_readonly_fn_sinkhorn(
-        0, hidden, rms_eps, hc_eps, sinkhorn_iters, has_done_flag=False
+    ref_sink_runner = _compile_matched_sinkhorn_reference(
+        0, hidden, rms_eps, hc_eps, sinkhorn_iters
     )
     load_programs(ref_sink_runner)
     ref_partials = torch.empty(
@@ -1946,8 +1988,8 @@ def test_roce_fused_mhc_sinkhorn_both_arrival_orders_stress(
     sink_runner = compile_readonly_fn_sinkhorn(
         0, hidden, rms_eps, hc_eps, sinkhorn_iters, has_done_flag=True
     )
-    sink_ref_runner = compile_readonly_fn_sinkhorn(
-        0, hidden, rms_eps, hc_eps, sinkhorn_iters, has_done_flag=False
+    sink_ref_runner = _compile_matched_sinkhorn_reference(
+        0, hidden, rms_eps, hc_eps, sinkhorn_iters
     )
     roce_launcher = roce_prepare_mhc_post_y_norm(
         rt,

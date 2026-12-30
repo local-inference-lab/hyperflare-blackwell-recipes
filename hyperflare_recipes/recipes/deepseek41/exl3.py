@@ -810,7 +810,6 @@ def dequantize_mul1_source_slice(
         _inspect_exl3_linear_sources(loader, prefix)
     )
     _validate_expected_exl3_shape(loader, prefix, n_dim, k_dim, expected_shape)
-    _validate_source_mul1(loader, mul1_src, prefix=prefix)
 
     r0, r1 = _aligned_range(rows, max(n_dim, rows[1]) if pad and rows else n_dim, 1)
     c0, c1 = _aligned_range(
@@ -822,6 +821,7 @@ def dequantize_mul1_source_slice(
     nr = max(0, min(r1, n_dim) - r0)
     nc = max(0, min(c1, k_dim) - c0)
     if nr == 0 or nc == 0:
+        _validate_source_mul1(loader, mul1_src, prefix=prefix)
         return out
 
     kb0 = (c0 // EXL3_HADAMARD_BLOCK_SIZE) * EXL3_HADAMARD_BLOCK_SIZE
@@ -834,9 +834,10 @@ def dequantize_mul1_source_slice(
         (r0 + nr + EXL3_HADAMARD_BLOCK_SIZE - 1) // EXL3_HADAMARD_BLOCK_SIZE
     ) * EXL3_HADAMARD_BLOCK_SIZE
 
+    mul1_buf = torch.empty(mul1_src.shape, dtype=mul1_src.dtype, device=loader.device)
     suh_blk = torch.empty((kb1 - kb0,), dtype=torch.float16, device=loader.device)
+    loader._copy(mul1_buf, mul1_src, numeric=False)
     loader._copy(suh_blk, suh_src[kb0:kb1], numeric=False)
-    loader._session.flush()
 
     cache = getattr(loader, "_exl3_cache", None)
     lut = mul1_codebook_lut(loader.device, cache=cache)
@@ -853,6 +854,9 @@ def dequantize_mul1_source_slice(
         loader._copy(trellis_chunk, trellis_src[kt0:kt1, nt0:nt1, :], numeric=False)
         loader._copy(svh_chunk, svh_src[cn0:cn1], numeric=False)
         loader._session.flush()
+        if mul1_buf is not None:
+            validate_mul1_sentinel(mul1_buf, name=f"{prefix}.mul1")
+            mul1_buf = None
 
         q_kn = dequantize_mul1_tiles(trellis_chunk, lut=lut, cache=cache)
         del trellis_chunk
@@ -898,7 +902,6 @@ def quantize_mul1_source_to_mxfp8_blocks(
         _inspect_exl3_linear_sources(loader, prefix)
     )
     _validate_expected_exl3_shape(loader, prefix, n_dim, k_dim, expected_shape)
-    _validate_source_mul1(loader, mul1_src, prefix=prefix)
 
     r0, r1 = _aligned_range(rows, max(n_dim, rows[1]) if pad and rows else n_dim, 1)
     c0, c1 = _aligned_range(
@@ -919,6 +922,7 @@ def quantize_mul1_source_to_mxfp8_blocks(
         values.zero_()
         scales.fill_(127)
     if nr == 0 or nc == 0:
+        _validate_source_mul1(loader, mul1_src, prefix=prefix)
         return values, scales, 1, 32
 
     kb0 = (c0 // EXL3_HADAMARD_BLOCK_SIZE) * EXL3_HADAMARD_BLOCK_SIZE
@@ -931,9 +935,10 @@ def quantize_mul1_source_to_mxfp8_blocks(
         (r0 + nr + EXL3_HADAMARD_BLOCK_SIZE - 1) // EXL3_HADAMARD_BLOCK_SIZE
     ) * EXL3_HADAMARD_BLOCK_SIZE
 
+    mul1_buf = torch.empty(mul1_src.shape, dtype=mul1_src.dtype, device=loader.device)
     suh_blk = torch.empty((kb1 - kb0,), dtype=torch.float16, device=loader.device)
+    loader._copy(mul1_buf, mul1_src, numeric=False)
     loader._copy(suh_blk, suh_src[kb0:kb1], numeric=False)
-    loader._session.flush()
 
     cache = getattr(loader, "_exl3_cache", None)
     lut = mul1_codebook_lut(loader.device, cache=cache)
@@ -950,6 +955,9 @@ def quantize_mul1_source_to_mxfp8_blocks(
         loader._copy(trellis_chunk, trellis_src[kt0:kt1, nt0:nt1, :], numeric=False)
         loader._copy(svh_chunk, svh_src[cn0:cn1], numeric=False)
         loader._session.flush()
+        if mul1_buf is not None:
+            validate_mul1_sentinel(mul1_buf, name=f"{prefix}.mul1")
+            mul1_buf = None
 
         q_kn = dequantize_mul1_tiles(trellis_chunk, lut=lut, cache=cache)
         del trellis_chunk
@@ -983,7 +991,7 @@ _FP8_E4M3_MAX = 448.0
 
 
 def _quantize_fp32_to_mxfp8_blocks(
-    chunk_f32: torch.Tensor, *, name: str = "EXL3 dense weight"
+    chunk_f32: torch.Tensor, *, name: str = "EXL3 dense weight", check_finite: bool = True
 ) -> tuple[torch.Tensor, torch.Tensor]:
     """Quantize a 2D FP32 ``[rows, cols]`` chunk (``cols % 32 == 0``) directly to ``(1, 32)`` MXFP8.
 
@@ -991,7 +999,7 @@ def _quantize_fp32_to_mxfp8_blocks(
     while avoiding intermediate BF16 double-rounding for FP16/FP32 inputs and supporting any
     32-column-aligned width.
     """
-    if not bool(torch.isfinite(chunk_f32).all()):
+    if check_finite and not bool(torch.isfinite(chunk_f32).all()):
         raise ValueError(
             f"{name}: floating-point weight contains non-finite (NaN or Inf) values"
         )
@@ -1116,6 +1124,7 @@ def quantize_float_source_to_mxfp8_blocks(
         valid_ranges = col_ranges
         valid_cols = out_cols
 
+    nonfinite = torch.zeros((), dtype=torch.bool, device=loader.device)
     for cn0 in range(r0, r0 + nr, chunk_n):
         cn1 = min(cn0 + chunk_n, r0 + nr)
         raw_chunk = torch.empty(
@@ -1137,12 +1146,19 @@ def quantize_float_source_to_mxfp8_blocks(
             else raw_chunk.to(torch.float32)
         )
         del raw_chunk
-        q_vals, q_scales = _quantize_fp32_to_mxfp8_blocks(chunk_f32, name=weight_key)
+        nonfinite = nonfinite | (~torch.isfinite(chunk_f32)).any()
+        q_vals, q_scales = _quantize_fp32_to_mxfp8_blocks(
+            chunk_f32, name=weight_key, check_finite=False
+        )
         del chunk_f32
         values[cn0 - r0 : cn1 - r0, :valid_cols].copy_(q_vals)
         scales[cn0 - r0 : cn1 - r0, : valid_cols // 32].copy_(q_scales)
         del q_vals, q_scales
 
+    if bool(nonfinite):
+        raise ValueError(
+            f"{weight_key}: floating-point weight contains non-finite (NaN or Inf) values"
+        )
     return values, scales, 1, 32
 
 
@@ -1203,60 +1219,149 @@ def load_exl3_attention_output(
         dtype=torch.uint8,
         device=loader.device,
     )
-    for idx in range(num_groups):
-        grp = first_group + idx
-        r_start = idx * o_rank
-        r_stop = r_start + o_rank
-        if grp < o_groups:
+    live_indices = [idx for idx in range(num_groups) if first_group + idx < o_groups]
+    all_live_exl3 = (
+        bool(live_indices)
+        and o_rank <= _DEFAULT_CHUNK_N
+        and o_rank % EXL3_HADAMARD_BLOCK_SIZE == 0
+        and group_width % EXL3_HADAMARD_BLOCK_SIZE == 0
+        and all(
+            f"{prefix}.wo_a.slice.{first_group + idx}.weight" not in names
+            and f"{prefix}.wo_a.slice.{first_group + idx}.trellis" in loader._sources
+            for idx in live_indices
+        )
+    )
+    if all_live_exl3:
+        from b12x.quantization.mxfp8 import quantize_mxfp8_rows_torch
+
+        inspected = []
+        for idx in live_indices:
+            grp = first_group + idx
             slice_prefix = f"{prefix}.wo_a.slice.{grp}"
-            if hasattr(loader, "_dense_blocks"):
-                vals, sc, ra, ca = loader._dense_blocks(slice_prefix, temporary=True)
-                loader._session.flush()
-                if (ra, ca) != (1, 32):
-                    sc = sc.repeat_interleave(ra, dim=0).repeat_interleave(ca // 32, dim=1)
-            elif (
-                f"{slice_prefix}.weight" in loader._sources
-                and f"{slice_prefix}.scale" not in names
-                and loader._sources[f"{slice_prefix}.weight"].dtype
-                in (torch.float16, torch.bfloat16, torch.float32)
-            ):
-                vals, sc, _, _ = quantize_float_source_to_mxfp8_blocks(
-                    loader,
-                    slice_prefix,
-                    temporary=True,
-                    expected_shape=(o_rank, group_width),
-                )
-            else:
-                vals, sc, _, _ = quantize_mul1_source_to_mxfp8_blocks(
-                    loader,
-                    slice_prefix,
-                    temporary=True,
-                    expected_shape=(o_rank, group_width),
-                )
-            if tuple(vals.shape) != (o_rank, group_width):
+            trellis_src, suh_src, svh_src, mul1_src, n_dim, k_dim, tile_i16 = (
+                _inspect_exl3_linear_sources(loader, slice_prefix)
+            )
+            _validate_expected_exl3_shape(
+                loader, slice_prefix, n_dim, k_dim, (o_rank, group_width)
+            )
+            if (n_dim, k_dim) != (o_rank, group_width):
                 raise ValueError(
                     f"{slice_prefix}: expected slice shape {(o_rank, group_width)}, "
-                    f"got {tuple(vals.shape)}"
+                    f"got {(n_dim, k_dim)}"
                 )
-            a[r_start:r_stop].copy_(vals)
-            sa[r_start:r_stop].copy_(sc)
-            del vals, sc
-        else:
-            a[r_start:r_stop].zero_()
-            sa[r_start:r_stop].fill_(127)
+            inspected.append((idx, slice_prefix, trellis_src, suh_src, svh_src, mul1_src, tile_i16))
+        staged = []
+        for idx, slice_prefix, trellis_src, suh_src, svh_src, mul1_src, tile_i16 in inspected:
+            mul1_buf = torch.empty(mul1_src.shape, dtype=mul1_src.dtype, device=loader.device)
+            suh_blk = torch.empty((group_width,), dtype=torch.float16, device=loader.device)
+            trellis_chunk = torch.empty(
+                (group_width // 16, o_rank // 16, tile_i16),
+                dtype=torch.int16,
+                device=loader.device,
+            )
+            svh_chunk = torch.empty((o_rank,), dtype=torch.float16, device=loader.device)
+            loader._copy(mul1_buf, mul1_src, numeric=False)
+            loader._copy(suh_blk, suh_src[:group_width], numeric=False)
+            loader._copy(
+                trellis_chunk,
+                trellis_src[: group_width // 16, : o_rank // 16, :],
+                numeric=False,
+            )
+            loader._copy(svh_chunk, svh_src[:o_rank], numeric=False)
+            staged.append((idx, slice_prefix, mul1_buf, suh_blk, trellis_chunk, svh_chunk))
+        loader._session.flush()
+        for _, slice_prefix, mul1_buf, _, _, _ in staged:
+            if mul1_buf.numel() != 1 or mul1_buf.dtype not in (
+                torch.int32,
+                torch.uint32,
+                torch.int64,
+            ):
+                validate_mul1_sentinel(mul1_buf, name=f"{slice_prefix}.mul1")
+        sent_masked = (
+            torch.stack([item[2].reshape(()).to(torch.int64) for item in staged])
+            & 0xFFFFFFFF
+        )
+        if not bool(torch.all(sent_masked == EXL3_MUL1_SENTINEL)):
+            for _, slice_prefix, mul1_buf, _, _, _ in staged:
+                validate_mul1_sentinel(mul1_buf, name=f"{slice_prefix}.mul1")
+
+        cache = getattr(loader, "_exl3_cache", None)
+        lut = mul1_codebook_lut(loader.device, cache=cache)
+        h128 = hadamard_128_matrix(loader.device, cache=cache)
+        for idx, _, _, suh_blk, trellis_chunk, svh_chunk in staged:
+            r_start = idx * o_rank
+            r_stop = r_start + o_rank
+            q_kn = dequantize_mul1_tiles(trellis_chunk, lut=lut, cache=cache)
+            w_nk = _apply_h128_and_scales(q_kn, suh_blk, svh_chunk, h128)
+            del q_kn
+            sub_bf16 = w_nk.to(torch.bfloat16).contiguous()
+            del w_nk
+            block = quantize_mxfp8_rows_torch(sub_bf16)
+            del sub_bf16
+            a[r_start:r_stop].copy_(block.values)
+            sa[r_start:r_stop].copy_(
+                block.scale_rows.view(torch.uint8).reshape(o_rank, group_width // 32)
+            )
+            del block
+        del staged
+        for idx in range(num_groups):
+            if first_group + idx >= o_groups:
+                r_start = idx * o_rank
+                r_stop = r_start + o_rank
+                a[r_start:r_stop].zero_()
+                sa[r_start:r_stop].fill_(127)
+    else:
+        for idx in range(num_groups):
+            grp = first_group + idx
+            r_start = idx * o_rank
+            r_stop = r_start + o_rank
+            if grp < o_groups:
+                slice_prefix = f"{prefix}.wo_a.slice.{grp}"
+                if (
+                    f"{slice_prefix}.weight" in loader._sources
+                    and f"{slice_prefix}.scale" not in names
+                    and loader._sources[f"{slice_prefix}.weight"].dtype
+                    in (torch.float16, torch.bfloat16, torch.float32)
+                ):
+                    vals, sc, _, _ = quantize_float_source_to_mxfp8_blocks(
+                        loader,
+                        slice_prefix,
+                        temporary=True,
+                        expected_shape=(o_rank, group_width),
+                    )
+                elif f"{slice_prefix}.weight" not in names and f"{slice_prefix}.trellis" in loader._sources:
+                    vals, sc, _, _ = quantize_mul1_source_to_mxfp8_blocks(
+                        loader,
+                        slice_prefix,
+                        temporary=True,
+                        expected_shape=(o_rank, group_width),
+                    )
+                elif hasattr(loader, "_dense_blocks"):
+                    vals, sc, ra, ca = loader._dense_blocks(slice_prefix, temporary=True)
+                    loader._session.flush()
+                    if (ra, ca) != (1, 32):
+                        sc = sc.repeat_interleave(ra, dim=0).repeat_interleave(ca // 32, dim=1)
+                else:
+                    vals, sc, _, _ = quantize_mul1_source_to_mxfp8_blocks(
+                        loader,
+                        slice_prefix,
+                        temporary=True,
+                        expected_shape=(o_rank, group_width),
+                    )
+                if tuple(vals.shape) != (o_rank, group_width):
+                    raise ValueError(
+                        f"{slice_prefix}: expected slice shape {(o_rank, group_width)}, "
+                        f"got {tuple(vals.shape)}"
+                    )
+                a[r_start:r_stop].copy_(vals)
+                sa[r_start:r_stop].copy_(sc)
+                del vals, sc
+            else:
+                a[r_start:r_stop].zero_()
+                sa[r_start:r_stop].fill_(127)
 
     wo_b_prefix = f"{prefix}.wo_b"
-    if hasattr(loader, "_dense_blocks"):
-        b, sb, rb, cb = loader._dense_blocks(
-            wo_b_prefix,
-            columns=groups,
-            pad=pad,
-            temporary=False,
-        )
-        loader._session.flush()
-        if (rb, cb) != (1, 32):
-            sb = sb.repeat_interleave(rb, dim=0).repeat_interleave(cb // 32, dim=1)
-    elif (
+    if (
         f"{wo_b_prefix}.weight" in loader._sources
         and f"{wo_b_prefix}.scale" not in names
         and loader._sources[f"{wo_b_prefix}.weight"].dtype
@@ -1270,6 +1375,25 @@ def load_exl3_attention_output(
             temporary=False,
             expected_shape=(int(text["hidden_size"]), o_groups * o_rank),
         )
+    elif f"{wo_b_prefix}.weight" not in names and f"{wo_b_prefix}.trellis" in loader._sources:
+        b, sb, _, _ = quantize_mul1_source_to_mxfp8_blocks(
+            loader,
+            wo_b_prefix,
+            columns=groups,
+            pad=pad,
+            temporary=False,
+            expected_shape=(int(text["hidden_size"]), o_groups * o_rank),
+        )
+    elif hasattr(loader, "_dense_blocks"):
+        b, sb, rb, cb = loader._dense_blocks(
+            wo_b_prefix,
+            columns=groups,
+            pad=pad,
+            temporary=False,
+        )
+        loader._session.flush()
+        if (rb, cb) != (1, 32):
+            sb = sb.repeat_interleave(rb, dim=0).repeat_interleave(cb // 32, dim=1)
     else:
         b, sb, _, _ = quantize_mul1_source_to_mxfp8_blocks(
             loader,

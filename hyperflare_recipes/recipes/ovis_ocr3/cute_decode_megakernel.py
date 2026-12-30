@@ -37,7 +37,7 @@ from cutlass._mlir.dialects import llvm
 from cutlass.cutlass_dsl import T, dsl_user_op
 
 from b12x._lib.compiler import KernelCompileSpec, compile as b12x_compile, run_compiled
-from b12x._lib.intrinsics.atomics import red_add_global_f32, red_add_global_release_i32
+from b12x._lib.intrinsics.atomics import red_add_global_release_i32
 from b12x._lib.intrinsics.conversion import cvt_f32_to_e4m3
 from b12x._lib.intrinsics.math import fmax_f32
 from b12x._lib.intrinsics.memory import (
@@ -60,7 +60,7 @@ from b12x._lib.intrinsics.memory import (
 )
 from b12x._lib.intrinsics.mma import bf16_mma_m16n8k16_f32
 from b12x._lib.intrinsics.sync import spin_wait_global_ge_i32, st_global_release_i32
-from b12x._lib.utils.device import current_cuda_stream, get_active_sm_count
+from b12x.preparation import current_cuda_stream, get_active_sm_count
 from b12x._lib.utils.pointers import make_ptr
 from b12x.gemm.blockscaled._mxfp8_tc_gemv import (
     _e4m3x4_scaled_to_bf16x2x2_sm120,
@@ -100,6 +100,8 @@ GDN_V_DIM = 2048
 GDN_QKVZ_OUT = 8192
 GDN_BA_OUT = 32
 GDN_V_SPLITS = 16  # 16 CTAs per (seq, head) -> V_TILE = 8 rows/CTA -> 256 CTAs @ B=1!
+O_SPLIT_K = 4  # 2048 / 4 = 512 = 4 warps * 128 -> 64 * 4 = 256 tiles
+DOWN_SPLIT_K = 7  # 3584 / 7 = 512 = 4 warps * 128 -> 64 * 7 = 448 tiles
 
 # Per-layer byte strides (MXFP8 & BF16)
 NORM_LAYER_BYTES = HIDDEN * 2
@@ -156,6 +158,27 @@ def _ld_global_acquire_i32(addr: Int64, *, loc=None, ip=None) -> Int32:
             loc=loc,
             ip=ip,
         )
+    )
+
+
+@dsl_user_op
+def _ld_global_cg_v4_f32(addr: Int64, *, loc=None, ip=None):
+    res = llvm.inline_asm(
+        llvm.StructType.get_literal([T.f32(), T.f32(), T.f32(), T.f32()]),
+        [Int64(addr).ir_value(loc=loc, ip=ip)],
+        "ld.global.cg.v4.f32 {$0, $1, $2, $3}, [$4];",
+        "=f,=f,=f,=f,l",
+        has_side_effects=True,
+        is_align_stack=False,
+        asm_dialect=llvm.AsmDialect.AD_ATT,
+        loc=loc,
+        ip=ip,
+    )
+    return (
+        Float32(llvm.extractvalue(T.f32(), res, [0], loc=loc, ip=ip)),
+        Float32(llvm.extractvalue(T.f32(), res, [1], loc=loc, ip=ip)),
+        Float32(llvm.extractvalue(T.f32(), res, [2], loc=loc, ip=ip)),
+        Float32(llvm.extractvalue(T.f32(), res, [3], loc=loc, ip=ip)),
     )
 
 
@@ -416,8 +439,8 @@ def megakernel_scratch_layout(batch_size: int, num_ctas: int | None = None) -> d
     # Shared output-projection input: [B, 2048] BF16 (GDN gated_out OR Full attn_out)
     alloc("out_in_2048", batch_size * Q_OUT * 2)
     alloc("act_buf", batch_size * INTER * 2)
-    alloc("o_fp32", batch_size * HIDDEN * 4)
-    alloc("down_fp32", batch_size * HIDDEN * 4)
+    alloc("o_fp32", batch_size * O_SPLIT_K * HIDDEN * 4)
+    alloc("down_fp32", batch_size * DOWN_SPLIT_K * HIDDEN * 4)
     alloc("split_o", batch_size * Q_HEADS * splits * HEAD_DIM * 4)
     alloc("split_ml", batch_size * Q_HEADS * splits * 2 * 4)
     layout["total_bytes"] = off
@@ -442,8 +465,8 @@ class _PersistentOvis3DecodeMegakernel24L:
         self.page_table_stride = int(page_table_stride)
         self.layout = megakernel_scratch_layout(self.batch_size)
         self.splits = int(self.layout["splits"])
-        self.o_split_k = 4  # 2048 / 4 = 512 = 4 warps * 128 -> 64 * 4 = 256 tiles
-        self.down_split_k = 7  # 3584 / 7 = 512 = 4 warps * 128 -> 64 * 7 = 448 tiles
+        self.o_split_k = O_SPLIT_K
+        self.down_split_k = DOWN_SPLIT_K
 
     @cute.jit
     def _grid_barrier(self, bar_addr: Int64, bar_slot: Int32, bid: Int32, tid: Int32, gdim: Int32) -> Int32:
@@ -471,6 +494,7 @@ class _PersistentOvis3DecodeMegakernel24L:
         res_tmp_base: Int64,
         upd_fp32_base: Int64,
         has_upd: Int32,
+        upd_splits: cutlass.Constexpr[int],
         norm_w_ptr: Int64,
         xn_smem,
         warp_smem,
@@ -489,14 +513,34 @@ class _PersistentOvis3DecodeMegakernel24L:
             vals = cute.make_rmem_tensor((8,), Float32)
             ss = Float32(0.0)
             if has_upd != Int32(0):
-                u_off = upd_fp32_base + Int64(b * HIDDEN * 4) + Int64(tid * 32)
+                u_tok_base = upd_fp32_base + Int64(b * upd_splits * HIDDEN * 4) + Int64(tid * 32)
+                d0 = Float32(0.0)
+                d1 = Float32(0.0)
+                d2 = Float32(0.0)
+                d3 = Float32(0.0)
+                d4 = Float32(0.0)
+                d5 = Float32(0.0)
+                d6 = Float32(0.0)
+                d7 = Float32(0.0)
+                for ks in cutlass.range_constexpr(upd_splits):
+                    u_ks = u_tok_base + Int64(ks * HIDDEN * 4)
+                    p0, p1, p2, p3 = _ld_global_cg_v4_f32(u_ks)
+                    p4, p5, p6, p7 = _ld_global_cg_v4_f32(u_ks + Int64(16))
+                    d0 = d0 + p0
+                    d1 = d1 + p1
+                    d2 = d2 + p2
+                    d3 = d3 + p3
+                    d4 = d4 + p4
+                    d5 = d5 + p5
+                    d6 = d6 + p6
+                    d7 = d7 + p7
+                d_vals = (d0, d1, d2, d3, d4, d5, d6, d7)
                 h_out = cute.make_rmem_tensor((4,), Uint32)
                 for i in cutlass.range_constexpr(4):
                     a0, a1 = _unpack_bf16x2_to_f32x2(r_p[i])
-                    d0 = ld_global_cg_f32(u_off + Int64(i * 8))
-                    d1 = ld_global_cg_f32(u_off + Int64(i * 8 + 4))
                     hp = _pack_f32x2_to_bf16x2_exact(
-                        a0 + Float32(BFloat16(d0)), a1 + Float32(BFloat16(d1))
+                        a0 + Float32(BFloat16(d_vals[2 * i])),
+                        a1 + Float32(BFloat16(d_vals[2 * i + 1])),
                     )
                     h_out[i] = hp
                     h0, h1 = _unpack_bf16x2_to_f32x2(hp)
@@ -533,17 +577,14 @@ class _PersistentOvis3DecodeMegakernel24L:
             cute.arch.sync_threads()
 
     @cute.jit
-    def _commit_res_and_zero_upd(
-        self, res_base: Int64, res_tmp_base: Int64, upd_fp32_base: Int64, bid: Int32, tid: Int32, gdim: Int32
+    def _commit_res(
+        self, res_base: Int64, res_tmp_base: Int64, bid: Int32, tid: Int32, gdim: Int32
     ):
         b_c = bid
         while b_c < Int32(self.batch_size):
             r_off = Int64(b_c) * Int64(HIDDEN * 2) + Int64(tid * 16)
             v0, v1, v2, v3 = ld_global_cg_v4_u32(res_tmp_base + r_off)
             st_global_v4_u32(res_base + r_off, v0, v1, v2, v3)
-            u_off = upd_fp32_base + Int64(b_c) * Int64(HIDDEN * 4) + Int64(tid * 32)
-            for i in cutlass.range_constexpr(8):
-                st_global_f32(u_off + Int64(i * 4), Float32(0.0))
             b_c = b_c + gdim
 
     @cute.jit
@@ -871,6 +912,7 @@ class _PersistentOvis3DecodeMegakernel24L:
             self._rmsnorm_1024_into_smem(
                 res_base, res_tmp_base, down_base,
                 Int32(1) if layer > Int32(0) else Int32(0),
+                DOWN_SPLIT_K,
                 n1_ptr, xn_smem, warp_smem, bid, tid, warp, lane,
             )
 
@@ -935,7 +977,7 @@ class _PersistentOvis3DecodeMegakernel24L:
                 bar_slot = self._grid_barrier(bar_addr, bar_slot, bid, tid, gdim)
 
                 if layer > Int32(0):
-                    self._commit_res_and_zero_upd(res_base, res_tmp_base, down_base, bid, tid, gdim)
+                    self._commit_res(res_base, res_tmp_base, bid, tid, gdim)
 
                 # GDN Stage 2: Split-V=16 Fused Conv1D + SiLU + L2-Norm + FP32 GDN Recurrence!
                 # Total tasks = B * 16 heads * 16 V-splits (256 CTAs @ B=1 -> 1 wave!).
@@ -1229,9 +1271,11 @@ class _PersistentOvis3DecodeMegakernel24L:
                             if tok < Int32(self.batch_size):
                                 oa = v0_s if cutlass.const_expr(sub_t == 0) else v1_s
                                 ob = v2_s if cutlass.const_expr(sub_t == 0) else v3_s
-                                dst_o = ofp32_base + Int64(tok) * Int64(HIDDEN * 4)
-                                red_add_global_f32(dst_o + Int64(row_a * 4), oa)
-                                red_add_global_f32(dst_o + Int64(row_b * 4), ob)
+                                dst_o = ofp32_base + (
+                                    Int64(tok) * Int64(self.o_split_k) + Int64(ks)
+                                ) * Int64(HIDDEN * 4)
+                                st_global_f32(dst_o + Int64(row_a * 4), oa)
+                                st_global_f32(dst_o + Int64(row_b * 4), ob)
                     ot = ot + gdim
                 bar_slot = self._grid_barrier(bar_addr, bar_slot, bid, tid, gdim)
 
@@ -1275,7 +1319,7 @@ class _PersistentOvis3DecodeMegakernel24L:
                 bar_slot = self._grid_barrier(bar_addr, bar_slot, bid, tid, gdim)
 
                 if layer > Int32(0):
-                    self._commit_res_and_zero_upd(res_base, res_tmp_base, down_base, bid, tid, gdim)
+                    self._commit_res(res_base, res_tmp_base, bid, tid, gdim)
 
                 # Full Stage 2: 0-SMEM Zero-Centered Q/K RMSNorm(256) + 1D Partial RoPE(64/256) + KV Scatter
                 # 1 warp = 1 (tok, head_in_0..9); 4 warps/CTA -> total tasks = B * 10 warps.
@@ -1686,9 +1730,11 @@ class _PersistentOvis3DecodeMegakernel24L:
                             if tok < Int32(self.batch_size):
                                 oa = v0_s if cutlass.const_expr(sub_t == 0) else v1_s
                                 ob = v2_s if cutlass.const_expr(sub_t == 0) else v3_s
-                                dst_o = ofp32_base + Int64(tok) * Int64(HIDDEN * 4)
-                                red_add_global_f32(dst_o + Int64(row_a * 4), oa)
-                                red_add_global_f32(dst_o + Int64(row_b * 4), ob)
+                                dst_o = ofp32_base + (
+                                    Int64(tok) * Int64(self.o_split_k) + Int64(ks)
+                                ) * Int64(HIDDEN * 4)
+                                st_global_f32(dst_o + Int64(row_a * 4), oa)
+                                st_global_f32(dst_o + Int64(row_b * 4), ob)
                     ot = ot + gdim
                 bar_slot = self._grid_barrier(bar_addr, bar_slot, bid, tid, gdim)
 
@@ -1702,7 +1748,8 @@ class _PersistentOvis3DecodeMegakernel24L:
 
             # MLP Prologue: In-SMEM zero-centered post_attention_layernorm(residual + o_fp32)
             self._rmsnorm_1024_into_smem(
-                res_base, res_tmp_base, ofp32_base, Int32(1), n2_ptr, xn_smem, warp_smem, bid, tid, warp, lane
+                res_base, res_tmp_base, ofp32_base, Int32(1), O_SPLIT_K,
+                n2_ptr, xn_smem, warp_smem, bid, tid, warp, lane,
             )
 
             # MLP Stage 5: Paired gate_up [7168, 1024] (448 tiles) + in-register silu(gate)*up
@@ -1735,7 +1782,7 @@ class _PersistentOvis3DecodeMegakernel24L:
                 tile_g = tile_g + gdim
             bar_slot = self._grid_barrier(bar_addr, bar_slot, bid, tid, gdim)
 
-            self._commit_res_and_zero_upd(res_base, res_tmp_base, ofp32_base, bid, tid, gdim)
+            self._commit_res(res_base, res_tmp_base, bid, tid, gdim)
 
             # MLP Stage 6: down_proj [1024, 3584] (split_k=7 -> 448 tiles, 4 warps x 128 = 512 K/split)
             dt = bid
@@ -1759,29 +1806,49 @@ class _PersistentOvis3DecodeMegakernel24L:
                         if tok < Int32(self.batch_size):
                             da = v0_s if cutlass.const_expr(sub_t == 0) else v1_s
                             db = v2_s if cutlass.const_expr(sub_t == 0) else v3_s
-                            dst_d = down_base + Int64(tok) * Int64(HIDDEN * 4)
-                            red_add_global_f32(dst_d + Int64(row_a * 4), da)
-                            red_add_global_f32(dst_d + Int64(row_b * 4), db)
+                            dst_d = down_base + (
+                                Int64(tok) * Int64(self.down_split_k) + Int64(ks)
+                            ) * Int64(HIDDEN * 4)
+                            st_global_f32(dst_d + Int64(row_a * 4), da)
+                            st_global_f32(dst_d + Int64(row_b * 4), db)
                 dt = dt + gdim
             bar_slot = self._grid_barrier(bar_addr, bar_slot, bid, tid, gdim)
 
-        # Epilogue: commit final layer-23 down_fp32 into residual, zero down_fp32, persist next bar_slot.
+        # Epilogue: commit final layer-23 down_fp32 splits into residual, persist next bar_slot.
         b_e = bid
         while b_e < Int32(self.batch_size):
             r_off = Int64(b_e) * Int64(HIDDEN * 2) + Int64(tid * 16)
-            u_off = down_base + Int64(b_e) * Int64(HIDDEN * 4) + Int64(tid * 32)
+            u_tok_base = down_base + Int64(b_e) * Int64(self.down_split_k * HIDDEN * 4) + Int64(tid * 32)
+            d0 = Float32(0.0)
+            d1 = Float32(0.0)
+            d2 = Float32(0.0)
+            d3 = Float32(0.0)
+            d4 = Float32(0.0)
+            d5 = Float32(0.0)
+            d6 = Float32(0.0)
+            d7 = Float32(0.0)
+            for ks in cutlass.range_constexpr(DOWN_SPLIT_K):
+                u_ks = u_tok_base + Int64(ks * HIDDEN * 4)
+                p0, p1, p2, p3 = _ld_global_cg_v4_f32(u_ks)
+                p4, p5, p6, p7 = _ld_global_cg_v4_f32(u_ks + Int64(16))
+                d0 = d0 + p0
+                d1 = d1 + p1
+                d2 = d2 + p2
+                d3 = d3 + p3
+                d4 = d4 + p4
+                d5 = d5 + p5
+                d6 = d6 + p6
+                d7 = d7 + p7
+            d_vals = (d0, d1, d2, d3, d4, d5, d6, d7)
             r0, r1, r2, r3 = ld_global_cg_v4_u32(res_base + r_off)
             r_p = (r0, r1, r2, r3)
             out_p = cute.make_rmem_tensor((4,), Uint32)
             for i in cutlass.range_constexpr(4):
                 a0, a1 = _unpack_bf16x2_to_f32x2(r_p[i])
-                d0 = ld_global_cg_f32(u_off + Int64(i * 8))
-                d1 = ld_global_cg_f32(u_off + Int64(i * 8 + 4))
                 out_p[i] = _pack_f32x2_to_bf16x2_exact(
-                    a0 + Float32(BFloat16(d0)), a1 + Float32(BFloat16(d1))
+                    a0 + Float32(BFloat16(d_vals[2 * i])),
+                    a1 + Float32(BFloat16(d_vals[2 * i + 1])),
                 )
-                st_global_f32(u_off + Int64(i * 8), Float32(0.0))
-                st_global_f32(u_off + Int64(i * 8 + 4), Float32(0.0))
             st_global_v4_u32(res_base + r_off, out_p[0], out_p[1], out_p[2], out_p[3])
             b_e = b_e + gdim
         if bid == Int32(0) and tid == Int32(0):
@@ -1862,7 +1929,7 @@ def get_compiled_megakernel(
                     *[_dummy_ptr(kv_t, 16) for _ in range(12)],
                     Int32(1),                  # runtime cooperative grid_x
                     current_cuda_stream(),
-                    compile_spec=KernelCompileSpec.from_key("ovis3.decode_megakernel_24l", 2, key),
+                    compile_spec=KernelCompileSpec.from_key("ovis3.decode_megakernel_24l", 3, key),
                 )
             _CACHE[key] = compiled
         return compiled

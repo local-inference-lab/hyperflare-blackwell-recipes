@@ -342,3 +342,54 @@ def test_prepared_tether_cross_attention_torch_compile_inductor():
         )
         inductor_out = compiled(normed, page_table, before, active)
         torch.testing.assert_close(inductor_out, eager, rtol=1e-3, atol=1e-3)
+
+
+def test_tether_paged_kv_merge_evict_first_ptx_and_parity():
+    from hyperflare_recipes.components import tether as tether_mod
+
+    device = torch.device("cuda", torch.cuda.current_device())
+    torch.manual_seed(26022)
+    batch, k_blk, q_heads, hkv, d_full, splits = 2, 16, 16, 2, 256, 8
+    group = q_heads // hkv
+    m_q = group * k_blk
+    partial_out = torch.randn((batch, hkv, splits, m_q, d_full), dtype=torch.float32, device=device) * 0.5
+    partial_lse = torch.randn((batch, hkv, splits, m_q), dtype=torch.float32, device=device) * 2.0
+    active = torch.tensor([True, False], dtype=torch.bool, device=device)
+    merged_out = torch.full((batch * k_blk, q_heads, d_full), float("nan"), dtype=torch.bfloat16, device=device)
+
+    compiled = tether_mod._tether_paged_kv_merge_kernel[(batch * m_q, hkv)](
+        partial_out,
+        partial_lse,
+        active,
+        merged_out,
+        K_BLK=k_blk,
+        Q_HEADS=q_heads,
+        HKV=hkv,
+        M_Q=m_q,
+        D_FULL=d_full,
+        SPLITS=splits,
+        num_warps=4,
+    )
+    torch.cuda.synchronize(device)
+    ptx = compiled.asm["ptx"]
+    assert any(
+        "ld.global" in line and ("evict_first" in line or "L2::cache_hint" in line or ".cs" in line)
+        for line in ptx.splitlines()
+    )
+    assert not any(
+        "st.global" in line and ("evict_first" in line or "L2::cache_hint" in line or ".cs" in line)
+        for line in ptx.splitlines()
+    )
+
+    m_max = partial_lse.max(dim=2, keepdim=True).values
+    w = torch.exp(partial_lse - m_max)
+    merged_ref = (partial_out * w.unsqueeze(-1)).sum(dim=2) / w.sum(dim=2).unsqueeze(-1)
+    # Reshape [B, HKV, GROUP, K_BLK, D] -> [B*K_BLK, HKV*GROUP, D]
+    merged_ref = (
+        merged_ref.view(batch, hkv, group, k_blk, d_full)
+        .permute(0, 3, 1, 2, 4)
+        .reshape(batch * k_blk, q_heads, d_full)
+    )
+    merged_ref[k_blk:] = 0.0
+    torch.testing.assert_close(merged_out.float(), merged_ref.to(torch.bfloat16).float(), rtol=1e-2, atol=1e-2)
+    assert torch.count_nonzero(merged_out[k_blk:]) == 0

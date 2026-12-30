@@ -104,7 +104,7 @@ from hyperflare_recipes.components._l2_prefetch_cute import (
     st_release_cta_shared_u32,
 )
 
-from ignition.components.roce._cute_intrinsics import (
+from b12x.comm.roce._cute_intrinsics import (
     atomic_add_relaxed_gpu_u32,
     fence_sc_gpu,
     fence_sc_sys,
@@ -119,7 +119,7 @@ from ignition.components.roce._cute_intrinsics import (
     st_relaxed_sys_u64,
     u32_as_f32,
 )
-from ignition.components.roce._oneshot_cute import (
+from b12x.comm.roce._oneshot_cute import (
     GPU_WAKE_SLEEP_NS,
     HOST_POLL_SLEEP_NS,
     PACK_BYTES,

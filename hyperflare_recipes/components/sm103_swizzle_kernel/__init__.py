@@ -8,6 +8,8 @@ import hashlib
 import os
 from pathlib import Path
 
+from hyperflare_recipes.components._cuda_device import guard_sm103_extension_load
+
 _LOADED_MODULE = None
 
 
@@ -18,17 +20,16 @@ def default_cache_dir() -> Path:
     return (Path.home() / ".cache" / "flare-sm103-kernels").resolve()
 
 
-def initialize(kernel_cache: Path | None = None):
+def initialize(kernel_cache: Path | None = None, device=None):
     """Build the SM103 PDL swizzle/quantize extension before CUDA graph capture."""
     global _LOADED_MODULE
     if _LOADED_MODULE is not None:
         return _LOADED_MODULE
-    import torch
-
-    if torch.cuda.get_device_capability() != (10, 3):
-        raise ValueError("the SM103 PDL scale swizzle requires an SM103 device")
-    if torch.cuda.is_current_stream_capturing():
-        raise RuntimeError("the SM103 PDL scale swizzle must be prepared before CUDA graph capture")
+    guard_sm103_extension_load(
+        device,
+        capability_error="the SM103 PDL scale swizzle requires an SM103 device",
+        capture_error="the SM103 PDL scale swizzle must be prepared before CUDA graph capture",
+    )
     resolved = default_cache_dir() if kernel_cache is None else Path(kernel_cache).resolve()
     _LOADED_MODULE = _build(resolved)
     return _LOADED_MODULE
@@ -67,8 +68,8 @@ def _build(kernel_cache: Path):
     )
 
 
-def prepare(kernel_cache: Path | None = None):
+def prepare(kernel_cache: Path | None = None, device=None):
     """Return the prepared SM103 PDL swizzle/quantize extension, building it if needed before capture."""
     if _LOADED_MODULE is not None:
         return _LOADED_MODULE
-    return initialize(kernel_cache)
+    return initialize(kernel_cache, device=device)

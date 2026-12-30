@@ -355,6 +355,8 @@ class PreparedSpeculativeRound:
             self.gdn_commit = model_commit[-1].functional(session=session, dynamic_metadata=True)
         self.state.functional(dynamic_inputs=dynamic_inputs)
         self.decoder.scratch = self.decoder.residual_output = None
+        self.decoder.auxiliary = self.decoder.local_logits = None
+        self.decoder._runtime = self.decoder._barrier_runtime = self.decoder._coordinator = None
         if self.draft is not None:
             self.draft.release_outputs()
         self.absorb.release_outputs()

@@ -367,7 +367,7 @@ def _transfer(
             tl.full((), 248044, tl.uint64) >> (((offsets - HISTORY_OFFSET) & 7) * 8)
         ) & 255
         value = tl.where(history, eos_byte, 0).to(tl.uint8)
-        tl.store(Backing + destination * ROW_BYTES + offsets, value, mask)
+        tl.store(Backing + destination * ROW_BYTES + offsets, value, mask, eviction_policy="evict_first")
     elif source != destination:
         read_slot = source
         read_offsets = offsets
@@ -383,8 +383,8 @@ def _transfer(
                 column = (relative // 2) % state_history
                 keep = column < history
                 read_offsets = offsets + (selected - 1) * 2
-        value = tl.load(Backing + read_slot * ROW_BYTES + read_offsets, mask & keep, other=0)
-        tl.store(Backing + destination * ROW_BYTES + offsets, value, mask)
+        value = tl.load(Backing + read_slot * ROW_BYTES + read_offsets, mask & keep, other=0, eviction_policy="evict_first")
+        tl.store(Backing + destination * ROW_BYTES + offsets, value, mask, eviction_policy="evict_first")
 
 
 @triton.jit

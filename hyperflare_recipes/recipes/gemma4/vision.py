@@ -5,7 +5,7 @@
 
 from __future__ import annotations
 
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 
 import torch
 from transformers.models.gemma4.modeling_gemma4 import (
@@ -18,38 +18,112 @@ from hyperflare_recipes.components.varlen_attention import PreparedVarlenAttenti
 from ignition.preparation.rebuild_manifest import weight_container
 
 from .config import (
+    VISION_CLIPPED_HIDDEN,
+    VISION_CLIPPED_TOWER_BYTES,
+    VISION_HIDDEN,
+    VISION_MAX_POSITION_ID,
     VISION_PATCH_FEATURES as PATCH_FEATURES,
     VISION_PATCH_SIZE as PATCH_SIZE,
     VISION_POOLING as POOLING,
+    VISION_TOWER_BYTES,
 )
 
-HIDDEN = 1152
+HIDDEN = VISION_HIDDEN
 HEADS = 16
 HEAD_DIM = 72
 INTERMEDIATE = 4304
 LAYERS = 27
 
 
-def matches_supported_vision_contract(config) -> bool:
-    """Return whether ``config`` matches the 27-block standardized Gemma 4 vision contract."""
+@dataclass(frozen=True)
+class VisionTowerSpec:
+    hidden_size: int
+    num_attention_heads: int
+    head_dim: int
+    intermediate_size: int
+    num_hidden_layers: int
+    standardize: bool
+    use_clipped_linears: bool
+    tower_bytes: int
+
+    def scratch_shapes(self, patches, text_hidden):
+        pooled = patches // (POOLING * POOLING)
+        hidden = (patches, self.hidden_size)
+        heads = (patches, self.num_attention_heads, self.head_dim)
+        intermediate = (patches, self.intermediate_size)
+        return {
+            "patch_input": (patches, PATCH_FEATURES),
+            "hidden": hidden,
+            "query": heads,
+            "key": heads,
+            "value": heads,
+            "attention": hidden,
+            "projected": hidden,
+            "gate": intermediate,
+            "up": intermediate,
+            "normed": (pooled, self.hidden_size),
+            "output": (pooled, text_hidden),
+        }
+
+
+_STANDARDIZED = VisionTowerSpec(
+    HIDDEN, HEADS, HEAD_DIM, INTERMEDIATE, LAYERS,
+    standardize=True, use_clipped_linears=False, tower_bytes=VISION_TOWER_BYTES,
+)
+_CLIPPED = VisionTowerSpec(
+    VISION_CLIPPED_HIDDEN, 12, 64, 3072, 16,
+    standardize=False, use_clipped_linears=True, tower_bytes=VISION_CLIPPED_TOWER_BYTES,
+)
+VISION_TOWER_REQUIREMENT = (
+    "Gemma 4 vision requires a 27-layer 1152-dim standardized vision tower "
+    "or a 16-layer 768-dim clipped-linear vision tower"
+)
+
+
+def resolve_vision_tower_spec(config) -> VisionTowerSpec | None:
+    """Match a checkpoint dictionary or a Transformers vision config to its complete tower layout."""
     if config is None:
-        return False
+        return None
     get = config.get if isinstance(config, dict) else (lambda key, default=None: getattr(config, key, default))
-    return (
-        get("model_type", "gemma4_vision") == "gemma4_vision"
-        and get("hidden_size") == HIDDEN
-        and get("num_attention_heads") == HEADS
-        and get("num_key_value_heads", 12) == HEADS
-        and get("head_dim") == HEAD_DIM
-        and get("intermediate_size") == INTERMEDIATE
-        and get("num_hidden_layers") == LAYERS
-        and get("patch_size", PATCH_SIZE) == PATCH_SIZE
-        and get("pooling_kernel_size", POOLING) == POOLING
-        and not bool(get("attention_bias", False))
-        and get("hidden_activation", "gelu_pytorch_tanh") == "gelu_pytorch_tanh"
-        and bool(get("standardize", False))
-        and not bool(get("use_clipped_linears", False))
-    )
+    rope = get("rope_parameters")
+    rope = {} if rope is None else rope
+    # Transformers normalizes the checkpoint's default vision RoPE to axial RoPE.
+    if (
+        get("model_type", "gemma4_vision") != "gemma4_vision"
+        or get("patch_size", PATCH_SIZE) != PATCH_SIZE
+        or get("pooling_kernel_size", POOLING) != POOLING
+        or get("position_embedding_size", VISION_MAX_POSITION_ID) != VISION_MAX_POSITION_ID
+        or bool(get("attention_bias", False))
+        or get("hidden_activation", "gelu_pytorch_tanh") != "gelu_pytorch_tanh"
+        or not isinstance(rope, dict)
+        or rope.get("rope_type", "default") not in ("default", "axial")
+        or rope.get("rope_theta", 100.0) != 100.0
+        or get("rope_theta") not in (None, 100.0)
+    ):
+        return None
+    for spec in (_STANDARDIZED, _CLIPPED):
+        if (
+            get("hidden_size") == spec.hidden_size
+            and get("num_attention_heads") == get("num_key_value_heads") == spec.num_attention_heads
+            and get("head_dim") == spec.head_dim
+            and get("intermediate_size") == spec.intermediate_size
+            and get("num_hidden_layers") == spec.num_hidden_layers
+            and get("standardize", False) is spec.standardize
+            and get("use_clipped_linears", False) is spec.use_clipped_linears
+        ):
+            return spec
+    return None
+
+
+def matches_supported_vision_contract(config) -> bool:
+    return resolve_vision_tower_spec(config) is not None
+
+
+def _require_vision_tower_spec(config) -> VisionTowerSpec:
+    spec = resolve_vision_tower_spec(config)
+    if spec is None:
+        raise ValueError(VISION_TOWER_REQUIREMENT)
+    return spec
 
 
 def supports_vision_config(config) -> bool:
@@ -94,26 +168,16 @@ class VisionScratch:
     output: torch.Tensor
 
     @classmethod
-    def allocate(cls, patches, device, *, text_hidden):
+    def allocate(cls, patches, device, *, text_hidden, vision_config=None):
         if patches <= 0 or patches % (POOLING * POOLING):
             raise ValueError("Gemma 4 vision patch capacity must be positive and divisible by nine")
         if text_hidden <= 0:
             raise ValueError("Gemma 4 vision text hidden size must be positive")
-        def zeros(*shape, dtype=torch.bfloat16):
-            return torch.zeros(shape, dtype=dtype, device=device)
-        return cls(
-            zeros(patches, PATCH_FEATURES),
-            zeros(patches, HIDDEN),
-            zeros(patches, HEADS, HEAD_DIM),
-            zeros(patches, HEADS, HEAD_DIM),
-            zeros(patches, HEADS, HEAD_DIM),
-            zeros(patches, HIDDEN),
-            zeros(patches, HIDDEN),
-            zeros(patches, INTERMEDIATE),
-            zeros(patches, INTERMEDIATE),
-            zeros(patches // (POOLING * POOLING), HIDDEN),
-            zeros(patches // (POOLING * POOLING), text_hidden),
-        )
+        spec = _STANDARDIZED if vision_config is None else _require_vision_tower_spec(vision_config)
+        return cls(**{
+            name: torch.zeros(shape, dtype=torch.bfloat16, device=device)
+            for name, shape in spec.scratch_shapes(patches, text_hidden).items()
+        })
 
     def rows(self, patches):
         if patches <= 0 or patches % (POOLING * POOLING) or patches > self.hidden.shape[0]:
@@ -125,16 +189,26 @@ class VisionScratch:
         )
 
 
-@weight_container(("parameters", "std_bias", "std_scale", "projection"))
+_CLIP_BOUNDS = ("input_min", "input_max", "output_min", "output_max")
+
+
+def _clip_buffer_names(module):
+    # state_dict excludes the rotary frequencies regenerated from the config.
+    return tuple(path for path in module.state_dict(keep_vars=True) if path.rsplit(".", 1)[-1] in _CLIP_BOUNDS)
+
+
+@weight_container(("parameters", "buffers", "std_bias", "std_scale", "projection"))
 @dataclass(frozen=True)
 class VisionWeights:
     parameters: dict[str, torch.Tensor]
-    std_bias: torch.Tensor
-    std_scale: torch.Tensor
+    std_bias: torch.Tensor | None
+    std_scale: torch.Tensor | None
     projection: torch.Tensor
+    buffers: dict[str, torch.Tensor] = field(default_factory=dict)
 
     @classmethod
     def load(cls, module, embed, loader):
+        spec = _require_vision_tower_spec(module.config)
         text_hidden = embed.embedding_projection.out_features
         named = list(module.named_parameters())
         loaded = loader.load_tensors(tuple(f"model.vision_tower.{path}" for path, _ in named))
@@ -143,29 +217,43 @@ class VisionWeights:
             if tensor.dtype != torch.bfloat16:
                 raise ValueError(
                     "Gemma 4 vision requires a BF16 tower; "
-                    "the checkpoint stores it at another precision")
+                    "the checkpoint stores it at another precision "
+                    "(pass --language-model-only for text-only export)")
             if tensor.shape != param.shape:
                 raise ValueError(
                     f"Gemma 4 vision parameter {path} shape {tuple(tensor.shape)} != {tuple(param.shape)}"
                 )
             parameters[path] = tensor
-        std_bias, std_scale = loader.load_tensors(
-            ("model.vision_tower.std_bias", "model.vision_tower.std_scale"))
-        if std_bias.dtype != torch.bfloat16 or std_scale.dtype != torch.bfloat16:
-            raise ValueError("Gemma 4 vision standardize buffers must be BF16")
-        if std_bias.shape != (HIDDEN,) or std_scale.shape != (HIDDEN,):
-            raise ValueError(f"Gemma 4 vision standardize buffers must have shape ({HIDDEN},)")
+        std_bias = std_scale = None
+        buffers = {}
+        if spec.standardize:
+            std_bias, std_scale = loader.load_tensors(
+                ("model.vision_tower.std_bias", "model.vision_tower.std_scale"))
+            if std_bias.dtype != torch.bfloat16 or std_scale.dtype != torch.bfloat16:
+                raise ValueError("Gemma 4 vision standardize buffers must be BF16")
+            if std_bias.shape != (spec.hidden_size,) or std_scale.shape != (spec.hidden_size,):
+                raise ValueError(f"Gemma 4 vision standardize buffers must have shape ({spec.hidden_size},)")
+        if spec.use_clipped_linears:
+            paths = _clip_buffer_names(module)
+            try:
+                bounds = loader.load_tensors(tuple(f"model.vision_tower.{path}" for path in paths))
+            except KeyError as error:
+                raise ValueError(f"Missing Gemma 4 vision clip buffer: {error}") from error
+            for path, tensor in zip(paths, bounds, strict=True):
+                if tensor.dtype != torch.bfloat16 or tensor.shape != ():
+                    raise ValueError(f"Gemma 4 vision clip buffer {path} must be a BF16 scalar")
+                buffers[path] = tensor
+            # Infinite bounds disable clipping on that side. Check all bounds in one device reduction.
+            if torch.isnan(torch.stack(bounds)).any():
+                raise ValueError("Gemma 4 vision clip buffers must not contain NaN")
         projection = loader.load_tensor("model.embed_vision.embedding_projection.weight")
-        if projection.dtype != torch.bfloat16 or projection.shape != (text_hidden, HIDDEN):
-            raise ValueError("Gemma 4 vision projection must be BF16 with text-hidden rows")
-        return cls(parameters, std_bias, std_scale, projection)
+        if projection.dtype != torch.bfloat16 or projection.shape != (text_hidden, spec.hidden_size):
+            raise ValueError(f"Gemma 4 vision projection must be BF16 with shape ({text_hidden}, {spec.hidden_size})")
+        return cls(parameters, std_bias, std_scale, projection, buffers)
 
     @classmethod
     def from_checkpoint(cls, loader, vision_config, text_config):
-        if not matches_supported_vision_contract(vision_config):
-            raise ValueError(
-                "Gemma 4 vision requires the 27-layer 1152-dim standardized non-clipped vision tower"
-            )
+        _require_vision_tower_spec(vision_config)
         from transformers.models.gemma4.configuration_gemma4 import (
             Gemma4TextConfig,
             Gemma4VisionConfig,
@@ -180,10 +268,6 @@ class VisionWeights:
             if isinstance(vision_config, Gemma4VisionConfig)
             else Gemma4VisionConfig.from_dict(vision_config)
         )
-        if not matches_supported_vision_contract(vision):
-            raise ValueError(
-                "Gemma 4 vision requires the 27-layer 1152-dim standardized non-clipped vision tower"
-            )
         text = (
             text_config
             if isinstance(text_config, Gemma4TextConfig)
@@ -230,29 +314,40 @@ def _pool_segments(
     return pooled.to(hidden.dtype).float() * root_hidden_size
 
 
+class _PreparedClippableProjection(torch.nn.Module):
+    """Keep the checkpoint's scalar bounds on device on both sides of the prepared GEMM."""
+
+    def __init__(self, projection, buffers, path):
+        super().__init__()
+        self.projection = projection
+        for bound in _CLIP_BOUNDS:
+            self.register_buffer(bound, buffers[f"{path}.{bound}"])
+
+    def functional(self, *, session):
+        self.projection.functional(session=session)
+        return self
+
+    def forward(self, x):
+        x = torch.clamp(x, self.input_min, self.input_max)
+        return torch.clamp(self.projection(x), self.output_min, self.output_max)
+
+
 class _Attention(torch.nn.Module):
-    def __init__(self, module, scratch, metadata, weights, *, session, name, shared=None,
-                 workspace=None):
+    def __init__(self, module, scratch, metadata, spec, *, project, prefix, session, name,
+                 shared=None, workspace=None):
         super().__init__()
         self.scratch = scratch
+        self.heads, self.head_dim = spec.num_attention_heads, spec.head_dim
         self.owns_attention = shared is None
         self.q_norm, self.k_norm, self.v_norm = module.q_norm, module.k_norm, module.v_norm
-        self.q_proj = UnquantizedProjection(
-            scratch.hidden, weights["q_proj"], scratch.query.view(-1, HIDDEN),
-            session=session, name=f"{name}.q_proj")
-        self.k_proj = UnquantizedProjection(
-            scratch.hidden, weights["k_proj"], scratch.key.view(-1, HIDDEN),
-            session=session, name=f"{name}.k_proj")
-        self.v_proj = UnquantizedProjection(
-            scratch.hidden, weights["v_proj"], scratch.value.view(-1, HIDDEN),
-            session=session, name=f"{name}.v_proj")
-        self.o_proj = UnquantizedProjection(
-            scratch.attention, weights["o_proj"], scratch.projected,
-            session=session, name=f"{name}.o_proj")
+        self.q_proj = project(f"{prefix}.q_proj", scratch.hidden, scratch.query.view(-1, spec.hidden_size))
+        self.k_proj = project(f"{prefix}.k_proj", scratch.hidden, scratch.key.view(-1, spec.hidden_size))
+        self.v_proj = project(f"{prefix}.v_proj", scratch.hidden, scratch.value.view(-1, spec.hidden_size))
+        self.o_proj = project(f"{prefix}.o_proj", scratch.attention, scratch.projected)
         self.attention = shared.attention if shared is not None else PreparedVarlenAttention(
             scratch.query, scratch.key, scratch.value, metadata.cu_seqlens,
             scratch.attention.view_as(scratch.query), session=session, workspace=workspace,
-            name=name, softmax_scale=1.0)
+            name=f"{name}.{prefix}", softmax_scale=1.0)
 
     def functional(self, *, session):
         for projection in (self.q_proj, self.k_proj, self.v_proj, self.o_proj):
@@ -266,15 +361,15 @@ class _Attention(torch.nn.Module):
                 attention_mask=None, cu_seqlens=None, **kwargs):
         s = self.scratch
         rows = hidden_states.shape[0]
-        query = self.q_norm(self.q_proj(hidden_states).view(rows, HEADS, HEAD_DIM))
-        key = self.k_norm(self.k_proj(hidden_states).view(rows, HEADS, HEAD_DIM))
-        value = self.v_norm(self.v_proj(hidden_states).view(rows, HEADS, HEAD_DIM))
+        query = self.q_norm(self.q_proj(hidden_states).view(rows, self.heads, self.head_dim))
+        key = self.k_norm(self.k_proj(hidden_states).view(rows, self.heads, self.head_dim))
+        value = self.v_norm(self.v_proj(hidden_states).view(rows, self.heads, self.head_dim))
         cos, sin = position_embeddings
         q_rot = apply_multidimensional_rope(query, cos, sin, position_ids, unsqueeze_dim=1)
         k_rot = apply_multidimensional_rope(key, cos, sin, position_ids, unsqueeze_dim=1)
         if s is None:
             attended = self.attention(q_rot.contiguous(), k_rot.contiguous(), value.contiguous(), cu_seqlens)
-            return self.o_proj(attended.reshape(rows, HIDDEN)), None
+            return self.o_proj(attended.reshape(rows, self.heads * self.head_dim)), None
         s.query.copy_(q_rot)
         s.key.copy_(k_rot)
         s.value.copy_(value)
@@ -283,18 +378,12 @@ class _Attention(torch.nn.Module):
 
 
 class _MLP(torch.nn.Module):
-    def __init__(self, module, scratch, weights, *, session, name):
+    def __init__(self, module, scratch, *, project, prefix):
         super().__init__()
         self.act_fn = module.act_fn
-        self.gate = UnquantizedProjection(
-            scratch.hidden, weights["gate_proj"], scratch.gate,
-            session=session, name=f"{name}.gate_proj")
-        self.up = UnquantizedProjection(
-            scratch.hidden, weights["up_proj"], scratch.up,
-            session=session, name=f"{name}.up_proj")
-        self.down = UnquantizedProjection(
-            scratch.gate, weights["down_proj"], scratch.projected,
-            session=session, name=f"{name}.down_proj")
+        self.gate = project(f"{prefix}.gate_proj", scratch.hidden, scratch.gate)
+        self.up = project(f"{prefix}.up_proj", scratch.hidden, scratch.up)
+        self.down = project(f"{prefix}.down_proj", scratch.gate, scratch.projected)
 
     def functional(self, *, session):
         for projection in (self.gate, self.up, self.down):
@@ -309,7 +398,7 @@ class PreparedVision:
     """Encode packed patches into text-space Gemma 4 image features.
 
     The canonical Gemma 4 vision tower retains its patch embedder, RMS norms,
-    axial 2-D RoPE, gated MLP, pooling, standardize buffers, and text projection.
+    axial 2-D RoPE, gated MLP, pooling, optional standardization, and text projection.
     Prepared projections bind each capacity's GEMMs; attention runs through the
     same non-causal varlen primitive as the other vision towers.
     """
@@ -317,39 +406,54 @@ class PreparedVision:
     def __init__(self, module, embed, scratch, metadata, weights, *, session, name="vision",
                  workspace=None):
         config = module.config
-        if not matches_supported_vision_contract(config):
-            raise ValueError("Gemma 4 vision configuration differs from the 27-layer standardized checkpoint contract")
+        spec = _require_vision_tower_spec(config)
         capacity, device = scratch.hidden.shape[0], scratch.hidden.device
-        if scratch.output.shape != (capacity // (POOLING * POOLING), weights.projection.shape[0]):
-            raise ValueError("Gemma 4 vision output scratch shape differs from text projection")
+        text_hidden = embed.embedding_projection.out_features
+        for field_name, shape in spec.scratch_shapes(capacity, text_hidden).items():
+            if getattr(scratch, field_name).shape != shape:
+                raise ValueError(f"Gemma 4 vision {field_name} scratch must have shape {shape}")
+        if weights.projection.shape != (text_hidden, spec.hidden_size):
+            raise ValueError("Gemma 4 vision projection shape differs from the embedder")
+        if spec.standardize and (weights.std_bias is None or weights.std_scale is None):
+            raise ValueError("Gemma 4 standardized vision requires std_bias and std_scale")
+        if spec.use_clipped_linears:
+            for path in _clip_buffer_names(module):
+                if path not in weights.buffers or weights.buffers[path].device != device:
+                    raise ValueError(f"Gemma 4 vision requires clip buffer {path} on {device}")
         if metadata.position_ids.shape != (capacity, 2):
             raise ValueError("Gemma 4 vision metadata and scratch capacities differ")
         if metadata.num_patches.item() or bool(metadata.cu_seqlens.any().item()):
             raise ValueError("Gemma 4 vision preparation requires inactive metadata")
         self.capacity = capacity
+        self.standardize = spec.standardize
         self.module, self.embed, self.scratch, self.metadata = module, embed, scratch, metadata
         for path, tensor in weights.parameters.items():
             parent, _, attribute = path.rpartition(".")
             setattr(module.get_submodule(parent), attribute, torch.nn.Parameter(tensor, requires_grad=False))
-        module.std_bias = torch.nn.Buffer(weights.std_bias)
-        module.std_scale = torch.nn.Buffer(weights.std_scale)
+        if self.standardize:
+            module.std_bias = torch.nn.Buffer(weights.std_bias)
+            module.std_scale = torch.nn.Buffer(weights.std_scale)
         module.encoder.rotary_emb = Gemma4VisionRotaryEmbedding(config).to(device)
         self.patch_linear = UnquantizedProjection(
             scratch.patch_input, weights.parameters["patch_embedder.input_proj.weight"],
             scratch.hidden, session=session, name=f"{name}.patch_embed")
+
+        def project(path, source, output):
+            projection = UnquantizedProjection(
+                source, weights.parameters[f"{path}.linear.weight"], output,
+                session=session, name=f"{name}.{path}",
+            )
+            if spec.use_clipped_linears:
+                return _PreparedClippableProjection(projection, weights.buffers, path)
+            return projection
+
         for index, block in enumerate(module.encoder.layers):
             prefix = f"encoder.layers.{index}"
             block.self_attn = _Attention(
-                block.self_attn, scratch, metadata,
-                {key: weights.parameters[f"{prefix}.self_attn.{key}.linear.weight"]
-                 for key in ("q_proj", "k_proj", "v_proj", "o_proj")},
-                session=session, name=f"{name}.{prefix}.self_attn",
-                shared=module.encoder.layers[0].self_attn if index else None,
+                block.self_attn, scratch, metadata, spec, project=project, prefix=f"{prefix}.self_attn",
+                session=session, name=name, shared=module.encoder.layers[0].self_attn if index else None,
                 workspace=workspace)
-            block.mlp = _MLP(block.mlp, scratch,
-                {key: weights.parameters[f"{prefix}.mlp.{key}.linear.weight"]
-                 for key in ("gate_proj", "up_proj", "down_proj")},
-                session=session, name=f"{name}.{prefix}.mlp")
+            block.mlp = _MLP(block.mlp, scratch, project=project, prefix=f"{prefix}.mlp")
         self.embedding_projection = UnquantizedProjection(
             scratch.normed, weights.projection, scratch.output,
             session=session, name=f"{name}.embedding_projection")
@@ -384,7 +488,8 @@ class PreparedVision:
         pooled = _pool_segments(
             hidden, position_ids, padding, metadata.cu_seqlens, module.pooler.root_hidden_size
         )
-        standardized = ((pooled - module.std_bias.float()) * module.std_scale.float()).to(torch.bfloat16)
-        normed = self.embed.embedding_pre_projection_norm(standardized)
+        if self.standardize:
+            pooled = (pooled - module.std_bias.float()) * module.std_scale.float()
+        normed = self.embed.embedding_pre_projection_norm(pooled.to(torch.bfloat16))
         live = torch.arange(self.capacity // (POOLING * POOLING), device=normed.device) < metadata.num_patches // (POOLING * POOLING)
         return self.embedding_projection(normed).masked_fill_(~live[:, None], 0)

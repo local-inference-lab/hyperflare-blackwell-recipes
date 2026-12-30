@@ -302,7 +302,7 @@ def test_glm53_help_and_draft_quantization_flags(command, capsys):
         main([command, "glm-5.3-flash", "--help"])
     assert error.value.code == 0
     output = " ".join(capsys.readouterr().out.split())
-    assert "--draft-head-quantization {nvfp4}" in output
+    assert "--draft-head-quantization {nvfp4,mxfp8}" in output
     assert "340 MiB / world_size" in output
     assert "--draft-projection-quantization {nvfp4}" in output
     assert "61 MiB/rank" in output
@@ -310,13 +310,17 @@ def test_glm53_help_and_draft_quantization_flags(command, capsys):
     resolved = resolve("glm-5.3-flash")
     for flags in (
         ["--draft-head-quantization", "nvfp4"],
+        ["--speculative-method", "dflash2", "--draft-head-quantization", "mxfp8"],
         ["--draft-projection-quantization", "nvfp4"],
         ["--draft-head-quantization", "nvfp4", "--draft-projection-quantization", "nvfp4"],
     ):
         params = resolve_parameters(resolved, parse([command, "glm-5.3-flash", *flags]))
-        assert (params.draft_quantization.draft_head_quantization == "nvfp4") == ("--draft-head-quantization" in flags)
+        expected_head = flags[flags.index("--draft-head-quantization") + 1] if "--draft-head-quantization" in flags else None
+        assert params.draft_quantization.draft_head_quantization == expected_head
         assert (params.draft_projection_quantization == "nvfp4") == ("--draft-projection-quantization" in flags)
         with pytest.raises(UsageError, match="disables speculation"):
             resolve_parameters(resolved, parse([command, "glm-5.3-flash", "--no-mtp", *flags]))
         with pytest.raises(UsageError, match="positive learned draft depth"):
             resolve_parameters(resolved, parse([command, "glm-5.3-flash", "--mtp-draft-tokens", "0", *flags]))
+    with pytest.raises(UsageError, match="requires --speculative-method dflash2"):
+        resolve_parameters(resolved, parse([command, "glm-5.3-flash", "--draft-head-quantization", "mxfp8"]))

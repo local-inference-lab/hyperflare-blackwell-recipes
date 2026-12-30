@@ -11,6 +11,8 @@ import torch
 import torch.distributed as dist
 from torch._subclasses.fake_tensor import FakeTensor
 from torch.fx.experimental.proxy_tensor import get_proxy_mode
+
+from hyperflare_recipes.components._cuda_device import cuda_device_context
 import triton
 import triton.language as tl
 from b12x.comm import pcie
@@ -671,16 +673,14 @@ class PreparedOwnedRowAllGather:
         ):
             gathered = self._gather_staging
         else:
-            if (
-                self.output is not None
-                and owned.is_cuda
-                and _is_concrete_tensor(owned)
-                and torch.cuda.is_current_stream_capturing()
-            ):
-                raise ValueError(
-                    "owned-row allgather requires contiguous 16-byte-aligned output during eager "
-                    "CUDA graph capture when staging is not pre-allocated"
-                )
+            if self.output is not None and owned.is_cuda and _is_concrete_tensor(owned):
+                with cuda_device_context(owned.device, tensor=owned):
+                    capturing = torch.cuda.is_current_stream_capturing()
+                if capturing:
+                    raise ValueError(
+                        "owned-row allgather requires contiguous 16-byte-aligned output during eager "
+                        "CUDA graph capture when staging is not pre-allocated"
+                    )
             gathered = torch.empty(
                 (self.world, self.owner_rows, self.cols),
                 dtype=owned.dtype,

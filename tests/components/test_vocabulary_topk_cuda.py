@@ -1097,7 +1097,7 @@ def test_vocabulary_topk_and_sparse_verify_bind_workspace(monkeypatch):
 
 
 def test_vocabulary_topk_sm_relative_stage1_parity_and_cuda_graph(monkeypatch):
-    from b12x._lib.utils.device import get_active_sm_count
+    from b12x.preparation import get_active_sm_count
     from hyperflare_recipes.components import vocabulary_topk as vtk
     from hyperflare_recipes.components.vocabulary_topk import (
         PreparedVocabularyTopKDistributions,

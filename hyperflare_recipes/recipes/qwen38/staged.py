@@ -197,9 +197,10 @@ def _moe_structural_tag(moe, tiered_moe) -> tuple:
     conc_defer = bool(getattr(moe.concurrent_shared, "defer_launch", False)) if has_concurrent else False
     reduces_into = bool(getattr(exp, "reduces_into_shared", False))
     packed_router_gate = bool(getattr(moe, "_packed_router_gate", False))
+    schedule = getattr(moe, "shared_expert_schedule", None)
     if not is_tiered:
         binding_impl = getattr(getattr(exp, "binding", None), "implementation", None)
-        return ("resident", has_concurrent, conc_defer, reduces_into, packed_router_gate, binding_impl)
+        return ("resident", has_concurrent, conc_defer, reduces_into, packed_router_gate, binding_impl, schedule)
     pred_shapes = tuple(None if t is None else tuple(t.shape) for t in exp._pred_weights_list)
     return (
         "tiered",
@@ -219,6 +220,7 @@ def _moe_structural_tag(moe, tiered_moe) -> tuple:
         exp._bias_nvme is not None,
         exp.runtime.config.predictor_mode,
         pred_shapes,
+        schedule,
     )
 
 

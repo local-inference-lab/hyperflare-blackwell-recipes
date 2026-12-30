@@ -541,6 +541,60 @@ def test_nemotron_parse_radio_sm120_fp8_attn():
     torch.testing.assert_close(out_1152[10:192].float(), out_ref[10:192], atol=8e-2, rtol=5e-2)
 
 
+def test_nemotron_parse_radio_sm120_fp8_attn_cuda_graph():
+    """Verify SM120/SM121 FP8-TMA ViT ragged attention captures and replays in a CUDA Graph."""
+    from hyperflare_recipes.recipes.nemotron_parse.cute_kernels import (
+        cute_radio_qkv_split_fp8_pad128,
+        cute_radio_sm120_fp8_attn,
+        precompile_all,
+    )
+
+    device = torch.device("cuda", 0)
+    precompile_all(device, fp8_vision_attn=True)
+    gen = torch.Generator(device=device).manual_seed(2027)
+    seq_len = 256
+    qkv = (torch.randn((seq_len, 3 * 1152), generator=gen, device=device, dtype=torch.float32) * 0.2).to(torch.bfloat16)
+    qkv[:10, :1152] *= 15.0
+    qkv[:10, 1152:2304] *= 25.0
+    qkv[:10, 2304:] *= 8.0
+    q_fp8 = torch.empty((seq_len, 16, 128), dtype=torch.float8_e4m3fn, device=device)
+    k_fp8 = torch.empty_like(q_fp8)
+    v_fp8 = torch.empty_like(q_fp8)
+    tmp_128 = torch.empty((seq_len, 16, 128), dtype=torch.bfloat16, device=device)
+    out_1152 = torch.empty((seq_len, 1152), dtype=torch.bfloat16, device=device)
+    cu = torch.tensor([0, 192], dtype=torch.int32, device=device)
+
+    # Warm up before graph capture.
+    cute_radio_qkv_split_fp8_pad128(qkv, q_fp8, k_fp8, v_fp8)
+    cute_radio_sm120_fp8_attn(q_fp8, k_fp8, v_fp8, cu, tmp_128, out_1152, 192)
+    torch.cuda.synchronize(device)
+
+    graph = torch.cuda.CUDAGraph()
+    try:
+        with torch.cuda.graph(graph):
+            cute_radio_qkv_split_fp8_pad128(qkv, q_fp8, k_fp8, v_fp8)
+            cute_radio_sm120_fp8_attn(q_fp8, k_fp8, v_fp8, cu, tmp_128, out_1152, 192)
+
+        tmp_128.fill_(float("nan"))
+        out_1152.fill_(float("nan"))
+        allocated = torch.cuda.memory_allocated(device)
+        graph.replay()
+        torch.cuda.synchronize(device)
+        assert torch.cuda.memory_allocated(device) == allocated
+        assert torch.isfinite(out_1152).all()
+        assert torch.equal(out_1152[192:], torch.zeros_like(out_1152[192:]))
+
+        q_ref, k_ref, v_ref = qkv[:192].view(192, 3, 16, 72).unbind(dim=1)
+        qs, ks, vs = q_ref.float().transpose(0, 1), k_ref.float().transpose(0, 1), v_ref.float().transpose(0, 1)
+        attn = torch.softmax((qs @ ks.transpose(-2, -1)) * (1.0 / math.sqrt(72.0)), dim=-1)
+        out_ref = (attn @ vs).transpose(0, 1).reshape(192, 1152)
+        cos = F.cosine_similarity(out_1152[:192].float().flatten(), out_ref.flatten(), dim=0).item()
+        assert cos >= 0.99, f"CUDA Graph FP8 ViT attention cosine too low: {cos:.6f}"
+        torch.testing.assert_close(out_1152[10:192].float(), out_ref[10:192], atol=8e-2, rtol=5e-2)
+    finally:
+        graph.reset()
+
+
 def test_nemotron_parse_real_checkpoint_parity_and_disposable_isolation():
     """Verify real-checkpoint ModelWeights.load, ViT (BF16 & FP8-TMA), 10L decoder, MTP, and persistent scratch."""
     from pathlib import Path

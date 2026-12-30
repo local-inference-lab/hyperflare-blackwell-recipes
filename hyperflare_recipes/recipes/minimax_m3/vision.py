@@ -69,69 +69,106 @@ class VisionWeights:
             progress_label="Load vision weights",
         ) as loader:
 
-            def tensor(name, extent=None, *, dtype=torch.bfloat16, temporary=False):
-                value = loader._sources[name]
-                if value.dtype != dtype:
-                    raise ValueError(
-                        f"{name}: vision weights require {dtype} checkpoint storage"
-                    )
-                return loader.load_tensor(name, extent=extent, temporary=temporary)
+            def load_batch(specs, *, temporary=False):
+                for name, _, dtype in specs:
+                    value = loader._sources[name]
+                    if value.dtype != dtype:
+                        raise ValueError(
+                            f"{name}: vision weights require {dtype} checkpoint storage"
+                        )
+                return loader.load_tensors(
+                    tuple(name for name, _, _ in specs),
+                    extents=tuple(extent for _, extent, _ in specs),
+                    temporary=temporary,
+                )
 
-            def affine(prefix, rows=None, columns=None, *, temporary=False):
+            def affine_specs(prefix, rows=None, columns=None):
                 return (
-                    tensor(
+                    (
                         prefix + ".weight",
                         (
                             slice(None) if rows is None else slice(*rows),
                             slice(None) if columns is None else slice(*columns),
-                        ), temporary=temporary,
+                        ),
+                        torch.bfloat16,
                     ),
-                    tensor(
-                        prefix + ".bias", slice(None) if rows is None else slice(*rows), temporary=temporary
+                    (
+                        prefix + ".bias",
+                        slice(None) if rows is None else slice(*rows),
+                        torch.bfloat16,
                     ),
                 )
 
-            def norm(prefix):
-                return tensor(prefix + ".weight"), tensor(prefix + ".bias")
+            def norm_specs(prefix):
+                return (
+                    (prefix + ".weight", None, torch.bfloat16),
+                    (prefix + ".bias", None, torch.bfloat16),
+                )
 
             h = shard.partition(1280)
             m = shard.partition(5120)
             p = shard.partition(6144)
-            layers = []
+            persistent_specs = [
+                (
+                    "vision_tower.vision_model.embeddings.patch_embedding.weight",
+                    None,
+                    torch.float32,
+                ),
+                *norm_specs("vision_tower.vision_model.pre_layrnorm"),
+            ]
             for index in range(32):
                 prefix = f"vision_tower.vision_model.encoder.layers.{index}"
-                projections = [
-                    affine(prefix + ".self_attn." + role + "_proj", rows=h, temporary=True)
-                    for role in ("q", "k", "v")
-                ]
+                persistent_specs.extend(norm_specs(prefix + ".layer_norm1"))
+                persistent_specs.extend(norm_specs(prefix + ".layer_norm2"))
+                persistent_specs.extend(affine_specs(prefix + ".self_attn.out_proj", columns=h))
+                persistent_specs.extend(affine_specs(prefix + ".mlp.fc1", rows=m))
+                persistent_specs.extend(affine_specs(prefix + ".mlp.fc2", columns=m))
+            for prefix in ("multi_modal_projector", "patch_merge_mlp"):
+                persistent_specs.extend(affine_specs(prefix + ".linear_1", rows=p))
+                persistent_specs.extend(affine_specs(prefix + ".linear_2", columns=p))
+            persistent_values = load_batch(persistent_specs)
+            patch = persistent_values[0].flatten(1)
+            pre_norm = (persistent_values[1], persistent_values[2])
+            layers = []
+            offset = 3
+            for index in range(32):
+                prefix = f"vision_tower.vision_model.encoder.layers.{index}"
+                norm1 = (persistent_values[offset], persistent_values[offset + 1])
+                norm2 = (persistent_values[offset + 2], persistent_values[offset + 3])
+                output = (persistent_values[offset + 4], persistent_values[offset + 5])
+                up = (persistent_values[offset + 6], persistent_values[offset + 7])
+                down = (persistent_values[offset + 8], persistent_values[offset + 9])
+                offset += 10
+                qkv_specs = []
+                for role in ("q", "k", "v"):
+                    qkv_specs.extend(affine_specs(prefix + ".self_attn." + role + "_proj", rows=h))
+                qkv_values = load_batch(qkv_specs, temporary=True)
                 layers.append(
                     dict(
-                        norm1=norm(prefix + ".layer_norm1"),
-                        norm2=norm(prefix + ".layer_norm2"),
+                        norm1=norm1,
+                        norm2=norm2,
                         qkv=(
-                            persistent_cat([w for w, _ in projections]),
-                            persistent_cat([b for _, b in projections]),
+                            persistent_cat([qkv_values[0], qkv_values[2], qkv_values[4]]),
+                            persistent_cat([qkv_values[1], qkv_values[3], qkv_values[5]]),
                         ),
-                        output=affine(prefix + ".self_attn.out_proj", columns=h),
-                        up=affine(prefix + ".mlp.fc1", rows=m),
-                        down=affine(prefix + ".mlp.fc2", columns=m),
+                        output=output,
+                        up=up,
+                        down=down,
                     )
                 )
             projectors = []
-            for prefix in ("multi_modal_projector", "patch_merge_mlp"):
+            for _ in ("multi_modal_projector", "patch_merge_mlp"):
                 projectors.append(
                     (
-                        affine(prefix + ".linear_1", rows=p),
-                        affine(prefix + ".linear_2", columns=p),
+                        (persistent_values[offset], persistent_values[offset + 1]),
+                        (persistent_values[offset + 2], persistent_values[offset + 3]),
                     )
                 )
+                offset += 4
             return cls(
                 c,
-                tensor(
-                    "vision_tower.vision_model.embeddings.patch_embedding.weight",
-                    dtype=torch.float32,
-                ).flatten(1),
-                norm("vision_tower.vision_model.pre_layrnorm"),
+                patch,
+                pre_norm,
                 tuple(layers),
                 *projectors,
                 shard,

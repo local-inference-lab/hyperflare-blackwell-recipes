@@ -34,7 +34,7 @@ def test_decoder_layers_share_invocation_cache_lengths(device, fused):
         def normalize(self, residual, update, normalized):
             return residual
 
-        def __call__(self, source, residual=None, *, metadata, lengths, schedule_storage):
+        def __call__(self, source, residual=None, *, metadata, lengths, schedule_storage, slots):
             self.output.copy_(lengths)
             return (source, None) if fused else source
 

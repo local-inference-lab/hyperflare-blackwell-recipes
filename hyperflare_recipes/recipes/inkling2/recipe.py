@@ -25,6 +25,7 @@ from hyperflare_recipes.parameters import (
     PackedPrefillParameters,
 )
 
+from .config import TEXT_PREFIX
 from .frontend import SAMPLING_DEFAULTS
 
 # Pinned incoai/Inkling-2-Mini-DFlash2 safetensors byte count (matches dflash.WEIGHT_BYTES;
@@ -212,8 +213,84 @@ def usage(prepared):
     return tuple(RankUsage(rank["pages"], rank["free_device_bytes"]) for rank in report.get("ranks", (report,)))
 
 
+def _mixed_replacement_has_nvfp4_routed_experts(metadata: Path, raw: dict, qcfg: dict) -> bool:
+    """Return whether checkpoint metadata establishes at least one NVFP4 routed-expert layer.
+
+    When `model.safetensors.index.json` is present, inspect the same per-layer routed-expert
+    `weight_scale_2` tensor that `InklingWeightLoader` requires for CSF, ignoring attention
+    projections that also carry `weight_scale_2`. Without a safetensors index, require
+    complete per-layer `quantized_layers` declarations across all decoder layers and fail
+    closed when declarations are missing or incomplete.
+    """
+    import json
+
+    text = raw.get("text_config")
+    num_layers = text.get("num_hidden_layers") if isinstance(text, dict) else None
+    if type(num_layers) is not int or num_layers < 1:
+        return False
+
+    index_path = metadata / "model.safetensors.index.json"
+    if index_path.is_file():
+        index = json.loads(index_path.read_text())
+        weight_map = index.get("weight_map") if isinstance(index, dict) else None
+        if not isinstance(weight_map, dict):
+            return False
+        return any(
+            f"{TEXT_PREFIX}.layers.{layer}.mlp.experts.0.up_proj.weight_scale_2" in weight_map
+            for layer in range(num_layers)
+        )
+
+    qlayers = qcfg.get("quantized_layers")
+    if not isinstance(qlayers, dict):
+        return False
+    has_nvfp4 = False
+    for layer in range(num_layers):
+        prefix = f"{TEXT_PREFIX}.layers.{layer}.mlp.experts"
+        entry = qlayers.get(prefix)
+        if not isinstance(entry, dict):
+            entry = qlayers.get(f"{prefix}.0.up_proj")
+        if not isinstance(entry, dict):
+            return False
+        layer_algo = entry.get("quant_algo")
+        if layer_algo not in ("NVFP4", "MXFP8"):
+            return False
+        if layer_algo == "NVFP4":
+            has_nvfp4 = True
+    return has_nvfp4
+
+
+def inspect_replacement(metadata, replacement):
+    """Align Inkling 2 Small replacement CSF eligibility and VRAM budget with routed-expert precision."""
+    import json
+
+    config_path = metadata / "config.json"
+    if not config_path.is_file():
+        return None
+    raw = json.loads(config_path.read_text())
+    # Inkling 2 Mini resolves quantization from hf_quant_config.json and carries fixed CSF budgets.
+    if raw.get("model_type") == "inkling2_loop":
+        return None
+    qcfg = raw.get("quantization_config")
+    if not isinstance(qcfg, dict):
+        return None
+    algo = qcfg.get("quant_algo")
+    if algo == "MXFP8":
+        return replace(replacement, scale_compressed_device_bytes=MappingProxyType({}))
+    if algo == "MIXED_PRECISION" and replacement.scale_compressed_device_bytes:
+        if not _mixed_replacement_has_nvfp4_routed_experts(metadata, raw, qcfg):
+            return replace(replacement, scale_compressed_device_bytes=MappingProxyType({}))
+        return replace(
+            replacement,
+            scale_compressed_device_bytes=MappingProxyType(
+                {encoding: replacement.device_bytes for encoding in replacement.scale_compressed_device_bytes}
+            ),
+        )
+    return None
+
+
 RECIPE = Recipe(name="inkling2", served_model_name="Inkling-2-Small-NVFP4", prepare=prepare, usage=usage,
     sampling_defaults=SAMPLING_DEFAULTS,
+    inspect_replacement=inspect_replacement,
     checkpoints=(Checkpoint(alias="inkling-2-small-nvfp4", repository="/data/models/Inkling-2-Small-NVFP4",
         revision="local", architecture="Inkling2ForConditionalGeneration", stored_bytes=344_366_116_864,
         device_bytes=344_366_116_864, expansion_bytes=5_673_717_760, draft_bytes=2_684_203_392,
@@ -258,6 +335,7 @@ MINI_VISION_BYTES = MINI_VISION_TOWER_BYTES + MINI_VISION_INPUT_BYTES
 
 MINI_RECIPE = replace(RECIPE, name="inkling2_mini", served_model_name="inkling-2-mini",
     sampling_defaults=MINI_SAMPLING_DEFAULTS,
+    inspect_replacement=None,
     parameters=replace(RECIPE.parameters, max_concurrency_limit=32, prefill_chunk=8192,
         kv_cache_dtype=KvCacheDtypeParameters(nvfp4_global_page_bytes=((1, 2_097_152),)),
         row_shard_prefill_world_sizes=(),

@@ -35,6 +35,7 @@ from ignition.preparation.persistent import persistent_copy
 from ignition.preparation.tensor_metadata import record_numeric_tensor
 from ignition.preparation.tuning import declare
 
+from ._cuda_device import resolve_cuda_target
 from .native_operator import native_contract, native_plan
 
 BATCHED_WV_COMPONENT = "flare.sm103.low_latency_batched_wv"
@@ -367,18 +368,19 @@ def _compile_batched_wv_gemm(device_index: int, tactic: tuple[int, int, int, int
         use_scale=False,
         use_bias=False,
     )
-    compiled = cute.compile(
-        gemm,
-        fake_a_ptr,
-        fake_sfa_ptr,
-        fake_b_ptr,
-        fake_sfb_ptr,
-        fake_c_ptr,
-        None,
-        None,
-        dummy_mnkl,
-        make_fake_stream(),
-    )
+    with torch.cuda.device(device_index):
+        compiled = cute.compile(
+            gemm,
+            fake_a_ptr,
+            fake_sfa_ptr,
+            fake_b_ptr,
+            fake_sfb_ptr,
+            fake_c_ptr,
+            None,
+            None,
+            dummy_mnkl,
+            make_fake_stream(),
+        )
     _BATCHED_WV_KERNEL_CACHE[key] = compiled
     return compiled
 
@@ -387,7 +389,10 @@ class PreparedLowLatencyFP8BatchedWv:
     def __init__(self, query: LowLatencyFP8BatchedWvQuery, tactic, device, kernel_cache=None):
         self.query = query
         self.backend, self.tactic = tactic
-        self.device = torch.device(device)
+        resolved = torch.device(device)
+        if resolved.type == "cuda" and resolved.index is None:
+            resolved = torch.device("cuda", torch.cuda.current_device())
+        self.device = resolved
         self.rest_n = (query.rows + 7) // 8
         self.k_tiles = query.group_in_dim // 128
         self.chunk_k = 1024
@@ -395,7 +400,8 @@ class PreparedLowLatencyFP8BatchedWv:
         if self.backend == "sm103_tcgen05_v2":
             from .sm103_swizzle_kernel import prepare as prepare_swizzle
 
-            self.pdl_lib = prepare_swizzle(kernel_cache)
+            with torch.cuda.device(self.device):
+                self.pdl_lib = prepare_swizzle(kernel_cache)
             self.swizzle_sfb_kernel = None
             self.transpose_fp8_kernel = None
             self.out_kernel = None
@@ -408,18 +414,18 @@ class PreparedLowLatencyFP8BatchedWv:
             self.compiled_gemm = None
         else:
             self.pdl_lib = None
-            loaded = load_programs(
-                compile_batched_wv_programs(
-                    dict(query=LOW_LATENCY_BATCHED_WV_CONTRACT.encode_query(query)),
-                    self.device.index,
-                )
-            )
-            if query.rows > 1:
-                self.swizzle_sfb_kernel, self.transpose_fp8_kernel, self.out_kernel = loaded
-            else:
-                self.swizzle_sfb_kernel, self.out_kernel = loaded
-                self.transpose_fp8_kernel = None
             with torch.cuda.device(self.device):
+                loaded = load_programs(
+                    compile_batched_wv_programs(
+                        dict(query=LOW_LATENCY_BATCHED_WV_CONTRACT.encode_query(query)),
+                        self.device.index,
+                    )
+                )
+                if query.rows > 1:
+                    self.swizzle_sfb_kernel, self.transpose_fp8_kernel, self.out_kernel = loaded
+                else:
+                    self.swizzle_sfb_kernel, self.out_kernel = loaded
+                    self.transpose_fp8_kernel = None
                 self.compiled_gemm = _compile_batched_wv_gemm(self.device.index, self.tactic)
 
     def run(
@@ -433,112 +439,123 @@ class PreparedLowLatencyFP8BatchedWv:
         out_sf,
     ):
         q = self.query
-        if self.backend == "sm103_tcgen05_v2":
-            self.pdl_lib.run_batched_wv(
-                x_fp8,
-                x_sf,
-                wv_weight,
-                wv_sf_f8,
-                out_fp8_or_bf16,
-                out_sf,
-                int(self.tactic),
-                bool(q.quantize_output),
-            )
-            return
-        if self.backend == "deep_gemm":
-            import deep_gemm
+        _, target = resolve_cuda_target(
+            x_fp8.device,
+            x_sf,
+            wv_weight,
+            wv_sf_f8,
+            wv_sf_dg,
+            out_fp8_or_bf16,
+            out_sf,
+            op_name="PreparedLowLatencyFP8BatchedWv",
+        )
+        with torch.cuda.device(target):
+            if self.backend == "sm103_tcgen05_v2":
+                self.pdl_lib.run_batched_wv(
+                    x_fp8,
+                    x_sf,
+                    wv_weight,
+                    wv_sf_f8,
+                    out_fp8_or_bf16,
+                    out_sf,
+                    int(self.tactic),
+                    bool(q.quantize_output),
+                )
+                return
+            if self.backend == "deep_gemm":
+                import deep_gemm
 
-            if q.quantize_output:
-                wv_3d = out_fp8_or_bf16.view(q.rows, q.groups, q.out_head_dim)
-                deep_gemm.fp8_einsum(
-                    "bhr,hdr->bhd",
-                    (x_fp8, x_sf),
-                    (wv_weight, wv_sf_dg),
-                    (wv_3d, out_sf),
-                    recipe=(1, 1, 32),
+                if q.quantize_output:
+                    wv_3d = out_fp8_or_bf16.view(q.rows, q.groups, q.out_head_dim)
+                    deep_gemm.fp8_einsum(
+                        "bhr,hdr->bhd",
+                        (x_fp8, x_sf),
+                        (wv_weight, wv_sf_dg),
+                        (wv_3d, out_sf),
+                        recipe=(1, 1, 32),
+                    )
+                else:
+                    wv_3d = out_fp8_or_bf16.view(q.rows, q.groups, q.out_head_dim)
+                    deep_gemm.fp8_einsum(
+                        "bhr,hdr->bhd",
+                        (x_fp8, x_sf),
+                        (wv_weight, wv_sf_dg),
+                        wv_3d,
+                        recipe=(1, 1, 32),
+                    )
+                return
+
+            import cuda.bindings.driver as cuda_driver
+            import cutlass
+            import cutlass.cute as cute
+            from cutlass.cute.runtime import make_ptr
+
+            sfb = torch.empty((q.groups, self.rest_n, self.k_tiles, 128), dtype=torch.int32, device=target)
+            self.swizzle_sfb_kernel[(q.groups, self.rest_n, self.k_tiles)](
+                x_sf,
+                sfb,
+                x_sf.stride(0),
+                x_sf.stride(1),
+                x_sf.stride(2),
+                q.rows,
+                self.rest_n,
+                self.k_tiles,
+            )
+            if q.rows > 1:
+                b_fp8 = torch.empty((q.groups, q.rows, q.group_in_dim), dtype=torch.float8_e4m3fn, device=target)
+                self.transpose_fp8_kernel[(q.rows, q.groups, q.group_in_dim // self.chunk_k)](
+                    x_fp8,
+                    b_fp8,
+                    q.groups,
+                    q.rows,
+                    q.group_in_dim,
+                    self.chunk_k,
                 )
             else:
-                wv_3d = out_fp8_or_bf16.view(q.rows, q.groups, q.out_head_dim)
-                deep_gemm.fp8_einsum(
-                    "bhr,hdr->bhd",
-                    (x_fp8, x_sf),
-                    (wv_weight, wv_sf_dg),
-                    wv_3d,
-                    recipe=(1, 1, 32),
+                b_fp8 = x_fp8
+
+            c_bf16 = torch.empty((q.groups, q.rows, q.out_head_dim), dtype=torch.bfloat16, device=target)
+            a_ptr = make_ptr(cutlass.Float8E4M3FN, wv_weight.data_ptr(), cute.AddressSpace.gmem, assumed_align=16)
+            sfa_ptr = make_ptr(cutlass.Float8E8M0FNU, wv_sf_f8.data_ptr(), cute.AddressSpace.gmem, assumed_align=32)
+            b_ptr = make_ptr(cutlass.Float8E4M3FN, b_fp8.data_ptr(), cute.AddressSpace.gmem, assumed_align=16)
+            sfb_ptr = make_ptr(cutlass.Float8E8M0FNU, sfb.data_ptr(), cute.AddressSpace.gmem, assumed_align=16)
+            c_ptr = make_ptr(cutlass.BFloat16, c_bf16.data_ptr(), cute.AddressSpace.gmem, assumed_align=16)
+            problem_mnkl = (
+                cutlass.Int32(q.out_head_dim),
+                cutlass.Int32(q.rows),
+                cutlass.Int32(q.group_in_dim),
+                cutlass.Int32(q.groups),
+            )
+            stream = cuda_driver.CUstream(torch.cuda.current_stream(target).cuda_stream)
+            self.compiled_gemm(
+                a_ptr,
+                sfa_ptr,
+                b_ptr,
+                sfb_ptr,
+                c_ptr,
+                None,
+                None,
+                problem_mnkl,
+                stream,
+            )
+            if q.quantize_output:
+                self.out_kernel[(q.rows, q.groups, q.out_head_dim // 128)](
+                    c_bf16,
+                    out_fp8_or_bf16,
+                    out_sf,
+                    q.groups,
+                    q.rows,
+                    q.out_head_dim,
                 )
-            return
-
-        import cuda.bindings.driver as cuda_driver
-        import cutlass
-        import cutlass.cute as cute
-        from cutlass.cute.runtime import make_ptr
-
-        sfb = torch.empty((q.groups, self.rest_n, self.k_tiles, 128), dtype=torch.int32, device=x_fp8.device)
-        self.swizzle_sfb_kernel[(q.groups, self.rest_n, self.k_tiles)](
-            x_sf,
-            sfb,
-            x_sf.stride(0),
-            x_sf.stride(1),
-            x_sf.stride(2),
-            q.rows,
-            self.rest_n,
-            self.k_tiles,
-        )
-        if q.rows > 1:
-            b_fp8 = torch.empty((q.groups, q.rows, q.group_in_dim), dtype=torch.float8_e4m3fn, device=x_fp8.device)
-            self.transpose_fp8_kernel[(q.rows, q.groups, q.group_in_dim // self.chunk_k)](
-                x_fp8,
-                b_fp8,
-                q.groups,
-                q.rows,
-                q.group_in_dim,
-                self.chunk_k,
-            )
-        else:
-            b_fp8 = x_fp8
-
-        c_bf16 = torch.empty((q.groups, q.rows, q.out_head_dim), dtype=torch.bfloat16, device=x_fp8.device)
-        a_ptr = make_ptr(cutlass.Float8E4M3FN, wv_weight.data_ptr(), cute.AddressSpace.gmem, assumed_align=16)
-        sfa_ptr = make_ptr(cutlass.Float8E8M0FNU, wv_sf_f8.data_ptr(), cute.AddressSpace.gmem, assumed_align=32)
-        b_ptr = make_ptr(cutlass.Float8E4M3FN, b_fp8.data_ptr(), cute.AddressSpace.gmem, assumed_align=16)
-        sfb_ptr = make_ptr(cutlass.Float8E8M0FNU, sfb.data_ptr(), cute.AddressSpace.gmem, assumed_align=16)
-        c_ptr = make_ptr(cutlass.BFloat16, c_bf16.data_ptr(), cute.AddressSpace.gmem, assumed_align=16)
-        problem_mnkl = (
-            cutlass.Int32(q.out_head_dim),
-            cutlass.Int32(q.rows),
-            cutlass.Int32(q.group_in_dim),
-            cutlass.Int32(q.groups),
-        )
-        stream = cuda_driver.CUstream(torch.cuda.current_stream(x_fp8.device).cuda_stream)
-        self.compiled_gemm(
-            a_ptr,
-            sfa_ptr,
-            b_ptr,
-            sfb_ptr,
-            c_ptr,
-            None,
-            None,
-            problem_mnkl,
-            stream,
-        )
-        if q.quantize_output:
-            self.out_kernel[(q.rows, q.groups, q.out_head_dim // 128)](
-                c_bf16,
-                out_fp8_or_bf16,
-                out_sf,
-                q.groups,
-                q.rows,
-                q.out_head_dim,
-            )
-        else:
-            self.out_kernel[(q.rows, q.groups, q.out_head_dim // self.chunk_n)](
-                c_bf16,
-                out_fp8_or_bf16,
-                q.groups,
-                q.rows,
-                q.out_head_dim,
-                self.chunk_n,
-            )
+            else:
+                self.out_kernel[(q.rows, q.groups, q.out_head_dim // self.chunk_n)](
+                    c_bf16,
+                    out_fp8_or_bf16,
+                    q.groups,
+                    q.rows,
+                    q.out_head_dim,
+                    self.chunk_n,
+                )
 
 
 def low_latency_batched_wv_plan(query: LowLatencyFP8BatchedWvQuery, device, *, kernel_cache=None):

@@ -83,7 +83,6 @@ def _prepare_composed(operation, hidden, rows, norm_dtype, *, residual_scale=1.0
     """Capture one composed mHC call; returns the operator, its scratch, inputs, weights and graph."""
     from b12x.preparation import PreparationSession
 
-    from hyperflare_recipes.components import mhc_sm103
     from hyperflare_recipes.components.mhc import MHCScratch, MHCWeights, PreparedMHC
     from ignition.preparation.scratch import ScratchArena
 
@@ -91,8 +90,6 @@ def _prepare_composed(operation, hidden, rows, norm_dtype, *, residual_scale=1.0
         pytest.fail("assign a CUDA device explicitly")
     if torch.cuda.get_device_capability(0) != (10, 3):
         pytest.skip("composed mHC serves SM103")
-    # The split-weight cache is keyed by the weight tensor's address, which a later test can reuse.
-    mhc_sm103._SPLIT_WEIGHTS.clear()
     torch.manual_seed(0)
     eps = MODELS["glm53"][1]
     weights = MHCWeights(torch.randn(24, 4 * hidden, device="cuda") * 0.02, torch.rand(3, device="cuda") * 0.5,

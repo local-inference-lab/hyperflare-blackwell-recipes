@@ -46,7 +46,7 @@ def _initial_rms_norm_kernel(
     cols = tl.arange(0, BLOCK)
     mask = cols < HIDDEN
     offs = row * HIDDEN + cols
-    x = tl.load(source_ptr + offs, mask=mask, other=0.0).to(tl.float32)
+    x = tl.load(source_ptr + offs, mask=mask, other=0.0, eviction_policy="evict_first").to(tl.float32)
     w = tl.load(weight_ptr + cols, mask=mask, other=0.0).to(tl.float32)
     rstd = tl.rsqrt(tl.sum(x * x, axis=0) / HIDDEN + EPS)
     tl.store(output_ptr + offs, (x * rstd * w).to(tl.bfloat16), mask=mask)
@@ -74,9 +74,9 @@ def _residual_boundary_kernel(
     cols = tl.arange(0, BLOCK)
     mask = cols < HIDDEN
     offs = row * HIDDEN + cols
-    branch = tl.load(branch_ptr + offs, mask=mask, other=0.0).to(tl.float32)
+    branch = tl.load(branch_ptr + offs, mask=mask, other=0.0, eviction_policy="evict_first").to(tl.float32)
     if HAS_SHARED:
-        shared = tl.load(shared_ptr + offs, mask=mask, other=0.0).to(tl.float32)
+        shared = tl.load(shared_ptr + offs, mask=mask, other=0.0, eviction_policy="evict_first").to(tl.float32)
         shared_scale = tl.load(shared_scale_ptr + cols, mask=mask, other=0.0).to(tl.float32)
         shared_rstd = tl.rsqrt(tl.sum(shared * shared, axis=0) / HIDDEN + EPS)
         shared_normed = (shared * shared_rstd * shared_scale).to(tl.bfloat16).to(tl.float32)

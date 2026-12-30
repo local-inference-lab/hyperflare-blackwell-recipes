@@ -317,6 +317,67 @@ class RouteRecord:
         self.words[:, self.top_k:].view(torch.float32).copy_(weights)
 
 
+def slice_valid_tokens(
+    num_valid_tokens: torch.Tensor,
+    offset: int | torch.Tensor,
+    length: int,
+) -> torch.Tensor:
+    """Count live rows in ``[offset, offset + length)``. Negative device offsets clamp to zero."""
+    if type(length) is not int or length <= 0:
+        raise ValueError(f"slice length must be a positive int, got {length!r}")
+    if isinstance(offset, torch.Tensor):
+        if offset.dtype not in (torch.int32, torch.int64) or offset.layout != torch.strided:
+            raise ValueError("slice offset must be a strided int32 or int64 tensor")
+        if offset.shape not in ((), (1,)) or offset.device != num_valid_tokens.device:
+            raise ValueError("slice offset must have shape () or (1,) on the valid count's device")
+        offset = offset.to(torch.int64).clamp_min(0)
+    elif not isinstance(offset, int) or isinstance(offset, bool) or offset < 0:
+        raise ValueError("slice offset must be a nonnegative int or an integer tensor")
+    else:
+        offset = min(offset, torch.iinfo(torch.int64).max)
+    # Negative live counts denote an empty prefix; subtracting first can underflow int64.
+    live = num_valid_tokens.to(torch.int64).clamp_min(0)
+    return (live - offset).clamp(0, length).to(torch.int32)
+
+
+def strided_slice_valid_tokens(
+    num_valid_tokens: torch.Tensor,
+    *,
+    block_tokens: int,
+    slice_index: int,
+    slice_tokens: int,
+    max_tokens: int,
+) -> torch.Tensor:
+    """Compute exact valid token prefix count for a rank-gathered slice of contiguous rank blocks.
+
+    Each rank ``r`` owns ``block_tokens`` contiguous global tokens ``[r * block_tokens, (r + 1) * block_tokens)``
+    split into ``block_tokens // slice_tokens`` sub-slices of ``slice_tokens`` rows. After ``all_gather``
+    concatenates sub-slice ``slice_index`` across ranks ``0..world_size-1``, live tokens form a single
+    contiguous prefix of length:
+
+        (live // block_tokens) * slice_tokens + clamp(live % block_tokens - slice_index * slice_tokens, 0, slice_tokens)
+    """
+    for val, label in (
+        (block_tokens, "block_tokens"),
+        (slice_tokens, "slice_tokens"),
+        (max_tokens, "max_tokens"),
+    ):
+        if type(val) is not int or val <= 0:
+            raise ValueError(f"{label} must be a positive int, got {val!r}")
+    if block_tokens % slice_tokens != 0:
+        raise ValueError(
+            f"block_tokens ({block_tokens}) must be a multiple of slice_tokens ({slice_tokens})"
+        )
+    num_slices = block_tokens // slice_tokens
+    if type(slice_index) is not int or not 0 <= slice_index < num_slices:
+        raise ValueError(f"slice_index must be in [0, {num_slices}), got {slice_index!r}")
+    live = num_valid_tokens.to(torch.int64).clamp(min=0)
+    full_ranks = live // block_tokens
+    rem = live - full_ranks * block_tokens
+    count = full_ranks * slice_tokens + (rem - slice_index * slice_tokens).clamp(0, slice_tokens)
+    return count.clamp(0, max_tokens).to(torch.int32)
+
+
 class PreparedRouter:
     """Native top-k routing, FP32 weights, and descending-ID ties.
 
@@ -454,32 +515,40 @@ def resolve_moe_reserve_sms(
     *,
     exact_reserve_sms: bool = False,
     allow_none: bool = False,
+    plan=None,
 ) -> int:
     """Resolve cooperative SM reservation for a routed-experts builder.
 
-    By default, inherits ``workspace.reserve_sms_floor`` (both arena-wide
-    ``min_reserve_sms`` and prior parallel overlaps). When
-    ``exact_reserve_sms=True``, callers with per-layer overlap schedules keep
-    their declared reservation above the arena-wide ``min_reserve_sms`` floor
-    (probing public ``min_reserve_sms`` before ``_min_reserve_sms``) without
-    inheriting unrelated layers' parallel overlaps; ``ScratchArena`` still
-    enforces bidirectional per-plan safety on ``register_cooperative_plan`` and
-    ``register_parallel``.
+    Scopes ``ScratchArena`` SM reservations to the arena-wide
+    ``min_reserve_sms`` floor plus any ``register_parallel(..., reserve_sms=...)``
+    edge actually touching ``plan`` (unless ``exact_reserve_sms=True``), without
+    inheriting unrelated layers' parallel overlaps from ``reserve_sms_floor``.
+    ``ScratchArena`` continues to enforce bidirectional per-plan safety on
+    ``register_cooperative_plan`` and ``register_parallel``.
     """
     if reserve_sms is None and allow_none:
         reserve_sms = 0
     if isinstance(reserve_sms, bool) or not isinstance(reserve_sms, int) or reserve_sms < 0:
         raise ValueError("reserve_sms must be a non-negative integer")
     if isinstance(workspace, ScratchArena):
-        if exact_reserve_sms and workspace.overlap:
-            for attr in ("min_reserve_sms", "_min_reserve_sms"):
-                if hasattr(workspace, attr):
-                    return max(reserve_sms, int(getattr(workspace, attr)))
+        if not workspace.overlap:
+            return reserve_sms
+        floor = None
+        for attr in ("min_reserve_sms", "_min_reserve_sms"):
+            if hasattr(workspace, attr):
+                floor = int(getattr(workspace, attr))
+                break
+        if floor is None:
             raise AttributeError(
                 "ScratchArena exposes neither min_reserve_sms nor _min_reserve_sms; "
-                "cannot resolve exact_reserve_sms safely"
+                "cannot resolve reserve_sms safely"
             )
-        return workspace.resolve_reserve_sms(reserve_sms)
+        edge_floor = (
+            int(workspace.parallel_reserve_sms(plan))
+            if (plan is not None and not exact_reserve_sms and hasattr(workspace, "parallel_reserve_sms"))
+            else 0
+        )
+        return max(reserve_sms, floor, edge_floor)
     return reserve_sms
 
 

@@ -15,7 +15,7 @@
 #include <c10/cuda/CUDAStream.h>
 #include <cstdint>
 #include <mutex>
-#include <unordered_map>
+#include <unordered_set>
 
 namespace ergo_split {
 
@@ -1661,15 +1661,14 @@ inline void check_decode_sparse_buffers(
 constexpr size_t kPersistPrefillSmemBytes =
     2 * 128 * 256 + 8 * 64 * 16 * sizeof(nv_bfloat16) + 8 * 512 * 16 * sizeof(nv_bfloat16);
 
-int ensure_persistent_prefill_prepared(int device_index) {
+void ensure_persistent_prefill_prepared(int device_index) {
     TORCH_CHECK(device_index >= 0, "device_index must be nonnegative, got ", device_index);
     static std::mutex mu;
-    static std::unordered_map<int, int> device_sms;
+    static std::unordered_set<int> prepared_devices;
     {
         std::lock_guard<std::mutex> lock(mu);
-        auto it = device_sms.find(device_index);
-        if (it != device_sms.end()) {
-            return it->second;
+        if (prepared_devices.count(device_index)) {
+            return;
         }
     }
     c10::cuda::CUDAGuard guard(static_cast<c10::DeviceIndex>(device_index));
@@ -1678,18 +1677,14 @@ int ensure_persistent_prefill_prepared(int device_index) {
         cudaFuncAttributeMaxDynamicSharedMemorySize,
         static_cast<int>(kPersistPrefillSmemBytes)
     ));
-    int num_sms = 0;
-    C10_CUDA_CHECK(cudaDeviceGetAttribute(&num_sms, cudaDevAttrMultiProcessorCount, device_index));
-    TORCH_CHECK(num_sms > 0, "failed to query SM count for CUDA device ", device_index);
     std::lock_guard<std::mutex> lock(mu);
-    device_sms[device_index] = num_sms;
-    return num_sms;
+    prepared_devices.insert(device_index);
 }
 
 } // namespace
 
-int64_t prepare_persistent_prefill(int64_t device_index) {
-    return static_cast<int64_t>(ensure_persistent_prefill_prepared(static_cast<int>(device_index)));
+void prepare_persistent_prefill(int64_t device_index) {
+    ensure_persistent_prefill_prepared(static_cast<int>(device_index));
 }
 
 void pack_down_neuron_major(torch::Tensor src, torch::Tensor dst) {
@@ -1980,7 +1975,8 @@ void run_prefill_down(
     torch::Tensor y_out,
     int64_t block_m,
     double eps,
-    c10::optional<torch::Tensor> v_buf = c10::nullopt
+    c10::optional<torch::Tensor> v_buf = c10::nullopt,
+    int64_t active_sms = 0
 ) {
     check_split_down_common(
         w_hbm, w_host, down_slot_map, s_base, s_delta, sparse_num_blocks,
@@ -2029,9 +2025,10 @@ void run_prefill_down(
         launch_tc(ergo_split::ergo_prefill_down_tc_kernel<3, 64, 512, 4, 4>, 16, 512);
     } else if (v_buf.has_value() && v_buf->numel() >= 256 * 512) {
         TORCH_CHECK(bm <= 256, "persistent prefill down_proj requires block_m <= 256, got ", bm);
-        const int num_sms = ensure_persistent_prefill_prepared(dev.index());
+        TORCH_CHECK(active_sms > 0, "persistent prefill down_proj requires positive active_sms, got ", active_sms);
+        ensure_persistent_prefill_prepared(dev.index());
         const int max_vbuf_ctas = static_cast<int>(v_buf->numel() / (256 * 512));
-        const int num_ctas = std::min(num_sms, max_vbuf_ctas);
+        const int num_ctas = std::min(static_cast<int>(active_sms), max_vbuf_ctas);
         ergo_split::ergo_prefill_down_tc_persistent_kernel<<<num_ctas, 512, kPersistPrefillSmemBytes, stream>>>(
             w_hbm_ptr, w_host_ptr, down_slot_map.data_ptr<int32_t>(),
             s_base.data_ptr<uint8_t>(), s_delta.data_ptr<uint8_t>(),
@@ -2067,7 +2064,7 @@ void run_prefill_down(
 
 PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
     m.def("prepare_persistent_prefill", &prepare_persistent_prefill,
-          "Configure persistent prefill dynamic shared memory and cache SM count for one CUDA device",
+          "Configure persistent prefill dynamic shared memory for one CUDA device",
           py::arg("device_index"));
     m.def("pack_down_neuron_major", &pack_down_neuron_major, "Pack MXFP4 down_proj into neuron-major tile layout");
     m.def("pack_down_scales_4bit", &pack_down_scales_4bit, "Pack UE8M0 down_proj scales into branchless 4-bit delta layout",
@@ -2079,5 +2076,5 @@ PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
           py::arg("dense_act_val"), py::arg("sparse_meta"), py::arg("sparse_num_blocks"), py::arg("post_norm_w"),
           py::arg("topk_idx"), py::arg("topk_weights"), py::arg("slot_out"), py::arg("sum_sq_buf"),
           py::arg("shared_out"), py::arg("y_out"), py::arg("block_m"), py::arg("eps"),
-          py::arg("v_buf") = c10::nullopt);
+          py::arg("v_buf") = c10::nullopt, py::arg("active_sms") = 0);
 }

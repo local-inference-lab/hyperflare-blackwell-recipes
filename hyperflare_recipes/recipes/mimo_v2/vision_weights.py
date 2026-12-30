@@ -51,38 +51,62 @@ class VisionWeights:
         k = first * 64, last * 64
         intermediate = shard.partition(c["intermediate_size"], alignment=64)
         merge = shard.partition(c["hidden_size"] * 4, alignment=64)
+        sink_heads = shard.partition(c["num_heads"])
+        ranges = (q, (2048 + k[0], 2048 + k[1]), (2560 + k[0], 2560 + k[1]))
         layers = []
         with DirectWeightLoader(manifest, device, prefixes=("visual.",), progress=progress,
                                 progress_label="Load image weights") as loader:
-            def tensor(name, extent=None, *, temporary=False):
-                value = loader.load_tensor("visual." + name, extent=extent, temporary=temporary)
-                if value.dtype != torch.bfloat16:
-                    raise ValueError(f"MiMo vision requires BF16 weights: {name}")
-                return value
+            def load_batch(specs, *, temporary=False):
+                names = tuple("visual." + name for name, _ in specs)
+                extents = tuple(extent for _, extent in specs)
+                values = loader.load_tensors(names, extents=extents, temporary=temporary)
+                for (name, _), value in zip(specs, values, strict=True):
+                    if value.dtype != torch.bfloat16:
+                        raise ValueError(f"MiMo vision requires BF16 weights: {name}")
+                return values
 
-            def matrix(name, rows=None, columns=None, *, temporary=False):
-                return tensor(name + ".weight", extent=(slice(*(rows or (None, None))),
-                                                        slice(*(columns or (None, None)))),
-                              temporary=temporary)
+            def matrix_extent(rows=None, columns=None):
+                return slice(*(rows or (None, None))), slice(*(columns or (None, None)))
 
-            patch = tensor("patch_embed.proj.weight").flatten(1)
+            persistent_specs = [
+                ("patch_embed.proj.weight", None),
+                ("merger.ln_q.weight", None),
+                ("merger.mlp.0.weight", matrix_extent(rows=merge)),
+                ("merger.mlp.2.weight", matrix_extent(columns=merge)),
+            ]
             for i in range(c["depth"]):
                 p = f"blocks.{i}"
-                ranges = (q, (2048 + k[0], 2048 + k[1]), (2560 + k[0], 2560 + k[1]))
-                qkv = persistent_cat([matrix(p + ".attn.qkv", rows=extent, temporary=True) for extent in ranges])
-                bias = persistent_cat([tensor(p + ".attn.qkv.bias", extent=slice(*extent), temporary=True)
-                                       for extent in ranges])
-                sink = (persistent_copy(tensor(p + ".attn.sinks", extent=slice(*shard.partition(c["num_heads"])),
-                                               temporary=True).float())
-                        if c["use_sink"] and i not in c["fullatt_block_indexes"] else None)
-                mlp = MLPWeights(persistent_cat([matrix(p + ".mlp." + kind, rows=intermediate, temporary=True)
-                                                 for kind in ("gate_proj", "up_proj")]),
-                                 matrix(p + ".mlp.down_proj", columns=intermediate))
-                gate_bias = persistent_cat([tensor(p + ".mlp." + kind + ".bias", extent=slice(*intermediate),
-                                                   temporary=True)
-                                            for kind in ("gate_proj", "up_proj")])
-                layers.append(VisionLayerWeights(tensor(p + ".norm1.weight"), tensor(p + ".norm2.weight"),
-                    qkv, bias, matrix(p + ".attn.proj", columns=q), tensor(p + ".attn.proj.bias"), sink,
-                    mlp, gate_bias, tensor(p + ".mlp.down_proj.bias")))
-            return cls(c, shard, patch, tuple(layers), tensor("merger.ln_q.weight"),
-                       matrix("merger.mlp.0", rows=merge), matrix("merger.mlp.2", columns=merge))
+                persistent_specs.extend((
+                    (p + ".norm1.weight", None),
+                    (p + ".norm2.weight", None),
+                    (p + ".attn.proj.weight", matrix_extent(columns=q)),
+                    (p + ".attn.proj.bias", None),
+                    (p + ".mlp.down_proj.weight", matrix_extent(columns=intermediate)),
+                    (p + ".mlp.down_proj.bias", None),
+                ))
+            persistent_values = load_batch(persistent_specs)
+            patch, norm, merge_up, merge_down = persistent_values[:4]
+            patch = patch.flatten(1)
+            for i in range(c["depth"]):
+                p = f"blocks.{i}"
+                norm1, norm2, output, output_bias, down_proj, down_bias = persistent_values[4 + i * 6:10 + i * 6]
+                has_sink = c["use_sink"] and i not in c["fullatt_block_indexes"]
+                temp_specs = [
+                    *((p + ".attn.qkv.weight", matrix_extent(rows=extent)) for extent in ranges),
+                    *((p + ".attn.qkv.bias", slice(*extent)) for extent in ranges),
+                    *((p + ".mlp." + kind + ".weight", matrix_extent(rows=intermediate))
+                      for kind in ("gate_proj", "up_proj")),
+                    *((p + ".mlp." + kind + ".bias", slice(*intermediate))
+                      for kind in ("gate_proj", "up_proj")),
+                ]
+                if has_sink:
+                    temp_specs.append((p + ".attn.sinks", slice(*sink_heads)))
+                temp_values = load_batch(temp_specs, temporary=True)
+                qkv = persistent_cat(list(temp_values[0:3]))
+                bias = persistent_cat(list(temp_values[3:6]))
+                sink = persistent_copy(temp_values[10].float()) if has_sink else None
+                mlp = MLPWeights(persistent_cat(list(temp_values[6:8])), down_proj)
+                gate_bias = persistent_cat(list(temp_values[8:10]))
+                layers.append(VisionLayerWeights(norm1, norm2, qkv, bias, output, output_bias, sink,
+                    mlp, gate_bias, down_bias))
+            return cls(c, shard, patch, tuple(layers), norm, merge_up, merge_down)

@@ -28,7 +28,7 @@ def _mask_probabilities(Source, Destination, Valid, Limits, Dummy,
     inside = token < VOCAB
     offset = row_col.to(tl.int64) * VOCAB + token
     if valid:
-        value = tl.load(Source + offset, inside, other=0.)
+        value = tl.load(Source + offset, inside, other=0., eviction_policy="evict_first")
         tl.store(Destination + offset, value, inside)
     else:
         dummy = tl.load(Dummy + token, inside, other=0.)

@@ -19,8 +19,8 @@ def _situ(Source, Output, source_stride, output_stride, WIDTH: tl.constexpr, BLO
     row, block = tl.program_id(0).to(tl.int64), tl.program_id(1)
     columns = block * BLOCK + tl.arange(0, BLOCK)
     valid = columns < WIDTH
-    gate = tl.load(Source + row * source_stride + columns, valid, other=0.).to(tl.float32)
-    up = tl.load(Source + row * source_stride + WIDTH + columns, valid, other=0.).to(tl.float32)
+    gate = tl.load(Source + row * source_stride + columns, valid, other=0., eviction_policy="evict_first").to(tl.float32)
+    up = tl.load(Source + row * source_stride + WIDTH + columns, valid, other=0., eviction_policy="evict_first").to(tl.float32)
     sigmoid = 1. / (1. + tl.exp(-gate))
     value = 4. * libdevice.tanh(gate / 4.) * sigmoid * (25. * libdevice.tanh(up / 25.))
     tl.store(Output + row * output_stride + columns, value.to(Output.dtype.element_ty), valid)

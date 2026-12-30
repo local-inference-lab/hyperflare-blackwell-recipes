@@ -1632,6 +1632,7 @@ def test_exl3_declared_views_and_mul1_annotations_for_backbone_and_dspark() -> N
             self.w2_fp4 = torch.zeros((2, 16), dtype=torch.uint8)
             self.w2_blockscale = torch.zeros((2, 4), dtype=torch.uint8)
             self.w2_alphas = torch.ones((2,), dtype=torch.float32)
+            self.nvfp4_csf = None
             self.representation = SimpleNamespace(
                 value=SimpleNamespace(trellis_codebook="mul1", trellis=trellis)
             )
@@ -2262,8 +2263,8 @@ def test_exl3_planned_weights_match_exact_resident_loader_allocations(
         out_cols = sum(c1 - c0 for c0, c1 in column_ranges)
         return _meta_linear_weight(out_rows, out_cols)
 
-    def _fake_load_attention_output(self, prefix, groups, *, pad=False):
-        del prefix, pad
+    def _fake_load_attention_output(self, prefix, groups, *, pad=False, retain_scale_rows=False):
+        del prefix, pad, retain_scale_rows
         local_groups = (groups[1] - groups[0]) // o_rank
         return SimpleNamespace(
             wo_a=_meta_mxfp8_rows(o_rank, group_width, num_groups=local_groups),
@@ -2591,6 +2592,17 @@ def test_exl3_mixed_sm103_tp3_fit_and_row_shard_prefill_auto_selection(tmp_path:
     plan_rs = planning.plan(recipe.RECIPE, ckpt, mixed_rs, parameters=params_rs, reserve_bytes=4 << 30)
     assert len(plan_rs.gpus) == 2
     assert all(gpu.capability == (12, 1) for gpu in plan_rs.gpus)
+
+    # --engram-quantization nvfp4 on mixed SM121 + SM103 must also disqualify SM103 probes and select SM121 GPUs.
+    params_nvfp4 = replace(
+        recipe.RECIPE.parameters,
+        row_shard_prefill=True,
+        max_concurrency=4,
+        engram_quantization="nvfp4",
+    )
+    plan_nvfp4 = planning.plan(recipe.RECIPE, ckpt, mixed_rs, parameters=params_nvfp4, reserve_bytes=4 << 30)
+    assert len(plan_nvfp4.gpus) == 2
+    assert all(gpu.capability == (12, 1) for gpu in plan_nvfp4.gpus)
 
 
     # 3x SM120 at 108 GiB free (0 reserve) and 110 GiB free (4 GiB reserve) + 1x SM103 at 280 GiB free:
@@ -3848,3 +3860,292 @@ def test_exl3_float_dense_validation_conflict_single_rounding_and_engram_preflig
         tensors=remote_manifest.tensors,
     )
     bootstrap._preflight_exl3_engram_tables(engram_dir, ok_manifest)
+
+
+def test_exl3_flush_batching_single_projection_and_wo_a_slices_cpu(
+    tmp_path: Path, monkeypatch
+) -> None:
+    """EXL3 single-chunk loads use 1 flush, batched wo_a.slice.* uses 1 flush, and bad sentinels fail closed."""
+    from b12x.gemm import wo_projection
+    from b12x.quantization import mxfp8 as b12x_mxfp8
+    from hyperflare_recipes.recipes.deepseek41.exl3 import (
+        _apply_h128_and_scales,
+        _quantize_fp32_to_mxfp8_blocks,
+        dequantize_mul1_tiles,
+        hadamard_128_matrix,
+        load_exl3_attention_output,
+        mul1_codebook_lut,
+        quantize_float_source_to_mxfp8_blocks,
+    )
+
+    def _cpu_quantize_mxfp8_rows(src: torch.Tensor):
+        vals, scales = _quantize_fp32_to_mxfp8_blocks(src.to(torch.float32))
+        return SimpleNamespace(values=vals, scale_rows=scales.view(torch.float8_e8m0fnu))
+
+    monkeypatch.setattr(b12x_mxfp8, "quantize_mxfp8_rows_torch", _cpu_quantize_mxfp8_rows)
+
+    cfg = _base_exl3_config()
+    ckpt_dir = tmp_path / "exl3_flush_batch"
+    ckpt_dir.mkdir()
+    (ckpt_dir / "config.json").write_text(json.dumps(cfg))
+    small_cfg = ModelConfig.load(ckpt_dir)
+    small_cfg.text["q_lora_rank"] = 128
+    small_cfg.text["o_groups"] = 4
+    small_cfg.text["o_lora_rank"] = 128
+    small_cfg.text["num_attention_heads"] = 4
+    small_cfg.text["head_dim"] = 128
+    small_cfg.text["hidden_size"] = 256
+    small_cfg.text["engram_max_ngram_size"] = 2
+    small_cfg.text["engram_n_heads"] = 1
+    small_cfg.text["engram_head_dim"] = 128
+    small_cfg.text["hc_mult"] = 0
+
+    class _CountingSession:
+        def __init__(self) -> None:
+            self.flushes = 0
+            self._pending: list[tuple[torch.Tensor, torch.Tensor]] = []
+
+        def enqueue(self, dst: torch.Tensor, src: torch.Tensor) -> None:
+            self._pending.append((dst, src))
+
+        def flush(self) -> None:
+            self.flushes += 1
+            for dst, src in self._pending:
+                dst.copy_(src)
+            self._pending.clear()
+
+    class _CountingExl3Loader:
+        def __init__(self, sources: dict[str, torch.Tensor]) -> None:
+            self.config = small_cfg
+            self.device = torch.device("cpu")
+            self._sources = sources
+            self._session = _CountingSession()
+            self._exl3_cache = None
+
+        def _require_open(self) -> None:
+            return None
+
+        def _copy(self, dst: torch.Tensor, src: torch.Tensor, **_kwargs) -> None:
+            self._session.enqueue(dst, src)
+
+    gen = torch.Generator().manual_seed(4242)
+    single_tensors = _make_exl3_tensors(
+        "layers.0.attn.wq_a", in_features=256, out_features=128, bits=4, gen=gen
+    )
+    loader = _CountingExl3Loader(single_tensors)
+    dense = dequantize_mul1_source_slice(
+        loader, "layers.0.attn.wq_a", out_dtype=torch.bfloat16, temporary=True
+    )
+    assert loader._session.flushes == 1
+    lut = mul1_codebook_lut(torch.device("cpu"))
+    h128 = hadamard_128_matrix(torch.device("cpu"))
+    ref_dense = _apply_h128_and_scales(
+        dequantize_mul1_tiles(single_tensors["layers.0.attn.wq_a.trellis"], lut=lut),
+        single_tensors["layers.0.attn.wq_a.suh"],
+        single_tensors["layers.0.attn.wq_a.svh"],
+        h128,
+    ).to(torch.bfloat16)
+    assert torch.equal(dense, ref_dense)
+
+    loader_q = _CountingExl3Loader(single_tensors)
+    qv, qs, _, _ = quantize_mul1_source_to_mxfp8_blocks(
+        loader_q, "layers.0.attn.wq_a", temporary=True
+    )
+    assert loader_q._session.flushes == 1
+    assert qv.shape == (128, 256) and qs.shape == (128, 8)
+
+    # Empty-slice path (nr == 0) must still validate .mul1 and reject bad sentinel.
+    bad_single = dict(single_tensors)
+    bad_single["layers.0.attn.wq_a.mul1"] = torch.tensor(0x12345678, dtype=torch.int32)
+    with pytest.raises(ValueError, match="layers.0.attn.wq_a.mul1"):
+        dequantize_mul1_source_slice(
+            _CountingExl3Loader(bad_single),
+            "layers.0.attn.wq_a",
+            rows=(256, 384),
+            pad=True,
+            temporary=True,
+        )
+    with pytest.raises(ValueError, match="layers.0.attn.wq_a.mul1"):
+        quantize_mul1_source_to_mxfp8_blocks(
+            _CountingExl3Loader(bad_single),
+            "layers.0.attn.wq_a",
+            rows=(256, 384),
+            pad=True,
+            temporary=True,
+        )
+
+    # 4-slice wo_a + single-chunk wo_b must issue exactly 2 flushes total (1 for all wo_a slices + 1 for wo_b)
+    # and match per-slice quantize_mul1_source_to_mxfp8_blocks bitwise.
+    attn_tensors: dict[str, torch.Tensor] = {}
+    for grp in range(4):
+        attn_tensors.update(
+            _make_exl3_tensors(
+                f"layers.0.attn.wo_a.slice.{grp}",
+                in_features=128,
+                out_features=128,
+                bits=4,
+                gen=gen,
+            )
+        )
+    attn_tensors.update(
+        _make_exl3_tensors(
+            "layers.0.attn.wo_b", in_features=512, out_features=256, bits=4, gen=gen
+        )
+    )
+    captured_pack: dict[str, torch.Tensor] = {}
+    monkeypatch.setattr(
+        wo_projection,
+        "pack_weights",
+        lambda a, sa, b, sb, **kw: captured_pack.update(a=a, sa=sa, b=b, sb=sb) or captured_pack,
+    )
+    wo_loader = _CountingExl3Loader(attn_tensors)
+    load_exl3_attention_output(wo_loader, "layers.0.attn", (0, 512))
+    assert wo_loader._session.flushes == 2
+    for grp in range(4):
+        ref_v, ref_s, _, _ = quantize_mul1_source_to_mxfp8_blocks(
+            _CountingExl3Loader(attn_tensors),
+            f"layers.0.attn.wo_a.slice.{grp}",
+            temporary=True,
+        )
+        assert torch.equal(captured_pack["a"][grp * 128 : (grp + 1) * 128], ref_v)
+        assert torch.equal(
+            captured_pack["sa"].view(torch.uint8)[grp * 128 : (grp + 1) * 128], ref_s
+        )
+
+    # Bad sentinel value, non-scalar shape, and float dtype on slice 2 must fail closed.
+    bad_val = dict(attn_tensors)
+    bad_val["layers.0.attn.wo_a.slice.2.mul1"] = torch.tensor(0x0BADF00D, dtype=torch.int32)
+    with pytest.raises(ValueError, match=r"layers\.0\.attn\.wo_a\.slice\.2\.mul1"):
+        load_exl3_attention_output(_CountingExl3Loader(bad_val), "layers.0.attn", (0, 512))
+
+    bad_shape = dict(attn_tensors)
+    bad_shape["layers.0.attn.wo_a.slice.2.mul1"] = torch.tensor(
+        [-2082680531, -2082680531], dtype=torch.int32
+    )
+    with pytest.raises(ValueError, match=r"layers\.0\.attn\.wo_a\.slice\.2\.mul1"):
+        load_exl3_attention_output(_CountingExl3Loader(bad_shape), "layers.0.attn", (0, 512))
+
+    bad_dtype = dict(attn_tensors)
+    bad_dtype["layers.0.attn.wo_a.slice.2.mul1"] = torch.tensor(1.5, dtype=torch.float32)
+    with pytest.raises(ValueError, match=r"layers\.0\.attn\.wo_a\.slice\.2\.mul1"):
+        load_exl3_attention_output(_CountingExl3Loader(bad_dtype), "layers.0.attn", (0, 512))
+
+    # Multi-chunk quantize_float_source_to_mxfp8_blocks matches reference bitwise and rejects NaN/Inf in any chunk.
+    fp_w = torch.randn((256, 128), generator=gen, dtype=torch.float16)
+    fp_loader = _CountingExl3Loader({"layers.1.engram.wkv.weight": fp_w})
+    fp_v, fp_s, _, _ = quantize_float_source_to_mxfp8_blocks(
+        fp_loader, "layers.1.engram.wkv", chunk_n=64, temporary=True
+    )
+    assert fp_loader._session.flushes == 4
+    ref_fp_v, ref_fp_s = _quantize_fp32_to_mxfp8_blocks(fp_w.to(torch.float32))
+    assert torch.equal(fp_v, ref_fp_v) and torch.equal(fp_s, ref_fp_s)
+
+    for bad_row, bad_num in ((0, float("nan")), (255, float("inf"))):
+        bad_fp = fp_w.clone()
+        bad_fp[bad_row, 7] = bad_num
+        with pytest.raises(ValueError, match="non-finite"):
+            quantize_float_source_to_mxfp8_blocks(
+                _CountingExl3Loader({"layers.1.engram.wkv.weight": bad_fp}),
+                "layers.1.engram.wkv",
+                chunk_n=64,
+                temporary=True,
+            )
+
+
+def test_exl3_flush_batching_direct_loader_cuda(tmp_path: Path) -> None:
+    """Real DirectWeightLoader EXL3 flush batching on CUDA matches per-slice reference bitwise."""
+    if os.environ.get("FLARE_RUN_CUDA_TESTS") != "1" or not torch.cuda.is_available():
+        pytest.skip("Set FLARE_RUN_CUDA_TESTS=1 on a CUDA GPU to run EXL3 CUDA flush-batching test")
+
+    from hyperflare_recipes.recipes.deepseek41.exl3 import (
+        load_exl3_attention_output,
+        quantize_float_source_to_mxfp8_blocks,
+    )
+    from hyperflare_recipes.recipes.deepseek41.weights import DeepSeekWeightLoader
+    from ignition.preparation.checkpoint import inspect_indexed_checkpoint
+
+    cfg = _base_exl3_config()
+    gen = torch.Generator().manual_seed(9001)
+    tensors: dict[str, torch.Tensor] = {}
+    for grp in range(8):
+        tensors.update(
+            _make_exl3_tensors(
+                f"layers.0.attn.wo_a.slice.{grp}",
+                in_features=128,
+                out_features=128,
+                bits=4,
+                gen=gen,
+            )
+        )
+    tensors.update(
+        _make_exl3_tensors(
+            "layers.0.attn.wo_b", in_features=1024, out_features=256, bits=4, gen=gen
+        )
+    )
+    tensors["layers.1.engram.wkv.weight"] = torch.randn(
+        (256, 256), generator=gen, dtype=torch.float16
+    )
+    ckpt_dir = _write_indexed_checkpoint(tmp_path / "exl3_cuda_flush", cfg, tensors)
+    manifest = inspect_indexed_checkpoint(ckpt_dir)
+    device = torch.device("cuda:0")
+
+    with DeepSeekWeightLoader(manifest, device, shard=TensorParallelShard(0, 1)) as loader:
+        loader.config.text["o_groups"] = 8
+        loader.config.text["o_lora_rank"] = 128
+        loader.config.text["num_attention_heads"] = 8
+        loader.config.text["head_dim"] = 128
+        loader.config.text["hidden_size"] = 256
+        loader.config.text["engram_max_ngram_size"] = 2
+        loader.config.text["engram_n_heads"] = 1
+        loader.config.text["engram_head_dim"] = 256
+        loader.config.text["hc_mult"] = 0
+        orig_flush = loader._session.flush
+        flushes = 0
+
+        def _counting_flush() -> None:
+            nonlocal flushes
+            flushes += 1
+            orig_flush()
+
+        loader._session.flush = _counting_flush
+        packed = load_exl3_attention_output(loader, "layers.0.attn", (0, 1024))
+        assert flushes == 2, f"expected 2 flushes for 8-slice wo_a + wo_b, got {flushes}"
+
+        ref_a_parts, ref_sa_parts = [], []
+        for grp in range(8):
+            rv, rs, _, _ = quantize_mul1_source_to_mxfp8_blocks(
+                loader, f"layers.0.attn.wo_a.slice.{grp}", temporary=True
+            )
+            ref_a_parts.append(rv)
+            ref_sa_parts.append(rs)
+        ref_b, ref_sb, _, _ = quantize_mul1_source_to_mxfp8_blocks(
+            loader, "layers.0.attn.wo_b", columns=(0, 1024), temporary=True
+        )
+        from b12x.gemm import wo_projection
+
+        ref_packed = wo_projection.pack_weights(
+            torch.cat(ref_a_parts, dim=0),
+            torch.cat(ref_sa_parts, dim=0).view(torch.float8_e8m0fnu),
+            ref_b,
+            ref_sb.view(torch.float8_e8m0fnu),
+            groups=8,
+            group_width=128,
+            rank=128,
+            hidden=256,
+            block_size=(1, 32),
+            allocate=torch.empty,
+        )
+        assert torch.equal(packed.wo_a.values.view(torch.uint8), ref_packed.wo_a.values.view(torch.uint8))
+        assert torch.equal(packed.wo_a.scale_rows.view(torch.uint8), ref_packed.wo_a.scale_rows.view(torch.uint8))
+        assert torch.equal(packed.wo_b.values.view(torch.uint8), ref_packed.wo_b.values.view(torch.uint8))
+        assert torch.equal(packed.wo_b.scale_rows.view(torch.uint8), ref_packed.wo_b.scale_rows.view(torch.uint8))
+
+        # Multi-chunk float quantization on CUDA matches full-matrix quantization bitwise.
+        qv_chunk, qs_chunk, _, _ = quantize_float_source_to_mxfp8_blocks(
+            loader, "layers.1.engram.wkv", chunk_n=64, temporary=True
+        )
+        qv_full, qs_full, _, _ = quantize_float_source_to_mxfp8_blocks(
+            loader, "layers.1.engram.wkv", chunk_n=256, temporary=True
+        )
+        assert torch.equal(qv_chunk.view(torch.uint8), qv_full.view(torch.uint8))
+        assert torch.equal(qs_chunk, qs_full)

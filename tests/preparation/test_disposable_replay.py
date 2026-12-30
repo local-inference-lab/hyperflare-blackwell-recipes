@@ -2189,3 +2189,255 @@ def test_active_staging_nemotron_parse_vision_and_speculative_query_lengths():
     assert seen_vision and all(
         row == (16, 5, 26, [[64, 64], [64, 64]]) for row in seen_vision
     )
+
+
+def test_prepare_and_check_cli_passes_path_snapshot_for_local_dir_and_hub_fetch(
+    tmp_path, monkeypatch
+):
+    """CLI passes pathlib.Path to recipe.prepare for both local dirs and str fetch() results."""
+    import json
+
+    import ignition.cli as ignition_cli
+    import ignition.cli.config as ignition_config
+    import ignition.cli.environment as ignition_env
+    import ignition.cli.preparation as ignition_prep
+    import ignition.preparation.core_storage as core_storage_mod
+    import ignition.preparation.tuning_replicas as tuning_replicas_mod
+    import qualify.disposable_replay as dr
+    from hyperflare_recipes.recipes.qwen38_dense.recipe import (
+        CANONICAL_08B_GEOMETRY,
+        _checkpoint_geometry,
+    )
+
+    (tmp_path / "config.json").write_text(
+        json.dumps(
+            {
+                "text_config": {
+                    "hidden_size": 1024,
+                    "layer_types": ["linear_attention"] * 24,
+                    "num_key_value_heads": 2,
+                    "head_dim": 256,
+                    "linear_num_key_heads": 16,
+                    "linear_num_value_heads": 16,
+                }
+            }
+        ),
+        encoding="utf-8",
+    )
+
+    class _DummyStorage:
+        def __init__(self, *, world: int):
+            self.world = world
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *exc):
+            return False
+
+        def close(self):
+            pass
+
+    class _DummyPrepared:
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *exc):
+            return False
+
+    seen_snapshots: list[object] = []
+
+    def _fake_prepare_recipe(prepare_fn, snapshot, plan, **kwargs):
+        seen_snapshots.append(snapshot)
+        assert isinstance(snapshot, Path), f"expected Path snapshot, got {type(snapshot).__name__}"
+        assert _checkpoint_geometry(snapshot) == CANONICAL_08B_GEOMETRY
+        return _DummyPrepared()
+
+    monkeypatch.setattr(ignition_cli, "parse_args", lambda *a, **kw: SimpleNamespace(config=None))
+    monkeypatch.setattr(ignition_env, "apply", lambda *a, **kw: None)
+    monkeypatch.setattr(
+        ignition_config.Configuration,
+        "load",
+        staticmethod(lambda path=None: SimpleNamespace(directory=lambda name: tmp_path)),
+    )
+    monkeypatch.setattr(ignition_prep.Host, "discover", staticmethod(lambda: object()))
+    monkeypatch.setattr(ignition_prep, "resolve_parameters", lambda *a, **kw: object())
+    monkeypatch.setattr(
+        ignition_prep,
+        "derive",
+        lambda *a, **kw: SimpleNamespace(
+            world_size=1,
+            gpus=(0,),
+            recipe=SimpleNamespace(b12x_environment=None),
+        ),
+    )
+    monkeypatch.setattr(ignition_prep, "fetch", lambda model, hub_cache: str(tmp_path))
+    monkeypatch.setattr(torch.cuda, "set_device", lambda idx: None)
+    monkeypatch.setattr(core_storage_mod, "CoreStorage", _DummyStorage)
+    monkeypatch.setattr(tuning_replicas_mod, "prepare_recipe", _fake_prepare_recipe)
+    monkeypatch.setattr(
+        dr,
+        "check_disposable_sentinel_replay",
+        lambda *a, **kw: SimpleNamespace(graphs=()),
+    )
+
+    cli_args = SimpleNamespace(
+        model="qwen3.5-0.8b",
+        gpus="0",
+        no_compile=True,
+        graphs=None,
+        sentinels=DEFAULT_SENTINELS,
+        strict_bitwise=False,
+    )
+
+    for directory in (tmp_path, None):
+        model_stub = SimpleNamespace(
+            directory=directory,
+            recipe=SimpleNamespace(prepare=lambda *a, **kw: None),
+        )
+        monkeypatch.setattr(ignition_prep, "resolve_model", lambda *a, m=model_stub, **kw: m)
+        dr._prepare_and_check_cli(cli_args, ())
+
+    assert len(seen_snapshots) == 2
+    assert all(isinstance(s, Path) and s == tmp_path for s in seen_snapshots)
+
+
+def test_disambiguate_captures_multi_hop_newly_diverging_discrete_private_buffer():
+    """A discrete private buffer flipping on a later re-collection pass is disambiguated cleanly."""
+    scratch = torch.zeros(16, dtype=torch.uint8)
+    base_ptr = scratch.data_ptr()
+    logits = torch.zeros(4, dtype=torch.float32)
+    aux_float = torch.zeros(4, dtype=torch.float32)
+    histogram = torch.zeros(4, dtype=torch.int32)
+
+    def memset_cpu(addr: int, fill_byte: int, size: int) -> None:
+        offset = addr - base_ptr
+        scratch[offset : offset + size] = fill_byte
+
+    def query(addr: int) -> tuple[int, int]:
+        return base_ptr, scratch.nbytes
+
+    call_idx = [0]
+
+    class _SpeculateState:
+        def __init__(self, hist):
+            self.histogram = hist
+
+    class _MultiHopGraph:
+        def replay(self) -> None:
+            # Passes 1-2: fast pass (0xA5, 0x5A) -> only logits diverges slightly.
+            # Passes 3-6: re-collection #0 (dig_a, dig_b, 0x5A, 0xFF) -> logits + aux_float diverge.
+            # Passes 7-10: re-collection #1 (dig_a, dig_b, 0x5A, 0xFF) -> histogram flips on 0x5A
+            #              for the first time (unseen in re-collection #0!).
+            # Passes 11+: bounded retry #2 captures histogram in snap_a/snap_b/probe_snaps, and
+            #             histogram reproduces baseline digest bitwise across sentinels.
+            c = call_idx[0]
+            call_idx[0] += 1
+            jitter = 1e-4 if (c % 2 == 1) else 0.0
+            logits.fill_(1.0 + jitter)
+            aux_float.fill_(2.0 + (1e-4 if c >= 3 and (c % 2 == 0) else 0.0))
+            if c in (8, 12):
+                histogram[0] = 3
+            else:
+                histogram[0] = 2
+
+    prepared = SimpleNamespace(
+        serving_graphs={"speculative2x6p6": _MultiHopGraph()},
+        signatures={
+            "speculative2x6p6": SimpleNamespace(kind="speculative", inputs=())
+        },
+        buffers={"logits": logits, "aux_float": aux_float},
+        resources=[_SpeculateState(histogram)],
+        export_zero_ranges=((base_ptr, scratch.nbytes),),
+        device=None,
+    )
+
+    report = check_disposable_sentinel_replay(
+        prepared,
+        stage_active=False,
+        query_allocation=query,
+        memset_fn=memset_cpu,
+    )
+    assert len(report.graphs) == 1
+    assert "logits" in report.graphs[0].nondeterministic_buffers
+    assert "resource[0].histogram" in report.graphs[0].nondeterministic_buffers
+
+
+def test_disambiguate_discrete_buffer_past_retry_cap_accepts_overlap_and_rejects_sentinel_leak():
+    """Past the bounded snapshot retry cap, discrete buffers require bitwise sentinel overlap and float buffers fail closed."""
+    scratch = torch.zeros(16, dtype=torch.uint8)
+    base_ptr = scratch.data_ptr()
+
+    def memset_cpu(addr: int, fill_byte: int, size: int) -> None:
+        offset = addr - base_ptr
+        scratch[offset : offset + size] = fill_byte
+
+    def query(addr: int) -> tuple[int, int]:
+        return base_ptr, scratch.nbytes
+
+    class _SpeculateState:
+        def __init__(self, hist):
+            self.histogram = hist
+
+    def _run_scenario(*, leak_sentinel_into_histogram: bool, late_float_flip: bool):
+        logits = torch.zeros(4, dtype=torch.float32)
+        f1 = torch.zeros(2, dtype=torch.float32)
+        f2 = torch.zeros(2, dtype=torch.float32)
+        f3 = torch.zeros(2, dtype=torch.float32)
+        f4 = torch.zeros(2, dtype=torch.float32)
+        histogram = torch.zeros(2, dtype=torch.int32)
+        call_idx = [0]
+
+        class _LateFlipGraph:
+            def replay(self) -> None:
+                # Passes 0-1: fast pass -> only logits diverges.
+                # Passes 2-5: collect #0 -> f1 diverges (retry 1).
+                # Passes 6-9: collect #1 -> f2 diverges (retry 2).
+                # Passes 10-13: collect #2 -> f3 diverges (retry 3).
+                # Passes 14-17: collect #3 (final) -> histogram (and optionally f4) flips on 0x5A (pass 16).
+                c = call_idx[0]
+                call_idx[0] += 1
+                jitter = 1e-4 if (c % 2 == 1) else 0.0
+                logits.fill_(1.0 + jitter)
+                f1.fill_(1.0 + (1e-4 if c >= 2 and c % 2 == 0 else 0.0))
+                f2.fill_(1.0 + (1e-4 if c >= 6 and c % 2 == 0 else 0.0))
+                f3.fill_(1.0 + (1e-4 if c >= 10 and c % 2 == 0 else 0.0))
+                if late_float_flip and c == 16:
+                    f4.fill_(1.0 + 1e-4)
+                else:
+                    f4.fill_(1.0)
+                if leak_sentinel_into_histogram:
+                    # Reads sentinel byte directly once collect #3 runs -> disjoint digests per sentinel.
+                    histogram[0] = int(scratch[0].item()) if c >= 14 else 7
+                else:
+                    # Transient single-pass flip on pass 16; subsequent passes reproduce baseline 7.
+                    histogram[0] = 8 if c == 16 else 7
+
+        prepared = SimpleNamespace(
+            serving_graphs={"speculative2x6p6": _LateFlipGraph()},
+            signatures={
+                "speculative2x6p6": SimpleNamespace(kind="speculative", inputs=())
+            },
+            buffers={"logits": logits, "f1": f1, "f2": f2, "f3": f3, "f4": f4},
+            resources=[_SpeculateState(histogram)],
+            export_zero_ranges=((base_ptr, scratch.nbytes),),
+            device=None,
+        )
+        return check_disposable_sentinel_replay(
+            prepared,
+            stage_active=False,
+            query_allocation=query,
+            memset_fn=memset_cpu,
+        )
+
+    # 1. Transient discrete flip beyond retry cap passes via strict bitwise sentinel overlap.
+    report = _run_scenario(leak_sentinel_into_histogram=False, late_float_flip=False)
+    assert "resource[0].histogram" in report.graphs[0].nondeterministic_buffers
+
+    # 2. Real sentinel leak into the discrete buffer MUST still fail with disjoint digests.
+    with pytest.raises(DisposableReplayError, match="non-float buffer.*disjoint digests"):
+        _run_scenario(leak_sentinel_into_histogram=True, late_float_flip=False)
+
+    # 3. Unsnapshotted float buffer beyond retry cap MUST still fail closed.
+    with pytest.raises(DisposableReplayError, match="without repeatability snapshot"):
+        _run_scenario(leak_sentinel_into_histogram=False, late_float_flip=True)

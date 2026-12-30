@@ -258,7 +258,7 @@ def test_peers_adopt_rank_zero_selections_and_disagreement_fails(monkeypatch):
         return [{"name": "layer0.mlp", "component": "gemm", "config": config}]
 
     monkeypatch.setattr(dist, "all_gather_object", lambda states, value, *, group: states.__setitem__(
-        slice(None), [{"layer0.mlp": ("gemm", '{"tile": 64}')}, value]))
+        slice(None), [({"layer0.mlp": ("gemm", '{"tile": 64}')}, {}), value]))
     owner.agree_selections(selection({"tile": 64}))
     with pytest.raises(RuntimeError, match="1 kernel selections differ"):
         owner.agree_selections(selection({"tile": 128}))

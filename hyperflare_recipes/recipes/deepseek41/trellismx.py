@@ -6,14 +6,17 @@
 from __future__ import annotations
 
 import dataclasses
+import errno
 import gc
 import hashlib
+import json
 import math
+import mmap
 import os
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Mapping, Sequence
+from typing import Callable, Mapping, Sequence
 
 import torch
 from safetensors import safe_open
@@ -62,6 +65,43 @@ _REPLICATED_TENSORS = (
     "expert_rate_u8",
     "expert_slot_u16",
 )
+# Boundary tensors that b12x prepare_trellismx_experts requires on the target CUDA device.
+_PREPARED_BOUNDARY_DEVICE_KEYS = frozenset({
+    "gate_up_suh_fp16",
+    "down_svh_fp16",
+    "intermediate_scales_fp16",
+    "coupled_sign_draw_u8",
+})
+_SAFETENSORS_DTYPES: dict[str, torch.dtype] = {
+    "BOOL": torch.bool,
+    "U8": torch.uint8,
+    "I8": torch.int8,
+    "I16": torch.int16,
+    "U16": torch.uint16,
+    "I32": torch.int32,
+    "U32": torch.uint32,
+    "I64": torch.int64,
+    "U64": torch.uint64,
+    "F16": torch.float16,
+    "BF16": torch.bfloat16,
+    "F32": torch.float32,
+    "F64": torch.float64,
+    "F8_E4M3": torch.float8_e4m3fn,
+    "F8_E5M2": torch.float8_e5m2,
+    "F8_E8M0": torch.float8_e8m0fnu,
+}
+_SAFETENSORS_DTYPE_BITS: dict[str, int] = {
+    **{k: dt.itemsize * 8 for k, dt in _SAFETENSORS_DTYPES.items()},
+    "F4": 4,
+    "F6_E2M3": 6,
+    "F6_E3M2": 6,
+    "F8_E4M3FNUZ": 8,
+    "F8_E5M2FNUZ": 8,
+    "C64": 64,
+}
+_DIRECT_SPAN_GAP_BYTES = 1 << 20
+_DIRECT_CHUNK_BYTES = 16 << 20
+_MAX_SAFETENSORS_HEADER_BYTES = 100 << 20
 
 
 @dataclass(frozen=True)
@@ -533,7 +573,336 @@ def merge_tp2_layer_to_tp1(
 
 
 def _is_weight_bank_key(key: str) -> bool:
-    return key.startswith("w13_trellis_") or key.startswith("w2_trellis_")
+    return key in ("w13_trellis", "w2_trellis") or key.startswith(("w13_trellis_", "w2_trellis_"))
+
+
+def _pread_all(fd: int, buf: memoryview, file_offset: int, expected: int) -> None:
+    """Read ``expected`` bytes from ``fd`` at ``file_offset`` into ``buf``, retrying EINTR."""
+    done = 0
+    while done < expected:
+        with buf[done:] as chunk:
+            try:
+                n = os.preadv(fd, [chunk], file_offset + done)
+            except InterruptedError:
+                continue
+        if n <= 0:
+            raise OSError(f"short read at offset {file_offset + done}: got {done}/{expected} bytes")
+        done += n
+
+
+def _load_safetensors_via_safe_open_anon(
+    path: Path,
+    *,
+    load_streams: bool = True,
+    validate_metadata: Callable[[dict[str, str]], None] | None = None,
+) -> tuple[dict[str, torch.Tensor], dict[str, str]]:
+    """Fallback reader returning anonymous CPU tensor copies (never file-backed mmap views)."""
+    with safe_open(str(path), framework="pt", device="cpu") as fh:
+        metadata = dict(fh.metadata() or {})
+        if validate_metadata is not None:
+            validate_metadata(metadata)
+        tensors = {
+            k: fh.get_tensor(k).clone()
+            for k in fh.keys()
+            if load_streams or not _is_weight_bank_key(k)
+        }
+    return tensors, metadata
+
+
+def _load_safetensors_direct_cpu(
+    path: Path,
+    *,
+    load_streams: bool = True,
+    validate_metadata: Callable[[dict[str, str]], None] | None = None,
+) -> tuple[dict[str, torch.Tensor], dict[str, str]]:
+    """Read selected safetensors tensors into private anonymous CPU memory via O_DIRECT preadv.
+
+    Uses ``O_DIRECT`` into page-aligned ``MAP_PRIVATE | MAP_ANONYMOUS`` buffers so multi-GiB
+    sidecar payloads bypass the Linux page cache (avoiding unified-memory page-cache pressure
+    and slow file-backed mmap H2D transfers). Falls back cleanly to buffered ``preadv`` into
+    anonymous CPU memory on filesystems that reject ``O_DIRECT`` (such as ``tmpfs``), and to
+    cloned ``safe_open`` reads on platforms without ``os.preadv`` / ``MAP_ANONYMOUS``.
+
+    Non-stream tensors are copied into independent allocations so long-lived runtime references
+    (such as ``P8NativeTPMoE.scale_component``) never pin a multi-GiB stream buffer.
+    """
+    if (
+        os.name != "posix"
+        or not hasattr(os, "preadv")
+        or not hasattr(mmap, "MAP_ANONYMOUS")
+        or not hasattr(mmap, "MAP_PRIVATE")
+    ):
+        return _load_safetensors_via_safe_open_anon(
+            path, load_streams=load_streams, validate_metadata=validate_metadata,
+        )
+
+    align = max(4096, os.sysconf("SC_PAGE_SIZE"))
+    o_direct = getattr(os, "O_DIRECT", 0)
+    o_cloexec = getattr(os, "O_CLOEXEC", 0)
+    o_direct_fallback_errnos = (errno.EINVAL, errno.EOPNOTSUPP, errno.EPERM, errno.EACCES)
+    used_direct = False
+    fd = -1
+    if o_direct:
+        try:
+            fd = os.open(str(path), os.O_RDONLY | o_direct | o_cloexec)
+            used_direct = True
+        except OSError as exc:
+            if exc.errno not in o_direct_fallback_errnos:
+                raise
+    if fd < 0:
+        fd = os.open(str(path), os.O_RDONLY | o_cloexec)
+
+    try:
+        st_size = os.fstat(fd).st_size
+        if st_size < 8:
+            raise ValueError(f"safetensors file {path} is truncated ({st_size} bytes)")
+
+        mm_hdr = mmap.mmap(-1, align, flags=mmap.MAP_PRIVATE | mmap.MAP_ANONYMOUS)
+        try:
+            mv_hdr = memoryview(mm_hdr)
+            try:
+                try:
+                    _pread_all(fd, mv_hdr, 0, min(st_size, align))
+                except OSError as exc:
+                    if used_direct and exc.errno in (errno.EINVAL, errno.EOPNOTSUPP):
+                        os.close(fd)
+                        fd = -1
+                        fd = os.open(str(path), os.O_RDONLY | o_cloexec)
+                        used_direct = False
+                        _pread_all(fd, mv_hdr, 0, min(st_size, align))
+                    else:
+                        raise
+                hdr_len = int.from_bytes(mv_hdr[:8], "little")
+                hdr_end = 8 + hdr_len
+                if hdr_len == 0 or hdr_len > _MAX_SAFETENSORS_HEADER_BYTES or hdr_end > st_size:
+                    raise ValueError(f"invalid safetensors header length {hdr_len} in {path}")
+                if hdr_end <= align:
+                    raw_hdr = bytes(mv_hdr[8:hdr_end])
+                else:
+                    aligned_hdr = ((hdr_end + align - 1) // align) * align
+                    mm_hdr2 = mmap.mmap(-1, aligned_hdr, flags=mmap.MAP_PRIVATE | mmap.MAP_ANONYMOUS)
+                    try:
+                        mv_hdr2 = memoryview(mm_hdr2)
+                        try:
+                            _pread_all(fd, mv_hdr2, 0, min(st_size, aligned_hdr))
+                            raw_hdr = bytes(mv_hdr2[8:hdr_end])
+                        finally:
+                            mv_hdr2.release()
+                    finally:
+                        mm_hdr2.close()
+            finally:
+                mv_hdr.release()
+        finally:
+            mm_hdr.close()
+
+        def _unique_object(pairs: list[tuple[str, object]]) -> dict[str, object]:
+            out: dict[str, object] = {}
+            for k, v in pairs:
+                if k in out:
+                    raise ValueError(f"duplicate safetensors header key {k!r} in {path}")
+                out[k] = v
+            return out
+
+        header = json.loads(raw_hdr, object_pairs_hook=_unique_object)
+        if not isinstance(header, dict):
+            raise ValueError(f"safetensors header in {path} must be a JSON object")
+        raw_meta = header.pop("__metadata__", None)
+        if raw_meta is not None:
+            if not isinstance(raw_meta, Mapping) or any(
+                not isinstance(k, str) or not isinstance(v, str)
+                for k, v in raw_meta.items()
+            ):
+                raise ValueError(
+                    f"safetensors __metadata__ in {path} must map strings to strings"
+                )
+            metadata = dict(raw_meta)
+        else:
+            metadata = {}
+
+        data_bytes = st_size - hdr_end
+        all_spans: list[tuple[int, int, str]] = []
+        selected: list[tuple[str, torch.dtype, tuple[int, ...], int, int]] = []
+        tensors: dict[str, torch.Tensor] = {}
+        for name, info in header.items():
+            if not isinstance(info, Mapping):
+                raise ValueError(f"invalid safetensors tensor entry {name!r} in {path}")
+            dtype_key = info.get("dtype")
+            bits = _SAFETENSORS_DTYPE_BITS.get(dtype_key) if isinstance(dtype_key, str) else None
+            if bits is None:
+                raise ValueError(f"unsupported safetensors dtype {dtype_key!r} for {name!r} in {path}")
+            shape_raw = info.get("shape")
+            offsets_raw = info.get("data_offsets")
+            if (
+                not isinstance(shape_raw, list)
+                or any(type(d) is not int or d < 0 or d >= (1 << 64) for d in shape_raw)
+                or not isinstance(offsets_raw, list)
+                or len(offsets_raw) != 2
+                or any(type(o) is not int or o < 0 or o >= (1 << 64) for o in offsets_raw)
+            ):
+                raise ValueError(f"invalid safetensors metadata for {name!r} in {path}")
+            shape = tuple(shape_raw)
+            s0, s1 = offsets_raw[0], offsets_raw[1]
+            # Match safetensors 0.8.0 checked usize arithmetic: multiply dimensions
+            # left-to-right first, then multiply the resulting element count by dtype bits.
+            nelements = 1
+            for d in shape:
+                nelements *= d
+                if nelements >= (1 << 64):
+                    raise ValueError(
+                        f"safetensors shape overflow for {name!r} in {path}"
+                    )
+            total_bits = nelements * bits
+            if total_bits >= (1 << 64):
+                raise ValueError(
+                    f"safetensors shape overflow for {name!r} in {path}"
+                )
+            if total_bits % 8 != 0:
+                raise ValueError(f"invalid safetensors bit size for {name!r} in {path}")
+            nbytes = total_bits // 8
+            if s0 < 0 or s1 < s0 or s1 > data_bytes or (s1 - s0) != nbytes:
+                raise ValueError(f"invalid safetensors data_offsets for {name!r} in {path}")
+            all_spans.append((s0, s1, name))
+            if not load_streams and _is_weight_bank_key(name):
+                continue
+            dt = _SAFETENSORS_DTYPES.get(dtype_key)
+            if dt is None:
+                raise ValueError(f"unsupported safetensors dtype {dtype_key!r} for {name!r} in {path}")
+            if nbytes == 0:
+                tensors[name] = torch.empty(shape, dtype=dt)
+            else:
+                selected.append((name, dt, shape, hdr_end + s0, hdr_end + s1))
+
+        all_spans.sort(key=lambda item: (item[0], item[1]))
+        cursor = 0
+        for s0, s1, name in all_spans:
+            if s0 != cursor:
+                raise ValueError(
+                    f"invalid safetensors data_offsets layout for {name!r} in {path}: "
+                    f"expected offset {cursor}, got [{s0}, {s1}]"
+                )
+            cursor = s1
+        if cursor != data_bytes:
+            raise ValueError(
+                f"incomplete safetensors payload in {path}: "
+                f"tensors cover {cursor} of {data_bytes} bytes"
+            )
+        if validate_metadata is not None:
+            validate_metadata(metadata)
+
+        if not selected:
+            return tensors, metadata
+
+        # Coalesce nearby tensor ranges while skipping large unselected stream gaps when load_streams=False.
+        selected.sort(key=lambda item: item[3])
+        spans: list[list[object]] = []
+        for item in selected:
+            f0, f1 = item[3], item[4]
+            if not spans or f0 - spans[-1][1] > _DIRECT_SPAN_GAP_BYTES:
+                spans.append([f0, f1, [item]])
+            else:
+                spans[-1][1] = max(spans[-1][1], f1)
+                spans[-1][2].append(item)
+
+        for span_start, span_end, items in spans:
+            a_start = (span_start // align) * align if used_direct else span_start
+            raw_len = span_end - a_start
+            a_len = ((raw_len + align - 1) // align) * align if used_direct else raw_len
+            expected_read = min(st_size - a_start, a_len) if used_direct else raw_len
+            mm = mmap.mmap(-1, max(align, a_len), flags=mmap.MAP_PRIVATE | mmap.MAP_ANONYMOUS)
+            mm_kept = False
+            try:
+                with memoryview(mm) as mv:
+                    if expected_read <= _DIRECT_CHUNK_BYTES:
+                        with mv[:a_len] as span_mv:
+                            _pread_all(fd, span_mv, a_start, expected_read)
+                    else:
+                        chunks: list[tuple[int, int, int]] = []
+                        for off in range(0, expected_read, _DIRECT_CHUNK_BYTES):
+                            c_exp = min(_DIRECT_CHUNK_BYTES, expected_read - off)
+                            c_buf = ((c_exp + align - 1) // align) * align if used_direct else c_exp
+                            chunks.append((off, c_buf, c_exp))
+
+                        def _read_chunk(item: tuple[int, int, int]) -> None:
+                            off, c_buf, c_exp = item
+                            with mv[off:off + c_buf] as chunk_mv:
+                                _pread_all(fd, chunk_mv, a_start + off, c_exp)
+
+                        workers = min(len(chunks), max(2, min(8, os.cpu_count() or 4)))
+                        with ThreadPoolExecutor(max_workers=workers) as pool:
+                            list(pool.map(_read_chunk, chunks))
+
+                base_u8 = torch.frombuffer(mm, dtype=torch.uint8, count=raw_len, offset=0)
+                raw_slice: torch.Tensor | None = None
+                try:
+                    for name, dt, shape, f0, f1 in items:
+                        rel0 = f0 - a_start
+                        rel1 = f1 - a_start
+                        raw_slice = base_u8[rel0:rel1]
+                        if _is_weight_bank_key(name) and (rel0 % dt.itemsize) == 0:
+                            tensors[name] = raw_slice.view(dt).reshape(shape)
+                            mm_kept = True
+                        else:
+                            # Clone non-stream (or misaligned) tensors into independent allocations
+                            # so long-lived consumers never pin a multi-GiB anonymous stream buffer.
+                            tensors[name] = raw_slice.clone().view(dt).reshape(shape)
+                        raw_slice = None
+                finally:
+                    raw_slice = None
+                    del base_u8
+            except BaseException:
+                for name, *_ in items:
+                    tensors.pop(name, None)
+                mm_kept = False
+                raise
+            finally:
+                if not mm_kept:
+                    mm.close()
+
+        return tensors, metadata
+    finally:
+        if fd >= 0:
+            os.close(fd)
+
+
+def _tensor_sha256_zero_copy(tensor: torch.Tensor) -> str:
+    """Return the SHA-256 hex digest of contiguous tensor bytes without allocating a bytes copy."""
+    host = tensor.detach().cpu().contiguous()
+    if host.numel() == 0:
+        return hashlib.sha256().hexdigest()
+    raw = host.reshape(-1).view(torch.uint8).numpy()
+    return hashlib.sha256(memoryview(raw)).hexdigest()
+
+
+def _verify_trellismx_tensor_sha256(
+    tensors: Mapping[str, object],
+    metadata: Mapping[str, object],
+) -> None:
+    """Verify every tensor sha256_<name> digest on host memory in parallel."""
+    ordered_names = sorted(tensors)
+    to_hash: list[tuple[str, torch.Tensor, str]] = []
+    for name in ordered_names:
+        key = f"sha256_{name}"
+        expected = metadata.get(key)
+        if expected is None:
+            raise ValueError(f"verify_sha256 was requested but metadata has no {key!r}")
+        tensor = tensors[name]
+        if not isinstance(tensor, torch.Tensor):
+            continue
+        to_hash.append((name, tensor, str(expected)))
+
+    if len(to_hash) <= 1:
+        digests = [_tensor_sha256_zero_copy(t) for _, t, _ in to_hash]
+    else:
+        workers = min(len(to_hash), max(2, min(8, os.cpu_count() or 4)))
+        with ThreadPoolExecutor(max_workers=workers) as pool:
+            digests = list(pool.map(lambda item: _tensor_sha256_zero_copy(item[1]), to_hash))
+
+    for (name, _tensor, expected), digest in zip(to_hash, digests):
+        if digest != expected:
+            raise ValueError(
+                f"TrellisMX {name} sha256 {digest} does not match the "
+                f"metadata value {expected}"
+            )
 
 
 def _should_release_page_cache(device: torch.device | int | None = None) -> bool:
@@ -585,11 +954,11 @@ def release_trellismx_layer_page_cache(
     device: torch.device | int | None = None,
     collect_gc: bool = False,
 ) -> None:
-    """Drop clean sidecar pages after a consumer frees all mmap-backed payload tensors."""
+    """Drop clean sidecar pages cached by buffered fallback reads or manifest hashing after payload ingestion."""
     if not _should_release_page_cache(device):
         return
     if collect_gc:
-        # safe_open returns zero-copy mmap-backed CPU tensors; unmap before POSIX_FADV_DONTNEED.
+        # Reclaim cyclic references holding anonymous CPU buffers or fallback reads before POSIX_FADV_DONTNEED.
         gc.collect()
     from ignition.preparation.host_memory import release_page_cache
 
@@ -617,21 +986,8 @@ def load_trellismx_layer_payload(
             raise ValueError(f"TP=2->TP={target_world} reshard rank out of range: {rank}")
         p0 = source.root_dir / f"layer-{layer:03d}-rank-0.safetensors"
         p1 = source.root_dir / f"layer-{layer:03d}-rank-1.safetensors"
-        with safe_open(str(p0), framework="pt", device="cpu") as f0:
-            meta0 = dict(f0.metadata() or {})
-            t0 = {
-                k: f0.get_tensor(k)
-                for k in f0.keys()
-                if load_streams or not _is_weight_bank_key(k)
-            }
-        with safe_open(str(p1), framework="pt", device="cpu") as f1:
-            meta1 = dict(f1.metadata() or {})
-            t1 = {
-                k: f1.get_tensor(k)
-                for k in f1.keys()
-                if load_streams or not _is_weight_bank_key(k)
-            }
-        # Replicated entries in reshard_tp2_layer alias safe_open mmaps; consumers drop page cache after freeing them.
+        t0, meta0 = _load_safetensors_direct_cpu(p0, load_streams=load_streams)
+        t1, meta1 = _load_safetensors_direct_cpu(p1, load_streams=load_streams)
         return reshard_tp2_layer(
             t0,
             meta0,
@@ -646,30 +1002,30 @@ def load_trellismx_layer_payload(
     sidecar_path = source.root_dir / f"layer-{layer:03d}-rank-{rank}.safetensors"
     if not sidecar_path.is_file():
         raise FileNotFoundError(f"Missing DS41 TrellisMX sidecar: {sidecar_path}")
-    with safe_open(str(sidecar_path), framework="pt", device="cpu") as fh:
-        metadata = dict(fh.metadata() or {})
-        tp_val = metadata.get("tp_size", metadata.get("world_size"))
+
+    def _validate_native_metadata(meta: dict[str, str]) -> None:
+        tp_val = meta.get("tp_size", meta.get("world_size"))
         if tp_val != str(source.source_tp_size):
             raise ValueError(
                 f"TrellisMX sidecar {sidecar_path} declares tp_size={tp_val!r}, "
                 f"expected {source.source_tp_size!r}"
             )
-        if metadata.get("rank") != str(rank):
+        if meta.get("rank") != str(rank):
             raise ValueError(
-                f"TrellisMX sidecar {sidecar_path} declares rank={metadata.get('rank')!r}, "
+                f"TrellisMX sidecar {sidecar_path} declares rank={meta.get('rank')!r}, "
                 f"expected {str(rank)!r}"
             )
-        if metadata.get("layer") != str(layer):
+        if meta.get("layer") != str(layer):
             raise ValueError(
-                f"TrellisMX sidecar {sidecar_path} declares layer={metadata.get('layer')!r}, "
+                f"TrellisMX sidecar {sidecar_path} declares layer={meta.get('layer')!r}, "
                 f"expected {str(layer)!r}"
             )
-        cpu_tensors = {
-            k: fh.get_tensor(k)
-            for k in fh.keys()
-            if load_streams or not _is_weight_bank_key(k)
-        }
-    # Direct-load tensors stay mmap-backed until consumed; callers drop page cache after freeing them.
+
+    cpu_tensors, metadata = _load_safetensors_direct_cpu(
+        sidecar_path,
+        load_streams=load_streams,
+        validate_metadata=_validate_native_metadata,
+    )
     scales = _normalize_intermediate_scales(cpu_tensors, str(sidecar_path))
     cpu_tensors["intermediate_scales_fp16"] = scales
     if "slice_begin" not in metadata and "local_atom_begin" not in metadata:
@@ -679,12 +1035,14 @@ def load_trellismx_layer_payload(
     return cpu_tensors, metadata
 
 
-def ds41_inline_csf_options():
+def ds41_inline_csf_options(*, local_intermediate: int | None = None):
     from b12x.moe._shared.p8.options import GLM53_PER_EXPERT_SERVING_OPTIONS
 
+    aligned128 = True if local_intermediate is None else (int(local_intermediate) % 128 == 0)
     return dataclasses.replace(
         GLM53_PER_EXPERT_SERVING_OPTIONS,
-        csf_inline_scales=True,
+        csf_inline_scales=aligned128,
+        small_m_scheduler=aligned128,
     )
 
 
@@ -757,9 +1115,15 @@ def load_ds41_trellis_experts(
         )
     local_inter = global_intermediate_size // world_size
     cpu_tensors, metadata = load_trellismx_layer_payload(source, layer=layer, rank=rank)
+    has_all_sha256 = bool(cpu_tensors) and all(f"sha256_{k}" in metadata for k in cpu_tensors)
+    if (not source.needs_tp2_reshard) and has_all_sha256:
+        # Verify per-tensor digests on host buffers before GPU staging so prepare_trellismx_experts
+        # does not read multi-GiB weight banks back from GPU VMM to CPU or allocate bytes copies.
+        _verify_trellismx_tensor_sha256(cpu_tensors, metadata)
 
-    # Phase 1: Construct P8NativeTPMoE in an isolated per-layer transient pool, persist all fields
-    # (including w13_stream/w2_stream) into CoreStorage, then release the transient pool immediately.
+    # Construct P8NativeTPMoE in an isolated per-layer transient pool, persist all fields
+    # (including w13_stream/w2_stream) into CoreStorage, then release the transient pool.
+    p8_options = ds41_inline_csf_options(local_intermediate=local_inter)
     with layer_transient_scope():
         runtime = P8NativeTPMoE(
             P8TensorSource(cpu_tensors, metadata),
@@ -771,20 +1135,22 @@ def load_ds41_trellis_experts(
             hidden=hidden_size,
             intermediate=local_inter,
             swiglu_limit=float(swiglu_limit),
-            options=ds41_inline_csf_options(),
+            options=p8_options,
         )
         persist_p8_runtime_fields(runtime, include_streams=True)
         runtime.sidecar_manifest_sha256 = source.manifest_sha256
 
-    # Phase 2: Build temporary PreparedExperts bundle in a second isolated transient pool, persist
-    # its tiny metadata vectors (~30 KiB), attach runtime (adopting persistent runtime buffers),
-    # drop temporary expanded scales, and release the transient pool immediately.
+    # Build temporary PreparedExperts in a second isolated transient pool, moving only the
+    # small boundary vectors to device while keeping stream banks and scales on CPU so
+    # prepare_trellismx_experts avoids redundant stream H2D and GPU->CPU readbacks.
     with layer_transient_scope():
-        dev_payload = {k: v.to(device=device) for k, v in cpu_tensors.items()}
+        prep_payload = {
+            k: (v.to(device=device) if k in _PREPARED_BOUNDARY_DEVICE_KEYS else v)
+            for k, v in cpu_tensors.items()
+        }
         del cpu_tensors
-        has_all_sha256 = bool(dev_payload) and all(f"sha256_{k}" in metadata for k in dev_payload)
         prepared = prepare_trellismx_experts(
-            dev_payload,
+            prep_payload,
             metadata,
             num_experts=num_experts,
             hidden_size=hidden_size,
@@ -792,9 +1158,9 @@ def load_ds41_trellis_experts(
             top_k=top_k,
             device=device,
             global_intermediate_size=global_intermediate_size,
-            verify_sha256=(not source.needs_tp2_reshard) and has_all_sha256,
+            verify_sha256=False,
         )
-        del dev_payload
+        del prep_payload
         prepared = _persist_tiny_prepared_fields(prepared)
         attached = attach_trellismx_p8_runtime(prepared, runtime, backend=in_tree_p8_backend())
         del prepared

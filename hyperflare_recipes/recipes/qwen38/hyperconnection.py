@@ -11,7 +11,7 @@ from functools import partial
 
 import torch
 from b12x.norm.hyperconnection import api as hc
-from b12x.preparation import FrozenMapping, PreparationSession, PreparedCall
+from b12x.preparation import FrozenMapping, Plan, PreparationSession, PreparedCall
 
 from hyperflare_recipes.components.hyperconnection_combine import (
     CombineNormBenchmarkInputs,
@@ -42,7 +42,12 @@ from hyperflare_recipes.components.hyperconnection_combine import (
     warmup_tiled_combine_down_no_norm,
 )
 from hyperflare_recipes.components.hyperconnection_decode_pdl import (
+    DecodeCombineMixPdlBenchmarkInputs,
     launch_decode_combine_mix_pdl,
+    launch_decode_combine_mix_pdl_plan,
+    make_decode_combine_mix_pdl_query,
+    plan_decode_combine_mix_pdl,
+    prepare_decode_combine_mix_pdl_call,
     supports_decode_combine_mix_pdl,
     warmup_decode_combine_mix_pdl,
 )
@@ -97,28 +102,30 @@ def supports_sm121_hc_mxfp8_layer01(
     lowrank: int,
     device: torch.device,
 ) -> bool:
-    """Return True when Layer 0/1 SM121 H=2048, R=256 HC-MXFP8 fusion geometry matches."""
+    """Return True when Layer 0/1 SM121 HC-MXFP8 fusion geometry matches measured win bounds."""
     from hyperflare_recipes.components.hyperconnection_gate import _is_sm121
 
-    return (
-        _is_sm121(device)
-        and tokens >= 512
-        and tokens % 128 == 0
-        and hidden_size == 2048
-        and lowrank == 256
-    )
+    if not _is_sm121(device) or tokens % 128 != 0:
+        return False
+    if (hidden_size, lowrank) == (2048, 256):
+        return tokens >= 512
+    if (hidden_size, lowrank) == (2560, 320):
+        return tokens >= 2048
+    return False
 
 
 def embed_down_weff(module: torch.nn.Module) -> torch.Tensor:
-    """Retain one persistent BF16 folded [260, H] W_eff per immutable layer-0 mixer."""
+    """Retain one persistent BF16 folded [lowrank + 4, H] W_eff per immutable layer-0 mixer."""
     gain = normalization_gain(module)
     down_weight = packed_down_projection(module)
     device = gain.device
     cached = getattr(module, "_flare_embed_down_weff", None)
     if cached is None or cached.device != device:
         hidden_size = module.hidden_size
+        lowrank = int(module.input_mix_weight_down.weight.shape[0])
+        down_rows = lowrank + 4
         weff = (
-            down_weight[:260].float().view(260, 4, hidden_size)
+            down_weight[:down_rows].float().view(down_rows, 4, hidden_size)
             * gain.view(1, 4, hidden_size)
         ).sum(dim=1).to(torch.bfloat16).contiguous()
         cached = persistent_copy(weff)
@@ -146,7 +153,7 @@ class HyperconnectionScratch:
     @classmethod
     def allocate(cls, tokens: int, device: torch.device, *, projected=None,
                  block_input=None, lowrank: int = 320, hidden_size: int = 2560,
-                 full_lowrank: int | None = None) -> HyperconnectionScratch:
+                 full_lowrank: int | None = None, buffers=None) -> HyperconnectionScratch:
         if tokens <= 0:
             raise ValueError("hyperconnection token capacity must be positive")
         if hidden_size not in (2048, 2560):
@@ -158,6 +165,8 @@ class HyperconnectionScratch:
             raise ValueError(f"Qwen hyperconnection lowrank must be in {valid_lowranks}")
         residual_width = 4 * hidden_size
         def zeros(width):
+            if buffers is not None:
+                return buffers.zeros((tokens, width), torch.bfloat16)
             return torch.zeros((tokens, width), device=device, dtype=torch.bfloat16)
         normalized = zeros(residual_width)
         projected = zeros((lowrank + 4 + 15) // 16 * 16) if projected is None else projected
@@ -293,13 +302,13 @@ class PreparedHyperconnection:
                 emit_mxfp8_scale_rows=emit_mxfp8_scale_rows)
 
     @staticmethod
-    def _session_autotunes(session) -> bool:
+    def _session_autotune_effort(session) -> str:
         if session is None:
-            return False
+            return "off"
         effort = getattr(session, "autotune_effort", None)
         if effort is not None:
-            return effort != "off"
-        return bool(getattr(session, "autotune", False))
+            return str(getattr(effort, "value", effort))
+        return "default" if getattr(session, "autotune", False) else "off"
 
     @staticmethod
     def _declare_combine_contract(
@@ -339,10 +348,12 @@ class PreparedHyperconnection:
         register_finalizer(session, finalize)
 
     def prepare_combine_norm(self, following: PreparedHyperconnection, *,
-                             priming_state: torch.Tensor, session: PreparationSession,
+                             priming_state: torch.Tensor, session: PreparationSession | None,
                              name: str, fuse_mlp: bool = False,
                              allow_triton_combine_norm: bool = False,
-                             allow_combine_mix: bool = False) -> None:
+                             allow_combine_mix: bool = False,
+                             steer_rank: int = 0,
+                             steer_oblique: bool = False) -> None:
         if self.injection is None:
             raise ValueError("the final hyperconnection mixer has no residual injection")
         self.following = following
@@ -358,6 +369,9 @@ class PreparedHyperconnection:
         self._triton_tiled_combine_down_no_norm_mlp = None
         self._pdl_decode_combine_mix = None
         self._pdl_decode_combine_mix_mlp = None
+        self._fused_steering_rank = 0
+        eff_steer_rank = steer_rank if (not fuse_mlp and type(steer_rank) is int and steer_rank in (1, 2, 3)) else 0
+        eff_steer_oblique = bool(steer_oblique) if eff_steer_rank > 0 else False
         if (
             allow_combine_mix
             and isinstance(following.gate, PreparedHyperconnectionGate)
@@ -372,21 +386,55 @@ class PreparedHyperconnection:
                 has_next_injection=following.injection is not None,
             )
         ):
-            spec = warmup_decode_combine_mix_pdl(
-                tokens=combine_tokens,
-                hidden_size=self.hidden_size,
-                lowrank=following.lowrank,
-                has_next_injection=following.injection is not None,
-                fuse_mlp=fuse_mlp,
-                eps=following.eps,
-                device=device,
-            )
-            if fuse_mlp:
-                self._pdl_decode_combine_mix_mlp = spec
+            pdl_args = {
+                "tokens": combine_tokens,
+                "hidden_size": self.hidden_size,
+                "lowrank": following.lowrank,
+                "has_next_injection": following.injection is not None,
+                "fuse_mlp": fuse_mlp,
+                "device": device,
+                "steer_rank": eff_steer_rank,
+                "steer_oblique": eff_steer_oblique,
+            }
+            if session is None:
+                target = warmup_decode_combine_mix_pdl(**pdl_args, eps=following.eps)
             else:
-                self._pdl_decode_combine_mix = spec
+                query = make_decode_combine_mix_pdl_query(
+                    **pdl_args, autotune_effort=self._session_autotune_effort(session),
+                )
+                target = plan_decode_combine_mix_pdl(query, device=device, eps=following.eps)
+                weights = {
+                    "norm_gain": following.norm_gain,
+                    "w_down": following.down.weight,
+                    "w_up": following.gate.weight,
+                }
+
+                def benchmark_pdl(state):
+                    inputs = benchmark_resource(
+                        session, ("hc_decode_combine_mix_pdl", str(device), query),
+                        lambda: DecodeCombineMixPdlBenchmarkInputs(query, device, **weights),
+                    )
+                    # Layers share the fixture's activations, not its projection weights.
+                    return inputs.call(state, **weights)
+
+                declare(session, (target.request(
+                    name=name,
+                    prepare_call=partial(
+                        prepare_decode_combine_mix_pdl_call,
+                        residual=priming_state[:combine_tokens],
+                        block_out=self.scratch.block_input[:combine_tokens],
+                        injection=self.scratch.injection_logits[:combine_tokens],
+                        **weights,
+                    ),
+                    benchmark_call=benchmark_pdl,
+                ),))
+            if fuse_mlp:
+                self._pdl_decode_combine_mix_mlp = target
+            else:
+                self._pdl_decode_combine_mix = target
+                self._fused_steering_rank = eff_steer_rank
             return
-        autotune_active = self._session_autotunes(session)
+        autotune_active = self._session_autotune_effort(session) != "off"
         state_arg = priming_state[:combine_tokens]
         block_arg = self.scratch.block_input[:combine_tokens]
         inj_arg = self.scratch.injection_logits[:combine_tokens]
@@ -686,7 +734,7 @@ class PreparedHyperconnection:
             or not isinstance(self.gate, PreparedHyperconnectionGate)
             or not self.gate.outputs_mxfp8
             or self.down.weight.ndim != 2
-            or self.down.weight.shape[0] < 260
+            or self.down.weight.shape[0] < self.lowrank + 4
             or self.down.weight.shape[1] != 4 * self.hidden_size
             or self.down.weight.dtype != torch.bfloat16
             or not self.down.weight.is_contiguous()
@@ -937,18 +985,32 @@ class PreparedHyperconnection:
         )
         return combined, mixed, next_injection
 
-    def combine_mix_runtime(self, residual, block_output, injection):
-        pdl_spec = getattr(self, "_pdl_decode_combine_mix", None)
-        if pdl_spec is not None:
-            return launch_decode_combine_mix_pdl(
-                residual,
-                block_output,
-                injection,
-                self.following.norm_gain,
-                self.following.down.weight,
-                self.following.gate.weight,
-                spec=pdl_spec,
+    @property
+    def has_fused_steering(self) -> bool:
+        return bool(getattr(self, "_fused_steering_rank", 0))
+
+    def _launch_pdl_combine_mix(self, target, residual, block_output, injection, **kwargs):
+        args = (residual, block_output, injection, self.following.norm_gain,
+                self.following.down.weight, self.following.gate.weight)
+        if isinstance(target, Plan):
+            return launch_decode_combine_mix_pdl_plan(*args, plan=target, **kwargs)
+        return launch_decode_combine_mix_pdl(*args, spec=target, **kwargs)
+
+    def combine_mix_runtime(self, residual, block_output, injection, *, steering_tensors=None):
+        pdl_target = getattr(self, "_pdl_decode_combine_mix", None)
+        if pdl_target is not None:
+            sb, srb, svec, ts = (
+                steering_tensors if steering_tensors is not None else (None, None, None, None)
             )
+            return self._launch_pdl_combine_mix(
+                pdl_target, residual, block_output, injection,
+                steer_basis=sb,
+                steer_read_basis=srb,
+                steer_strength=svec,
+                steer_token_scale=ts,
+            )
+        if steering_tensors is not None:
+            raise ValueError("inline steering requires prepared PDL decode combine_mix")
         nn_spec = getattr(self, "_triton_tiled_combine_down_no_norm", None)
         if nn_spec is not None:
             return self._launch_no_norm_combine_mix(residual, block_output, injection, spec=nn_spec)
@@ -974,16 +1036,10 @@ class PreparedHyperconnection:
         )
 
     def combine_mix_mlp_runtime(self, residual, routed, shared_projected, shared_gate, injection):
-        pdl_spec = getattr(self, "_pdl_decode_combine_mix_mlp", None)
-        if pdl_spec is not None:
-            return launch_decode_combine_mix_pdl(
-                residual,
-                routed,
-                injection,
-                self.following.norm_gain,
-                self.following.down.weight,
-                self.following.gate.weight,
-                spec=pdl_spec,
+        pdl_target = getattr(self, "_pdl_decode_combine_mix_mlp", None)
+        if pdl_target is not None:
+            return self._launch_pdl_combine_mix(
+                pdl_target, residual, routed, injection,
                 shared_projected=shared_projected,
                 shared_gate=shared_gate,
             )

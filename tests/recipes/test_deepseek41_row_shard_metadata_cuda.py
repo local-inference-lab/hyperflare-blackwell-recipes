@@ -114,16 +114,21 @@ def _make_encoder_layer(
 
         if is_source:
             attn.run_shard_mla_wo_local = run_shard_local
-            attn.selectors = (
-                lambda iq, iw, page_table, length, active: (
-                    page_table[:, :4].to(torch.int32) + length[:, None]
-                ),
-            )
+
+            def _dma_selector(iq, iw, page_table, length, active, *, quantized=None, output=None, **kw):
+                selected = page_table[:, :4].to(torch.int32) + length[:, None]
+                if output is not None:
+                    output.zero_()
+                    output[:, :4].copy_(selected)
+                    return output
+                return selected
+
+            attn.selectors = (_dma_selector,)
         else:
             attn.run_shard_qkv_q = run_shard_local
             attn.selectors = ()
 
-        def attend_and_project(
+        def dma_attention(
             query,
             win_idx,
             win_len,
@@ -132,17 +137,15 @@ def _make_encoder_layer(
             indexed_lengths,
             page_table,
             window,
-            positions,
-            layer_angles,
         ):
             # Fold page_table and selected indices directly into the BF16 attention output so
             # any page-table or selection discrepancy alters final decoder outputs.
             pt_signal = page_table[:, :hidden].to(torch.float32) * 0.03125
             sel_signal = indexed_indices.to(torch.float32).sum(dim=-1, keepdim=True) * 0.015625
-            out = (query.squeeze(1).float() + pt_signal + sel_signal).to(torch.bfloat16)
-            return out, out
+            return (query.squeeze(1).float() + pt_signal + sel_signal).to(torch.bfloat16).unsqueeze(1)
 
-        attn._attend_and_project = attend_and_project
+        attn.attention = dma_attention
+        attn.output_projection = lambda attended, *, positions, cos_sin_cache: attended.squeeze(1)
         layer.attention = attn
 
         def fake_attn_hc(src, *, pre_mix, pre_out):

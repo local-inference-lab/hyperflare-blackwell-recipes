@@ -14,8 +14,7 @@ import triton
 from b12x._lib.compile_plan import _NATIVE_JITS, load_programs
 from b12x._lib.compile_pool import CompileJob
 from b12x._lib.program_cache import program_cache
-from b12x._lib.utils.device import get_active_sm_count
-from b12x.preparation import PreparedCall
+from b12x.preparation import PreparedCall, get_active_sm_count
 from b12x.preparation.types import plan_from_handle, require_prepared
 
 from hyperflare_recipes.components.megamoe_kernel import initialize
@@ -505,6 +504,9 @@ class _State:
                         q.post_norm_eps,
                     )
             else:
+                prefill_sms = int(get_active_sm_count(output.device))
+                if 0 < q.compute_sm_count < prefill_sms:
+                    prefill_sms = q.compute_sm_count
                 mod.run_prefill_down(
                     w_hbm,
                     w_host,
@@ -524,6 +526,7 @@ class _State:
                     q.prefill_block_m,
                     q.post_norm_eps,
                     ws.v_buf,
+                    prefill_sms,
                 )
 
 

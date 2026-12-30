@@ -213,7 +213,7 @@ def compile_splitk_router(payload, tactic, ordinal):
             Int32(1),
             Int64(query.hidden),
             Int64(query.hidden),
-            current_cuda_stream(),
+            current_cuda_stream(ordinal),
             compile_spec=KernelCompileSpec.from_key(
                 "flare.inkling2_splitk_router_gemv",
                 2,
@@ -257,29 +257,33 @@ class SplitKRouterState:
         from b12x._lib.utils.pointers import make_ptr
 
         source, weight, bias, partials, ids, weights, valid_tokens = tensors
-        run_compiled(
-            self.programs["gemv"],
-            (
-                make_ptr(BFloat16, source.data_ptr(), cute.AddressSpace.gmem, assumed_align=16),
-                make_ptr(BFloat16, weight.data_ptr(), cute.AddressSpace.gmem, assumed_align=16),
-                make_ptr(Float32, partials.data_ptr(), cute.AddressSpace.gmem, assumed_align=16),
-                Int32(source.shape[0]),
-                Int64(source.stride(0)),
-                Int64(weight.stride(0)),
-                current_cuda_stream(),
-            ),
-        )
-        self.programs["reduce"][(self.query.tokens, 1, 1)](
-            partials,
-            bias,
-            ids,
-            weights,
-            valid_tokens,
-            ids.stride(0),
-            weights.stride(0),
-            self.query.route_scale,
-            source.shape[0],
-        )
+        target = torch.device(source.device)
+        if target.type != "cuda":
+            raise ValueError(f"inkling2_splitk_router requires CUDA tensors, got {target!r}")
+        with torch.cuda.device(target):
+            run_compiled(
+                self.programs["gemv"],
+                (
+                    make_ptr(BFloat16, source.data_ptr(), cute.AddressSpace.gmem, assumed_align=16),
+                    make_ptr(BFloat16, weight.data_ptr(), cute.AddressSpace.gmem, assumed_align=16),
+                    make_ptr(Float32, partials.data_ptr(), cute.AddressSpace.gmem, assumed_align=16),
+                    Int32(source.shape[0]),
+                    Int64(source.stride(0)),
+                    Int64(weight.stride(0)),
+                    current_cuda_stream(target),
+                ),
+            )
+            self.programs["reduce"][(self.query.tokens, 1, 1)](
+                partials,
+                bias,
+                ids,
+                weights,
+                valid_tokens,
+                ids.stride(0),
+                weights.stride(0),
+                self.query.route_scale,
+                source.shape[0],
+            )
 
 
 @torch.library.custom_op(

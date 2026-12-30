@@ -12,10 +12,10 @@ from ignition.components.state_transfer import PreparedStateTransfer
 class PreparedMaintenance:
     def __init__(self, mode, requests, pool, commands, inputs, records, frame, sequence, *,
                  runtime, coordinator, session, name, capacity=4, admission_buffers=None, draft_tables=None,
-                 page_tokens=256):
+                 page_tokens=256, include_draft_context=False):
         self.pool, self.commands, self.tables, self.draft_tables = pool, commands, inputs.page_tables, draft_tables
         self.requests, self.state_rows = requests, inputs.request_state_rows
-        self.page_tokens = page_tokens
+        self.page_tokens, self.include_draft_context = page_tokens, include_draft_context
         transfer = self._transfer()
         if mode == "snapshot":
             slots, epochs, count = inputs.row_slot_ids, inputs.row_generations, inputs.live_rows
@@ -38,7 +38,8 @@ class PreparedMaintenance:
             page_tokens=self.page_tokens, state_rows=self.state_rows, requests=self.requests,
             trailing_pages=() if self.draft_tables is None else self.pool.draft_pages(), trailing_tables=self.draft_tables,
             excluded_regions=tuple(r.name for r in self.pool.layout.regions
-                                   if self.draft_tables is None and r.name.startswith("draft.")))
+                                   if (self.draft_tables is None and r.name.startswith("draft."))
+                                   or (not self.include_draft_context and r.name.startswith("draft") and not r.name.startswith("draft."))))
 
     def rebind_pages(self, pages):
         """Copy partial pages of the continuation pool's current page pools."""

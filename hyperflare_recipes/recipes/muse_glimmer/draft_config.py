@@ -72,13 +72,15 @@ class DraftConfig:
         if any(name not in d or d[name] != value for name, value in options.items()):
             raise ValueError("unsupported Muse-Glimmer DFlash-2 projector, selector, or context geometry")
         qcfg = text.get("quantization_config")
-        if (
+        if qcfg is not None and (
             not isinstance(qcfg, dict)
             or qcfg.get("quant_method") != "modelopt"
             or qcfg.get("quant_algo") != "W4A16_NVFP4"
             or qcfg.get("group_size") != 16
         ):
-            raise ValueError("Muse Glimmer DFlash2 requires ModelOpt W4A16_NVFP4 groups of 16")
+            raise ValueError(
+                "Muse Glimmer DFlash2 requires unquantized BF16 or ModelOpt W4A16_NVFP4 groups of 16"
+            )
         if d.get("output_multiplier", 1.0) != 1.0 or d.get("final_logit_softcapping") is not None:
             raise ValueError("Muse Glimmer DFlash2 requires unscaled draft logits")
         if (
@@ -112,7 +114,7 @@ class DraftConfig:
 
     @property
     def is_nvfp4(self) -> bool:
-        return True
+        return isinstance(self.text.get("quantization_config"), dict)
 
     @property
     def attention(self) -> DraftAttentionGeometry:

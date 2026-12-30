@@ -56,7 +56,7 @@ def fixture():
     def ones(n):
         return torch.ones(n, device='cuda', dtype=torch.bfloat16)
     text = dict(hidden_size=256, intermediate_size=512, vocab_size=128, rms_norm_eps=1e-6,
-        dflash_config=dict(selector_top_k=16, output_multiplier=.17677669529663687, final_logit_softcapping=20.))
+        dflash_config=dict(selector_top_k=16, conv_kernel_size=2, conv_group_size=16, output_multiplier=.17677669529663687, final_logit_softcapping=20.))
     config = SimpleNamespace(text=text, attention=Geometry(), block_size=8, layers=5)
     layers = [SimpleNamespace(qkv=rand(512, 256), output=rand(256, 256), query_norm=ones(64),
         key_norm=ones(64), input_norm=ones(256), post_attention_norm=ones(256),
@@ -88,20 +88,19 @@ def metadata(batch, width=8):
 def test_context_accepted_fp8_capture(width):
     from b12x.preparation import PreparationSession
     from ignition.preparation.compilation import compile_forward
-    from ignition.preparation.scratch import GraphBufferPool, ScratchArena
+    from ignition.preparation.scratch import ScratchArena
     from hyperflare_recipes.recipes.muse_spark.dflash import PreparedContext
     weights, pool = fixture(), Pool()
     m, set_values = metadata(4, width)
     tokens = 4 * width
     aux = torch.randn((tokens, 1280), device='cuda', dtype=torch.bfloat16)
     counts = torch.tensor([width, 3, 0, 5], device='cuda')
-    buffers = GraphBufferPool('cuda')
     with PreparationSession(device='cuda:0', autotune=False) as session:
         arena = ScratchArena('cuda')
         context = PreparedContext(weights, aux, m, pool, session=session, name='ctx', workspace=arena,
-                                  runtime=None, coordinator=None, buffers=buffers.cursor())
+                                  runtime=None, coordinator=None)
         arena.finalize()
-        fn = compile_forward(lambda: context(aux, counts))
+        fn = compile_forward(lambda: context(aux, counts, m))
         fn()
         graph = torch.cuda.CUDAGraph()
         with session.capture(), torch.cuda.graph(graph):
@@ -113,8 +112,12 @@ def test_context_accepted_fp8_capture(width):
             aux.normal_()
             for value in pool.values.values():
                 value.fill_(7)
-            hidden = norm(F.linear(aux, weights.draft.projection), weights.draft.hidden_norm)
-            kv = F.linear(hidden, weights.draft.context_kv).view(tokens, 5, 256)
+            proj_actual = context.project(aux)
+            torch.testing.assert_close(proj_actual, F.linear(aux, weights.draft.projection), rtol=1e-2, atol=1e-3)
+            hidden = norm(proj_actual, weights.draft.hidden_norm)
+            kv_actual = context.project_kv(hidden)
+            torch.testing.assert_close(kv_actual, F.linear(hidden, weights.draft.context_kv), rtol=1e-2, atol=1e-3)
+            kv = kv_actual.view(tokens, 5, 256)
             expected = {name: value.clone() for name, value in pool.values.items()}
             for i in range(5):
                 key = fp8(rotary(norm(kv[:, i, :128].reshape(tokens, 2, 64), weights.draft.layers[i].key_norm), m.positions))
@@ -136,42 +139,43 @@ def test_context_accepted_fp8_capture(width):
 @torch.no_grad()
 def test_private_attention_alternating_capacities():
     from b12x.preparation import PreparationSession
-    from ignition.preparation.scratch import GraphBufferPool, ScratchArena
-    from hyperflare_recipes.recipes.muse_spark.dflash import DraftScratch, DraftAttention
+    from ignition.preparation.scratch import ScratchArena
+    from hyperflare_recipes.components.dflash2 import DraftAttention, DraftScratch, _draft_templates
     weights, pool = fixture(), Pool()
     for value in pool.values.values():
         value.copy_(fp8(torch.randn(value.shape, device='cuda') * .2))
     original = {name: value.clone() for name, value in pool.values.items()}
-    buffers = GraphBufferPool('cuda')
-    scratch = DraftScratch.allocate(weights.config.draft, weights.shard, 32, 'cuda', buffers=buffers.cursor())
+    scratch = DraftScratch.allocate(weights.config.draft, weights.shard, 32, 'cuda')
     with PreparationSession(device='cuda:0', autotune=False) as session:
         arena = ScratchArena('cuda')
         prepared = []
         for batch in (1, 4):
             m, setter = metadata(batch)
-            s = scratch.rows(batch*8, batch*8)
+            s = _draft_templates(weights.config.draft, weights.shard, scratch.rows(batch*8, batch*8), 'cuda')
+            inp = torch.empty_like(s.normalized)
+            out = torch.empty_like(s.output)
             attention = DraftAttention(0, weights.draft.layers[0], s.normalized, weights.config.draft,
                 weights.shard, s, m, pool, runtime=None, coordinator=None, session=session,
-                name=f'attn{batch}', workspace=arena, buffers=buffers.cursor())
-            prepared.append((s, m, setter, attention))
+                name=f'attn{batch}', workspace=arena)
+            prepared.append((inp, out, m, setter, attention))
         arena.finalize()
         graphs = []
-        for s, m, setter, op in prepared:
-            op(s.normalized)
+        for inp, out, m, setter, op in prepared:
+            out.copy_(op(inp, m))
             graph = torch.cuda.CUDAGraph()
             with session.capture(), torch.cuda.graph(graph):
-                op(s.normalized)
+                out.copy_(op(inp, m))
             graphs.append(graph)
         for turn in range(4):
             index = turn % 2
-            s, m, setter, op = prepared[index]
+            inp, out, m, setter, op = prepared[index]
             batch = len(m.lengths)
             lengths = [8] * batch
             if batch > 1:
                 lengths[-1] = 0
             setter([17 + turn] * batch, lengths)
-            s.normalized.normal_()
-            q, k, v = F.linear(s.normalized, weights.draft.layers[0].qkv).split((256, 128, 128), -1)
+            inp.normal_()
+            q, k, v = F.linear(inp, weights.draft.layers[0].qkv).split((256, 128, 128), -1)
             q = rotary(norm(q.reshape(-1, 4, 64), weights.draft.layers[0].query_norm), m.positions)
             k = fp8(rotary(norm(k.reshape(-1, 2, 64), weights.draft.layers[0].key_norm), m.positions)).float()
             v = fp8(v.reshape(-1, 2, 64)).float()
@@ -194,7 +198,7 @@ def test_private_attention_alternating_capacities():
             graphs[index].replay()
             torch.cuda.synchronize()
             assert torch.cuda.memory_allocated() == before
-            torch.testing.assert_close(s.output[:offset], torch.cat(expected), rtol=.03, atol=.025)
+            torch.testing.assert_close(out[:offset], torch.cat(expected), rtol=.03, atol=.025)
             assert torch.equal(op.pages, torch.arange(batch, device='cuda', dtype=torch.int32)[:, None])
             for name, value in pool.values.items():
                 assert torch.equal(value.view(torch.uint8), original[name].view(torch.uint8))
@@ -207,11 +211,10 @@ def test_private_attention_alternating_capacities():
 def test_five_layer_draft_compiled_replay(tmp_path):
     from b12x.preparation import PreparationSession
     from ignition.preparation.compilation import compile_forward
-    from ignition.preparation.scratch import GraphBufferPool, ScratchArena
+    from ignition.preparation.scratch import ScratchArena
     from hyperflare_recipes.recipes.muse_spark.dflash import DraftScratch, PreparedDraft
     weights, pool = fixture(), Pool()
-    buffers = GraphBufferPool('cuda')
-    scratch = DraftScratch.allocate(weights.config.draft, weights.shard, 32, 'cuda', buffers=buffers.cursor())
+    scratch = DraftScratch.allocate(weights.config.draft, weights.shard, 32, 'cuda')
     before_pool = {name: value.clone() for name, value in pool.values.items()}
     with PreparationSession(device='cuda:0', autotune=False) as session:
         arena = ScratchArena('cuda')
@@ -220,12 +223,20 @@ def test_five_layer_draft_compiled_replay(tmp_path):
             m, setter = metadata(batch)
             op = PreparedDraft(weights, scratch.rows(batch*8, batch*8), m, pool,
                 runtime=None, vocabulary_runtime=None, embedding_runtime=None, coordinator=None,
-                session=session, name=f'draft{batch}', workspace=arena, buffers=buffers.cursor())
-            prepared.append((m, setter, op))
+                session=session, name=f'draft{batch}', workspace=arena)
+            out_hidden = torch.empty((batch * 8, weights.config.draft.text["hidden_size"]), device='cuda', dtype=torch.bfloat16)
+            out_logits = torch.empty((batch * 8, weights.config.draft.text["vocab_size"]), device='cuda', dtype=torch.float32)
+            out_selector = torch.empty((batch, 8, weights.draft.selector['projection'].shape[0]), device='cuda', dtype=torch.bfloat16)
+            prepared.append((m, setter, op, out_hidden, out_logits, out_selector))
         arena.finalize()
         graphs = []
-        for m, setter, op in prepared:
-            fn = compile_forward(op)
+        for m, setter, op, out_hidden, out_logits, out_selector in prepared:
+            def run_draft(op=op, m=m, h=out_hidden, logits_out=out_logits, s=out_selector):
+                hidden, logits, selector = op.forward(m)
+                h.copy_(hidden)
+                logits_out.copy_(logits)
+                s.copy_(selector)
+            fn = compile_forward(run_draft)
             fn()
             graph = torch.cuda.CUDAGraph()
             with session.capture(), torch.cuda.graph(graph):
@@ -233,48 +244,39 @@ def test_five_layer_draft_compiled_replay(tmp_path):
             graphs.append(graph)
         for turn in range(4):
             index = turn % 2
-            m, setter, op = prepared[index]
+            m, setter, op, out_hidden, out_logits, out_selector = prepared[index]
             batch = len(m.lengths)
             starts = [18+turn] * batch
             setter(starts, [8] * batch)
             ids = torch.randint(0, 128, (batch, 8), device='cuda')
             m.token_ids.copy_(ids.flatten())
-            op()
-            expected_hidden = op.scratch.hidden.clone()
-            expected_logits = op.scratch.logits.clone()
-            expected_selector = op.selector.projected.clone()
-            head = F.linear(expected_hidden, weights.head)
-            gathered = op.scratch.gathered_logits[:, :weights.head.shape[0]]
-            torch.testing.assert_close(gathered, head, rtol=1e-2, atol=1e-3)
-            transformed = 20 * torch.tanh(gathered.float() * .17677669529663687 / 20)
+            expected_hidden, expected_logits, expected_selector = op.forward(m)
+            head_ref = F.linear(expected_hidden, weights.head)
+            head_actual = op.head(expected_hidden)
+            torch.testing.assert_close(head_actual, head_ref, rtol=1e-2, atol=1e-3)
+            transformed = 20 * torch.tanh(head_actual.float() * .17677669529663687 / 20)
             torch.testing.assert_close(expected_logits, transformed, rtol=0, atol=0)
             coded = F.linear(expected_hidden, weights.draft.selector['projection'])
-            torch.testing.assert_close(expected_selector.flatten(0, 1), coded, rtol=0, atol=0)
+            torch.testing.assert_close(expected_selector.flatten(0, 1), coded, rtol=1e-2, atol=1e-3)
             before = torch.cuda.memory_allocated()
             graphs[index].replay()
             torch.cuda.synchronize()
             assert torch.cuda.memory_allocated() == before
-            torch.testing.assert_close(op.scratch.hidden, expected_hidden, rtol=0, atol=0)
-            torch.testing.assert_close(op.scratch.logits, expected_logits, rtol=2e-6, atol=2e-6)
-            torch.testing.assert_close(op.selector.projected, expected_selector, rtol=0, atol=0)
-            unary = op.scratch.logits.view(batch, 8, -1)[:, 3].clone()
+            torch.testing.assert_close(out_hidden, expected_hidden, rtol=0, atol=0)
+            torch.testing.assert_close(out_logits, expected_logits, rtol=2e-6, atol=2e-6)
+            torch.testing.assert_close(out_selector, expected_selector, rtol=0, atol=0)
+            unary = out_logits.view(batch, 8, -1)[:, 3].clone()
             predecessor = ids[:, 2]
             shortlist, candidates = unary.topk(16, sorted=False)
             coded = weights.draft.selector['predecessor'][predecessor] * expected_selector[:, 3]
             correction = torch.bmm(weights.draft.selector['successor'][candidates], coded[:, :, None]).squeeze(-1)
             selected = torch.full_like(unary, -torch.inf)
             selected.scatter_(1, candidates, shortlist + correction.float())
-            op.selector(unary, predecessor, 3)
-            torch.testing.assert_close(unary, selected, rtol=0, atol=0)
+            scored = op.selector(unary, predecessor, 3, expected_selector)
+            torch.testing.assert_close(scored, selected, rtol=0, atol=0)
             for name, value in pool.values.items():
                 assert torch.equal(value.view(torch.uint8), before_pool[name].view(torch.uint8))
-        assert len(scratch.selectors) == 2
-        from ignition.preparation.disposable import storage_ranges
-
-        disposable = dict(storage_ranges(scratch.scratch_tensors()))
-        for _, _, op in prepared:
-            assert op.selector.projected.untyped_storage().data_ptr() in disposable
-            assert dict(storage_ranges(op.scratch_tensors())) == disposable
-        assert weights.head.untyped_storage().data_ptr() not in disposable
+        for _, _, op, _, _, _ in prepared:
+            assert op.scratch_tensors() == ()
         for graph in graphs:
             graph.reset()

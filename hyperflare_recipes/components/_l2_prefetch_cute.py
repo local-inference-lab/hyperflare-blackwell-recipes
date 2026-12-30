@@ -310,27 +310,30 @@ def l2_prefetch_process_key(device_index: int) -> tuple[object, ...]:
 @program_cache
 def get_l2_prefetch_launcher(device_index: int) -> Callable[..., None]:
     """Compile and cache the standalone paced TMA L2 weight prefetch launcher."""
-    process_key = l2_prefetch_process_key(device_index)
-    del device_index
+    if isinstance(device_index, bool) or int(device_index) < 0:
+        raise ValueError(f"l2_prefetch_tma requires a non-negative CUDA device index, got {device_index!r}")
+    ordinal = int(device_index)
+    process_key = l2_prefetch_process_key(ordinal)
     launch = L2WeightPrefetchLaunch()
     cache_key = ("l2_prefetch_tma", PREFETCH_CHUNK_BYTES)
     raise_if_kernel_resolution_frozen(
         "cute.compile", target=launch, cache_key=cache_key
     )
-    raw = b12x_compile(
-        launch,
-        make_ptr(Uint8, 16, cute.AddressSpace.gmem, assumed_align=16),
-        Int64(0),
-        make_ptr(Uint8, 16, cute.AddressSpace.gmem, assumed_align=16),
-        Int64(0),
-        make_ptr(Uint8, 16, cute.AddressSpace.gmem, assumed_align=16),
-        Int64(0),
-        Uint64(DEFAULT_SIDE_PACE_NS),
-        Uint64(0),
-        Int32(DEFAULT_SIDE_GRID_X),
-        current_cuda_stream(),
-        compile_spec=KernelCompileSpec.from_key("comm.l2_prefetch_tma", 1, cache_key),
-    )
+    with torch.cuda.device(ordinal):
+        raw = b12x_compile(
+            launch,
+            make_ptr(Uint8, 16, cute.AddressSpace.gmem, assumed_align=16),
+            Int64(0),
+            make_ptr(Uint8, 16, cute.AddressSpace.gmem, assumed_align=16),
+            Int64(0),
+            make_ptr(Uint8, 16, cute.AddressSpace.gmem, assumed_align=16),
+            Int64(0),
+            Uint64(DEFAULT_SIDE_PACE_NS),
+            Uint64(0),
+            Int32(DEFAULT_SIDE_GRID_X),
+            current_cuda_stream(ordinal),
+            compile_spec=KernelCompileSpec.from_key("comm.l2_prefetch_tma", 1, cache_key),
+        )
 
     def run(
         pf0_address: int,
@@ -373,18 +376,19 @@ def get_l2_prefetch_launcher(device_index: int) -> Callable[..., None]:
             return
         eff_pf1 = pf1_addr_i if pf1_nb_i > 0 else pf0_addr_i
         eff_pf2 = pf2_addr_i if pf2_nb_i > 0 else pf0_addr_i
-        raw(
-            make_ptr(Uint8, pf0_addr_i, cute.AddressSpace.gmem, assumed_align=16),
-            Int64(pf0_nb_i),
-            make_ptr(Uint8, eff_pf1, cute.AddressSpace.gmem, assumed_align=16),
-            Int64(pf1_nb_i),
-            make_ptr(Uint8, eff_pf2, cute.AddressSpace.gmem, assumed_align=16),
-            Int64(pf2_nb_i),
-            Uint64(pace_i),
-            Uint64(max_i),
-            Int32(grid_i),
-            current_cuda_stream(),
-        )
+        with torch.cuda.device(ordinal):
+            raw(
+                make_ptr(Uint8, pf0_addr_i, cute.AddressSpace.gmem, assumed_align=16),
+                Int64(pf0_nb_i),
+                make_ptr(Uint8, eff_pf1, cute.AddressSpace.gmem, assumed_align=16),
+                Int64(pf1_nb_i),
+                make_ptr(Uint8, eff_pf2, cute.AddressSpace.gmem, assumed_align=16),
+                Int64(pf2_nb_i),
+                Uint64(pace_i),
+                Uint64(max_i),
+                Int32(grid_i),
+                current_cuda_stream(ordinal),
+            )
 
     run._process_key = process_key
     if not planning():
@@ -424,9 +428,17 @@ def launch_l2_prefetch_tma(
             raise ValueError(
                 f"l2_prefetch_tma tensors must share device {pf0.device}, got {extra.device}"
             )
+    ordinal = int(torch.cuda.current_device() if pf0.device.index is None else pf0.device.index)
     if launcher is None:
-        ordinal = int(torch.cuda.current_device() if pf0.device.index is None else pf0.device.index)
-        launcher = get_l2_prefetch_launcher(ordinal)
+        with torch.cuda.device(ordinal):
+            launcher = get_l2_prefetch_launcher(ordinal)
+    else:
+        launcher_key = getattr(launcher, "_process_key", None)
+        expected_key = l2_prefetch_process_key(ordinal)
+        if launcher_key is not None and launcher_key != expected_key:
+            raise ValueError(
+                f"l2_prefetch_tma launcher prepared for {launcher_key} cannot run on cuda:{ordinal}"
+            )
     launcher(
         int(pf0.data_ptr()),
         int(pf0.nbytes),

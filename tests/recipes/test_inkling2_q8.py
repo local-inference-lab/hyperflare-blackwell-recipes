@@ -158,6 +158,30 @@ def test_q8_conversion_rejects_geometry_its_blocks_cannot_hold(shape):
         quantize_bf16_linear_as_q8_0(torch.zeros(shape, dtype=torch.bfloat16, device="cuda"))
 
 
+@requires_cuda
+def test_q8_conversion_chunked_rejects_nonfinite_and_fp16_scale_overflow():
+    from hyperflare_recipes.components.weights import quantize_bf16_linear_as_q8_0
+
+    # Non-finite weight in first or last chunk fails closed.
+    for bad_row, bad_val in ((0, float("nan")), (63, float("inf"))):
+        weight = torch.zeros((64, 128), dtype=torch.bfloat16, device="cuda")
+        weight[bad_row, 5] = bad_val
+        with pytest.raises(ValueError, match="finite BF16 weights"):
+            quantize_bf16_linear_as_q8_0(weight, chunk_rows=16)
+
+    # Finite BF16 weight whose amax/127 exceeds FP16 max (65504) in the final chunk fails closed.
+    overflow = torch.zeros((64, 128), dtype=torch.bfloat16, device="cuda")
+    overflow[63, 0] = 1.0e7
+    with pytest.raises(ValueError, match="block scales representable in FP16"):
+        quantize_bf16_linear_as_q8_0(overflow, chunk_rows=16)
+
+    # Non-finite source takes precedence over FP16 scale overflow across chunks.
+    both = overflow.clone()
+    both[0, 3] = float("nan")
+    with pytest.raises(ValueError, match="finite BF16 weights"):
+        quantize_bf16_linear_as_q8_0(both, chunk_rows=16)
+
+
 @pytest.mark.skipif(not _has_sm120_device(), reason="requires an SM120/SM121 device")
 def test_scratch_audit_classifies_a_weight_only_projection(monkeypatch):
     from b12x.gemm.blockscaled._iq2_xs import BlockQuantLinearWeight

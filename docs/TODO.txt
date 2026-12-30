@@ -1,20 +1,27 @@
-[ ] Qualify `nemotron_parse` (`nvidia/Nemotron-3.5-Parse`) on SM103 and SM121
-    (non-FP8-TMA ViT fallback) and collapse temporary compatibility probes
-    (`_RECIPE_SUPPORTS_MATCHES_CONFIG` and `getattr(p, "NEMOTRON_PARSE_IMAGE_*", None)`)
-    now that `NVIDIA/hyperflare-inference#1297` has landed.
+[ ] Qualify `nemotron_parse` (`nvidia/Nemotron-3.5-Parse`) with Layer-3
+    `ignition export` and live `flare run` on SM103 (non-FP8-TMA ViT fallback)
+    and SM121 (including `--online-mxfp8` FP8-TMA ViT scopes; Layer-2 SM121
+    CUDA parity and `CUDAGraph` replay are verified, while full checkpoint
+    export and serving were blocked by the absence of a local
+    `nvidia/Nemotron-3.5-Parse` checkpoint on the GB10 host), and collapse
+    temporary compatibility probes (`_RECIPE_SUPPORTS_MATCHES_CONFIG` and
+    `getattr(p, "NEMOTRON_PARSE_IMAGE_*", None)`) now that
+    `NVIDIA/hyperflare-inference#1297` has landed.
 
-[ ] Qualify `dots_ocr` (`dots-studio/dots.mocr`, BF16 and `--online-mxfp8`) on
-    SM121 (GB10), SM103 (GB300, verifying fallback from SM12x fused MXFP8
+[ ] Qualify `dots_ocr` (`dots-studio/dots.mocr`) with `--online-mxfp8` on SM121
+    (GB10). See `docs/models/dots_ocr.md` for the BF16 configuration.
+    Qualify BF16 and MXFP8 on SM103 (GB300, verifying fallback from SM12x fused MXFP8
     projections, decode megakernel, and SM120 FP8 vision attention), CUDA Green
     Context partitioned SM serving (verifying runtime `clamp_largest_axis` down
     to `min_compute_sms=2`), and `--reuse-weights` core rebuilds. Single-GPU
-    SM120 export, `qualify/disposable_replay.py`, 5-graph compiled-vs-uncompiled
-    graph replay parity, and live `flare run` serving are qualified.
+    export, disposable replay and live `flare run` image serving are qualified
+    on SM120 (BF16 and MXFP8) and SM121 (BF16). SM120 also passed five-graph
+    replay parity checks between compiled and uncompiled execution.
 
 [ ] Qualify Qwen video input (`video_url` / `<|video_pad|>` token `248057`)
     via GPU core export (`ignition export`) and native `flare run` serving
-    across `qwen38`, `qwen4_35b`, `qwen38_dense`, `qwen35_dense`, and
-    `qwen35_08b`, including `--mixed-prefill` video prompts on dense cores.
+    across `qwen38`, `qwen4_35b`, `qwen38_dense`, `qwen35_9b`, `qwen35_dense`,
+    and `qwen35_08b`, including `--mixed-prefill` video prompts on dense cores.
     Remove once hardware GPU export and native video serving pass on SM120
     or SM121.
 
@@ -24,17 +31,49 @@
     to `tests/frontend/prepare_templates.py` in `NVIDIA/hyperflare-inference`
     so the offline template-patch CI deselect can be removed.
 
+[ ] Qualify `ovis_ocr3` (`ATH-MaaS/OvisOCR3`) quantized `--online-mxfp8`
+    serving with FP8 KV on SM121 via full-checkpoint `ignition export` and
+    live `flare run` (Layer-2 SM121 eager-versus-compiled and reduced-grid
+    bitwise repeatability pass in
+    `test_ovis_ocr3_megakernel_torch_compile_fullgraph` and
+    `test_ovis_ocr3_megakernel_parity_and_reduced_grid_clamp`; Layer-3
+    export and serving remain blocked on a local `ATH-MaaS/OvisOCR3`
+    checkpoint on GB10). See `docs/models/ovis_ocr3.md` for BF16 serving.
+
+[ ] Qualify remaining Gemma 4 E4B audio checkpoints (`gemma-4-e4b`,
+    `gemma-4-e4b-nvfp4`) end to end via real-checkpoint `ignition export` and
+    live `flare run` serving (`gemma-4-e2b` real-checkpoint SM120 export and
+    live serving pass against `NVIDIA/hyperflare-inference#1318`), and evaluate
+    multi-turn audio support and bucketed audio graph capacities (e.g. 5 s /
+    15 s / 30 s).
+
 [ ] Complete GPU core export and native `flare run` replay for remaining
     unqualified recipes: Step-5 (uncompressed and CSF `scale_scratch`), Ergo,
-    Gemma 4, Inkling 2, Muse Spark, MiniMax M3 (uncompressed and CSF), MiMo V2
+    Gemma 4 (including single-token Triton GeGLU MoE route-binning elision
+    before/after exported-core decode latency qualification on SM120/SM121),
+    Inkling 2, Muse Spark, MiniMax M3 (uncompressed and CSF), MiMo V2
     (text, vision, and DFlash), Nemotron H, Qwen3.8 Dense, Kimi K3, and
     DeepSeek V4.1 (resident TP4 and TrellisMX tiered MoE offload). Qwen3.8
     Flash TP2 (DFlash2, CSF, and online MXFP8 all-scope) passes full SM120
     export and live `flare run` serving on `ignition@86018cf1` and
     `flashinfer-python@0ac499ae`.
 
+[ ] Qualify `PreparedBF16Experts` single-token route-binning elision
+    (`hyperflare_recipes/components/bf16_experts.py`, used by `muse_spark` and
+    `glm54`) through full `ignition export` and `flare run` decode latency
+    checks on SM120 and SM121 once Muse Spark and GLM-5.4 BF16-expert
+    checkpoints are available. Close when exported-core serving completes
+    without numerical or decode-latency regression.
+
 [ ] Qualify standalone resident `deepseek-v4.1-flash` TP3 end to end with
     at most 100 GiB per rank: export the core and serve it with `flare run`.
+
+[ ] Qualify DeepSeek V4.1 `--trellismx-duo-layout local512` on 96 GiB SM120
+    GPUs: run cold-cache `ignition export` and live `flare run` for TP2
+    resident (with and without DCP=2) and unified LCM=2 TP1/TP2 offload,
+    verifying dormant-stream hibernation with pending `moe.decode` and
+    `decode.persistent` requests. Remove once all four deployments pass native
+    serving checks.
 
 [ ] Compare Inkling 2 effort-zero generation with the canonical target using
     the static NVFP4 checkpoint. Native TP4 emits analysis in content_text and
@@ -84,6 +123,20 @@
     PackedProjectionQuery.mode chooses quantized activations from output width.
     Trace affected recipes and validate on SM103 before changing the shared path.
 
+[ ] Complete remaining multi-ordinal CUDA device scoping across SM103 callers,
+    sibling extension loaders, and C++ launches: forward target devices from
+    `components/megamoe.py`, `components/sm103_expert_mover.py`,
+    `components/sm103_nvfp4_csf_moe.py`, `components/sm103_mhc_overlap.py`,
+    `components/sm103_projection.py`, and
+    `recipes/inkling2_parallax/bootstrap.py`; scope sibling loaders in
+    `components/tiered_moe_kernel/__init__.py` and
+    `components/ergo_split_down.py`; add a CUDA device guard to
+    `sm103_router_run` in `components/sm103_router_kernel/csrc/sm103_router.cu`
+    and key the `attrs_initialized` `cudaFuncSetAttribute` latch in
+    `components/sm103_swizzle_kernel/csrc/sm103_batched_wv_kernel.cu` per
+    device. Close once those paths are scoped and verified on multi-GPU SM103
+    hardware.
+
 [ ] Resolve CUBLAS_STATUS_ALLOC_FAILED during Kimi K3.1 Pro TP16 DFlash2
     prefill4096 warmup after forward compilation, with concurrency 8,
     speculative token capacity 64, DCP8, CSF scales, and KDA-input MXFP8.
@@ -94,19 +147,28 @@
     with concurrency 8, a 64-token speculative budget, DCP8, and 129 graphs
     per rank. Capture exhausted host memory on a 251 GiB host without swap.
 
-[ ] Complete TP4 and SM120/SM103 exported-core latency qualification (and
-    resolve the SM121 `M=8192` prefill regression) for combined MXFP8 GDN
-    QKV/Z/B/A projections in Qwen3.8 Flash Next (`in_proj_qkvzba` in
-    `hyperflare_recipes/components/gated_delta.py`). On 2x GB10 (SM121) TP2
-    RoCE exported cores (with #336 `PreparedFusedSwiGLUDown.benchmark_call`),
-    32-row-padded `in_proj_qkvzba` (`N=8256`) matches or slightly beats
-    separate `in_proj_qkvz` (`N=8192`) + `in_proj_ba` (`N=48`) across decode
-    (`M=8..64`, -36 launches/step), but regresses by +40.47 ms (+48.2%, 124.40
-    vs 83.93 ms across 36 GDN layers; +39.0 ms end-to-end 8.6k prefill wall
-    time) at `M=8192` prefill (non-128-column `N=8256` dense GEMM alignment is
-    an unverified hypothesis pending a matched `N=8320` control). Close once
-    TP4/SM120/SM103 are measured and the prefill regression is resolved or
-    explicitly bounded.
+[ ] Complete SM121 latency comparison, SM103, and multi-GPU TP2/TP4
+    exported-core latency qualification for combined MXFP8 GDN QKV/Z/B/A
+    projections in Qwen3.8 Flash Next (`in_proj_qkvzba` in
+    `hyperflare_recipes/components/gated_delta.py`). `PreparedGDN` keeps the
+    single fused `in_proj_qkvzba` projection for decode and small prefill chunks
+    while splitting packed MXFP8 `in_proj_qkvzba` into zero-copy
+    128-row-aligned `in_proj_qkvz` + `in_proj_ba` views over the same weights
+    and repartitioned contiguous scratch for `mode="prefill"` at
+    `tokens >= 4096` on non-SM103 targets. On single-GPU SM120 cold-L2
+    CUDA-graph benchmarks, 128-row padding (`N=8320`) fails to clear the
+    `M=8192` prefill regression over separate `N=8192 + 48`, whereas the
+    zero-copy prefill split matches separate weights bit-for-bit and matches
+    separate `M=8192` projection latency across Qwen3.8 TP1/TP2/TP4 while
+    retaining fused decode latency wins (`M=16..64`). Single-GPU GB10 (SM121)
+    TP1 language-only exported-core serving (`Qwen3.8-Flash-Next-FP4-Local` +
+    DFlash2, `--prefill-chunk-size 4096 --max-concurrency 4 --autotune-effort
+    off`, with #862) passed `flare inspect` and live `flare run` across 8/8
+    requests (`7,641`-token long prompt `ttft=2,228.9 ms`, `itl=13.36 ms/tok`,
+    exact needle recall; `C=4` batch `74.6 tok/s`, `4/4` coherent; `76.1%`
+    DFlash2 acceptance; clean `SIGTERM` exit), without a separate-weights A/B
+    latency comparison on SM121. Close once SM121 A/B latency, SM103, and
+    exported-core TP2/TP4 prefill and decode qualification pass.
 
 [ ] Complete remaining SM120 multi-GPU TP/RoCE, SM103, and TP4 exported-core
     replay and graph-latency qualification for Qwen3.8 Flash Next QSA fused
@@ -121,12 +183,14 @@
 [ ] Complete exported-core ignition export and flare run decode parity and
     throughput A/B qualification for GLM-5.3-Flash fused MTP draft input mask
     and paired RMSNorm (hyperflare_recipes/recipes/glm53/mtp.py,
-    _draft_input_norm), plus SM121 (12, 1) evaluation. Single-GPU SM120
-    operator parity (32/32 bit-exact, 0 ULP) and CUDA-graph microbenchmarks
-    (2.46x to 3.71x) are verified; deferred pending dedicated multi-GPU TP4
-    GLM-5.3 export and serving qualification. Close when exported-core flare
-    run confirms parity and no decode regression on SM120 TP4 (and SM121 is
-    either qualified and enabled or explicitly left unfused).
+    _draft_input_norm) on SM120 and SM121. Single-GPU operator parity (32/32
+    bit-exact, 0 ULP on SM120; 64/64 bit-exact eager and torch.compile plus
+    12/12 aot_forward CUDA-graph replay parity on GB10 SM121) and CUDA-graph
+    microbenchmarks (2.46x to 3.71x on SM120; 50.2% to 56.3% warm and 50.4%
+    to 65.0% cold-DRAM latency reduction across rows 1 to 8 on GB10 SM121)
+    are verified; deferred pending dedicated multi-GPU exported-core GLM-5.3
+    export and serving qualification. Close when exported-core flare run
+    confirms parity and no decode regression on SM120 TP4 and SM121.
 
 [ ] Validate full-width INT64 expert IDs in b12x W4A16 route packing,
     reductions, and MoE calibration. These paths narrow IDs before range
@@ -150,15 +214,20 @@
     seeds 119 or 1234 and unchanged sampling defaults produce different text using
     step5-tp4-mtp3-c16-fp8kv-signed.safetensors, including prompt-cache hits.
 
-[ ] Validate compiler-owned temporaries in complete GLM and Kimi exports. Migrate
-    Step, Muse, and MiMo from graph-buffer pools, then validate complete exports.
-    Exercise native text/image transitions, speculative rollback, and full graph
-    catalogs with tensor parallelism. Measure fixed memory and KV capacity. See
+[ ] Validate compiler-owned temporaries in complete GLM, Kimi, Step, MiMo V2,
+    and Muse Spark exports (Step 5 is migrated off graph-buffer pools with
+    component-stubbed CPU tests; MiMo V2 and Muse Spark are migrated off
+    GraphBufferPool and covered by CPU and non-checkpoint CUDA tests;
+    checkpoint-gated CUDA and full GPU export qualification remain). Migrate
+    Ergo Parallax and Muse Glimmer from graph-buffer pools, then validate
+    complete exports. Exercise native text/image transitions, speculative
+    rollback, and full graph catalogs with tensor parallelism. Measure fixed
+    memory and KV capacity. See
     NVIDIA/hyperflare-inference/docs/performance-work.md#cross-model-scratch-planning.
 
-[ ] Fix Int32 partial-output address overflow in FlashInfer dense MLA split
-    stores for Kimi prefill4096; use element offsets that cover the allocated
-    tensor. Validate with Compute Sanitizer and the unchanged attention reference.
+[ ] Validate FlashInfer `dense_mla` Int64 split-store addressing for Kimi
+    `prefill4096` with Compute Sanitizer against the unchanged attention
+    reference. Close when the Compute Sanitizer run passes.
 
 [ ] Resolve CUDA_ERROR_ILLEGAL_ADDRESS when serving a 6112-token prompt from
     Kimi K3.1 Pro core gb202-tp16-202611111208, exported with concurrency 2 and
@@ -202,6 +271,11 @@
     memory measurement against default CSF; preparation wiring, native-scale
     memory costs, and CPU tests are complete).
 
+[ ] Qualify DeepSeek V4.1 multi-GPU serving with --shard-embed-tokens and
+    --zero-rep-attention separately and together. Export unified TP3 and TP4
+    cores and compare prefill and decode logits, KV capacity, and throughput
+    against replicated weights in `flare run`. Check offloaded entries with
+    sharded embeddings and without attention gathers.
 [ ] Review fusion of pooled DeepSeek V4.1 indexer lengths: captured graphs split
     clamp from amax and retain explicit copy kernels. Measure complete GPU steps
     before changing shared storage lowering.
@@ -215,9 +289,13 @@
     pin and matched TP4 SM120 PCIe export and serving pass parity and
     timing checks.
 
-[ ] Measure direct expert-sum output writes in DeepSeek V4 and Qwen3.8 MoE;
-    pooled add-then-copy expressions can retain an extra device copy. Check
-    Step 5 separately because its expert sum uses FP32 intermediates.
+[ ] Qualify direct expert-sum output writes in DeepSeek V4 and Qwen3.8 MoE
+    (DeepSeek V4 now fuses `shared(normalized, residual=routed)` when
+    `supports_residual` is available without `fused_addend` or
+    `concurrent_shared`, in-place routed-sum writes in DeepSeek V4 and Qwen3.8
+    MoE are implemented, and Step 5 FP32 separation is audited via CPU test;
+    complete DeepSeek V4 CUDA-graph, Layer 2/3 qualification, and matched
+    before/after GPU memory and step-time measurements).
 
 [ ] Qualify overlap of sparse selection with query projection in complete
     DeepSeek V4.1 exports. Compare exact selected IDs and attention output
@@ -259,8 +337,17 @@
 
 [ ] Add Nemotron Bolt video preprocessing, timestamps, and frame-feature pruning.
 
-[ ] Measure DeepSeek V4's sharded Markov projection against replicated weights;
-    DeepSeek V4.1 uses replication to remove per-draft vocabulary gathers.
+[ ] Qualify DeepSeek V4's replicated Markov head and block proposal broadcast
+    on live TP2/TP4 hardware with the checkpoint. Replicated markov_head weight
+    loading, removal of the markov_collective IPC channel and per-draft FP32
+    vocabulary AllGathers, and block_proposal_broadcast wiring are implemented
+    with CPU unit checks for weight loading, channel sizing, prepare_rank and
+    and PreparedParallelDraftRound routing. Live TP2/TP4 hardware export and
+    sharded-vs-replicated A/B measurements (target-token correctness, fused
+    full-softmax proposal acceptance rate at default top_p=0.95, NVFP4
+    whole-head scaling behavior, fixed VRAM, and decode latency) have not yet
+    been run on hardware. Close once TP2/TP4 hardware export and speculative
+    decode serving pass correctness, acceptance, and latency qualification.
 
 [ ] Validate embedding readiness timestamps in full Qwen3.8 PLE serving and
     cross-node RoCEnante TP cores for Qwen3.8 and DeepSeek V4.1.
@@ -284,15 +371,17 @@
     exported V4/V4.1 cores with packed context projections. Compare GLM's
     shared-expert launch order when the configured checkpoint shards are available.
 
-[ ] Invalidate b12x preparation discovery's cached compiler context when
-    Inductor selects a different libdevice in the same process. Repeated GPU
-    test preparation can restore program keys for the preceding library.
-
 [ ] Investigate Nemotron repeated-image prefix reuse in
     tests/server/test_nemotron.py::test_image_cache_identity (in
     NVIDIA/hyperflare-inference): native serving of
     NVIDIA-Nemotron-3.5-Bolt-74B-A9B-24GB reports 281 cached tokens for a repeated
     287-token prompt; image answers and token identity assertions pass.
+
+[ ] Qualify MiniMax M3 TP4 `--kv-cache-dtype nvfp4` on SM120. Close when
+    sparse prefill, decode and verification replay match dequantized attention,
+    snapshot and restore preserve all data, scale and index planes, and
+    `ignition export` and native `flare run` pass checkpoint parity and
+    prefix-reuse checks with DSpark and `--no-mtp`.
 
 [ ] Run live native debug-serve launches (PreparedModel.start_server) for
     Step-5, MiniMax M3, MiMo V2, Qwen3.8 dense, and DeepSeek V4.1 checkpoints;
@@ -319,17 +408,38 @@
 
 [ ] Run the shared differential-sentinel export-disposable replay check
     (`qualify/disposable_replay.py`) across the remaining recipes' graph
-    catalogs, compiled/speculative variants, and multi-GPU (`world_size > 1`)
-    deployments. The check is implemented and verified on SM121 GB10
-    (`--no-compile --no-mtp --max-concurrency 2`, sentinels `0xa5` / `0x5a`,
-    active staged workloads with zero completion errors and `vision_state.arena[0]`
-    verification) on `qwen4_35b` (`Qwen3.8-Flash-Next-FP4-Local`, 25/25 graphs
-    across 952 ranges / 5,351.00 MiB; 12 vision/maintenance graphs bitwise exact
-    and 13 MoE prefill/decode graphs within `10x` same-sentinel repeatability
-    and finite under `0xff` NaN poisoning, with zero buffer-name exemptions) and
-    `nemotron_h` (`NVIDIA-Nemotron-3.5-Bolt-74B-A9B-24GB`, 24/24 graphs across
-    2,161 ranges / 3,924.63 MiB; 23 bitwise exact and `prefill2048` verified via
-    multi-trial bitwise digest overlap). See
+    catalogs, compiled/speculative variants, multi-GPU (`world_size > 1`)
+    deployments, SM120, and SM103. The check is implemented and verified on
+    single-GPU SM121 GB10 (sentinels `0xa5` / `0x5a`, active staged workloads
+    with zero completion errors) across:
+    - `qwen4_35b` (`Qwen3.8-Flash-Next-FP4-Local`, `--no-compile --no-mtp
+      --max-concurrency 2`, with `vision_state.arena[0]` verification): 25/25
+      graphs across 952 ranges / 5,351.00 MiB (12 vision/maintenance graphs
+      bitwise exact; 13 MoE prefill/decode graphs within `10x` same-sentinel
+      repeatability and finite under `0xff` NaN poisoning, with zero
+      buffer-name exemptions).
+    - `nemotron_h` (`NVIDIA-Nemotron-3.5-Bolt-74B-A9B-24GB`, `--no-compile
+      --no-mtp --max-concurrency 2`): 24/24 graphs across 2,161 ranges /
+      3,924.63 MiB (23 bitwise exact; `prefill2048` verified via multi-trial
+      bitwise digest overlap).
+    - `muse_glimmer` (`Muse-Glimmer-1.5-30B-NVFP4`, compiled + DFlash2,
+      `--max-concurrency 2 --prefill-chunk-size 512 --autotune-effort off`):
+      31/31 active graphs across 10,249 ranges / 10,205 filled / 2,089.90 MiB
+      per pass (all 31/31 bitwise exact, 0 nondeterministic buffers, 0 errors).
+    - `qwen35_08b` (`Qwen/Qwen3.5-0.8B` snapshot `2fc06364715b`, compiled,
+      `--gpus 0 --max-concurrency 4 --prefill-chunk-size 512
+      --language-model-only --autotune-effort off`, no MTP head): 18/18 active
+      graphs across 167 ranges / 147 filled / 131.05 MiB per pass (all 18/18
+      bitwise exact, 0 errors; verified post-#877 at `2a141064d9cd`).
+    - `qwen4_35b` (`JMNI-Labs/Qwen4-35B-A3B-NVFP4-Hybrid` snapshot
+      `423a7ab1f0da`, compiled + DFlash2, `--gpus 0 --max-concurrency 4
+      --prefill-chunk-size 512 --language-model-only --speculative-method
+      dflash2 --autotune-effort off`): 51/51 active graphs across 1,505 ranges
+      / 1,439 filled / 479.12 MiB per pass (12/51 bitwise exact on
+      `resume`/`init`/`restore`/`snapshot`; 39/51 repeatability-verified
+      `nondet` across `prefill`/`terminal_prefill`/`speculative*`, 0 sentinel
+      leaks, 0 errors; verified post-#877 at `2a141064d9cd`).
+    Remaining recipes, `world_size > 1`, SM120, and SM103 remain unrun. See
     NVIDIA/hyperflare-inference/docs/preparation-development.md.
 
 [ ] Measure the compact GDN recurrence's capacity and write-traffic savings in
@@ -369,12 +479,17 @@
     atomic-reduction paths: component bounds on matched operands and measured
     repeatability. See NVIDIA/hyperflare-inference/docs/performance-work.md.
 
-[ ] Qualify schema-v2 `post_o_proj` steering for Qwen3.8 Flash Next and
-    Qwen4-35B-A3B at TP1, TP2 and TP4. Export rank-3 sidecars with vector
-    strengths and unnormalized read bases, then compare native `flare run`
-    prefill and decode against reference projections at request scales 0,
-    0.5 and 1. Verify `--reuse-weights` with unchanged and replaced sidecars.
-    Close when replay matches the reference and no stale weights are reused.
+[ ] Complete schema-v2 `post_o_proj` steering qualification for Qwen3.8 Flash
+    Next (TP1, TP2, TP4) and remaining Qwen4-35B-A3B targets (multimodal export,
+    TP2, TP4, SM121, SM103, rank-3 sidecars with vector strengths and
+    unnormalized read bases in exported-core serving, and `--reuse-weights` with
+    unchanged and replaced sidecars). Isolated SM120 RTX 5090 TP1
+    `qwen4-35b-a3b` `--language-model-only` export and native `flare run` with
+    a 15-layer rank-2 oblique schema-v2 sidecar (exact token parity at `0.0` vs
+    omitted, mixed batches, `0.0 -> 1.0 -> 0.0` prefix-cache isolation) plus
+    SM120 CUDA parity for rank-1..3 and unnormalized read bases are verified.
+    Close when remaining targets match references and no stale weights are
+    reused.
 
 [ ] Qualify Ergo attention and shared-expert steering on TP4, TP8 and TP16
     for both checkpoints. Compare GPU replay and native serving with and
@@ -394,6 +509,17 @@
     then verify weight-rebuild manifest binding and numerical parity against
     component references for mixed `steering_scale` requests at 0.0, 0.5, and
     1.0. Close when those configurations pass export and live serving checks.
+
+[ ] Require Layer-3 qualification before admitting GLM-5.3 SM120/SM121
+    small-batch KDA decode gate fusion (`DecodeGates` in
+    `hyperflare_recipes/recipes/glm53/kda_projections.py`, active on SM120 and
+    SM121 decode at `heads in (16, 32, 64), tokens <= 4` across default decode
+    capacities `(4, 2, 1)`). Run checkpoint-backed `test_glm53_kda.py` and
+    `test_glm53_mtp_state_cuda.py` with `FLARE_GLM53_SNAPSHOT`, plus matched
+    `ignition export` and live `flare run` A/B behind concurrent `qkv_proj`
+    on TP4 (and TP2/TP1) on both SM120 and SM121 (full GLM-5.3 safetensors
+    checkpoints were absent on the GB10 verification host). Close when
+    exported-core parity and net decode latency pass on both architectures.
 
 [ ] Require Layer-3 qualification before admitting GLM-5.3 schema-v2
     `pre_o_proj` steering for serving. CPU tests cover persistent offset-zero
@@ -415,6 +541,60 @@
     export, `--reuse-weights` rejection/reuse checks, and live 4-way mixed-batch
     serving are verified. Close when resident TP4 (and SM103/SM121) pass export,
     live serving parity, and weight-reuse manifest checks.
+
+[ ] Qualify mixed-precision MXFP8/BF16 Muse Glimmer checkpoints
+    (`original-el8/Muse-Glimmer-1.5-30B-NVFP4-MXFP8-QAD`) with calibrated FP8
+    KV scales, `--online-mxfp8`, and `--kv-cache-dtype bf16` live serving on
+    SM120 and SM103 GPUs (plus `--kv-cache-dtype bf16` live serving on SM121).
+    CPU contract/loader/scaling tests, SM121 CUDA tests, and two-host TP2 SM121
+    `ignition export` + live `flare run` serving with calibrated FP8 KV,
+    `--online-mxfp8`, 50L MXFP8 vision, 15-token DFlash2, and `--steering-sidecar`
+    are verified. Close when SM120, SM103, and `--kv-cache-dtype bf16` pass
+    export and live serving parity.
+
+[ ] Qualify Muse Glimmer fused Q/K RMSNorm + NeoX RoPE + KV cache scatter
+    (`hyperflare_recipes/recipes/muse_glimmer/qk_norm_rope.py`) on discrete
+    SM120 and SM103 GPUs (and isolated single-PR TP2 / `--kv-cache-dtype bf16`
+    exported-core serving). CPU eligibility/validation tests, offline SM120 PTX
+    compilation (`BLOCK_T in (1, 4, 16)`), SM121 CUDA parity/graph-replay and
+    zero-clone `ContinuationPool` `compile_forward` + `aot_forward` save/load/rebind
+    tests (`fp8` and `bf16`), per-layer ABBA benchmarks, isolated SM121 TP1
+    `ignition export` + live `flare run` (`--mtp-draft-tokens 0` plain `decode`
+    and speculative `MTP=15` `prefill`/`verify`), and combined-stack SM121 TP2
+    `ignition export` + live `flare run` serving are verified. Close when
+    discrete SM120/SM103 and isolated TP2 / `--kv-cache-dtype bf16` exports
+    pass live serving parity.
+
+[ ] Qualify Muse Glimmer `--draft-head-quantization {nvfp4,mxfp8}` across
+    isolated single-PR exported-core serving (`nvfp4` from `TensorFP8Weight`
+    and `mxfp8` from `BF16` `lm_head`), `tests/components/test_draft_head_cuda.py`
+    with `flare_heliopause --features=qualification`, and discrete SM120/SM103
+    GPUs. CPU contract/CLI tests, SM121 CUDA parity/graph-replay tests for both
+    `nvfp4` and `mxfp8`, isolated `lm_head` ABBA benchmarks, offline
+    real-hidden-state DFlash2 acceptance checks, and combined-stack SM121 TP2
+    `ignition export` + live `flare run` serving (`gb10-tp2-202612282027`) are
+    verified. Close when isolated exported-core serving (`nvfp4` and `mxfp8`),
+    qualification-feature replay tests, and SM120/SM103 runs pass.
+
+[ ] Qualify Muse Glimmer unquantized BF16 DFlash2 assistant and opt-in
+    `--draft-body-quantization nvfp4` (online MSE-NVFP4 dense draft layers and
+    replicated NVFP4 grouped-convolution projections) through isolated
+    single-PR exported-core serving (`ignition export` + live `flare run CORE`)
+    on SM121 and discrete SM120/SM103 GPUs. CPU contract/parameter/loader tests,
+    SM121 CUDA `PreparedGroupedConvolution` `ScratchArena` + `CUDAGraph` parity
+    tests, real-checkpoint TP2 `load_draft` smoke tests, and combined-stack
+    SM121 TP2 `ignition export` + live `flare run` serving are verified. Close
+    when isolated single-PR exported-core serving on SM121 and SM120/SM103
+    passes.
+
+[ ] Qualify schema-v2 `post_o_proj` runtime steering (`--steering-sidecar`) on
+    Muse Glimmer (`muse_glimmer` / `muse-glimmer-1.5-30b-nvfp4`) at two-host
+    TP2 and on SM103/SM121 when base Muse Glimmer hardware qualification
+    expands. CPU contract/decoder/weight-declaration tests, SM120 CUDA parity,
+    CUDA Graph replay, `torch.compile(fullgraph=True)`, and SM120 TP1 Layer-3
+    `ignition export`, `--reuse-weights` mismatch/match checks, and live
+    `flare run` serving are verified. Close when two-host TP2 and SM103/SM121
+    pass export, live serving parity, and weight-reuse manifest checks.
 
 [ ] Qualify DeepSeek-V4.1 fused shared-expert steering addend
     (`steer_shared_expert(..., addend=routed)` in
@@ -452,14 +632,13 @@
     an identified cause restores vLLM's accuracy and run-to-run repeatability on
     these images.
 
-[ ] Repair remaining failing GLM-5.3 CUDA test cases:
-    test_glm_mla_checkpoint_native_replay[4-decode-1-True] fails
-    runs_concurrently (the TP4 one-row decode graph shows no overlap of the query
-    chain and the indexer; cause unknown) and fails in PreparedGlmMLA.__init__
-    on the calibrated snapshot where q_b_proj is a plain tensor; the two
-    test_native_mxfp8_dense_graph cases raise KernelResolutionFrozenError; and
-    six test_actual_dense_and_attention_shards cases with NVIDIA's snapshot read
-    .weight of grouped projections, which have none. Close when they pass.
+[ ] Verify the six `test_actual_dense_and_attention_shards` cases in
+    `tests/recipes/test_glm53_weights.py` against NVIDIA's full
+    `GLM-5.3-Flash-NVFP4-MXFP8-CSF-QAD` snapshot (`test_native_mxfp8_dense_graph`
+    passes on SM121 and `assert_projection` now handles `GroupedLinearWeights`,
+    `BlockFP8Weight`, and `NVFP4LinearWeight` projections; live snapshot
+    verification remains blocked on local availability of NVIDIA's safetensors
+    checkpoint). Close when all six snapshot cases pass.
 
 [ ] Run multi-rank host offload acceptance for Qwen TP2, GLM TP4, and DeepSeek
     TP4 with Engram tables in disk mode, using qualify/host_cache.py. Close
@@ -513,6 +692,12 @@
     CPU lowered-storage DAG tests cover all fork/join paths; remove this entry
     once live compiled GPU/TP CUDA-graph replay is confirmed on hardware.
 
+[ ] Qualify `--kv-cache-dtype nvfp4` on SM120 and SM121 for `qwen3.8-27b` and
+    `qwen3.8-27b-qad`, including `--online-mxfp8` on QAD. Remove when
+    256-channel numerical parity, compiled replay across prefill and decode
+    variants, and exported-core serving pass for both checkpoints. Keep other
+    architectures excluded until the same checks pass on each one.
+
 [ ] Qualify Qwen3.8 27B QAD (`qwen3.8-27b-qad`) image input. The checkpoint
     shares the `qwen38_dense` recipe and defaults to four image slots, but only
     `qwen3.8-27b` (`nvidia/Qwen3.8-27B-NVFP4`) has been exported and served with
@@ -527,10 +712,10 @@
 [ ] Qualify DeepSeek V4.1 --row-shard-prefill and --row-shard-attention on
     SM103, SM121, TP2, TP3, TP6, multi-host RoCE, vision-enabled prefill, and
     scored prefill (--prompt-logprobs), and evaluate equivalent encoder row
-    sharding for deepseek4; only DeepSeek V4.1 text serving at TP4 on
-    single-host SM120 PCIe has been exported and served. Close when each
-    supported configuration exports and passes native serving validation or
-    remains explicitly rejected by planning.
+    sharding for deepseek4; DeepSeek V4.1 text serving at TP4 on single-host
+    SM120 PCIe (including direct-view `wq_b`/`wo_a` aliasing) has been exported
+    and served. Close when each supported configuration exports and passes
+    native serving validation or remains explicitly rejected by planning.
 
 [ ] Complete isolated single-PR TP4 SM120 exported-core baseline-versus-PR
     serving A/B for DeepSeek V4.1 stride-(0, 1) `token_page_table` slicing and
@@ -552,13 +737,11 @@
     rejections in `Qwen38Parameters.validate` and `_validate_rotary_context`
     when a scaled core exports and serves on SM103.
 
-[ ] Wire `num_valid_tokens` (`metadata.live_counts[:1]`) into the remaining
-    `PreparedRouter` recipes (`deepseek4` on non-prefill modes, where prefill
-    masks `ids` via `metadata.positions >= 0`; `glm53`, `kimi3`, and `step5`,
-    which pass `correction_bias` without `num_valid_tokens`; and
-    `qwen38`, which calls unbiased `PreparedRouter` without
-    `num_valid_tokens`). Plain-scale DeepSeek V4.1 checkpoints require SM103
-    MXFP4 expert support (`_sm103_fp4_experts` currently accepts only NVFP4
+[ ] Qualify `num_valid_tokens` routing across complete multi-GPU exported cores
+    and SM103. The non-pipelined `PreparedRouter` paths were wired earlier, and
+    the pipelined and row-sharded prefill paths in `kimi3`, `glm53`, and
+    `qwen38` are now wired; full multi-rank checkpoint qualification remains
+    open. Plain-scale DeepSeek V4.1 checkpoints require SM103 MXFP4 expert support (`_sm103_fp4_experts` currently accepts only NVFP4
     storage) before valid-token routing can be qualified on SM103; the `csf`
     scale-compression route is not blocked by this prerequisite. Repeat
     compiled-layer replay and signed TP4 serving on SM120 PCIe and SM121 RoCE
@@ -591,15 +774,13 @@
     prompts and cache budgets.
 
 [ ] Complete DeepSeek V4.1 TrellisMX (`2.35 bpw`) serving and architecture
-    qualification once companion `local-inference-lab/flashinfer#228`
-    (`prepare_trellismx_p8_external_experts`) lands on FlashInfer `main` (or
-    via `Depends-On:` before merge): re-run `ignition export` + `flare run`
-    qualification for unified TP1/TP2/TP3 and TP4/TP6 TrellisMX cores on SM120
-    (including post-fix Cold Wave `wave_cap=64` double-buffered prefill), add a
-    dedicated `qualify/` replay driver if needed, and evaluate or explicitly
-    reject SM121 and SM103 TrellisMX offload targets. Close once exported-core
-    serving passes on each supported SM120 topology and unsupported
-    architectures remain explicitly rejected.
+    qualification: re-run `ignition export` + `flare run` qualification for
+    unified TP1/TP2/TP3 and TP4/TP6 TrellisMX cores on SM120 (including post-fix
+    Cold Wave `wave_cap=64` double-buffered prefill), add a dedicated `qualify/`
+    replay driver if needed, and evaluate or explicitly reject SM121 and SM103
+    TrellisMX offload targets. Close once exported-core serving passes on each
+    supported SM120 topology and unsupported architectures remain explicitly
+    rejected.
 
 [ ] Qualify SM120 TP2 row-sharded A4 prefill
     (`test_qwen38_pipelined_prefill_cuda.py`) with packed `[E+16, H]`
@@ -615,14 +796,12 @@
     `inkling2/attention.py:261`). Close when TP4/SM103/SM121 runs and
     acceptance-rate comparisons are recorded.
 
-[ ] Qualify the fused inv-RoPE MXFP8 WO prefill MLA epilogue in DeepSeek V4.1
-    once `local-inference-lab/flashinfer#324` lands on FlashInfer `main` (or
-    via `Depends-On:` before merge). Run matched TP4 SM120 ignition export
-    and native flare run parity, latency, and fixed-VRAM comparisons against
-    unfused prefill, run SM121 hardware qualification, and document the
-    qualified path in docs/models/deepseek.md. Close once
-    `local-inference-lab/flashinfer#324` lands on FlashInfer `main`, matched
-    TP4 SM120 export and serving runs, and SM121 qualification pass.
+[ ] Qualify the fused inv-RoPE MXFP8 WO prefill MLA epilogue in DeepSeek V4.1.
+    Run matched TP4 SM120 ignition export and native flare run parity, latency,
+    and fixed-VRAM comparisons against unfused prefill, run SM121 hardware
+    qualification, and document the qualified path in docs/models/deepseek.md.
+    Close once matched TP4 SM120 export and serving runs and SM121 qualification
+    pass.
 
 [ ] Qualify checkpoint-native MXFP8 `lm_head` export and native `flare run`
     serving on `qwen38` and `qwen4_35b` (for example
@@ -632,12 +811,35 @@
     planning are implemented and covered by CPU unit tests; close when full GPU
     export and serving parity complete.
 
-[ ] Re-verify post-#211 SM121 end-to-end export and native serving for
-    `qwen3.8-flash` with `--target-head-quantization mxfp8` (DFlash2), and
-    qualify the remaining CPU-tested-only configurations: `qwen4-35b-a3b`,
-    classic MTP (`--speculative-method mtp`), `--prompt-logprobs`, and
-    SM120/SM103 GPUs. Close when post-#211 SM121 serving and each remaining
-    supported target pass exported-core qualification.
+[ ] Qualify the remaining CPU-tested-only `--target-head-quantization mxfp8`
+    configurations (`--prompt-logprobs` once the `CoreStorage.transient()` MXFP8
+    workspace pin tracked in #328 lands, multimodal `qwen3.8-flash` once #640
+    lands, and discrete SM120/SM103 GPUs). Qualified on SM121 (GB10) TP1:
+    (1) post-#211 language-only `Qwen3.8-Flash-Next-FP4-Local` with
+    `--target-head-quantization mxfp8 --speculative-method dflash2
+    --prefill-chunk-size 4096 --max-concurrency 4 --language-model-only
+    --autotune-effort off` (with #862), passing `flare inspect` (`98 GiB` core,
+    `59` graphs, `73,352 MiB` fixed mappings) and 8/8 chat requests (`3/3`
+    exact greedy final answers, `ttft=258.8 ms` uncached / `73.8-75.4 ms`
+    prefix-cached, `itl=11.96-13.29 ms/tok`, minor 76 vs 77 reasoning-token
+    variance at `temperature=0`; `7,641`-token prompt exact recall; `C=4` batch
+    `74.6 tok/s`; `424/557` = `76.1%` DFlash2 acceptance; clean `SIGTERM` exit);
+    (2) full-multimodal `local-inference-lab/Qwen4-35B-A3B-NVFP4` (`2dcbb0bfb2aa`,
+    `--max-concurrency 2 --prefill-chunk-size 1024 --autotune-effort off`) with
+    `--speculative-method dflash2 --target-head-quantization mxfp8`
+    (`RadixArk/Qwen4-35B-A3B-Dflash2`), passing `flare inspect` and live `flare
+    run` (`15.7 s` startup, `1,518` kernels, `33` graphs, `22.5 GiB` GPU weights
+    + `19.1 GiB` RAM PLE, coherent greedy replies with finite generation
+    logprobs and minor MoE reasoning-length variance at `temperature=0`,
+    `140/187` = `74.9%` DFlash2 acceptance across `41` rounds, clean `SIGTERM`
+    exit); and (3) full-multimodal `local-inference-lab/Qwen4-35B-A3B-NVFP4`
+    with `--speculative-method mtp --mtp-expert-quantization nvfp4
+    --target-head-quantization mxfp8`, passing `flare inspect` (`42 GiB` core,
+    `2,077` kernels, `33` graphs) and live `flare run` (`15.5 s` startup,
+    `22.6 GiB` GPU weights + `19.1 GiB` RAM PLE, exact greedy content parity
+    across repeat with finite generation logprobs, `88/131` = `67.2%` MTP
+    acceptance across `61` rounds, clean `SIGTERM` exit). Close when each
+    remaining supported target passes exported-core qualification.
 
 [ ] Run discrete SM120 and SM103 non-regression checks for the `M=33..64` PDL
     decode hyperconnection wiring (`DownDsmem16Pdl` and widened `GateNoSyncPdl`
@@ -652,18 +854,21 @@
     hardware non-regression checks pass.
 
 [ ] Qualify `DECODE_COMBINE_MIX_PDL_CONTRACT` (`flare.hyperconnection_decode_pdl`
-    in `hyperflare_recipes/components/hyperconnection_decode_pdl.py`) on physical
-    discrete SM120 GPUs (including `M=33..64` reachability and `split_k in
-    (1, 2, 4)`), verify SM103 rejection, wire the contract into
+    in `hyperflare_recipes/components/hyperconnection_decode_pdl.py`, wired into
     `PreparedHyperconnection.prepare_combine_norm` in
-    `hyperflare_recipes/recipes/qwen38/hyperconnection.py` once the sibling
-    prefill hyperconnection contract wiring merges, and run Layer-2
-    `qualify/gpu_replay.py --check-compiled` on `qwen38` plus Layer-3
-    exported-core `ignition export` and live `flare run` qualification under
-    both `--autotune-effort off` and `--autotune-effort default` (isolated GB10
-    SM121 parity, `CUDAGraph` replay, active-SM 40/44/48-SM budgets, and
-    cold-DRAM A/B/B/A timings are verified). Close once SM120/SM103 hardware
-    runs, Layer-2 compiled replay, and Layer-3 exported-core serving checks pass.
+    `hyperflare_recipes/recipes/qwen38/hyperconnection.py` with inline Schema-v2
+    `steer_rank`/`steer_oblique` steering while retaining `supports_decode_combine_mix_pdl`'s
+    SM120 `M <= 32` / SM121 `M <= 64` heuristic cap) on physical SM103 GPUs
+    (verifying rejection) and physical SM121 GPUs (re-verifying recipe wiring and
+    steered plan execution), run Layer-2 `qualify/gpu_replay.py --check-compiled`
+    on `qwen38`, and complete Layer-3 exported-core `ignition export` and live
+    `flare run` qualification under both `--autotune-effort off` and
+    `--autotune-effort default` (isolated GB10 SM121 baseline contract parity and
+    discrete SM120 parity covering direct contract `M=1..64` with `split_k in
+    (1, 2, 4)` for `M >= 2`, recipe-wired steered plan `CUDAGraph` replay,
+    active-SM clamping, and cold-L2 A/B/B/A timings are verified). Close once
+    SM103 hardware rejection, SM121 steered-wiring re-verification, Layer-2
+    compiled replay, and Layer-3 exported-core serving checks pass.
 
 [ ] Qualify `inkling-2-mini` and `tml-d24-varloop-research` on SM120 against
     `local-inference-lab/flashinfer` `main` (tracked by `pyproject.toml`, which
@@ -722,15 +927,20 @@
     and Qwen4-35B exported-core prefill runs on GB10 and SM120/SM103 non-regression
     checks pass.
 
-[ ] Support vision preparation on Gemma 4 `E2B`/`E4B` (16-block 768-dim
-    clipped-linear towers) and `12B` (`gemma4_unified_vision`), which
-    currently export text-only with `--language-model-only`. Close once their
-    vision encoders pass HF parity and multimodal server checks.
+[ ] Complete real-checkpoint Hugging Face encoder parity and exported-core
+    multimodal server qualification for Gemma 4 `E4B` (`gemma-4-e4b` and
+    `gemma-4-e4b-nvfp4`) clipped-linear vision, and implement `12B` unified
+    vision (`gemma4_unified_vision`). On SM120, `gemma-4-e2b` passes
+    real-checkpoint encoder parity, `ignition export`, and live `flare run`
+    multimodal serving. Close once `E4B` and `12B` pass real-checkpoint
+    Hugging Face encoder parity and exported-core multimodal server checks.
 
 [ ] Qualify Mistral 5 (`mistral5`) on declared-but-untested topologies:
     single-host SM120 TP4 (resident) and TP2 (`--enable-offload`) for
     `nemochonk-nano`, single-host/multi-host TP8 for `nemochonk-flash`,
-    cross-node RoCE TP (`--ranks` / `ignition join`) for both variants, and
+    cross-node RoCE TP (`--ranks` / `ignition join`) for both variants,
+    `nemochonk-flash-pruned-mxfp4` (resident TP4, SM121 / RoCE TP2 unqualified,
+    tiered MoE offload blocked on per-layer expert widths), and
     SM103/SM121 resident and tiered MoE offload execution. Single-host SM120
     resident TP1/TP2 and TP1 tiered MoE offload for `nemochonk-nano`, plus
     resident TP4 and TP1/TP2 tiered MoE offload for `nemochonk-flash` (text,
@@ -752,12 +962,28 @@
     Close once each remaining configuration passes core export and native
     serving parity checks.
 
-[ ] Complete `qwen35_dense` (`qwen3.5-4b`, `qwen3.5-9b`, and unregistered
-    4B/9B dense replacement checkpoints) `ignition export` and native
-    `flare run` qualification on SM121 and SM103 GPUs (SM120 TP1 BF16 and
-    `--online-mxfp8` text+vision export and serving, including default autotune
-    effort and local replacement inspection, are qualified). Close when SM121
-    and SM103 pass numerical parity and serving checks and
+[ ] Qualify `--bpe-shadow-guard` (`hyperflare_recipes/components/bpe_shadow_guard.py`)
+    with full Layer-3 `ignition export` and live `flare run CORE` multi-GPU TP
+    serving on `kimi3` / `kimi31` (both enabled and omitted, including
+    speculative rounds). Layer-1 CPU/`TRITON_INTERPRET=1`/recipe-wiring tests
+    and Layer-2 SM120 CUDA compilation, `torch.compile(fullgraph=True)`, CUDA
+    Graph replay, NaN-poisoned scratch, and real Kimi-K3.1-Pro checkpoint
+    discovery/logit reproduction are verified. Close once exported-core
+    multi-GPU serving passes parity and throughput qualification.
+
+[ ] Complete `qwen35_dense` (`qwen3.5-4b`, `qwen3.5-2b`) and `qwen35_9b`
+    (`qwen3.5-9b`, plus unregistered 4B/9B dense replacement checkpoints)
+    `ignition export` and native `flare run` qualification on SM121 and SM103
+    GPUs, default-capacity SM120 `qwen3.5-9b` MMFlash export
+    (`--max-concurrency 32 --speculative-token-capacity 128
+    --speculative-graph-budget 64`), and GPU export/serving qualification of
+    `Qwen/Qwen3.5-4B` with `FSCCS/Qwen3.5-4B-MMFlash@9998e9e6` before enabling
+    MMFlash speculation on `qwen3.5-4b` by default (SM120 TP1 BF16 and
+    `--online-mxfp8` non-speculative text+vision serving, SM120 Layer 2 CUDA
+    parity tests for `components/dflash.py` across BF16/`--online-mxfp8`/
+    quantized draft heads/4B+9B geometries, and SM120 `qwen3.5-9b` MMFlash
+    serving on a reduced export catalog are qualified). Close once remaining
+    configurations pass numerical parity and serving checks and
     `docs/models/qwen38.md` records the result.
 
 [ ] Qualify `deepseek41 --glp` on SM121 with a GLP v3 fold-site vector: compare
@@ -772,6 +998,13 @@
     `local-inference-lab/flashinfer` `#578/#579/#580/#581/#586/#622` merged on
     `flashinfer@main`); close once wired DCP export and native serving pass
     parity checks on supported SM120 topologies.
+[ ] Complete exported-core `ignition export` and `flare run` qualification for
+    DeepSeek V4.1 grouped-superpage DCP (`--dcp` / `--dcp-degree`) across
+    single-host PCIe SM120 topologies (TP2 DCP2 with `--enable-offload`, TP3
+    DCP3, TP4 DCP2 subgroups, TP4 DCP4 resident, and EXL3/TrellisMX DCP
+    checkpoints) plus long-context (256K–1M) quality/throughput A/B parity;
+    close once wired DCP export and native serving pass parity checks on
+    supported SM120 topologies.
 
 [ ] Qualify default-on same-stream Triton PDL (`triton.enable_pdl=True` via
     `hyperflare_recipes/components/pdl_compile.py`) across the remaining
@@ -798,17 +1031,16 @@
     `tml-d24-varloop-research`) once recorded. Close when matched baselines and
     accuracy results are documented in `docs/models/inkling2.md`.
 
-[ ] Qualify active-SM component wiring (`dense_epilogues`, `megamoe`,
-    `megamoe_tiers`, `mega_attention`, `gdn_recovery`, `mamba_speculation`, and
-    `vocabulary_topk`) under live CUDA Green Context partitions and across
+[ ] Qualify active-SM component and recipe wiring (`dense_epilogues`, `megamoe`,
+    `megamoe_tiers`, `mega_attention`, `gdn_recovery`, `mamba_speculation`,
+    `vocabulary_topk`, `mistral5/decoder.py`, `deepseek41/attention.py`, and
+    `deepseek41/bootstrap.py`) under live CUDA Green Context partitions and across
     SM103, SM120, and multi-GPU TP2 (`test_vocabulary_topk_cuda.py` TP2 cases,
     `test_sm103_decode_green_ctx_cuda.py`, `test_mamba_speculation_cuda.py`,
-    and exported-core `ignition export` + `flare run` serving), and evaluate
-    whether `hyperflare_recipes/components/shortlist_topk.py` benefits from an
-    analogous single-wave SM-relative stage-1 chunk schedule; also promote
-    `get_active_sm_count` from `b12x._lib.utils.device` to `b12x.preparation`
-    in `flashinfer`. Close once live Green Context, SM103/SM120, TP2, and
-    exported-core checks pass.
+    and exported-core `ignition export` + `flare run` serving; full Mistral 5
+    and DeepSeek-V4.1 safetensors checkpoints were absent on the GB10 host).
+    Close once live Green Context, SM103/SM120, TP2, and exported-core checks
+    pass.
 
 [ ] Qualify preparation-time `TETHER_CROSS_ATTN_CONTRACT` (`flare.tether_cross_attention`)
     `kv_splits` tuning in `hyperflare_recipes/components/tether.py` through Layer-3
@@ -869,14 +1101,569 @@
     CUDA Green Context SM121 partitions. Close once Layer-3 exported-core
     serving and cross-architecture CUDA runs pass.
 
+[ ] Qualify Mistral 5 `--expert-scale-compression csf` on registered
+    `nemochonk-nano` and `nemochonk-flash` checkpoints with matched isolated
+    native-vs-`csf` exports (same TP, graph catalog, and flags). Reconcile
+    `_NANO_CSF_DEVICE_BYTES` and `_FLASH_CSF_DEVICE_BYTES` in
+    `hyperflare_recipes/recipes/mistral5/recipe.py` (currently conservative 29%
+    modelled estimates) against measured per-rank resident deltas. Close once
+    isolated native-vs-`csf` exports and budgets are recorded in
+    `docs/models/mistral.md`.
+
 [ ] Qualify preparation-time ConcurrentSharedExpert schedule selection
     (`select_shared_expert_schedule` / `tune_shared_expert_schedules` in
     `hyperflare_recipes/components/expert_overlap.py`, wired into
-    `hyperflare_recipes/recipes/nemotron_h/` and
-    `hyperflare_recipes/recipes/glm53/`) through full-checkpoint Layer-3
-    `ignition export` + live `flare run CORE` on GB10 (SM121), discrete SM120,
-    SM103, and multi-GPU TP>1 topologies, and wire remaining overlap call sites
-    (including `hyperflare_recipes/recipes/deepseek41/decoder.py` with
-    `split_down=True` once open PR `#598` settles). Close once
+    `hyperflare_recipes/recipes/deepseek4/`,
+    `hyperflare_recipes/recipes/ergo/`, `hyperflare_recipes/recipes/glm53/`,
+    `hyperflare_recipes/recipes/glm54/`,
+    `hyperflare_recipes/recipes/minimax_m3/`,
+    `hyperflare_recipes/recipes/nemotron_h/`,
+    `hyperflare_recipes/recipes/qwen38/`,
+    `hyperflare_recipes/recipes/step5/`, and
+    `hyperflare_recipes/recipes/deepseek41/` standard FFN including
+    `split_down=True`) through full-checkpoint Layer-3 `ignition export` + live
+    `flare run CORE` on GB10 (SM121), discrete SM120, SM103, and multi-GPU
+    TP>1 topologies, and wire remaining unscheduled overlap call sites (such as
+    `ergo_parallax` and row-shard prefill paths). Close once
     exported-core parity and matched throughput measurements pass across those
     topologies.
+
+[ ] Qualify full 78-layer exported-core GLM-5.4 (`glm54`) text, image, and
+    MP4/NVDEC video serving through `ignition export` and live `flare run`
+    across target configurations (SM120 TP4 `--enable-offload --offload-only`,
+    resident TP8 on 8× SM120, resident TP4 on >= 128 GiB GPUs, SM121, SM103,
+    vision capacities 4096–32768, `--language-model-only`, `--paged-swa`,
+    `--host-embedding`, and `--prompt-logprobs`) once Helios 3D
+    `ImageLayoutKind::Glm` / video support (`NVIDIA/hyperflare-inference#1406`)
+    and persistent NVDEC preallocation (`NVIDIA/hyperflare-inference#1393`)
+    land, add decode context parallelism (DCP) over sharded KV/index/SWA planes
+    when needed for multi-rank long-context capacity, and add `glm54` to the
+    pinned offline template fixture generator (`prepare_templates.py` in
+    `NVIDIA/hyperflare-inference`) so its CI parametrization in
+    `.github/workflows/python-cpu.yml` can be re-enabled. Close once multimodal
+    and text exported-core serving, DCP, and offline template fixture coverage
+    pass qualification.
+
+[ ] Qualify `eviction_policy="evict_first"` streaming loads of `cycle_input`
+    and `cycle_output` in `hyperflare_recipes/components/loop_gate.py`
+    (`_loop_gate_beta_kernel` and `_loop_damp_residual_kernel`) through Layer-3
+    `ignition export` and live `flare run CORE` serving on a GLM-5.4 checkpoint,
+    and verify `tests/components/test_glm54_loop_ops_cuda.py` plus interleaved
+    cold-DRAM A/B/B/A latency on discrete SM120 and SM103 hardware. Close once
+    exported-core serving and SM120/SM103 CUDA runs pass.
+
+[ ] Qualify single-Q-tile `eviction_policy="evict_first"` KV streaming in
+    `hyperflare_recipes/components/wide_paged_decode.py` through Layer-3
+    `ignition export` and live `flare run CORE` on a Gemma-4 512-dim global-attention
+    checkpoint, and verify `tests/components/test_wide_paged_decode_cuda.py` plus
+    interleaved cold-DRAM A/B/B/A latency on discrete SM120 and SM103 hardware.
+    Close once exported-core Gemma-4 serving and SM120/SM103 CUDA runs pass.
+
+[ ] Qualify `eviction_policy="evict_first"` bulk backing loads/stores in
+    `hyperflare_recipes/recipes/qwen38/state.py:_transfer` through Layer-3
+    `ignition export` and live `flare run CORE` prefix-cache snapshot/restore
+    serving on Qwen3.8 and `qwen4_35b` checkpoints (including TP4 `<L2` row
+    sizes), and verify `tests/recipes/test_qwen38_state.py`,
+    `tests/recipes/test_qwen38_exact_checkpoints.py`, plus interleaved
+    cold-DRAM A/B/B/A latency on discrete SM120 and SM103 hardware. Close once
+    exported-core serving and SM120/SM103 CUDA runs pass.
+
+[ ] Qualify SM-aware GlobalKVTap Split-K selection in
+    `hyperflare_recipes/recipes/mistral5/localspark.py:_select_gkv_splits`
+    through Layer-3 `ignition export` and live `flare run CORE` Mistral 5
+    LocalSpark serving on a full checkpoint, and verify
+    `tests/mistral5/test_localspark.py` on discrete SM120 and SM103 hardware.
+    Close once exported-core LocalSpark serving and SM120/SM103 CUDA runs pass.
+
+[ ] Qualify `eviction_policy="evict_first"` streaming reads of `FilteredProbs` in
+    `hyperflare_recipes/recipes/nemotron_h/litetree.py:_gumbel_argmax_packed_part_kernel`
+    through Layer-3 `ignition export` and live `flare run CORE` Nemotron-H LiteTree
+    speculative serving on a full checkpoint, and verify
+    `tests/recipes/nemotron_h/test_litetree_cuda.py` plus interleaved cold-DRAM
+    A/B/B/A latency on discrete SM120 and SM103 hardware. Close once exported-core
+    serving and SM120/SM103 CUDA runs pass.
+
+[ ] Qualify `eviction_policy="evict_first"` streaming reads of `Scores` and `Indices`
+    in `hyperflare_recipes/components/ordered_row_topk.py:_emit` through Layer-3
+    `ignition export` and live `flare run CORE` serving on a multi-rank candidate-selection
+    checkpoint, and verify `tests/components/test_ordered_row_topk_cuda.py` plus
+    interleaved cold-DRAM A/B/B/A latency on discrete SM120 and SM103 hardware. Close
+    once exported-core serving and SM120/SM103 CUDA runs pass.
+
+[ ] Qualify `eviction_policy="evict_first"` streaming reads of `Packed` in
+    `hyperflare_recipes/components/candidate_rows.py:_unpack` through Layer-3
+    `ignition export` and live `flare run CORE` serving on a multi-rank
+    candidate-selection checkpoint, and verify
+    `tests/components/test_candidate_rows_cuda.py` plus interleaved cold-DRAM
+    A/B/B/A latency on discrete SM120 and SM103 hardware. Close once
+    exported-core serving and SM120/SM103 CUDA runs pass.
+
+[ ] Qualify `eviction_policy="evict_first"` streaming reads of `Source` in
+    `hyperflare_recipes/components/probability_mask.py:_mask_probabilities`
+    through Layer-3 `ignition export` and live `flare run CORE` speculative
+    verification serving, and verify
+    `tests/components/test_probability_mask_cuda.py` plus interleaved cold-DRAM
+    A/B/B/A latency on discrete SM120 and SM103 hardware. Close once
+    exported-core serving and SM120/SM103 CUDA runs pass.
+
+[ ] Qualify `hyperflare_recipes/components/interleaved_history.py`
+    (raw-buffer in-place Triton launches,
+    `flare::interleaved_history_guard_storage`, and
+    `eviction_policy="evict_first"` streaming reads of single-reader
+    staging/peer buffers in `_unpack`, `_unpack_direct_or_mrd`,
+    `_twohop_hop2_or_unpack`, and `_twohop_unpack_tail`) through Layer-3
+    multi-rank `PreparedAllReduce`/IPC cross-rank visibility
+    (`qualify/kimi_staged_prefill.py`, `qualify/kimi_history_alias.py`),
+    `ignition export`, and live multi-rank `flare run CORE` serving, and verify
+    `tests/components/test_interleaved_history_cuda.py` plus interleaved
+    cold-DRAM A/B/B/A latency on discrete SM120 and SM103 hardware. Close once
+    multi-rank IPC visibility, exported-core serving, and SM120/SM103 CUDA runs
+    pass.
+
+[ ] Qualify the Kimi K3.1 component
+    `hyperflare_recipes/components/planar_index_history.py` (raw-buffer
+    in-place Triton launches, host/functional storage contracts, and
+    `eviction_policy="evict_first"` streaming reads of single-reader
+    staging/peer buffers in `_unpack`, `_unpack_direct_or_mrd`,
+    `_twohop_hop2_or_unpack`, and `_twohop_unpack_tail`;
+    `tests/components/test_planar_index_history_cuda.py` passes 7/7 on SM121)
+    through Layer-3 `ignition export` and live multi-rank `flare run CORE`
+    serving, and verify `tests/components/test_planar_index_history_cuda.py`
+    plus interleaved cold-DRAM A/B/B/A latency on discrete SM120 and SM103
+    hardware. Close once exported-core serving and SM120/SM103 CUDA runs pass.
+
+[ ] Qualify `eviction_policy="evict_first"` streaming reads of dead-after-read
+    QKV/KV input projections across `hyperflare_recipes/components/head_norm_rope.py`
+    through Layer-3 `ignition export` and live `flare run CORE` serving on a
+    Qwen3.8 / Nemotron-H checkpoint, and verify
+    `tests/components/test_head_norm_rope_evict_first_cuda.py` plus interleaved
+    cold-DRAM A/B/B/A latency on discrete SM120 and SM103 hardware. Close once
+    exported-core serving and SM120/SM103 CUDA runs pass.
+
+[ ] Qualify `eviction_policy="evict_first"` streaming reads of dead-after-read
+    QKV/KV projection inputs across `hyperflare_recipes/components/ergo_qk_norm_rope.py`
+    through Layer-3 `ignition export` and live `flare run CORE` serving on an
+    Ergo / DSpark checkpoint, and verify
+    `tests/components/test_ergo_qk_norm_rope_evict_first_cuda.py` plus
+    interleaved cold-DRAM A/B/B/A latency on discrete SM120 and SM103 hardware.
+    Close once exported-core serving and SM120/SM103 CUDA runs pass.
+
+[ ] Qualify `eviction_policy="evict_first"` streaming reads of `ATTENDED` and
+    `PROJECTED_QKV` gate slices in
+    `hyperflare_recipes/components/qsa_output_gate.py:_qsa_gate_mask_bf16_kernel`
+    through Layer-3 `ignition export` and live `flare run CORE` serving on a
+    Qwen3.8 checkpoint, and verify `tests/components/test_qsa_output_gate.py`
+    plus interleaved cold-DRAM A/B/B/A latency on discrete SM120 and SM103
+    hardware. Close once exported-core serving and SM120/SM103 CUDA runs pass.
+
+[ ] Qualify `eviction_policy="evict_first"` streaming reads of `Hidden` and
+    `Gate` in `hyperflare_recipes/components/gated_norm.py:_gated_values`
+    (shared by `_gated_rms_norm` and `_gated_rms_norm_mxfp8`) through Layer-3
+    `ignition export` and live `flare run CORE` serving on a Qwen3.8,
+    Nemotron-H, or Mistral 5 checkpoint, and verify
+    `tests/components/test_gated_norm_evict_first_cuda.py` plus interleaved
+    cold-DRAM A/B/B/A latency on discrete SM120 and SM103 hardware. Close once
+    exported-core serving and SM120/SM103 CUDA runs pass.
+
+[ ] Qualify `hyperflare_recipes/components/gated_compression.py` `_commit`
+    `eviction_policy="evict_first"` streaming loads and stores through Layer-3
+    `ignition export` + live `flare run CORE` on a Step-5 or DeepSeek-V4
+    checkpoint and run `tests/components/test_gated_compression_evict_first_cuda.py`
+    plus interleaved cold-L2 A/B/B/A timings on discrete SM120 and SM103
+    hardware. Close once exported-core serving and cross-architecture CUDA runs
+    pass without regression.
+
+[ ] Qualify `hyperflare_recipes/components/window_attention.py`
+    `_commit_circular_kv` L2-gated `eviction_policy="evict_first"` streaming
+    loads through Layer-2 `qualify/gpu_replay.py` and Layer-3
+    `ignition export` + live `flare run CORE` on a Gemma-4 checkpoint (BF16
+    and FP8 sliding-window caches), and run
+    `tests/components/test_window_attention_evict_first_cuda.py` plus
+    interleaved cold-L2 A/B/B/A timings on discrete SM120 and SM103 hardware.
+    Close once exported-core serving and cross-architecture CUDA runs pass
+    without regression.
+
+[ ] Qualify `hyperflare_recipes/components/window_staging.py`
+    `_load_history_u8` and `_window_stage_kernel` (`evict_first` history/
+    candidate loads and dead zero-pad stores, keeping live staged `OK`/`OV`
+    output stores write-back) through Layer-2 `qualify/gpu_replay.py` and
+    Layer-3 `ignition export` + live `flare run CORE` across Gemma-4 (BF16
+    and FP8 sliding-window caches including `zero_pad=True` image sliding and
+    `sliding_donor` KV sharing), DFlash-2, and Nemotron-H DFlash, and run
+    `tests/components/test_window_staging_cuda.py` plus interleaved cold-L2
+    consumer-paired A/B/B/A timings on discrete SM120 and SM103 hardware.
+    Close once exported-core serving and cross-architecture CUDA runs pass
+    without regression.
+
+[ ] Qualify `hyperflare_recipes/recipes/kimi3/pointwise.py` `_situ`
+    `eviction_policy="evict_first"` streaming gate/up loads through Layer-2
+    `qualify/gpu_replay.py` and Layer-3 `ignition export` + live
+    `flare run CORE` on a Kimi-K3 / Kimi-3.1 checkpoint (covering both prefill
+    and decode/verify/DSpark `T = 1..64` DraftMLP paths), and run
+    `tests/recipes/test_kimi3_pointwise_situ_evict_first_cuda.py` plus
+    interleaved cold-L2 A/B/B/A timings on discrete SM120 and SM103 hardware.
+    Close once exported-core serving and cross-architecture CUDA runs pass
+    without regression.
+
+[ ] Qualify `hyperflare_recipes/recipes/kimi3/dspark.py`
+    `_draft_stage_kv_windows` (`eviction_policy="evict_first"` on read-once
+    `KeyHist`/`ValHist`/`CurKey`/`QKV` loads and dead `!valid` zero-pad tail
+    stores, keeping per-request metadata loads, `LengthsOut`, and live
+    `StagedK`/`StagedV` stores normal-cached) through Layer-2
+    `qualify/gpu_replay.py` and Layer-3 `ignition export` + live
+    `flare run CORE` on a Kimi-K3 + DSpark checkpoint, and run
+    `tests/recipes/test_kimi3_dspark_stage_cuda.py` plus interleaved cold-L2
+    consumer-paired A/B/B/A timings on discrete SM120 and SM103 hardware.
+    Close once exported-core serving and cross-architecture CUDA runs pass
+    without regression.
+
+[ ] Qualify `hyperflare_recipes/components/head_exchange.py` `_pack` and
+    `_merge` (`eviction_policy="evict_first"` streaming loads, 64-bit
+    non-power-of-two column indexing, and ordered
+    `flare::head_exchange_guard_storage`) plus `PreparedLseReduceScatter`
+    functional and bound RoCE staging through Layer-2 `qualify/gpu_replay.py`
+    and multi-host Layer-3 `ignition export` + live `flare run CORE` on RoCE
+    DCP workloads (Mistral-5 / GLM-5.3), validating gathered and merged
+    results across ranks, `tests/components/test_head_exchange_cuda.py`, and
+    interleaved cold-L2 A/B/B/A timings on discrete SM120 and SM103 hardware.
+    Close once cross-host RoCE replay, exported-core serving, and
+    cross-architecture CUDA runs pass without regression.
+
+[ ] Qualify `hyperflare_recipes/components/weight_gather.py` non-`views3`
+    streaming weight-gather unpackers (`_compact_wob_last_rank_kernel`,
+    `_fused_unpack_wob_kernel`, `_fused_unpack_woa_kernel`, and
+    `_fused_unpack_qb_kernel` with `eviction_policy="evict_first"` source loads
+    and write-back destination stores, plus `BLOCK_I32=512` 128-bit
+    vectorization on `_compact_wob_last_rank_kernel` and
+    `_fused_unpack_qb_kernel`) through Layer-2 multi-rank TP CUDA tests
+    (`FLARE_RUN_TP_CUDA_TESTS=1`) and Layer-3 `ignition export` + live
+    `flare run CORE` DeepSeek V4.1 TP3/TP4 row-sharded prefill serving on
+    discrete SM120 and SM103 hardware, plus interleaved cold-L2 A/B/B/A timings
+    on SM120/SM103. Close once multi-rank exported-core serving and
+    cross-architecture CUDA runs pass without regression.
+
+[ ] Qualify `eviction_policy="evict_first"` streaming hints in
+    `hyperflare_recipes/recipes/qwen38/vision_state.py` (`_vision_sanitize`,
+    `_feature_copy`, and `_inject` with production `BLOCK=512`) through
+    Layer-3 `ignition export` and live `flare run CORE` multimodal serving on
+    a Qwen3.8 checkpoint, plus `tests/recipes/test_qwen38_vision_state.py`
+    (with `qualification`-feature worker tests enabled) and clean-flush
+    cold-L2 A/B/B/A timings on discrete SM120 and SM103 hardware. Close once
+    multimodal exported-core serving and cross-architecture CUDA runs pass
+    without regression.
+
+[ ] Qualify `eviction_policy="evict_first"` streaming transfers in
+    `hyperflare_recipes/recipes/glm54/stack.py` (`_stage_swa_prior_kernel`,
+    `_commit_swa_ring_kernel`, and `_commit_spec_swa_ring_kernel`) through
+    Layer-3 `ignition export` and live `flare run CORE` serving on a GLM-5.4
+    checkpoint, and run `tests/recipes/test_glm54_stack_cuda.py` plus
+    interleaved cold-DRAM A/B/B/A latency on discrete SM120 and SM103
+    hardware (SM121 Layer-2 ring-SWA continuity, 4096-token prefill/decode,
+    graph-capture/scratch-poisoning/speculative, and dynamic-state-rows tests
+    passed; `test_looped_stack_parity_and_inactive_rows` hits an identical
+    pre-existing SM121 argmax tie `149507 == 7567` on unmodified `origin/main`
+    for both `ring_swa` and `paged_swa`). Close once exported-core serving and
+    SM120/SM103 CUDA runs pass.
+
+[ ] Qualify batched speculative SWA ring commits
+    (`_commit_spec_swa_ring_batched_kernel` and
+    `flare::glm54_commit_spec_swa_ring_batched` in
+    `hyperflare_recipes/recipes/glm54/stack.py`) through Layer-3
+    `ignition export` and live `flare run CORE` multi-GPU speculative serving
+    on a GLM-5.4 checkpoint, and run
+    `tests/recipes/test_glm54_stack_cuda.py -k "speculative or dynamic_state_rows"`
+    (requires >32 GiB GPU memory for the 6-layer synthetic 256-expert bundle),
+    measure the 28-layer staged-record slab copy cost in compiled paths, and
+    run `tests/recipes/test_glm54_swa_ring_cuda.py` on high-memory SM120,
+    SM121, and SM103 hardware. Close once exported-core speculative serving
+    parity, throughput, and target-SKU CUDA runs pass.
+
+[ ] Qualify `hyperflare_recipes/recipes/mistral5/localspark.py` streaming
+    GlobalKVTap split-K reduction (`_gkv_sink_reduce_kernel` `evict_first`
+    dead FP32 `partial_o_ptr` loads, `_gkv_fp8_splitk_attn_kernel`
+    `evict_first` dead-split zeroing `partial_o_ptr` stores) and specialized
+    `_write_local_ring_kv_kernel` (zero-SMEM coalesced stores + `evict_first`
+    `qkv_ptr` loads) through Layer-2 `qualify/gpu_replay.py` and Layer-3
+    `ignition export` + live `flare run CORE` on a Mistral-5 LocalSpark
+    checkpoint, plus `tests/mistral5/test_localspark_local_window_vectorization.py`
+    and interleaved cold-L2 A/B/B/A timings on discrete SM120 and SM103
+    hardware. Close once exported-core serving and cross-architecture CUDA
+    runs pass without regression.
+
+[ ] Qualify DeepSeek-V4.1 decode, verify, and draft exact SM reservation
+    (`exact_reserve_sms=mode in ("decode", "verify", "draft")` in
+    `hyperflare_recipes/recipes/deepseek41/decoder.py`) with full Layer-3
+    `ignition export` and live `flare run CORE` multi-GPU TP serving across
+    RoCE SM121 and PCIe DMA SM120/SM103 topologies; CPU reservation contracts,
+    `packed_engram_blk0_prefetches` prefill-only / fail-closed checks, and
+    single-GPU GB10 CUDA Graph parity and combined `ConcurrentSharedExpert`
+    timings are verified. Close when exported-core multi-GPU decode, verify,
+    and draft serving pass deadlock, numerical parity, and A/B throughput
+    checks on target topologies.
+
+[ ] Qualify multi-rank TP (`TP2`/`TP4`) and multi-host RoCE exported-core
+    serving (`ignition export` and live `flare run CORE`, requiring Helios at
+    or after `NVIDIA/hyperflare-inference#1364`, commit `e3fd1a29`) with
+    asynchronous `Execution.grammar_delivery` enabled across remaining recipes
+    (`qwen38`, `glm53`, `glm54`, `gemma4`, etc.) and SM103 topologies. Verified
+    so far: unit wiring, `deepseek41/staged.py` CPU/CUDA speculative grammar,
+    sharded-vocabulary mask tests, and SM120 `FLARE_RUN_TP_CUDA_TESTS=1` suites
+    (`test_grammar_delivery_wiring.py`, `test_deepseek41_staged.py`,
+    `test_deepseek41_persistent_decode_cuda.py`, `test_qwen38_bootstrap.py`);
+    SM120 single-host TP4 default staged `deepseek41` (`staged_compile=True`,
+    `--vocabulary-parallel-sampling`, `C=64`, `MTP-7`) `ignition export` + live
+    `flare run CORE` constrained (`strict: true` JSON schema & DSML tool calls),
+    mixed, and unconstrained serving; and SM121 multi-host RoCE TP2 (`mistral5`)
+    and TP4 unstaged `deepseek41` serving. Close once remaining SM103 and
+    sibling multi-rank exported cores pass constrained and unconstrained serving
+    parity checks.
+
+[ ] Qualify Ling-3.3-flash (`hyperflare_recipes/recipes/ling33/`) end-to-end
+    72-layer multi-GPU (`TP4`/`TP8`, `DCP1/2/4/8`) `ignition export` and live
+    `flare run` serving on `inclusionAI/Ling-3.3-flash`, and add stacked
+    follow-ups for (1) `Qwen3VLMoeVision` multimodal serving once
+    `NVIDIA/hyperflare-inference` adds `LING_IMAGE_PREPARATION` /
+    `LING_IMAGE_LAYOUT` (CLIP normalization + centered signed 3D MRoPE) and
+    (2) `inclusionAI/Ling-3.3-flash-dspark` speculative decoding once KDA
+    verification-record replay (`components/kda_speculation.py`) and
+    `PreparedParallelDraftRound` are wired, (3) bind the canonical
+    `ling33/chat_template.patch.json` template fixture in
+    `NVIDIA/hyperflare-inference` and remove its offline CI deselect, and (4)
+    extract the shared `b12x.sequence` `short_conv`/`kda_prefill`/`gdn_decode`
+    wrapper across `glm53`, `kimi3`, and `ling33` into
+    `hyperflare_recipes/components/`.
+
+[ ] Qualify `dots_ocr` (`--online-mxfp8 --online-mxfp8-scope bf16kv-fp8vit`) and
+    `ovis_ocr3` (`--online-mxfp8 --online-mxfp8-scope llm-fp8kv-fp8vit`)
+    end-to-end exported cores (`ignition export` + live `flare run CORE`) on
+    SM121 (GB10) once full checkpoints are present on host, and verify
+    discrete SM120 non-regression on `test_dots_ocr_cuda.py` and
+    `test_ovis_ocr3_cuda.py`. Close once SM121 exported-core serving and
+    SM120 CUDA runs pass.
+
+[ ] Qualify full 48-layer TP4 exported-core serving of mixed NVFP4/MXFP8
+    Inkling 2 Small checkpoints (`hyperflare_recipes/recipes/inkling2/experts.py`)
+    on SM120 and SM121 against `tests/server/test_inkling2.py` in
+    `NVIDIA/hyperflare-inference`. Close when matched throughput, fixed VRAM,
+    and KL/accuracy results are recorded in `docs/models/inkling2.md`.
+
+[ ] Qualify DeepSeek-V4.1-Flash direct O_DIRECT sidecar loading and host
+    SHA-256 verification (`hyperflare_recipes/recipes/deepseek41/trellismx.py`,
+    `load_trellismx_layer_payload` and `load_ds41_trellis_experts`) through
+    full 40-layer `ignition export` and live `flare run CORE` serving on a
+    released DS41 TrellisMX checkpoint across SM121 (GB10), discrete SM120,
+    and SM103 hosts. Verified so far: CPU unit/fallback/alignment/stream-skip
+    tests, SM121 CUDA bitwise parity and tamper-rejection tests, and
+    single-layer 1.555 GiB interleaved A/B/B/A CoreStorage benchmarks on GB10;
+    full 40-layer DS41 TrellisMX checkpoint files and discrete SM120/SM103
+    hardware were unavailable on the test host. Close once a full exported core
+    passes end-to-end serving parity on SM121 and discrete SM120/SM103.
+
+[ ] Qualify Mistral 5 LCM weight-partition annotations (`annotate_mistral5_weights`
+    and `annotate_pixtral_vision_weights` in `hyperflare_recipes/recipes/mistral5/`)
+    through isolated `origin/main` unified `ignition export --tp 1,2 --fail-on-divergence`
+    and `--tp 1,2,4 --fail-on-divergence` plus live `flare run --verify-weights` serving
+    on discrete SM120 and SM103 hardware (and isolated SM121 `origin/main`). CPU
+    byte-exact partition tests pass on `origin/main`, and a combined-stack 2x DGX Spark
+    (SM121) unified `TP=1 + TP=2` export (`gb10-tp1+tp2-202612240758`) plus live `flare run`
+    verification passed with 0 divergences (`57.80 GiB` vs `112.52 GiB` unannotated).
+    Close once isolated `origin/main` and SM120/SM103/TP=4 unified exports and live
+    serving checks pass without divergence or regression.
+
+[ ] Qualify Muse-Glimmer LCM weight-partition annotations
+    (`annotate_muse_glimmer_weights` in `hyperflare_recipes/recipes/muse_glimmer/weights.py`)
+    through isolated `origin/main` unified `ignition export --tp 1,2 --fail-on-divergence`
+    and live `flare run --verify-weights` serving across SM121 and SM120/SM103, and
+    evaluate unsharded global-scale quantization for online `draft_head` and
+    BF16-to-NVFP4 draft projections (currently fail-closed `Opaque`, along with
+    tail-padded vocabulary heads such as `vocab_size=202048`). CPU byte-exact
+    TP1/TP2 reconstruction tests pass locally, and a combined-stack SM121 GB10
+    unified `TP=1 + TP=2` export (`gb10-tp1+tp2-202612290049`) plus SM120 GB202
+    cross-architecture relocation passed with 0 divergences (`25.39 GiB` vs
+    `43.26 GiB` unannotated; 36 shard files / `20.50 GB` relocated). Close once
+    isolated `main` unified export and serving checks pass.
+
+PreparedIsoCastAttention component (`hyperflare_recipes/components/isocast_attention.py`):
+- [ ] Qualify PreparedIsoCastAttention on discrete SM120, SM103, and Layer-3 exported-core serving
+  once a model recipe adopts IsoCast KV cache compression.
+
+[ ] Qualify `hyperflare_recipes/components/ring_commit.py` by running
+    (1) `tests/components/test_ring_commit_cuda.py` with qualification-enabled
+    Heliopause on discrete SM103 and SM121 hardware (on SM121 without the
+    `qualification` Heliopause feature, the 8 non-qualification Inductor/CUDA
+    cases pass while the 5 raw-replay cases raise
+    `raw replay requires the native qualification Cargo feature`), (2) a
+    Layer-3 TP=4 `DeepSeek-V4.1-Flash-1214` `ignition export` and live
+    `flare run CORE` serving check exercising the ring-commit path, and (3)
+    standalone multi-GPU dispatch on a non-zero CUDA device (`cuda:1`). Close
+    once byte parity, staging reuse after commit, stable replay allocations,
+    non-zero device dispatch, and live serving verification pass across all
+    targets.
+
+[ ] Qualify Mistral 5 bound-graph Blackwell PDL, single-pass `PreparedRMSNorm`
+    routed normalization, dead `scale_rows` store elimination
+    (`WRITE_SCALE_ROWS=False`), and `PreparedGatedRMSNorm` IEEE-754 MXFP8
+    quantization through Layer-3 `ignition export` and live `flare run CORE`
+    serving checks across remaining model variants, architectures, and shared
+    callers. Verified so far: SM120 TP=1 `nemochonk-nano` isolated Layer-3
+    `ignition export` and `flare run CORE` matched prefill (`278..36,806`
+    tokens) and decode (`C=1/4/8`) A/B checks with node-level `nsys`
+    verification, SM121 Layer-2 CUDA parity at 48 and 40 active SMs, and SM120
+    Layer-2 CUDA parity across the Mistral 5 and `PreparedGatedRMSNorm` suites.
+    Remaining unqualified surfaces: `nemochonk-flash`, SM103 and SM121 exported
+    cores, and exported-core checks for the other five recipes using
+    `hyperflare_recipes/components/gated_norm.py`
+    (`hyperflare_recipes/components/gated_delta.py`, `recipes/glm53/kda.py`,
+    `recipes/kimi3/kda.py`, `recipes/nemotron_h/mamba.py`, and
+    `recipes/ovis_ocr3/decoder.py`). Close once exported-core parity and live
+    `flare run CORE` latency checks pass across `nemochonk-flash`, SM103,
+    SM121, and the shared `PreparedGatedRMSNorm` callers.
+
+[ ] Wire per-position 3D speculative grammar masks (`grammar_masks` and
+    `grammar_mask_count`) into target recipes, host/device contract
+    negotiation, and `--direct` count population, then complete Layer-3
+    exported-core `ignition export` + `flare run` qualification with grammar
+    enabled (component-level 3D target scoring, `PreparedDraftDistribution`,
+    and `PreparedStochasticVerification` hardening are implemented).
+
+[ ] Qualify single-launch GDN speculative commit on SM121
+    (`hyperflare_recipes/components/gdn_recovery.py`, `PreparedGDNCommit`)
+    through full `ignition export` and live `flare run CORE` speculative
+    serving on `qwen38_dense` on SM121 (GB10) and confirm non-regression on
+    discrete SM120 and SM103 hosts. Verified so far on GB10 (SM121): CPU
+    capability-policy unit tests, SM121 CUDA parity/graph-replay tests,
+    54-point cold-DRAM interleaved A/B/B/A `PreparedGDNCommit` benchmarks, and
+    TP1 language-only `Qwen3.8-Flash-Next-FP4-Local` + DFlash2 export and live
+    `flare run` serving (`--max-concurrency 4 --prefill-chunk-size 4096
+    --target-head-quantization mxfp8 --language-model-only --autotune-effort
+    off`, with #862: 8/8 `finish_reason="stop"`, `C=4` batch `74.6 tok/s`,
+    `424/557` = `76.1%` DFlash2 acceptance across `B=1/2/4`, clean `SIGTERM`
+    exit). `qwen38_dense` SM121 export, multimodal `qwen38` (blocked by #640),
+    and discrete SM120/SM103 hardware runs remain open. Close once `qwen38_dense`
+    exported-core serving on SM121 and CUDA runs on SM120/SM103 pass.
+
+PreparedIsoIndexSelector component (`hyperflare_recipes/components/isoindex_indexer.py`):
+- [ ] Qualify PreparedIsoIndexSelector on discrete SM120, SM103, and Layer-3 exported-core serving
+  once a model recipe adopts IsoIndex 2-bit sparse selection.
+
+[ ] Qualify Qwen3.8 / Qwen4-35B `VisionScratch` `GraphBufferPool` aliasing and
+    `CoreStorage.scratch_pool().retire()` (`hyperflare_recipes/recipes/qwen38/bootstrap.py`)
+    through full multimodal `ignition export` and live `flare run CORE` serving
+    across SM121 (GB10), discrete SM120, and SM103 hosts (including checkpoint-backed
+    `tests/recipes/test_qwen38_vision.py` tests). Verified so far: CPU aliasing,
+    disjointness, and bootstrap owner-release/retire ordering tests, plus GB10 SM121
+    synthetic-weight CUDA CUDAGraph parity, `StorageWeakRef` zero-pin retirement, and
+    production-scale VRAM A/B (`-613` to `-697 MiB/rank`); full multimodal export and
+    discrete SM120/SM103 hardware runs were deferred. Close once multimodal exported-core
+    serving passes on SM121, SM120, and SM103.
+
+[ ] Qualify discrete SM120 non-regression (and SM121 multimodal export once
+    #640 lands) for Qwen3.8-Flash (`H=2560, R=320`) SM121 Layer 0/1 HC-MXFP8
+    fusion (`supports_sm121_hc_mxfp8_layer01`, `_embed_broadcast_down_weff`,
+    `_ple_combine_down_factored_split4`) and SM121 `emit_mxfp8` packed
+    hyperconnection gate (`PreparedHyperconnectionGate`). Verified on GB10
+    (SM121): CUDA parity, `torch.compile(fullgraph=True)`, `CUDAGraph` replay,
+    interleaved cold-DRAM ABBA benchmarks, and TP1 language-only
+    `Qwen3.8-Flash-Next-FP4-Local` + DFlash2 export and live `flare run`
+    serving (`--max-concurrency 4 --prefill-chunk-size 4096
+    --target-head-quantization mxfp8 --language-model-only --autotune-effort
+    off`, with #862 selecting `num_stages=2` for `R=320` PLE combine-down:
+    `Warm compiled forwards 50/50`, `98 GiB` core, `59` graphs, `flare inspect`
+    PASS, 8/8 `finish_reason="stop"`, `3/3` exact greedy final answers,
+    `7,641`-token prompt exact recall, `C=4` batch `74.6 tok/s`, `76.1%`
+    DFlash2 acceptance, clean `SIGTERM` exit). Close once discrete SM120
+    non-regression and multimodal SM121 export pass.
+
+[ ] Qualify GLM-5.4 `VisionScratch` / `DecoderScratch` `GraphBufferPool`
+    aliasing inside `CoreStorage.scratch_pool()` (`hyperflare_recipes/recipes/glm54/bootstrap.py`)
+    through full `RadixArk/GLM-5.4-NVFP4` multimodal `ignition export`,
+    checkpoint-backed `tests/recipes/test_glm54_vision_cuda.py`, and live
+    `flare run CORE` serving on SM121 and discrete SM120/SM103. Verified so
+    far on GB10 (SM121): synthetic CUDA aliasing + CUDAGraph parity and
+    production-capacity `CoreStorage.scratch_pool().retire()` GPU memory A/B;
+    `RadixArk/GLM-5.4-NVFP4` safetensors were absent on the test host. Close
+    once full multimodal export and live serving pass.
+
+[ ] Verify `ergo_split_down` dynamic `active_sms` persistent prefill launch
+    (`hyperflare_recipes/components/csrc/ergo_split_down.cu`,
+    `hyperflare_recipes/components/ergo_split_down.py`, and
+    `hyperflare_recipes/components/megamoe.py`) on physical SM103 (Blackwell
+    Ultra) hardware with `FLARE_RUN_CUDA_TESTS=1 pytest tests/recipes/test_ergo_sm103.py`,
+    including `limit_active_sm_count` / Green Context partitions and full Ergo
+    `ignition export` + `flare run` validation. Verified so far: `nvcc`
+    `-gencode=arch=compute_103a,code=sm_103a` extension compilation and CPU
+    contract tests; physical SM103 hardware was unavailable on the test host.
+    Close once SM103 runtime CUDA tests pass.
+
+[ ] Qualify Mistral 5 `--dense-quantization mxfp8` on SM120 and SM121
+    (`nemochonk-flash` TP2/TP4/TP8 and `nemochonk-nano` TP1/TP2). Run GPU
+    export (`ignition export`) and live `flare run CORE` serving, verifying
+    matched resident weight bytes against `--plan-memory`, fused
+    `clamped_relu2`/wide-residual/DSA MXFP8 execution, single-variable A/B
+    prefill and decode throughput, and KL/accuracy parity against checkpoint
+    BF16 dense weights. Close when hardware export, live serving, and parity
+    checks pass on SM120 and SM121.
+
+[ ] Run live GPU qualification for the uniform K4 TrellisMX overlay alias
+    (`glm-5.3-flash-trellismx`,
+    `brandonmusic/glm-5.3-flash-tr3-fp8@80cbe535eabbeddfbd567e376a09ac559bcbac75`,
+    schema `trellismx.hf-overlay-release.v1`) via `qualify/glm53_trellismx.py`.
+    Live SM120 qualification has been executed only against the per-expert
+    2.375 bpw QEC overlay alias (`glm-5.3-flash-trellismx-2375-qec`). Close
+    when `qualify/glm53_trellismx.py` passes against the pinned uniform K4
+    release or the alias is removed.
+
+[ ] Consolidate TrellisMX overlay and sidecar-loading conventions across
+    `hyperflare_recipes/components/trellismx_release.py` (declarative
+    `CheckpointOverlay` used by `recipes/glm53/`) and
+    `hyperflare_recipes/recipes/deepseek41/trellismx.py` (recipe-local
+    guarded-import loader). Close once both recipes share a single overlay
+    manifest/validation contract and duplicate sidecar-parsing helpers are
+    removed.
+
+[ ] Qualify remaining SM120 fused non-lagged mHC AllReduce cells for GLM-5.3
+    (`PreparedFusedNonLaggedMhcAllReduce` in
+    `hyperflare_recipes/components/mhc_overlap.py` and
+    `hyperflare_recipes/recipes/glm53/{decoder,stack}.py`): live
+    `--autotune-effort default` `ConcurrentSharedExpert` schedule-tuning races
+    with deferred `combine_output=False`, `glm-5.3-flash-nvfp4`, TP2 with MTP
+    speculation enabled (active under
+    `NONLAGGED_AR_MHC_TOKEN_BOUNDS[2] = (1, 64)`), and combinations with
+    `--steering-sidecar` (`pre_o_proj` fused and `post_o_proj` standalone).
+    Single-host SM120 `glm-5.3-flash` TP4 (`--mtp-draft-tokens 0` and default
+    5-draft MTP) and TP2 (`--no-mtp --max-concurrency 8`) exported-core
+    serving (`--autotune-effort off`) alongside default-on `DecodeGates` and
+    `ConcurrentSharedExpert` default overlap are qualified; SM103 and SM121
+    remain on the standalone path. Close once SM120 `ignition export` and live
+    `flare run` serving verify parity across these remaining cells.
+
+- [ ] DeepSeek V4.1 opt-in `--engram-quantization nvfp4` (SM120/SM121): run
+    full-checkpoint live `ignition export --engram-quantization nvfp4` and
+    `flare run` qualification on SM121 (2x GB10 TP=2) and discrete SM120
+    (TP=2/TP=4/DCP) to verify end-to-end core export, reload, and multi-rank TP
+    serving parity on stock Flare. Unit, Triton kernel, `CUDAGraph`, and stock
+    `flare_heliopause.EmbeddingTables` / `GraphExecutor` round-trip checks are
+    verified on SM121.
+
+[ ] Extend `deepseek41` `ignition rebuild` (`PreparedWeightImporter`) beyond
+    resident MXFP4 / CSF DSpark FP8-Engram cores to cover EXL3, TrellisMX /
+    external-extent, tiered MoE offload (`--enable-offload`), DFly2, NVFP4
+    Engram (`--engram-quantization nvfp4`), and SM103 topologies, and qualify
+    unified multi-TP and discrete SM120 rebuilds alongside the existing 4x GB10
+    TP4 `--reuse-weights` verification. Close once those rebuild modes and
+    topologies pass exported-core parity and native serving checks.
+
+[ ] Qualify isolated single-variable exported-core `ignition export` and live
+    `flare run CORE` serving A/B for fused Mistral 5 Shortcut Latent MoE and
+    MTP all-reduces (`PreparedLatentMoE(..., fuse_all_reduce=True)` and
+    `PreparedMistral5MTP(..., fuse_moe_all_reduce=True)` in
+    `hyperflare_recipes/recipes/mistral5/{moe,decoder,mtp,bootstrap}.py`) on
+    single-host SM120 PCIe (`nemochonk-nano` TP2, `nemochonk-flash` TP4) and
+    cross-node SM121 RoCE (`nemochonk-nano` TP2, `nemochonk-flash` TP2)
+    topologies. CPU contracts, real-kernel SM120 TP2 CUDA parity and
+    poisoned-scratch CUDA-graph replay (`PreparedLatentMoE`,
+    `PreparedMistral5Decoder`, and `PreparedMistral5MTP`), and isolated
+    multi-layer collective CUDA-graph A/B benchmarks on 2x SM120 PCIe and
+    2x SM121 RoCE are verified. Close once matched isolated unfused-vs-fused
+    exported-core `flare run` parity and latency measurements pass on target
+    topologies and are recorded in `docs/models/mistral.md`.

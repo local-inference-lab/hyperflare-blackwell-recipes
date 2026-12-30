@@ -145,7 +145,9 @@ def test_glm_state_rows_and_pages_match_the_continuation_pool(world_size):
     from hyperflare_recipes.recipes.glm53.pool import continuation_layout
 
     recipe = GLM.recipe
-    assert recipe.speculation == SpeculationParameters(draft_tokens=5, max_draft_tokens=7, token_capacity=128) and recipe.max_draft_tokens == 7
+    assert recipe.speculation == SpeculationParameters(
+        draft_tokens=5, max_draft_tokens=7, token_capacity=128, method="mtp", supported_methods=("mtp", "dflash2"),
+    ) and recipe.max_draft_tokens == 7
     assert recipe.page_tokens == 256
     layer_types = tuple("indexed_attention" if index % 4 == 3 else "linear_attention" for index in range(45))
     target = layer_types.count("indexed_attention")

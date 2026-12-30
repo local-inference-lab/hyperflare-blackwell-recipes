@@ -29,8 +29,9 @@ class DecoderLayer(torch.nn.Module):
         self.post_attention_norm = RMSNorm(weights.post_attention_norm, epsilon)
         self.attention, self.feed_forward = attention, feed_forward
 
-    def forward(self, residual):
-        residual = residual + self.attention(self.input_norm(residual).bfloat16()).float()
+    def forward(self, residual, metadata):
+        attended, _ = self.attention(self.input_norm(residual).bfloat16(), metadata)
+        residual = residual + attended.float()
         return residual + self.feed_forward(self.post_attention_norm(residual).bfloat16()).float()
 
 

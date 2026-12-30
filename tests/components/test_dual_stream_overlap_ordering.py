@@ -736,7 +736,14 @@ def test_glm53_mla_forward_dependency_paths_and_negative_control(monkeypatch):
 
     attn.indexer = SimpleNamespace(forward=_indexer_forward)
     attn.attention = lambda q, phys, vis, sel_len, cache=None: torch.zeros_like(q)
-    attn.value_expansion = lambda x: torch.zeros((heads, rows, 256), dtype=torch.bfloat16)
+
+    def _value_expansion(x, output=None):
+        if output is not None:
+            output.zero_()
+            return output
+        return torch.zeros((heads, rows, 256), dtype=torch.bfloat16)
+
+    attn.value_expansion = _value_expansion
 
     source = torch.zeros((rows, 4096), dtype=torch.bfloat16)
     metadata = SimpleNamespace(

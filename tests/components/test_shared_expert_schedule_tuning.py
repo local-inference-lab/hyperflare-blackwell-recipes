@@ -1143,7 +1143,7 @@ def test_glm53_combine_output_false_eliminates_serial_residual_bias(monkeypatch)
     trial.produce_inputs[0]()
     trial.build_candidate_forward(SHARED_EXPERT_SCHEDULE_SERIAL)()
     assert residual_calls == [False]
-    assert torch.equal(trial.output_tensor, routed + shared)
+    assert torch.equal(trial.output_tensor, torch.stack((routed, shared)))
 
     # By contrast, combine_output=True DOES use residual=routed on serial when supports_residual=True.
     residual_calls.clear()
@@ -1151,6 +1151,7 @@ def test_glm53_combine_output_false_eliminates_serial_residual_bias(monkeypatch)
     trial_tp1.produce_inputs[0]()
     trial_tp1.build_candidate_forward(SHARED_EXPERT_SCHEDULE_SERIAL)()
     assert residual_calls == [True]
+    assert torch.equal(trial_tp1.output_tensor, routed + shared)
 
 
 def test_heterogeneous_layers_and_child_plan_differences_never_coalesce(monkeypatch):
@@ -1875,7 +1876,7 @@ def test_session_cache_key_respects_candidates_params_and_plans(monkeypatch):
 
 
 def test_registry_geometry_is_catalog_independent_and_aggregates_resident_bytes(monkeypatch):
-    """Round-3 Should Fix 1 & Nit 1: geometry stays pure across single vs multi-cohort tune(), forward names/cache separate by plan_digest, and resident_bytes aggregates per device."""
+    """Geometry stays pure across single vs multi-cohort tune(), cohorts separate by group_index + compilation_variant, and resident_bytes aggregates per device."""
     import hyperflare_recipes.components.expert_overlap as eo
 
     static_key = eo.SharedExpertScheduleKey(
@@ -1955,7 +1956,7 @@ def test_registry_geometry_is_catalog_independent_and_aggregates_resident_bytes(
     # Geometry is identical and catalog-independent across single-cohort and multi-cohort runs!
     assert events_multi["race_calls"][0][1]["geometry"] == geom_single
     assert events_multi["race_calls"][1][1]["geometry"] == geom_single
-    # ForwardCache names for plan_a match Pass 1 exactly, and plan_b gets 3 distinct names (6 total).
+    # ForwardCache names for cohort 0 match Pass 1 exactly, and cohort 1 gets 3 distinct group_index names (6 total).
     names_multi = set(events_multi["capture_calls"][0][0])
     assert len(names_multi) == 6
     assert names_single.issubset(names_multi)
@@ -2126,3 +2127,206 @@ def test_run_schedule_fails_closed_without_overlap_owner_and_on_invalid_schedule
         glm_block._run_schedule(x_glm, schedule=SHARED_EXPERT_SCHEDULE_OVERLAP_IMMEDIATE)
     with pytest.raises(ValueError):
         glm_block._run_schedule(x_glm, schedule="not_a_schedule")
+
+
+def test_heterogeneous_child_plans_keep_rank_invariant_catalog_names_with_variant_isolation(monkeypatch):
+    """Ranks with different child-plan digests share catalog names while isolating compilation_variant."""
+    captured: list[tuple[dict[str, object], dict[str, object]]] = []
+
+    class _FakeGraph:
+        def __init__(self, name: str):
+            self.name = name
+
+    class _FakeCompiled:
+        def __init__(self, name: str, fn):
+            self.name = name
+            self._fn = fn
+            self.execution_identity = f"exec-id:{name}"
+
+        def __call__(self):
+            return self._fn()
+
+        def retire_after_capture(self):
+            pass
+
+    def fake_capture(forwards, signatures, **kwargs):
+        captured.append((dict(forwards), dict(signatures)))
+        return (
+            {name: _FakeGraph(name) for name in forwards},
+            {name: _FakeCompiled(name, fn) for name, fn in forwards.items()},
+        )
+
+    monkeypatch.setattr(expert_overlap, "capture_forwards", fake_capture)
+    monkeypatch.setattr(expert_overlap, "reset_captured_graphs", lambda *a, **k: None)
+    monkeypatch.setattr(
+        expert_overlap,
+        "composition_race_session",
+        lambda *a, **k: nullcontext("shared-race-session"),
+    )
+    monkeypatch.setattr(
+        expert_overlap,
+        "race_compositions",
+        lambda candidates, **k: {
+            "implementation": "serial",
+            "source": "benchmarked",
+            "cache_hits": 0,
+            "benchmarked_candidates": len(candidates),
+            "rejected_candidates": 0,
+            "coverage": {"measured_count": len(candidates)},
+        },
+    )
+
+    key = make_shared_expert_schedule_key(
+        hidden=6144,
+        sh_intermediate=2048,
+        routed_signature={"recipe": "glm54", "world_size": 9, "quant": "w4a16"},
+        rows=8,
+        active_sms=188,
+        split_down=False,
+    )
+    out = torch.zeros((8, 6144), dtype=torch.bfloat16)
+
+    for digest in ("workstation-plan-a", "maxq-plan-b"):
+        select_shared_expert_schedule(
+            key=key,
+            default_schedule=SHARED_EXPERT_SCHEDULE_SERIAL,
+            session=SimpleNamespace(autotune=True, autotune_effort="default"),
+            build_candidate_forward=lambda sched: (lambda: out.zero_()),
+            plans=(),
+            output_tensor=out,
+            produce_inputs=(lambda: None,),
+            reset_output=lambda: out.fill_(float("nan")),
+            coordinator=None,
+            candidates=BASE_SHARED_EXPERT_SCHEDULES,
+            _plan_digest=digest,
+        )
+
+    assert len(captured) == 2
+    rank0_fwds, _ = captured[0]
+    rank1_fwds, _ = captured[1]
+    assert list(rank0_fwds.keys()) == list(rank1_fwds.keys())
+    assert {getattr(fn, "compilation_variant") for fn in rank0_fwds.values()} == {"workstation-plan-a"}
+    assert {getattr(fn, "compilation_variant") for fn in rank1_fwds.values()} == {"maxq-plan-b"}
+
+    # Distinct group_index values keep separate catalog keys within the same rank.
+    g0 = expert_overlap._schedule_forward_names(key, BASE_SHARED_EXPERT_SCHEDULES, group_index=0)
+    g1 = expert_overlap._schedule_forward_names(key, BASE_SHARED_EXPERT_SCHEDULES, group_index=1)
+    assert set(g0.values()).isdisjoint(set(g1.values()))
+
+    # Non-shared existing compilation_variant tags compose rather than being overwritten.
+    def _prefixed_forward():
+        return out.zero_()
+
+    _prefixed_forward.compilation_variant = "bf12.abcd"
+    expert_overlap._attach_compilation_variant(_prefixed_forward, "workstation-plan-a")
+    assert _prefixed_forward.compilation_variant == "bf12.abcd.workstation-plan-a"
+
+    # Non-attribute-assignable callables fail loudly rather than wrapping in an unpicklable local class.
+    class _SlottedCallable:
+        __slots__ = ()
+
+        def __call__(self):
+            return None
+
+    with pytest.raises((AttributeError, TypeError)):
+        expert_overlap._attach_compilation_variant(_SlottedCallable(), "workstation-plan-a")
+
+
+def test_batched_tune_keeps_rank_invariant_catalog_names_across_heterogeneous_cohorts(monkeypatch):
+    """SharedExpertScheduleTuning.tune() emits rank-invariant catalog names across ranks with distinct multi-cohort plan digests."""
+    captured_per_rank: list[dict[str, object]] = []
+
+    class _FakeGraph:
+        def __init__(self, name: str):
+            self.name = name
+
+    class _FakeCompiled:
+        def __init__(self, name: str, fn):
+            self.name = name
+            self._fn = fn
+            self.execution_identity = f"exec-id:{name}:{getattr(fn, 'compilation_variant', 'shared')}"
+
+        def __call__(self):
+            return self._fn()
+
+        def retire_after_capture(self):
+            pass
+
+    def fake_capture(forwards, signatures, **kwargs):
+        captured_per_rank.append(dict(forwards))
+        return (
+            {name: _FakeGraph(name) for name in forwards},
+            {name: _FakeCompiled(name, fn) for name, fn in forwards.items()},
+        )
+
+    monkeypatch.setattr(expert_overlap, "capture_forwards", fake_capture)
+    monkeypatch.setattr(expert_overlap, "reset_captured_graphs", lambda *a, **k: None)
+    monkeypatch.setattr(
+        expert_overlap,
+        "composition_race_session",
+        lambda *a, **k: nullcontext("shared-race-session"),
+    )
+    monkeypatch.setattr(
+        expert_overlap,
+        "race_compositions",
+        lambda candidates, **k: {
+            "implementation": SHARED_EXPERT_SCHEDULE_SERIAL,
+            "source": "benchmarked",
+            "cache_hits": 0,
+            "benchmarked_candidates": len(candidates),
+            "rejected_candidates": 0,
+            "coverage": {"measured_count": len(candidates)},
+        },
+    )
+
+    static_key = make_shared_expert_schedule_key(
+        hidden=6144,
+        sh_intermediate=2048,
+        routed_signature={"recipe": "glm54", "world_size": 9, "quant": "w4a16"},
+        rows=8,
+        active_sms=188,
+        split_down=False,
+    )
+    rank_plan_pairs = [
+        ("ws-cohort-0", "ws-cohort-1"),
+        ("maxq-cohort-0", "maxq-cohort-1"),
+    ]
+    for sig0, sig1 in rank_plan_pairs:
+        session = SimpleNamespace(autotune=True, autotune_effort="default")
+        applied: list[str] = []
+        for sig in (sig0, sig1):
+            out = torch.zeros((8, 6144), dtype=torch.bfloat16)
+            plan = (("p", _FakePlan(sig)),)
+            expert_overlap.register_shared_expert_schedule_target(
+                session,
+                key=static_key,
+                default_schedule=SHARED_EXPERT_SCHEDULE_SERIAL,
+                apply_schedule=applied.append,
+                make_trial=lambda o=out, p=plan: expert_overlap.SharedExpertScheduleTrial(
+                    build_candidate_forward=lambda _s, buf=o: (lambda: buf.zero_()),
+                    plans=p,
+                    output_tensor=o,
+                    produce_inputs=(lambda: None,),
+                    resident_bytes=1024,
+                ),
+                plan_signature=lambda s=sig: s,
+            )
+        report = expert_overlap.tune_shared_expert_schedules(session)
+        assert len(report) == 2
+        assert applied == [SHARED_EXPERT_SCHEDULE_SERIAL, SHARED_EXPERT_SCHEDULE_SERIAL]
+
+    assert len(captured_per_rank) == 2
+    rank0_fwds, rank1_fwds = captured_per_rank
+    assert list(rank0_fwds.keys()) == list(rank1_fwds.keys())
+    assert len(rank0_fwds) == 2 * len(BASE_SHARED_EXPERT_SCHEDULES)
+    g0_names = set(
+        expert_overlap._schedule_forward_names(static_key, BASE_SHARED_EXPERT_SCHEDULES, group_index=0).values()
+    )
+    g1_names = set(
+        expert_overlap._schedule_forward_names(static_key, BASE_SHARED_EXPERT_SCHEDULES, group_index=1).values()
+    )
+    assert set(rank0_fwds.keys()) == g0_names | g1_names
+    assert {getattr(rank0_fwds[n], "compilation_variant") for n in g0_names} == {"ws-cohort-0"}
+    assert {getattr(rank0_fwds[n], "compilation_variant") for n in g1_names} == {"ws-cohort-1"}
+    assert {getattr(rank1_fwds[n], "compilation_variant") for n in g0_names} == {"maxq-cohort-0"}
+    assert {getattr(rank1_fwds[n], "compilation_variant") for n in g1_names} == {"maxq-cohort-1"}

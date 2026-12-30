@@ -55,35 +55,56 @@ class VisionWeights:
             if not tp_enabled and not online_mxfp8:
                 tensors = dict(zip(names, loader.load_tensors(names), strict=True))
                 return cls(tensors, tp_size=1, local_heads=12)
+
+            persistent_names = []
+            linear_groups: dict[str, list[tuple[str, str, object | None]]] = {}
             for name in names:
                 if name.endswith('.wqkv.weight'):
-                    if not tp_enabled:
-                        w = loader.load_tensor(name, temporary=True)
-                    elif h0 < 12:
-                        w = loader.load_tensor(name, temporary=True).view(3, 12, 128, 1024)[:, h0:h1, :, :].reshape(
+                    if tp_enabled and h0 >= 12:
+                        tensors[name] = finalize_linear(
+                            torch.zeros((3 * local_heads * 128, 1024), dtype=torch.bfloat16, device=device)
+                        )
+                        continue
+                    kind, extent = ('wqkv_tp' if tp_enabled else 'direct'), None
+                elif name.endswith('.wo.weight'):
+                    if tp_enabled and h0 >= 12:
+                        tensors[name] = finalize_linear(
+                            torch.zeros((1024, local_heads * 128), dtype=torch.bfloat16, device=device)
+                        )
+                        continue
+                    kind = 'direct'
+                    extent = (slice(None), slice(h0 * 128, h1 * 128)) if tp_enabled else None
+                elif name.endswith('.mlp.fc0.weight') or name == 'mm_projector.proj.0.weight':
+                    kind, extent = 'direct', (slice(*mlp_range), slice(None))
+                elif name.endswith('.mlp.fc1.weight') or name == 'mm_projector.proj.2.weight':
+                    kind, extent = 'direct', (slice(None), slice(*mlp_range))
+                else:
+                    persistent_names.append(name)
+                    continue
+                group_key = (
+                    '.'.join(name.split('.')[:4])
+                    if name.startswith('vision_tower.encoder.blocks.')
+                    else name.split('.')[0]
+                )
+                linear_groups.setdefault(group_key, []).append((name, kind, extent))
+
+            if persistent_names:
+                tensors.update(zip(persistent_names, loader.load_tensors(persistent_names), strict=True))
+            for group in linear_groups.values():
+                loaded = loader.load_tensors(
+                    tuple(name for name, _, _ in group),
+                    extents=tuple(extent for _, _, extent in group),
+                    temporary=True,
+                )
+                for (name, kind, _), w in zip(group, loaded, strict=True):
+                    if kind == 'wqkv_tp':
+                        w = w.view(3, 12, 128, 1024)[:, h0:h1, :, :].reshape(
                             3 * local_heads * 128, 1024
                         ).contiguous()
                     else:
-                        w = torch.zeros((3 * local_heads * 128, 1024), dtype=torch.bfloat16, device=device)
+                        w = w.contiguous()
                     tensors[name] = finalize_linear(w)
-                elif name.endswith('.wo.weight'):
-                    if not tp_enabled:
-                        w = loader.load_tensor(name, temporary=True)
-                    elif h0 < 12:
-                        w = loader.load_tensor(name, temporary=True).view(1024, 12, 128)[:, h0:h1, :].reshape(
-                            1024, local_heads * 128
-                        ).contiguous()
-                    else:
-                        w = torch.zeros((1024, local_heads * 128), dtype=torch.bfloat16, device=device)
-                    tensors[name] = finalize_linear(w)
-                elif name.endswith('.mlp.fc0.weight') or name == 'mm_projector.proj.0.weight':
-                    w = loader.load_tensor(name, extent=(slice(*mlp_range), slice(None)), temporary=True)
-                    tensors[name] = finalize_linear(w)
-                elif name.endswith('.mlp.fc1.weight') or name == 'mm_projector.proj.2.weight':
-                    w = loader.load_tensor(name, extent=(slice(None), slice(*mlp_range)), temporary=True)
-                    tensors[name] = finalize_linear(w)
-                else:
-                    tensors[name] = loader.load_tensor(name)
+                del loaded
         return cls(tensors, tp_size=tp_size, local_heads=local_heads)
 
 

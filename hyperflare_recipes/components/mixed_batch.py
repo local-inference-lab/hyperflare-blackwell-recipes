@@ -6,7 +6,7 @@
 
 from __future__ import annotations
 
-from dataclasses import dataclass, replace
+from dataclasses import dataclass
 
 import torch
 
@@ -242,6 +242,8 @@ def combine_mixed_metadata(
     batch = decode_meta.starts.numel()
     prefill = prompt_meta.token_ids.numel()
     decode_cap = decode_meta.token_ids.numel()
+    # A vector index keeps the prompt sample and partition gathers on device.
+    prompt_row = prompt_row.reshape(1)
     row_ids = torch.arange(batch, device=device)
     has_prompt = prompt_meta.lengths[0] > 0
     is_prompt_row = has_prompt & (row_ids == prompt_row)
@@ -317,6 +319,8 @@ def combine_mixed_metadata(
         token_page_table=page_table[request],
         live_counts=torch.cat((ends[-1:], live_rows.clamp(0, batch).reshape(1).to(torch.int32))),
         max_query_tokens=max(prefill, width),
+        mixed_prompt_row=prompt_row.reshape(()),
+        mixed_decode_width=width,
         rotary_positions=rotary,
         steering_scale=steering_scale,
     )
@@ -378,12 +382,14 @@ class PreparedMixedBatch:
         prompt_example = _role_example_inputs(inputs, prefill)
         decode_example = _role_example_inputs(inputs, batch * width)
         prompt_meta = Metadata.allocate(prefill, 1, blocks, device, samples=1, steering=steering)
+        # Decode validation selects one pending token per request. Verification
+        # packs its own candidate indices after the draft proposals are known.
         decode_meta = Metadata.allocate(
             batch * width,
             batch,
             blocks,
             device,
-            samples=batch * width,
+            samples=batch,
             max_query_tokens=width,
             steering=steering,
         )

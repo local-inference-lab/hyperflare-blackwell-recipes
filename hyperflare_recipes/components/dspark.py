@@ -4,6 +4,7 @@
 
 """Captured DSpark proposals, packed target verification, and accepted-state commits."""
 
+import contextlib
 from dataclasses import dataclass
 import itertools
 import weakref
@@ -81,6 +82,7 @@ class SpeculativePreparation:
         logprob_single_exchange=False,
         markov_tile_rows=None,
         policy=None,
+        scratch_pool=None,
     ):
         self.forwards = forwards
         self.policy = policy
@@ -113,14 +115,15 @@ class SpeculativePreparation:
         self.logit_offset = logit_offset
         self.block_size = max(1, draft_tokens) if block_size is None else block_size
         tokens = requests.capacity * self.block_size
-        self.draft_scratch = forwards.scratch.allocate(
-            tokens,
-            tokens,
-            weights.shard.world_size,
-            device,
-            experts=draft.experts,
-            top_k=draft.top_k,
-        )
+        with scratch_pool if scratch_pool is not None else contextlib.nullcontext():
+            self.draft_scratch = forwards.scratch.allocate(
+                tokens,
+                tokens,
+                weights.shard.world_size,
+                device,
+                experts=draft.experts,
+                top_k=draft.top_k,
+            )
 
     def verification_sampling_runtime(self, summary_words: int):
         """Return the sampling all-gather channel matching ``summary_words`` FP32 words per rank."""

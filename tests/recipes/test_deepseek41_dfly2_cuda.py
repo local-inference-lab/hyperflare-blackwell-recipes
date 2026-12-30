@@ -413,7 +413,8 @@ def test_dfly2_context_compact_and_packed():
                                  session=None, name="v", workspace=None, compact_prefill=False)
     counts = torch.tensor([3, 0, 4, 2], device=device, dtype=torch.int32)
     # Row 0: qsl=0, count=3 -> idx 2; Row 1: inactive; Row 2: qsl=6, count=4 -> idx 9; Row 3: qsl=10, count=2 -> idx 11
-    ctx_v(aux_v, counts, meta_v)
+    angles = torch.zeros((24, 64), device=device, dtype=torch.float32)
+    ctx_v(aux_v, counts, meta_v, pending=None, angles=angles)
     for o in range(3):
         assert torch.equal(pool.draft_index(o)[2], aux_v[2, o, :])
         assert torch.equal(pool.draft_index(o)[5], aux_v[9, o, :])

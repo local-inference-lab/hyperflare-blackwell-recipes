@@ -64,8 +64,8 @@ def _ergo_qk_norm_rope_pair(
 
     # Interleaved pairs (2i, 2i + 1) across each head.
     row = qkv_ptr + tok64 * qkv_stride + head * HEAD_DIM + 2 * pairs
-    x0 = tl.load(row, mask=mask, other=0.0).to(tl.float32)
-    x1 = tl.load(row + 1, mask=mask, other=0.0).to(tl.float32)
+    x0 = tl.load(row, mask=mask, other=0.0, eviction_policy="evict_first").to(tl.float32)
+    x1 = tl.load(row + 1, mask=mask, other=0.0, eviction_policy="evict_first").to(tl.float32)
 
     w_ptr = tl.where(is_q, q_weight_ptr, k_weight_ptr) + 2 * pairs
     w0 = tl.load(w_ptr).to(tl.float32)
@@ -134,7 +134,7 @@ def _ergo_qk_norm_rope_kernel(
         v_head = head - (NUM_Q_HEADS + NUM_KV_HEADS)
         src = qkv_ptr + tok64 * qkv_stride + head * HEAD_DIM + cols
         dst = v_out_ptr + tok64 * v_out_stride + v_head * HEAD_DIM + cols
-        tl.store(dst, tl.load(src, mask=mask, other=0.0), mask=mask)
+        tl.store(dst, tl.load(src, mask=mask, other=0.0, eviction_policy="evict_first"), mask=mask)
         return
 
     is_q = head < NUM_Q_HEADS
@@ -217,7 +217,7 @@ def _ergo_qk_norm_rope_scatter_kernel(
         offset = (safe_slot - (safe_slot // CACHE_PAGE_SIZE) * CACHE_PAGE_SIZE)[:, None]
         slot_mask = valid_slot[:, None]
         src = qkv_ptr + tok64 * qkv_stride + head * HEAD_DIM + cols
-        v_val = tl.load(src, mask=slot_mask, other=0.0)
+        v_val = tl.load(src, mask=slot_mask, other=0.0, eviction_policy="evict_first")
         v_dst = v_cache_ptr + page * v_cache_s0 + offset * v_cache_s1 + v_head * v_cache_s2 + cols
         v_ty = v_cache_ptr.dtype.element_ty
         # Direct FP32 -> E4M3FN conversion emits saturating round-to-nearest-even matching b12x PagedKVWriteKernel.
@@ -315,7 +315,7 @@ def _ergo_qk_norm_rope_scatter_out_kernel(
     if head >= NUM_Q_HEADS + NUM_KV_HEADS:
         v_head = (head - (NUM_Q_HEADS + NUM_KV_HEADS)).to(tl.int64)
         src = qkv_ptr + tok64 * qkv_stride + head * HEAD_DIM + cols
-        v_val = tl.load(src, mask=mask, other=0.0)
+        v_val = tl.load(src, mask=mask, other=0.0, eviction_policy="evict_first")
         if WRITE_V_OUT:
             dst = v_out_ptr + tok64 * v_out_stride + v_head * HEAD_DIM + cols
             tl.store(dst, v_val, mask=mask)
@@ -661,7 +661,7 @@ def _dspark_qk_norm_neox_rope_kernel(
         cols = tl.arange(0, HEAD_DIM)[None, :]
         src = qkv_ptr + tok64 * qkv_stride + head * HEAD_DIM + cols
         dst = v_out_ptr + tok64 * v_out_stride + v_head * HEAD_DIM + cols
-        tl.store(dst, tl.load(src, mask=mask, other=0.0), mask=mask)
+        tl.store(dst, tl.load(src, mask=mask, other=0.0, eviction_policy="evict_first"), mask=mask)
         return
 
     is_q = head < NUM_Q_HEADS
@@ -669,8 +669,8 @@ def _dspark_qk_norm_neox_rope_kernel(
     offs = tl.arange(0, half)[None, :]
 
     base = qkv_ptr + tok64 * qkv_stride + head * HEAD_DIM
-    x0 = tl.load(base + offs, mask=mask, other=0.0).to(tl.float32)
-    x1 = tl.load(base + half + offs, mask=mask, other=0.0).to(tl.float32)
+    x0 = tl.load(base + offs, mask=mask, other=0.0, eviction_policy="evict_first").to(tl.float32)
+    x1 = tl.load(base + half + offs, mask=mask, other=0.0, eviction_policy="evict_first").to(tl.float32)
 
     w_ptr = tl.where(is_q, q_weight_ptr, k_weight_ptr)
     w0 = tl.load(w_ptr + offs).to(tl.float32)
@@ -793,7 +793,7 @@ def _dspark_context_kv_norm_rope_write_5l_kernel(
     if is_v:
         cols = tl.arange(0, HEAD_DIM)[None, :]
         src = kv_ptr + tok64 * kv_tok_stride + layer * kv_layer_stride + kv_width + head * HEAD_DIM + cols
-        vals = tl.load(src, mask=mask, other=0.0)
+        vals = tl.load(src, mask=mask, other=0.0, eviction_policy="evict_first")
         dst_off = slot64 * cache_slot_stride + head * HEAD_DIM + cols
         if layer == 0:
             tl.store(v0_ptr + dst_off, vals, mask=mask)
@@ -810,8 +810,8 @@ def _dspark_context_kv_norm_rope_write_5l_kernel(
     half: tl.constexpr = HEAD_DIM // 2
     cols = tl.arange(0, half)[None, :]
     src_base = kv_ptr + tok64 * kv_tok_stride + layer * kv_layer_stride + head * HEAD_DIM + cols
-    x0 = tl.load(src_base, mask=mask, other=0.0).to(tl.float32)
-    x1 = tl.load(src_base + half, mask=mask, other=0.0).to(tl.float32)
+    x0 = tl.load(src_base, mask=mask, other=0.0, eviction_policy="evict_first").to(tl.float32)
+    x1 = tl.load(src_base + half, mask=mask, other=0.0, eviction_policy="evict_first").to(tl.float32)
 
     w_base = key_norms_ptr + layer * key_norms_stride + cols
     w0 = tl.load(w_base).to(tl.float32)

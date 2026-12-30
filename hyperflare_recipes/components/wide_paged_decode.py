@@ -172,11 +172,13 @@ def _wide_paged_decode_split_kernel(
                 k_cache_ptr + k_tile_base + offs_d[None, :],
                 mask=kv_in_bounds[:, None],
                 other=0.0,
+                eviction_policy="evict_first" if Q_TILES == 1 else "",
             ).to(tl.bfloat16)
             k_hi = tl.load(
                 k_cache_ptr + k_tile_base + HALF_DIM + offs_d[None, :],
                 mask=kv_in_bounds[:, None],
                 other=0.0,
+                eviction_policy="evict_first" if Q_TILES == 1 else "",
             ).to(tl.bfloat16)
 
             qk = tl.dot(q_lo, tl.trans(k_lo))
@@ -204,6 +206,7 @@ def _wide_paged_decode_split_kernel(
                 v_lo_cache_ptr + vlo_tile_base + offs_d[None, :],
                 mask=kv_in_bounds[:, None],
                 other=0.0,
+                eviction_policy="evict_first" if Q_TILES == 1 else "",
             ).to(tl.bfloat16)
             acc_lo = tl.dot(p_bf16, v_lo, acc=acc_lo)
 
@@ -212,6 +215,7 @@ def _wide_paged_decode_split_kernel(
                 v_hi_cache_ptr + vhi_tile_base + offs_d[None, :],
                 mask=kv_in_bounds[:, None],
                 other=0.0,
+                eviction_policy="evict_first" if Q_TILES == 1 else "",
             ).to(tl.bfloat16)
             acc_hi = tl.dot(p_bf16, v_hi, acc=acc_hi)
 
@@ -304,7 +308,8 @@ def _wide_paged_decode_merge_kernel(
         if lse_s > -float("inf"):
             w_s = tl.math.exp2(lse_s - m_max)
             val = tl.load(
-                partial_out_ptr + po_base + tl.cast(s, tl.int64) * stride_po_s + offs_d
+                partial_out_ptr + po_base + tl.cast(s, tl.int64) * stride_po_s + offs_d,
+                eviction_policy="evict_first",
             )
             acc += w_s * val
             w_sum += w_s
@@ -367,18 +372,20 @@ def _tactics(query: Query) -> tuple[tuple[int, int, int, int], ...]:
     max_packed_q = query.width * query.gqa_group
     is_bf16_kv = query.operands[1][2] == "bfloat16"
     # BLOCK_Q=32 with BLOCK_N=64 (FP8) or any BLOCK_N=64 (BF16) exceeds SM120's 99 KiB shared memory
-    # at num_stages=2; keep BF16 KV tactics at BLOCK_N<=32.
+    # at num_stages=2; keep BF16 KV tactics at BLOCK_N<=32. Prefer low-register (16, 32, 4) defaults
+    # (zero spills on FP8 KV and ~10x lower spill volume than BLOCK_Q=32 on BF16 KV) ahead of higher-
+    # spill BLOCK_Q=32 / 4-warp BLOCK_N=64 tactics, and exclude heavily spilling (32, 32, 4).
     if is_bf16_kv:
         block_configs = (
-            ((16, 32, 4), (16, 16, 4), (16, 32, 8))
+            ((16, 32, 4), (16, 32, 8), (16, 16, 4))
             if max_packed_q <= 16
-            else ((32, 32, 8), (16, 32, 4), (32, 32, 4), (16, 16, 4))
+            else ((16, 32, 4), (16, 32, 8), (16, 16, 4), (32, 32, 8))
         )
     else:
         block_configs = (
-            ((16, 64, 4), (16, 32, 4), (16, 16, 4), (16, 64, 8))
+            ((16, 32, 4), (16, 64, 8), (16, 64, 4), (16, 16, 4))
             if max_packed_q <= 16
-            else ((32, 32, 8), (16, 64, 4), (16, 32, 4), (32, 32, 4), (16, 16, 4))
+            else ((16, 32, 4), (16, 64, 8), (16, 64, 4), (32, 32, 8), (16, 16, 4))
         )
     candidates = []
     for block_q, block_n, warps in block_configs:
@@ -402,7 +409,7 @@ CONTRACT = native_contract(
     component_id="flare.wide_paged_decode",
     query_type=Query,
     tactics=_tactics,
-    semantic_version=2,
+    semantic_version=5,
 )
 
 

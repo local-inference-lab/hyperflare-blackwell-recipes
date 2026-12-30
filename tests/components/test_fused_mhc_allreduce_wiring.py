@@ -1775,9 +1775,9 @@ def _make_live_roce_runtime(
 ):
     import threading
 
+    from b12x.comm.roce.roce_oneshot import default_pipe_threshold
     from ignition.components import roce
     from ignition.components.roce._proxy import Layout
-    from ignition.components.roce.roce_oneshot import default_pipe_threshold
 
     rt = object.__new__(roce.AllReduce)
     rt.world_size = world_size
@@ -1861,8 +1861,8 @@ def test_is_roce_fused_mhc_runtime_positive_and_negative(monkeypatch):
     from hyperflare_recipes.components.mhc_overlap import (
         roce_prepare_mhc_post_y_norm,
     )
+    from b12x.comm.roce import _cute_intrinsics, _oneshot_cute
     from ignition.components import roce
-    from ignition.components.roce import _cute_intrinsics, _oneshot_cute
 
     live = _make_live_roce_runtime()
     assert _is_roce_fused_mhc_runtime(live) is True

@@ -43,8 +43,8 @@ def _unpack(Packed, Active, Counts, Exceptional, Values, Indices, Lengths,
     compact = (total <= TOPK) & (tl.sum(exceptional, 0) == 0)
     present = (column < WIDTH) & active
     offset = row * WIDTH * 2 + column * 2
-    value = tl.load(Packed + offset, mask=present, other=-float("inf"))
-    index = tl.load(Packed.to(tl.pointer_type(tl.int32)) + offset + 1, mask=present, other=-1)
+    value = tl.load(Packed + offset, mask=present, other=-float("inf"), eviction_policy="evict_first")
+    index = tl.load(Packed.to(tl.pointer_type(tl.int32)) + offset + 1, mask=present, other=-1, eviction_policy="evict_first")
     if active & compact:
         valid = present & (index >= 0)
         prefix = tl.sum(tl.where(count_column < tile, counts, 0), 0)

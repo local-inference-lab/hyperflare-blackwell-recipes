@@ -162,43 +162,39 @@ def test_attach_recipe_grammar_delivery_multi_rank_topology(monkeypatch):
     completion = SimpleNamespace(token_capacity=6)
     cfg = SimpleNamespace(speculative_shapes=((4, 2),))
 
-    # Multi-rank topologies return None on every rank, matching Helios's single-rank contract.
-    assert (
-        attach_recipe_grammar_delivery(
-            requests, cfg, completion, shard=SimpleNamespace(rank=0, world_size=2)
-        )
-        is None
-    )
-    assert (
-        attach_recipe_grammar_delivery(
-            requests, cfg, completion, shard=SimpleNamespace(rank=1, world_size=2)
-        )
-        is None
-    )
-    assert not calls
+    # Multi-rank topologies attach an identical descriptor on every rank so
+    # Helios's cross-rank grammar_delivery agreement check succeeds.
+    for shard in (
+        None,
+        SimpleNamespace(rank=0, world_size=1),
+        SimpleNamespace(rank=0, world_size=2),
+        SimpleNamespace(rank=1, world_size=2),
+        SimpleNamespace(rank=3, world_size=4),
+    ):
+        assert attach_recipe_grammar_delivery(requests, cfg, completion, shard=shard) is sentinel
 
-    # Single-rank (shard=None or world_size=1) attaches normally.
-    assert attach_recipe_grammar_delivery(requests, cfg, completion) is sentinel
-    assert (
-        attach_recipe_grammar_delivery(
-            requests, cfg, completion, shard=SimpleNamespace(rank=0, world_size=1)
-        )
-        is sentinel
-    )
-    assert len(calls) == 2
+    assert len(calls) == 5
+    assert all(call == calls[0] for call in calls[1:])
+    assert calls[0]["max_packed_rows"] == 8
+    assert calls[0]["commit_token_capacity"] == 6
 
 
 def test_grammar_delivery_enabled_rules():
     from hyperflare_recipes.components.grammar_delivery import grammar_delivery_enabled
 
-    tp1 = SimpleNamespace(rank=0, world_size=1)
-    tp2_r0 = SimpleNamespace(rank=0, world_size=2)
-    tp2_r1 = SimpleNamespace(rank=1, world_size=2)
+    for shard in (
+        None,
+        SimpleNamespace(rank=0, world_size=1),
+        SimpleNamespace(rank=0, world_size=2),
+        SimpleNamespace(rank=1, world_size=2),
+        SimpleNamespace(rank=3, world_size=4),
+        SimpleNamespace(rank=15, world_size=16),
+    ):
+        assert grammar_delivery_enabled(shard=shard) is True
 
-    assert grammar_delivery_enabled() is True
-    assert grammar_delivery_enabled(shard=tp1) is True
-    assert grammar_delivery_enabled(shard=tp2_r0) is False
-    assert grammar_delivery_enabled(shard=tp2_r1) is False
+    for invalid_world in (0, -1):
+        with pytest.raises(ValueError, match="shard.world_size >= 1"):
+            grammar_delivery_enabled(shard=SimpleNamespace(rank=0, world_size=invalid_world))
 
 
 def test_non_default_readiness_interval_wait_bounds():
@@ -787,3 +783,550 @@ def test_cuda_vocabulary_topk_and_softmax_async_grammar_masks():
         assert gd.mailbox.host_view[-1].item() == 17
     finally:
         gd.close()
+
+
+def test_attach_recipe_grammar_delivery_multirank_sharded_vocab_cuda(monkeypatch):
+    if os.environ.get("FLARE_RUN_CUDA_TESTS") != "1" or not torch.cuda.is_available():
+        pytest.skip("CUDA tests require FLARE_RUN_CUDA_TESTS=1 and a CUDA device")
+
+    from ignition.components.completion import CompletionOutputs, VECTOR_TOKENS_FIELD
+    from ignition.components.grammar_delivery import track_capture_grammar_delivery
+    from ignition.components.sampling import DeviceRequestState, RequestAdmission
+    from hyperflare_recipes.components import vocabulary_topk as vtopk_mod
+    from hyperflare_recipes.components.vocabulary_topk import PreparedVocabularyTopKDistributions
+
+    device = torch.device("cuda", 0)
+    batch, width, vocab = 2, 2, 128
+    local_vocab = 64
+    frame = torch.zeros((1,), dtype=torch.int32, device=device)
+    cfg = SimpleNamespace(speculative_shapes=((batch, width),))
+
+    # In-process two-rank gather stub combining real GPU stage1/pack outputs from both ranks.
+    packets: dict[int, torch.Tensor] = {}
+
+    class _TwoRankGather:
+        def __init__(self, src, dst, *, runtime, **_kw):
+            self._rank = runtime.rank
+            self._src = src
+            self._dst = dst
+
+        def functional(self, **_kw):
+            return None
+
+        def __call__(self, src=None):
+            src_t = self._src if src is None else src
+            src_i32 = src_t.view(torch.int32)
+            packets[self._rank] = src_i32.clone()
+            out = torch.zeros_like(self._dst)
+            out_i32 = out.view(torch.int32)
+            w = src_i32.shape[1]
+            for r in (0, 1):
+                if r in packets:
+                    out_i32[:, r * w : (r + 1) * w].copy_(packets[r])
+            return out
+
+    monkeypatch.setattr(vtopk_mod, "PreparedAllGather", _TwoRankGather)
+
+    rank_states = []
+    try:
+        # Build rank 0 (tokens 0..63) and rank 1 (tokens 64..127) with identical descriptors.
+        for rank in (0, 1):
+            requests = DeviceRequestState.allocate(device, vocab_size=vocab, capacity=batch)
+            completion = CompletionOutputs.allocate((2, batch, VECTOR_TOKENS_FIELD + 4), device=device)
+            gd = attach_recipe_grammar_delivery(
+                requests,
+                cfg,
+                completion,
+                frame=frame,
+                shard=SimpleNamespace(rank=rank, world_size=2),
+            )
+            assert gd is not None
+            assert requests.grammar_delivery is gd
+            rank_states.append((rank, requests, completion, gd))
+
+        assert rank_states[0][3].max_packed_rows == rank_states[1][3].max_packed_rows
+        assert rank_states[0][3].mask_words == rank_states[1][3].mask_words
+        assert rank_states[0][3].commit_token_capacity == rank_states[1][3].commit_token_capacity
+        slots = torch.tensor([0, 1], dtype=torch.int32, device=device)
+        generations = torch.tensor([1, 2], dtype=torch.int64, device=device)
+        live_rows = torch.tensor([batch], dtype=torch.int32, device=device)
+        drafts = torch.tensor([[10], [30]], dtype=torch.int64, device=device)
+        limits = torch.full((batch,), width, dtype=torch.int32, device=device)
+        row_offsets = torch.tensor([0, width], dtype=torch.int32, device=device)
+
+        # Global logits: blocked tokens 3 (rank 0) & 64 (rank 1) have highest scores on lane 0;
+        # allowed tokens are 67 (pos 0, rank 1) and 100 (pos 1, rank 1); lane 1 is unconstrained (70).
+        full_logits = torch.full((batch, width, vocab), -20.0, dtype=torch.bfloat16, device=device)
+        full_logits[0, :, 3] = 12.0
+        full_logits[0, :, 64] = 10.0
+        full_logits[0, 0, 67] = 2.0
+        full_logits[0, 1, 100] = 2.0
+        full_logits[1, :, 70] = 8.0
+
+        ops = []
+        for rank, requests, _completion, gd in rank_states:
+            for slot in range(batch):
+                requests.admit(
+                    slot,
+                    RequestAdmission(
+                        generation=slot + 1,
+                        seed=100 + slot,
+                        temperature=1.0,
+                        top_p=1.0,
+                        min_p=0.0,
+                        top_k=4,
+                        repetition_penalty=1.0,
+                        presence_penalty=0.0,
+                        frequency_penalty=0.0,
+                        max_new_tokens=16,
+                        eos_token_ids=(),
+                    ),
+                    [1, 2],
+                    consumed_tokens=2,
+                )
+
+            gd.masks.zero_()
+            gd.masks[0, 67 // 32] = 1 << (67 % 32)
+            gd.masks[1, 100 // 32] = 1 << (100 % 32)
+            gd.row_mask_index.fill_(-1)
+            gd.row_mask_index[0] = 0
+            gd.row_mask_index[1] = 1
+            gd.ready.record(torch.cuda.current_stream(device))
+
+            start = rank * local_vocab
+            shard_logits = full_logits[:, :, start : start + local_vocab].contiguous()
+            op = PreparedVocabularyTopKDistributions(
+                shard_logits,
+                requests,
+                slots,
+                generations,
+                live_rows,
+                drafts,
+                start=start,
+                runtime=SimpleNamespace(rank=rank, world_size=2),
+                session=None,
+                coordinator=None,
+                name=f"test.topk_tp2_rank{rank}",
+                max_top_k=4,
+                token_limits=limits,
+                row_offsets=row_offsets,
+            )
+            assert op.grammar_delivery is gd
+            op.prepare()
+            op.functional()
+            ops.append((rank, gd, shard_logits, op))
+
+        # Pass 1 populates packets from both ranks; pass 2 finishes with complete two-rank gather.
+        for _rank, _gd, shard_logits, op in ops:
+            op.run(shard_logits, drafts, token_limits=limits, row_offsets=row_offsets)
+
+        for _rank, gd, shard_logits, op in ops:
+            with track_capture_grammar_delivery() as trace_topk:
+                ids, probs, valid = op.run(
+                    shard_logits, drafts, token_limits=limits, row_offsets=row_offsets
+                )
+            assert gd.ready.cuda_event in trace_topk.freeze().waited_events
+            assert valid.all().item()
+            assert ids[0, 0, 0].item() == 67 and probs[0, 0, 0].item() == pytest.approx(1.0, abs=1e-4)
+            assert ids[0, 1, 0].item() == 100 and probs[0, 1, 0].item() == pytest.approx(1.0, abs=1e-4)
+            assert ids[1, :, 0].tolist() == [70, 70]
+    finally:
+        for _rank, _req, _comp, gd in rank_states:
+            gd.close()
+
+
+@pytest.mark.parametrize("vocabulary_parallel", [True, False])
+def test_deepseek41_staged_speculative_grammar_delivery_cuda(monkeypatch, vocabulary_parallel: bool):
+    if os.environ.get("FLARE_RUN_CUDA_TESTS") != "1" or not torch.cuda.is_available():
+        pytest.skip("CUDA tests require FLARE_RUN_CUDA_TESTS=1 and a CUDA device")
+
+    from ignition.components.completion import CompletionOutputs, VECTOR_TOKENS_FIELD
+    from ignition.components.grammar_delivery import track_capture_grammar_delivery
+    from ignition.components.sampling import DeviceRequestState, RequestAdmission
+    from hyperflare_recipes.components.parallel_draft import DraftProposalState
+    from hyperflare_recipes.components.speculation import PreparedSpeculativeDistributions
+    from hyperflare_recipes.components.vocabulary_sampling import PreparedVocabularySoftmax
+    from hyperflare_recipes.recipes.deepseek41 import staged as ds41_staged
+
+    device = torch.device("cuda", 0)
+    batch, width, vocab, hidden = 2, 2, 128, 16
+    tokens = batch * width
+    frame = torch.zeros((1,), dtype=torch.int32, device=device)
+    sequence = torch.tensor([41 if vocabulary_parallel else 42], dtype=torch.int64, device=device)
+    cfg = SimpleNamespace(speculative_shapes=((batch, width),))
+
+    requests = DeviceRequestState.allocate(device, vocab_size=vocab, capacity=batch)
+    completion = CompletionOutputs.allocate((2, batch, VECTOR_TOKENS_FIELD + 4), device=device)
+    gd = None
+    try:
+        gd = attach_recipe_grammar_delivery(
+            requests,
+            cfg,
+            completion,
+            frame=frame,
+            shard=SimpleNamespace(rank=1, world_size=2),
+        )
+        assert requests.grammar_delivery is gd
+
+        for slot in range(batch):
+            requests.admit(
+                slot,
+                RequestAdmission(
+                    generation=slot + 1,
+                    seed=200 + slot,
+                    temperature=1.0,
+                    top_p=1.0,
+                    min_p=0.0,
+                    top_k=0,
+                    repetition_penalty=1.0,
+                    presence_penalty=0.0,
+                    frequency_penalty=0.0,
+                    max_new_tokens=16,
+                    eos_token_ids=(),
+                ),
+                [1, 2],
+                consumed_tokens=2,
+            )
+
+        # Row 0 constrained: block token 3 (highest logit), allow token 7 (pos 0) & token 11 (pos 1).
+        # Row 1 unconstrained (row_mask_index == -1): token 9 wins at both positions.
+        gd.masks.zero_()
+        gd.masks[0, 7 // 32] = 1 << (7 % 32)
+        gd.masks[1, 11 // 32] = 1 << (11 % 32)
+        gd.row_mask_index.fill_(-1)
+        gd.row_mask_index[0] = 0
+        gd.row_mask_index[1] = 1
+        gd.ready.record(torch.cuda.current_stream(device))
+
+        slots = torch.tensor([0, 1], dtype=torch.int32, device=device)
+        generations = torch.tensor([1, 2], dtype=torch.int64, device=device)
+        query_lengths = torch.full((batch,), width, dtype=torch.int32, device=device)
+        live_rows = torch.tensor([batch], dtype=torch.int32, device=device)
+        drafts = torch.tensor([[7], [9]], dtype=torch.int64, device=device)
+        candidates = torch.tensor([[1, 7], [2, 9]], dtype=torch.int64, device=device)
+        before = torch.tensor([2, 2], dtype=torch.int64, device=device)
+        active = torch.ones((batch,), dtype=torch.bool, device=device)
+        row_offsets_init = torch.tensor([0, width], dtype=torch.int32, device=device)
+
+        logits_full = torch.full((batch, width, vocab), -20.0, dtype=torch.bfloat16, device=device)
+        logits_full[0, :, 3] = 12.0
+        logits_full[0, 0, 7] = 2.0
+        logits_full[0, 1, 11] = 2.0
+        logits_full[1, :, 9] = 8.0
+
+        if vocabulary_parallel:
+            target_probs_buf = torch.zeros((batch, width, vocab), dtype=torch.float32, device=device)
+            target_valid_buf = torch.zeros((batch, width), dtype=torch.bool, device=device)
+            tile_masses_buf = torch.zeros((batch, width, 1), dtype=torch.float32, device=device)
+            target_op = PreparedVocabularySoftmax(
+                logits_full,
+                target_probs_buf,
+                target_valid_buf,
+                requests,
+                slots,
+                generations,
+                live_rows,
+                drafts,
+                start=0,
+                runtime=None,
+                session=None,
+                coordinator=None,
+                name="test.ds41_staged_vpar",
+                workspace=None,
+                tile_masses=tile_masses_buf,
+                token_limits=query_lengths,
+                row_offsets=row_offsets_init,
+            )
+            target_op.prepare()
+            target_op.functional()
+        else:
+            target_op = PreparedSpeculativeDistributions(
+                logits_full,
+                requests,
+                slots,
+                generations,
+                live_rows,
+                drafts,
+                token_limits=query_lengths,
+                row_offsets=row_offsets_init,
+            )
+            target_op.prepare()
+            target_op.functional()
+
+        assert target_op.grammar_delivery is gd
+        assert target_op._has_row_offsets is True
+        assert target_op.row_offsets is None
+
+        observed: dict[str, torch.Tensor] = {}
+
+        class _CaptureVerifyOp:
+            layout = {}
+
+            def run(self, *a, **kw):
+                del kw
+                if vocabulary_parallel:
+                    observed["target_probs"] = a[2].clone()
+                    observed["target_valid"] = a[4].clone()
+                else:
+                    observed["target_probs"] = a[2].clone()
+                    observed["target_valid"] = a[3].clone()
+                return SimpleNamespace(
+                    valid=torch.ones((batch,), dtype=torch.bool, device=device),
+                    output=torch.ones((batch,), dtype=torch.int32, device=device),
+                )
+
+        class _CaptureCommitOp:
+            def __call__(self, logits, **kw):
+                del logits, kw
+                return SimpleNamespace(emitted_count=torch.ones((batch,), dtype=torch.int32, device=device))
+
+        owner = SimpleNamespace(
+            inputs=SimpleNamespace(
+                row_slot_ids=slots,
+                row_generations=generations,
+                query_lengths=query_lengths,
+                request_state_rows=torch.arange(batch, dtype=torch.int64, device=device).unsqueeze(1),
+                page_tables=torch.zeros((batch, 4), dtype=torch.int32, device=device),
+                live_rows=live_rows,
+                steering_scales=None,
+            ),
+            requests=requests,
+            pool=SimpleNamespace(last_hidden=torch.zeros((batch, hidden), dtype=torch.bfloat16, device=device)),
+            frame=frame,
+            sequence=sequence,
+            weights=SimpleNamespace(config=SimpleNamespace(text={"hidden_size": hidden})),
+            completion=completion,
+            logprob_runtime=None,
+        )
+
+        class _NoOpLastLayer:
+            def __call__(self, incoming, pre_mix, metadata, indices, selection, **kw):
+                del metadata, indices, selection, kw
+                return incoming, pre_mix, None, None
+
+        decoder = SimpleNamespace(
+            layers=(_NoOpLastLayer(),),
+            aux_layers=(),
+            fused_feedback=False,
+            table_requests=SimpleNamespace(commit=lambda *a, **k: None),
+            commit=lambda *a, **k: None,
+        )
+
+        target_round = SimpleNamespace(
+            owner=owner,
+            batch=batch,
+            width=width,
+            target_token_capacity=tokens,
+            probability_shape=(batch, width - 1, vocab),
+            vocabulary_parallel=vocabulary_parallel,
+            deferred_vocab_norm=False,
+            point_mass_proposal=False,
+            use_compact_target_logits=False,
+            target_mass_shape=(batch, width, 1),
+            draft_mass_shape=(batch, width - 1, 1),
+            fuse_decode_prologue=False,
+            decoder=decoder,
+            context=None,
+            operations=(target_op, (), _CaptureVerifyOp(), _CaptureCommitOp()),
+            propose=lambda *, probabilities: DraftProposalState(
+                before=before,
+                active=active,
+                candidates=candidates,
+                drafts=drafts,
+                valid=torch.ones((batch, width - 1), dtype=torch.bool, device=device),
+                base_offset=torch.zeros((batch,), dtype=torch.int64, device=device),
+                metadata=None,
+            ),
+        )
+
+        carry_layout = ds41_staged._CarryLayout(
+            tokens=tokens,
+            hidden=hidden,
+            has_mhc4=False,
+            has_deferred5=False,
+            qkv_dense_layout=None,
+            device=device,
+        )
+        meta_layout = ds41_staged._MetadataLayout(
+            tokens=tokens,
+            rows=batch,
+            blocks=4,
+            samples=tokens,
+            max_query_tokens=width,
+            has_rotary_positions=False,
+            has_steering_scale=False,
+            device=device,
+        )
+        geom_layout = ds41_staged._GeometryLayout(
+            tokens=tokens,
+            width=width,
+            window_page_size=1,
+            ratio_ids=(),
+            packed_angle_keys=(),
+            alias_r1_to_r0=False,
+            angles_realized=False,
+            has_image_mask=False,
+            device=device,
+            has_force_newest_rows=False,
+        )
+        prop_layout = ds41_staged._ProposalCarryLayout(
+            batch=batch,
+            drafts=width - 1,
+            width=width,
+            prob_shape=(batch, width - 1, vocab),
+            has_rotary_offsets=False,
+            has_tile_masses=False,
+            tile_masses_shape=(),
+            has_norm_stats=False,
+            norm_stats_shape=(),
+            device=device,
+        )
+
+        def _fake_prologue(dec, metadata, **_kw):
+            del dec
+            indices = SimpleNamespace(
+                window_slots=torch.zeros((tokens,), dtype=torch.int64, device=device),
+                window_indices=torch.zeros((tokens, width), dtype=torch.int32, device=device),
+                window_lengths=torch.zeros((tokens,), dtype=torch.int32, device=device),
+                position=torch.zeros((tokens,), dtype=torch.int64, device=device),
+                ratios={},
+                angles={},
+                force_newest_rows=None,
+            )
+            carry_a = list(carry_layout.allocate(device))
+            carry_b = list(carry_layout.allocate(device))
+            return (metadata, indices, None, None, None, None, carry_a, carry_b, [], [], [], {}, {})
+
+        def _fake_tail_assemble(*_a, **_kw):
+            return (
+                torch.zeros((tokens, hidden), dtype=torch.bfloat16, device=device),
+                logits_full.reshape(tokens, vocab),
+                None,
+                (None, None, None),
+            )
+
+        monkeypatch.setattr(ds41_staged, "_run_decoder_prologue_and_l0", _fake_prologue)
+        monkeypatch.setattr(ds41_staged, "_assemble_decoder_tail_outputs", _fake_tail_assemble)
+
+        if vocabulary_parallel:
+            source_round = SimpleNamespace(owner=owner, batch=batch, width=width)
+            packed_round = SimpleNamespace(
+                source=source_round,
+                target=target_round,
+                prefix_limits=query_lengths,
+                confidence_output=torch.zeros((2, batch, 1), dtype=torch.float32, device=device),
+                fuse_decode_prologue=False,
+                fused_gather=False,
+                validation=None,
+                allocator=lambda *a: torch.ones((batch,), dtype=torch.bool, device=device),
+            )
+            stem = ds41_staged._PackedTargetStemStage(
+                packed_round,
+                prop_layout=prop_layout,
+                carry_layout=carry_layout,
+                meta_layout=meta_layout,
+                geom_layout=geom_layout,
+                l0_out_mode="single",
+                s1_prod_to_cons={},
+                proj_prod_to_cons={},
+                consumer_engram={},
+                verify_r2_comp_layers=(),
+                has_selection=False,
+                has_candidates=False,
+                candidate_width=0,
+                has_aux=False,
+            )
+            with track_capture_grammar_delivery() as trace_pub:
+                stem_out = stem(
+                    slots.long(),
+                    active,
+                    torch.ones((batch, width - 1), dtype=torch.float32, device=device),
+                    active,
+                    before,
+                    active,
+                    candidates,
+                )
+            torch.cuda.synchronize(device)
+            assert int(gd.mailbox.device_view.data_ptr()) in trace_pub.freeze().published_mailboxes
+            assert gd.mailbox.host_view[-1].item() == int(sequence.item())
+            admitted_t = stem_out[0]
+            candidates_t = stem_out[1]
+            carry_t = stem_out[2 : 2 + carry_layout.tensor_count]
+            meta_start = 2 + 2 * carry_layout.tensor_count
+            meta_t = stem_out[meta_start : meta_start + meta_layout.tensor_count]
+            geom_t = stem_out[meta_start + meta_layout.tensor_count :]
+            tail_args = (
+                admitted_t,
+                candidates_t,
+                torch.full((batch, width - 1, vocab), 1.0 / vocab, dtype=torch.float32, device=device),
+                drafts,
+                torch.ones((batch, width - 1), dtype=torch.bool, device=device),
+                *carry_t,
+                *meta_t,
+                *geom_t,
+            )
+        else:
+            stem = ds41_staged._ParallelDraftStemStage(
+                target_round,
+                prop_layout=prop_layout,
+                carry_layout=carry_layout,
+                meta_layout=meta_layout,
+                geom_layout=geom_layout,
+                l0_out_mode="single",
+                s1_prod_to_cons={},
+                proj_prod_to_cons={},
+                consumer_engram={},
+                verify_r2_comp_layers=(),
+                has_selection=False,
+                has_candidates=False,
+                candidate_width=0,
+                has_aux=False,
+            )
+            with track_capture_grammar_delivery() as trace_pub:
+                stem_out = stem()
+            torch.cuda.synchronize(device)
+            assert int(gd.mailbox.device_view.data_ptr()) in trace_pub.freeze().published_mailboxes
+            assert gd.mailbox.host_view[-1].item() == int(sequence.item())
+            head_t = stem_out[:4]
+            carry_t = stem_out[4 : 4 + carry_layout.tensor_count]
+            meta_start = 4 + 2 * carry_layout.tensor_count
+            meta_t = stem_out[meta_start : meta_start + meta_layout.tensor_count]
+            geom_t = stem_out[meta_start + meta_layout.tensor_count :]
+            tail_args = (*head_t, *carry_t, *meta_t, *geom_t)
+
+        tail = ds41_staged._VerifyTailStage(
+            target_round,
+            prop_layout=prop_layout,
+            carry_layout=carry_layout,
+            meta_layout=meta_layout,
+            geom_layout=geom_layout,
+            in_mode="single",
+            has_admitted=vocabulary_parallel,
+            pad_width=0,
+            has_raw_history=False,
+            has_selection=False,
+            has_candidates=False,
+            has_staging=False,
+            has_mma_pads_slot=False,
+            mma_pads_const=None,
+            mma_pads_count=0,
+            has_aux=False,
+            l39_is_aux=False,
+            l39_is_deferred_aux=False,
+            verify_r2_comp_layers=(),
+        )
+        with track_capture_grammar_delivery() as trace_wait:
+            tail(*tail_args)
+        torch.cuda.synchronize(device)
+        assert gd.ready.cuda_event in trace_wait.freeze().waited_events
+        assert observed["target_valid"].all().item()
+        probs = observed["target_probs"]
+        assert probs[0, 0, 7].item() == pytest.approx(1.0, abs=1e-4)
+        assert probs[0, 0, 3].item() == pytest.approx(0.0, abs=1e-6)
+        assert probs[0, 1, 11].item() == pytest.approx(1.0, abs=1e-4)
+        assert probs[0, 1, 3].item() == pytest.approx(0.0, abs=1e-6)
+        assert probs[1, 0, 9].item() > 0.99
+        assert probs[1, 1, 9].item() > 0.99
+    finally:
+        if gd is not None:
+            gd.close()

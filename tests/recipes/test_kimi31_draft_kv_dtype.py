@@ -8,6 +8,7 @@ from types import SimpleNamespace
 
 import pytest
 import torch
+from torch._subclasses.fake_tensor import FakeTensorMode
 from ignition.cli import parse_args, preparation
 from ignition.errors import UsageError
 from ignition.parameters import ParameterContext
@@ -48,7 +49,8 @@ def test_draft_page_layout_and_native_mla_caps(world, mode, dtype, size, codec):
     ctx = ParameterContext(recipe=KIMI, checkpoint=model.checkpoint, world_size=world, root=params)
     raw_costs = KIMI.costs(world, params.speculation)
     costs = params.adjust_rank_costs(raw_costs, ctx)
-    pool = ContinuationPool.for_model(config, world, 2, 3, "meta", speculative_tokens=7)
+    with FakeTensorMode():
+        pool = ContinuationPool.for_model(config, world, 2, 3, "cuda:0", speculative_tokens=7)
     assert costs.page_bytes == page_bytes(config) == size
     assert pool.layout.row_bytes == costs.state_row_bytes
     reproduction_args = params.reproduction_args(ctx)

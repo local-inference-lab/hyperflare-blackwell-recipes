@@ -331,3 +331,178 @@ def test_gemma4_weight_only_paired_scales_or_tp4_unaligned_preserves_exact_fallb
     with Gemma4WeightLoader(manifest_tp4, torch.device("cuda"), config=config_tp4, shard=TensorParallelShard(0, 4)) as loader:
         experts_tp4 = loader._load_experts("model.language_model.layers.0")
     assert isinstance(experts_tp4, NVFP4ExpertsWeight)
+
+
+def _make_triton_bf16_experts(*, num_experts: int, hidden: int, inter: int, seed: int = 77):
+    from hyperflare_recipes.recipes.gemma4.weights import BF16ExpertsWeight
+
+    gen = torch.Generator(device="cuda").manual_seed(seed)
+    gate_up = torch.randn((num_experts, 2 * inter, hidden), generator=gen, dtype=torch.bfloat16, device="cuda") * 0.1
+    down = torch.randn((num_experts, hidden, inter), generator=gen, dtype=torch.bfloat16, device="cuda") * 0.1
+    return BF16ExpertsWeight(gate_up_proj=gate_up, down_proj=down)
+
+
+def _run_triton_prepared_moe_with_poisoned_scratch(
+    experts, config, *, hidden: int, num_experts: int, top_k: int, tokens: int, live_counts: tuple[int, ...],
+    poison_scratch: bool = False, monkeypatch=None,
+):
+    from hyperflare_recipes.recipes.gemma4 import moe as gemma4_moe
+
+    device = torch.device("cuda")
+    torch.manual_seed(123 + tokens)
+    residual = torch.randn((tokens, hidden), dtype=torch.bfloat16, device=device) * 0.25
+    pre_norm = torch.ones((hidden,), dtype=torch.bfloat16, device=device)
+    post_norm = torch.ones((hidden,), dtype=torch.bfloat16, device=device)
+    router_scale = torch.ones((hidden,), dtype=torch.bfloat16, device=device)
+    per_expert_scale = torch.linspace(0.75, 1.25, num_experts, dtype=torch.bfloat16, device=device)
+    router_proj = torch.randn((num_experts, hidden), dtype=torch.bfloat16, device=device) * 0.1
+    layer_weights = {
+        "pre_feedforward_layernorm_2": pre_norm,
+        "post_feedforward_layernorm_2": post_norm,
+        "router_scale": router_scale,
+        "per_expert_scale": per_expert_scale,
+        "router_proj": router_proj,
+        "experts": experts,
+    }
+    num_valid = torch.tensor([live_counts[0]], dtype=torch.int32, device=device)
+    session = RecordedPreparationSession(
+        device=device,
+        checkpoint="test-gemma4-triton-moe",
+        workload_schema="test",
+        numerical_policy="test",
+        autotune_effort="off",
+        compile_workers=1,
+    )
+    moe = PreparedMoE(
+        layer_weights,
+        config,
+        residual,
+        num_valid,
+        session=session,
+        name=f"layer0.triton_moe_{tokens}",
+        workspace=None,
+        examples={},
+    )
+    assert moe.b12x_experts is None
+    if tokens == 1:
+        assert moe.bins == ()
+    else:
+        assert len(moe.bins) == 4
+    moe.functional(session=session)
+    session.tune()
+
+    if poison_scratch and monkeypatch is not None:
+        orig_bind = gemma4_moe.bind_scratch
+
+        def poisoned_bind(layout, *, device):
+            scratch = orig_bind(layout, device=device)
+            for tensor in scratch.values():
+                if tensor.is_floating_point():
+                    tensor.fill_(123.5)
+                else:
+                    tensor.fill_(777)
+            return scratch
+
+        monkeypatch.setattr(gemma4_moe, "bind_scratch", poisoned_bind)
+
+    from ignition.preparation.compilation import compile_forward
+
+    # Wrap mutable input/count tensors so compile_forward runs with live inputs across replays.
+    graph_in = residual.clone()
+    graph_nv = torch.tensor([live_counts[0]], dtype=torch.int32, device=device)
+    compiled_fn = compile_forward(lambda: moe(graph_in, num_valid_tokens=graph_nv))
+    stream = torch.cuda.Stream(device=device)
+    with torch.cuda.stream(stream):
+        compiled_fn()
+    stream.synchronize()
+    graph = torch.cuda.CUDAGraph()
+    with torch.cuda.graph(graph, stream=stream):
+        graph_out = compiled_fn()
+
+    residual_alt = -residual + torch.randn((tokens, hidden), dtype=torch.bfloat16, device=device) * 0.25
+    ids_a = torch.topk(residual.float() @ router_proj.float().T, top_k, dim=-1).indices
+    ids_b = torch.topk(residual_alt.float() @ router_proj.float().T, top_k, dim=-1).indices
+    assert not torch.equal(ids_a, ids_b), "replay test requires two inputs with distinct expert routing"
+
+    ref_cases = [
+        (
+            res,
+            geglu_moe_reference(
+                res,
+                pre_norm_weight=pre_norm,
+                post_norm_weight=post_norm,
+                router_scale=router_scale,
+                per_expert_scale=per_expert_scale,
+                router_proj_weight=router_proj,
+                experts=experts,
+                top_k=top_k,
+                eps=config.rms_norm_eps,
+            ),
+        )
+        for res in (residual, residual_alt)
+    ]
+
+    for res, ref_full in ref_cases:
+        for live in live_counts:
+            nv = torch.tensor([live], dtype=torch.int32, device=device)
+            eager_out = moe(res, num_valid_tokens=nv)
+            graph_in.copy_(res)
+            graph_nv.copy_(nv)
+            compiled_out = compiled_fn().clone()
+            graph.replay()
+            torch.cuda.synchronize()
+
+            # Single-token local GeGLU is deterministic; multi-token down_proj uses atomic_add.
+            replay_tol = dict(rtol=0, atol=0) if tokens == 1 else dict(rtol=1e-2, atol=1e-2)
+            torch.testing.assert_close(compiled_out, eager_out, **replay_tol)
+            torch.testing.assert_close(graph_out, compiled_out, **replay_tol)
+
+            expected = torch.zeros_like(ref_full)
+            if live > 0:
+                expected[:live] = ref_full[:live]
+            torch.testing.assert_close(eager_out, expected, rtol=2e-2, atol=2e-2)
+            if live < tokens:
+                torch.testing.assert_close(eager_out[live:], torch.zeros_like(eager_out[live:]), rtol=0, atol=0)
+    graph.reset()
+
+
+@pytest.mark.parametrize("kind", ["bf16", "nvfp4_fallback"])
+@pytest.mark.parametrize("tokens,live_counts,poison", [
+    pytest.param(1, (1, 0, 1), True, id="tokens1-live-and-inactive-poisoned"),
+    pytest.param(4, (4, 3, 0, 4), True, id="tokens4-partial-poisoned"),
+])
+def test_gemma4_triton_prepared_moe_eager_inductor_and_cudagraph_cuda(
+    tmp_path, monkeypatch, kind, tokens, live_counts, poison
+):
+    """Exercise PreparedMoE(...).functional() on Triton BF16 and NVFP4 fallback paths."""
+    hidden, inter, num_experts, top_k = 256, 128, 8, 4
+    config = _synthetic_gemma4_moe_config(hidden=hidden, inter=inter, experts=num_experts, top_k=top_k)
+    if kind == "bf16":
+        experts = _make_triton_bf16_experts(num_experts=num_experts, hidden=hidden, inter=inter)
+    else:
+        # Construct NVFP4ExpertsWeight directly to exercise the exact Triton NVFP4 fallback path.
+        snap = tmp_path / f"nvfp4_fallback_{tokens}"
+        snap.mkdir()
+        ref_weights, _ = _write_expert_checkpoint(
+            snap,
+            hidden=hidden,
+            inter=inter,
+            experts=num_experts,
+            has_input_scales=False,
+            paired_fc1_scales=True,
+            return_ref=True,
+        )
+        assert isinstance(ref_weights, NVFP4ExpertsWeight)
+        experts = ref_weights
+
+    _run_triton_prepared_moe_with_poisoned_scratch(
+        experts,
+        config,
+        hidden=hidden,
+        num_experts=num_experts,
+        top_k=top_k,
+        tokens=tokens,
+        live_counts=live_counts,
+        poison_scratch=poison,
+        monkeypatch=monkeypatch,
+    )

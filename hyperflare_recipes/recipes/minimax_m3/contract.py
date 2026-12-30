@@ -3,16 +3,19 @@
 
 """Typed M3 graph inputs, complete continuations, and GQA/index page bindings."""
 
+from functools import partial
+
+from hyperflare_recipes.components.paged_state import validate_kv_cache_dtype
 from ignition.preparation import contract as c
 from ignition.preparation import runtime_core_pb2 as p
 
 from .config import PAGE_TOKENS
 
 
-def checkpoint_encoding(name, dtype, shape):
+def checkpoint_encoding(name, dtype, shape, *, kv_cache_dtype="fp8"):
     """Lossless KV codec encoding for one contiguous MiniMax M3 checkpoint field."""
-    base = name.removeprefix("cache.")
-    if str(dtype) == "torch.uint8" and base.endswith((".key", ".value")) and tuple(shape) == (PAGE_TOKENS * 512,):
+    if (validate_kv_cache_dtype(kv_cache_dtype) == "fp8" and str(dtype) == "torch.uint8"
+            and name.endswith((".key", ".value")) and tuple(shape) == (PAGE_TOKENS * 512,)):
         return c.CodecEncoding.FP8_PAGE_512
     return c.default_field_encoding(name, dtype, shape)
 
@@ -42,8 +45,9 @@ def prepare(signatures, buffers, pool, *, vocabulary, frontend, image_slots=4, d
     else:
         frontend = {name: value for name, value in frontend.items()
             if name not in ("image_tokens", "image_preparation", "image_layout")}
+    field_encoding = partial(checkpoint_encoding, kv_cache_dtype=getattr(pool, "kv_cache_dtype", "fp8"))
     return c.model_contract(vocabulary=vocabulary, page_tokens=PAGE_TOKENS,
         page_tables=[dict(buffer="page_tables", page_offset=0)],
-        codec_layout=c.codec_layout(pool, regions, buffers, field_encoding=checkpoint_encoding),
+        codec_layout=c.codec_layout(pool, regions, buffers, field_encoding=field_encoding),
         regions=[dict(kind=p.CONTINUATION_STATE, storage=continuation, tokens_per_record=1, window_tokens=0), *regions],
         graphs=graphs, vision=vision, frontend=frontend)

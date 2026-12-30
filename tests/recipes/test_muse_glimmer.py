@@ -70,7 +70,10 @@ def test_reject_incompatible_target_geometry(checkpoint, name, value):
 def test_reject_wrong_activation_precision(checkpoint, name):
     raw = json.loads((checkpoint / "config.json").read_text())
     layer = raw["quantization_config"]["quantized_layers"][name]
-    layer["quant_algo"] = "W4A16_NVFP4" if layer["quant_algo"] != "W4A16_NVFP4" else "NVFP4"
+    if name == "model.language_model.embed_tokens":
+        layer["quant_algo"] = "MXFP8"
+    else:
+        layer["quant_algo"] = "W4A16_NVFP4" if layer["quant_algo"] != "W4A16_NVFP4" else "NVFP4"
     with pytest.raises(ValueError, match="requires ModelOpt"):
         ModelConfig.from_dict(raw)
 
@@ -95,9 +98,10 @@ def test_assistant_geometry_and_costs(checkpoint, assistant):
     bf16_layout = continuation_layout(full, shard, kv_dtype="bf16")
     assert bf16_layout.row_bytes == 100 << 20
     context = RECIPE.declared_context(RECIPE.checkpoints[0])
-    assert context == 262_144
+    assert context == 1_048_576
     assert context <= min(target.text["max_position_embeddings"], config.text["max_position_embeddings"])
-    params = PreparationConfig(draft_snapshot=assistant, context=context)
+    params = PreparationConfig(draft_snapshot=assistant)
+    assert params.context == 1_048_576
     assert params.vision is True
     assert params.kv_cache_dtype == "fp8"
     assert params.completion_token_capacity == 8
@@ -349,3 +353,38 @@ def test_inspect_replacement_handles_minimal_and_invalid_config(tmp_path):
     (broken / "config.json").write_text('{"text_config": {"hidden_size": 128}}')
     with pytest.raises(UsageError):
         inspect_replacement(broken, RECIPE.checkpoints[0])
+
+
+def test_native_1m_context_planning_caps_32gb_and_serves_96gb(tmp_path):
+    from hyperflare_recipes.recipes import ResolvedModel
+    from hyperflare_recipes.recipes.muse_glimmer.bootstrap import PreparationConfig
+    from ignition.cli.config import Configuration
+    from ignition.cli.preparation import Host, derive
+    from ignition.planning import Gpu
+
+    assert RECIPE.declared_context(RECIPE.checkpoints[0]) == 1_048_576
+    assert PreparationConfig(parameters=replace(RECIPE.parameters, speculation=None)).context == 1_048_576
+
+    cfg = Configuration(tmp_path / "config.toml", {}, exists=True)
+    model = ResolvedModel(RECIPE, RECIPE.checkpoints[0])
+
+    host_32g = Host((Gpu(0, "Blackwell", "GPU-0", 32 << 30, 31 << 30, (12, 0)),), None)
+    plan_32g = derive(cfg, model, host_32g, gpus="0", parameters=RECIPE.parameters)
+    assert plan_32g.fits
+    assert plan_32g.declared_context == 1_048_576
+    assert plan_32g.context == plan_32g.tokens < 1_048_576
+
+    host_96g = Host((Gpu(0, "Blackwell", "GPU-0", 96 << 30, 95 << 30, (12, 0)),), None)
+    plan_96g_fp8 = derive(cfg, model, host_96g, gpus="0", parameters=RECIPE.parameters)
+    assert plan_96g_fp8.fits
+    assert plan_96g_fp8.declared_context == 1_048_576
+    assert plan_96g_fp8.context == 1_048_576
+
+    bf16_params = replace(
+        RECIPE.parameters,
+        kv_cache_dtype=replace(RECIPE.parameters.kv_cache_dtype, dtype="bf16"),
+    )
+    plan_96g_bf16 = derive(cfg, model, host_96g, gpus="0", parameters=bf16_params)
+    assert plan_96g_bf16.fits
+    assert plan_96g_bf16.declared_context == 1_048_576
+    assert plan_96g_bf16.context == 1_048_576

@@ -24,6 +24,7 @@ from ignition.components.completion import CompletionOutputs, VECTOR_TOKENS_FIEL
 from ignition.components.sampling import AdmissionBuffers, DeviceRequestState
 from ignition.components.state_transfer import StateCommands
 from ignition.components.vision_state import PrefillVisionInputs, VisionState
+from ignition.preparation import core_snapshot
 from ignition.preparation.bootstrap import BasePreparationConfig, validate_host_topology
 from ignition.preparation.capture import capture_forwards
 from ignition.preparation.checkpoint import inspect_indexed_checkpoint
@@ -49,6 +50,7 @@ from hyperflare_recipes.components.prompt_logprobs import (
     prefill_modes,
 )
 
+from .attention import projection_activation_mode
 from .config import PAGE_TOKENS
 from .contract import prepare as prepare_contract
 from .decoder import PreparedDecoder, PreparedResume, Scratch
@@ -64,12 +66,13 @@ from .vision import (
     VisionInputs,
     VisionScratch,
 )
-from .weights import ModelWeights
+from .weights import ModelWeights, annotate_muse_glimmer_weights
 
 
 @dataclass(frozen=True)
 class PreparationConfig(BasePreparationConfig):
     parameters: MuseGlimmerParameters = RECIPE.parameters
+    context: int = 1_048_576
     devices: tuple[int, ...] = (0,)
     hosts: tuple[str, ...] | None = None
     draft_snapshot: Path | None = None
@@ -92,6 +95,26 @@ class PreparationConfig(BasePreparationConfig):
     @property
     def dflash(self) -> bool:
         return self.parameters.speculation is not None
+
+    @property
+    def online_mxfp8(self) -> bool:
+        return self.parameters.online_mxfp8.enabled
+
+    @property
+    def draft_head_quantization(self) -> str | None:
+        return self.parameters.draft_quantization.draft_head_quantization
+
+    @property
+    def draft_body_quantization(self) -> str | None:
+        return self.parameters.draft_quantization.draft_body_quantization
+
+    @property
+    def steering_sidecar(self) -> str | None:
+        return self.parameters.steering_sidecar
+
+    @property
+    def expected_steering_sha256(self) -> str | None:
+        return self.parameters.pinned_steering_sidecar_sha256()
 
     def __post_init__(self) -> None:
         if not isinstance(self.parameters, MuseGlimmerParameters):
@@ -120,6 +143,8 @@ class PreparationConfig(BasePreparationConfig):
             raise ValueError("snapshot budget must be positive and headroom nonnegative")
         if self.dflash and self.draft_snapshot is None:
             raise ValueError("Muse-Glimmer DFlash-2 requires a resolved draft checkpoint")
+        if self.draft_head_quantization is not None and not self.dflash:
+            raise ValueError("Muse-Glimmer draft head quantization requires enabled DFlash-2 speculation")
         _ = self.speculative_round_shapes
 
     @property
@@ -202,6 +227,7 @@ def prepare_rank(snapshot, config: PreparationConfig, *, rank: int, group, progr
             if config.dflash
             else []
         )
+    has_steering = config.steering_sidecar is not None
     weights = ModelWeights.load(
         manifest,
         device,
@@ -209,8 +235,14 @@ def prepare_rank(snapshot, config: PreparationConfig, *, rank: int, group, progr
         progress=progress,
         core_storage=core_storage,
         draft_snapshot=draft_snapshot,
+        draft_head_quantization=config.draft_head_quantization,
         vision=config.vision,
+        steering_sidecar=config.steering_sidecar,
+        expected_steering_sha256=config.expected_steering_sha256,
+        online_mxfp8=config.online_mxfp8,
+        draft_body_quantization=config.draft_body_quantization,
     )
+    steering_sha256 = None if weights.steering is None else weights.steering.sha256.hex()
     del manifest
     release_unused()
     layout = continuation_layout(weights.config, shard, kv_dtype=kv_dtype, dflash=config.dflash)
@@ -244,7 +276,7 @@ def prepare_rank(snapshot, config: PreparationConfig, *, rank: int, group, progr
         )
         vocabulary = weights.config.vocabulary
         requests = DeviceRequestState.allocate(device, vocab_size=vocabulary, capacity=slots)
-        inputs = BatchInputs.allocate(tokens, blocks, device, capacity=slots)
+        inputs = BatchInputs.allocate(tokens, blocks, device, capacity=slots, steering=has_steering)
         admission = AdmissionBuffers.allocate(device, vocab_size=vocabulary, capacity=slots)
         commands = StateCommands.allocate(device, capacity=slots)
         frame = torch.zeros(1, dtype=torch.int32, device=device)
@@ -277,6 +309,8 @@ def prepare_rank(snapshot, config: PreparationConfig, *, rank: int, group, progr
                 ring_open=config.roce_chain,
             )
         prefill_collective = vocabulary_collective = embedding_collective = collective
+        from .decoder import mlp_activation_ladder
+
         identity = hashlib.sha256(
             json.dumps(
                 dict(
@@ -288,7 +322,21 @@ def prepare_rank(snapshot, config: PreparationConfig, *, rank: int, group, progr
                     vision=weights.config.vision if config.vision else None,
                     kv_dtype=kv_dtype_name,
                     world_size=world_size,
+                    mlp_activation_ladder=mlp_activation_ladder(device),
                     contract="muse-glimmer.multimodal.v1" if config.vision else "muse-glimmer.text.v1",
+                    **({"kv_cache_quant_algo": weights.config.kv_cache_quant_algo} if weights.config.kv_cache_quant_algo is not None else {}),
+                    **({"online_mxfp8": True} if config.online_mxfp8 else {}),
+                    **(
+                        {"draft_head_quantization": config.draft_head_quantization}
+                        if config.draft_head_quantization is not None
+                        else {}
+                    ),
+                    **(
+                        {"draft_body_quantization": config.draft_body_quantization}
+                        if config.draft_body_quantization is not None
+                        else {}
+                    ),
+                    **({"steering_sidecar_sha256": steering_sha256} if steering_sha256 is not None else {}),
                 ),
                 sort_keys=True,
             ).encode()
@@ -385,6 +433,7 @@ def prepare_rank(snapshot, config: PreparationConfig, *, rank: int, group, progr
                 runtime=collective,
                 vocabulary_runtime=vocabulary_collective,
                 embedding_runtime=embedding_collective,
+                replicated_convolutions=config.draft_body_quantization == "nvfp4",
                 coordinator=coordinator,
                 verification_width=max(config.speculative_widths),
                 block_size=weights.config.draft.block_size,
@@ -427,13 +476,15 @@ def prepare_rank(snapshot, config: PreparationConfig, *, rank: int, group, progr
         modes = serving_modes(config.dflash, config.mtp_only)
         for enabled in modes:
             suffix = "-no-mtp" if config.dflash and not enabled else ""
-            mode_weights = weights if enabled else replace(weights, draft=None)
+            mode_weights = weights if enabled else replace(weights, draft=None, draft_head=None)
             for kind, mode, sizes in prefill_modes(prefills, () if enabled else reversed(batches), scoring):
                 for capacity in sizes:
                     rows = 1 if mode == "prefill" else capacity
                     name = f"{kind}{capacity}" + (suffix if mode == "prefill" else "")
                     private = private_buffers.cursor()
-                    m = metadata[name] = Metadata.allocate(capacity, rows, blocks, device, buffers=private)
+                    m = metadata[name] = Metadata.allocate(
+                        capacity, rows, blocks, device, buffers=private, steering=has_steering
+                    )
                     scratch = (prefill_storage if mode == "prefill" else decode_storage).rows(capacity, rows)
                     decoder = PreparedDecoder(
                         mode_weights,
@@ -542,7 +593,7 @@ def prepare_rank(snapshot, config: PreparationConfig, *, rank: int, group, progr
         row_inputs = ("request_state_rows", "row_slot_ids", "row_generations", "live_rows")
         for enabled in modes:
             suffix = "-no-mtp" if config.dflash and not enabled else ""
-            mode_weights = weights if enabled else replace(weights, draft=None)
+            mode_weights = weights if enabled else replace(weights, draft=None, draft_head=None)
             for capacity in reversed(batches):
                 name = f"resume{capacity}" + suffix
                 forward = PreparedResume(
@@ -554,6 +605,7 @@ def prepare_rank(snapshot, config: PreparationConfig, *, rank: int, group, progr
                     frame,
                     sequence,
                     rows=capacity,
+                    activation_mode=projection_activation_mode(mode_weights.head),
                     runtime=collective,
                     vocabulary_runtime=vocabulary_collective,
                     coordinator=coordinator,
@@ -561,7 +613,8 @@ def prepare_rank(snapshot, config: PreparationConfig, *, rank: int, group, progr
                     workspace=arena,
                     name=name,
                 )
-                add(name, forward, "resume", capacity, 1, (*row_inputs, "sampling_grammar_mask"), enabled=enabled)
+                resume_fields = (*row_inputs, "sampling_grammar_mask", *(("steering_scales",) if has_steering else ()))
+                add(name, forward, "resume", capacity, 1, resume_fields, enabled=enabled)
                 for mode in ("init", "restore", "snapshot"):
                     name = f"{mode}{capacity}" + suffix
                     forward = PreparedMaintenance(
@@ -660,6 +713,7 @@ def prepare_rank(snapshot, config: PreparationConfig, *, rank: int, group, progr
             draft_lag=0 if config.dflash else None,
             kv_dtype=kv_dtype,
             image_slots=image_capacity(slots, config.image_concurrency) if config.vision else 0,
+            steering=has_steering,
         ),
     )
     free, total = torch.cuda.mem_get_info(device)
@@ -734,10 +788,19 @@ def prepare_rank(snapshot, config: PreparationConfig, *, rank: int, group, progr
             disposable.append(forward.decoder.scratch_tensors())
         if hasattr(forward, "encoder") and hasattr(forward.encoder, "scratch_tensors"):
             disposable.append(forward.encoder.scratch_tensors())
+    annotate_muse_glimmer_weights(weights, lcm_shards=core_snapshot.current_lcm_shards())
     return PreparedModel(
         rebuild_weights=declare_weights(
             weights,
-            components=("embedding", "norm", "head", "draft", "vision"),
+            components=(
+                "embedding",
+                "norm",
+                "head",
+                "draft",
+                *(("draft_head",) if weights.draft_head is not None else ()),
+                "vision",
+                *(("steering",) if weights.steering is not None else ()),
+            ),
         ),
         device=config.devices[rank],
         graphs=graphs,

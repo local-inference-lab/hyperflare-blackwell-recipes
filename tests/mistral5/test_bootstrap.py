@@ -945,7 +945,8 @@ def test_conv_state_for_batch_matches_max_draft_tokens_cpu(monkeypatch, max_draf
     ctx.weights = SimpleNamespace(config=cfg, shard=TensorParallelShard(0, 1))
     ctx.pool = pool
     ctx.max_width = max_draft_tokens + 1
-    ctx.conv_states_by_batch = {}
+    ctx.max_conv_batch = 2
+    ctx.shared_conv_state = None
     ctx._gdp_conv_views = tuple(state.conv_state for state in pool.gdp_states())
 
     state = ctx.conv_state_for_batch(batch=2, max_width=2)
@@ -1301,7 +1302,11 @@ def test_clamped_relu2_mxfp8_kernel_parity_cuda(tokens: int, width: int) -> None
     """_clamped_relu2_mxfp8_kernel matches clamped_relu2 + b12x quantize_dense_rows bit-for-bit."""
     from b12x.quantization import mxfp8
 
-    from hyperflare_recipes.recipes.mistral5.mlp import _clamped_relu2_mxfp8_kernel, clamped_relu2
+    from hyperflare_recipes.recipes.mistral5.mlp import (
+        _clamped_relu2_mxfp8_kernel,
+        _mxfp8_block_cols,
+        clamped_relu2,
+    )
     from hyperflare_recipes.recipes.mistral5.wide_residual import allocate_mxfp8_activation
 
     device = torch.device("cuda")
@@ -1326,7 +1331,7 @@ def test_clamped_relu2_mxfp8_kernel_parity_cuda(tokens: int, width: int) -> None
 
     fused_mx = allocate_mxfp8_activation(tokens, width, device)
     fused_mx.scale_mma.zero_()
-    block_cols = 1024 if width % 1024 == 0 else (512 if width % 512 == 0 else 128)
+    block_cols = _mxfp8_block_cols(width)
     k_tiles = width // 128
     padded_rows = ((tokens + 127) // 128) * 128
     _clamped_relu2_mxfp8_kernel[(padded_rows, width // block_cols, 1)](
@@ -1341,6 +1346,7 @@ def test_clamped_relu2_mxfp8_kernel_parity_cuda(tokens: int, width: int) -> None
         WIDTH=width,
         K_TILES=k_tiles,
         BLOCK_COLS=block_cols,
+        WRITE_SCALE_ROWS=True,
         num_warps=4,
     )
     torch.cuda.synchronize()
@@ -1358,6 +1364,30 @@ def test_clamped_relu2_mxfp8_kernel_parity_cuda(tokens: int, width: int) -> None
         for g in range(k_tiles * 4):
             off = (r // 128) * (k_tiles * 512) + (g // 4) * 512 + (r % 32) * 16 + ((r % 128) // 32) * 4 + (g % 4)
             assert int(fused_mma[off].item()) == 127
+
+    # WRITE_SCALE_ROWS=False skips scale_rows writes while preserving values and scale_mma.
+    no_rows_mx = allocate_mxfp8_activation(tokens, width, device)
+    no_rows_mx.scale_rows.fill_(0xA5)
+    no_rows_mx.scale_mma.zero_()
+    _clamped_relu2_mxfp8_kernel[(padded_rows, width // block_cols, 1)](
+        x,
+        no_rows_mx.values,
+        no_rows_mx.scale_rows,
+        no_rows_mx.scale_mma,
+        int(x.stride(0)),
+        tokens,
+        clamp_scale,
+        1.0 / clamp_scale,
+        WIDTH=width,
+        K_TILES=k_tiles,
+        BLOCK_COLS=block_cols,
+        WRITE_SCALE_ROWS=False,
+        num_warps=4,
+    )
+    torch.cuda.synchronize()
+    assert torch.equal(no_rows_mx.values.view(torch.uint8), ref_mx.values.view(torch.uint8))
+    assert (no_rows_mx.scale_rows == 0xA5).all()
+    assert torch.equal(no_rows_mx.scale_mma.view(-1), fused_mx.scale_mma.view(-1))
 
 
 @pytest.mark.skipif(
@@ -2921,11 +2951,13 @@ def test_mtp_rightsized_lane_capacities_and_buffer_slicing_cpu() -> None:
     assert _absorb_capacities(cfg_default, slots_default) == (
         1,
         2,
+        3,
         4,
         6,
         8,
         12,
         16,
+        18,
         24,
         32,
         256,
@@ -2950,6 +2982,7 @@ def test_mtp_rightsized_lane_capacities_and_buffer_slicing_cpu() -> None:
     assert _absorb_capacities(cfg_capped, slots_capped) == (
         1,
         2,
+        3,
         4,
         6,
         8,
@@ -3304,7 +3337,7 @@ def test_draft_tokens_up_to_7_config_and_planning_cpu() -> None:
     cfg_7 = PreparationConfig(parameters=params_7, devices=(0,))
     assert cfg_7.mtp is True
     assert cfg_7.max_draft_tokens == 7
-    assert cfg_7.speculative_widths == (1, 2, 4, 8)
+    assert cfg_7.speculative_widths == (1, 2, 3, 4, 5, 8)
     assert (8, 8) in cfg_7.speculative_shapes
     assert cfg_7.completion_token_capacity == 8
 
@@ -3481,7 +3514,7 @@ def test_gdp_quantization_parameters_and_planning_cpu(tmp_path, world_size: int)
         _mxfp8_gdp_weight_savings,
     )
 
-    expected_savings = {1: 1_840_250_880, 2: 920_125_440, 4: 460_062_720}
+    expected_savings = {1: 1_901_592_576, 2: 950_796_288, 4: 475_398_144}
     assert _mxfp8_gdp_weight_savings(world_size) == expected_savings[world_size]
 
     cfg_path = tmp_path / "flare.toml"
@@ -3564,3 +3597,144 @@ def test_vision_all_reduce_tokens_uses_parsed_vision_hidden_size():
     assert _vision_all_reduce_tokens(cfg, model_wider) == 16134
     assert _vision_all_reduce_tokens(cfg, model_fallback) == 8067
     assert _vision_all_reduce_tokens(cfg_lm_only, model_wider) == 0
+
+
+def test_dsa_indexer_scratch_mxfp8_elision_and_decoder_aliasing(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Verify DSAIndexerScratch MXFP8 elision, DecoderScratch ffn_mx aliasing, and all flag branches."""
+    from types import SimpleNamespace
+
+    from b12x.gemm.blockscaled import MXFP8LinearWeight
+    from b12x.quantization import mxfp8
+
+    from hyperflare_recipes.components import sm103_projection
+
+    from hyperflare_recipes.recipes.mistral5.attention import (
+        DSAIndexerScratch,
+        wq_b_weight_supports_fused_mxfp8,
+    )
+    from hyperflare_recipes.recipes.mistral5.mlp import w2_weight_supports_fused_mxfp8
+    from hyperflare_recipes.recipes.mistral5.wide_residual import weight_supports_fused_mxfp8
+
+    assert wq_b_weight_supports_fused_mxfp8 is weight_supports_fused_mxfp8
+    assert w2_weight_supports_fused_mxfp8 is weight_supports_fused_mxfp8
+    from hyperflare_recipes.recipes.mistral5.decoder import (
+        DecoderScratch,
+        decoder_indexer_q_scratch_flags,
+    )
+
+    cfg = _tiny_mistral5_config()
+    hidden = cfg.dim
+
+    # Reject allocating neither BF16 nor MXFP8 query scratch.
+    with pytest.raises(ValueError, match="include_bf16_q or include_mxfp8_q"):
+        DSAIndexerScratch.allocate(
+            32, hidden, cfg.dsa, "cpu", include_mxfp8_q=False, include_bf16_q=False
+        )
+
+    # Standalone MXFP8-only DSAIndexerScratch omits BF16 q_normed and slices q_mx at offset zero.
+    idx_mx = DSAIndexerScratch.allocate(
+        256, hidden, cfg.dsa, "cpu", include_mxfp8_q=True, include_bf16_q=False
+    )
+    assert idx_mx.q_normed is None
+    assert idx_mx.q_mx is not None
+    assert idx_mx.q_mx.values.shape == (256, hidden)
+    idx_sub = idx_mx.rows(96)
+    assert idx_sub.q_normed is None
+    assert idx_sub.q_mx is not None
+    v_s, r_s, m_s = mxfp8.dense_rows_storage_shapes(96, hidden)
+    assert idx_sub.q_mx.values.shape == v_s
+    assert idx_sub.q_mx.scale_rows.shape == r_s
+    assert idx_sub.q_mx.scale_mma.shape == m_s
+    assert idx_sub.q_mx.values.data_ptr() == idx_mx.q_mx.values.data_ptr()
+    assert idx_sub.q_mx.scale_mma.data_ptr() == idx_mx.q_mx.scale_mma.data_ptr()
+
+    # DecoderScratch aliases sparse_mqa.indexer.q_mx onto ffn_mx and elides the 24 MiB BF16 q_normed buffer.
+    sc_bf16 = DecoderScratch.allocate(
+        4096, cfg, "meta", world_size=1, logit_rows=1, compute_logits=False,
+        include_mxfp8_indexer_q=False, include_bf16_indexer_q=True,
+    )
+    sc_mx = DecoderScratch.allocate(
+        4096, cfg, "meta", world_size=1, logit_rows=1, compute_logits=False,
+        include_mxfp8_indexer_q=True, include_bf16_indexer_q=False,
+    )
+    assert sc_bf16.sparse_mqa.indexer is not None and sc_bf16.sparse_mqa.indexer.q_normed is not None
+    assert sc_mx.sparse_mqa.indexer is not None and sc_mx.sparse_mqa.indexer.q_normed is None
+    assert sc_mx.sparse_mqa.indexer.q_mx is sc_mx.ffn_mx
+    saved_bytes = sc_bf16.sparse_mqa.indexer.q_normed.numel() * sc_bf16.sparse_mqa.indexer.q_normed.element_size()
+    assert saved_bytes == 4096 * hidden * 2
+    prod_bf16 = DSAIndexerScratch.allocate(4096, 3072, cfg.dsa, "meta", include_mxfp8_q=False, include_bf16_q=True)
+    prod_mx = DSAIndexerScratch.allocate(4096, 3072, cfg.dsa, "meta", include_mxfp8_q=True, include_bf16_q=False)
+    assert prod_bf16.q_normed is not None and prod_mx.q_normed is None
+    assert prod_bf16.q_normed.numel() * prod_bf16.q_normed.element_size() == 24 * 1024 * 1024
+
+    sc_mx_sub = sc_mx.rows(96, logit_rows=1)
+    assert sc_mx_sub.sparse_mqa.indexer is not None
+    assert sc_mx_sub.sparse_mqa.indexer.q_normed is None
+    assert sc_mx_sub.sparse_mqa.indexer.q_mx is not None
+    assert sc_mx_sub.sparse_mqa.indexer.q_mx.values.shape == (96, hidden)
+    assert sc_mx_sub.sparse_mqa.indexer.q_mx.values.untyped_storage().data_ptr() == (
+        sc_mx_sub.ffn_mx.values.untyped_storage().data_ptr()
+    )
+
+    # BF16 weights and CPU devices disable fused MXFP8 gating without private fallback allocations.
+    bf16_w = torch.empty((512, hidden), dtype=torch.bfloat16)
+    assert not wq_b_weight_supports_fused_mxfp8(bf16_w, "cpu", hidden)
+    assert not wq_b_weight_supports_fused_mxfp8(bf16_w, "cuda", hidden)
+    fake_weights = SimpleNamespace(
+        config=cfg,
+        blocks=(
+            SimpleNamespace(
+                spec=SimpleNamespace(is_gdp=False),
+                mixer=SimpleNamespace(indexer=SimpleNamespace(wq_b=bf16_w)),
+            ),
+        ),
+    )
+    assert decoder_indexer_q_scratch_flags(
+        fake_weights, 64, 4096, activation_mode="auto", session=None, device="cpu"
+    ) == (False, True)
+    assert decoder_indexer_q_scratch_flags(
+        fake_weights, 64, 4096, activation_mode="auto", session=None, device="cuda"
+    ) == (False, True)
+
+    # Stubbed MXFP8LinearWeight exercises all six decoder_indexer_q_scratch_flags branches on CPU.
+    mx_w = MXFP8LinearWeight(weight=None, in_features=hidden, padded_in_features=hidden, out_features=512)
+    assert not wq_b_weight_supports_fused_mxfp8(mx_w, "cpu", hidden)
+    assert wq_b_weight_supports_fused_mxfp8(mx_w, "cuda", hidden)
+    assert not wq_b_weight_supports_fused_mxfp8(mx_w, "cuda", hidden + 128)
+
+    def _mqa_block(wq_b):
+        return SimpleNamespace(
+            spec=SimpleNamespace(is_gdp=False),
+            mixer=SimpleNamespace(indexer=SimpleNamespace(wq_b=wq_b)),
+        )
+
+    all_mx_weights = SimpleNamespace(config=cfg, blocks=(_mqa_block(mx_w), _mqa_block(mx_w)))
+    mixed_weights = SimpleNamespace(config=cfg, blocks=(_mqa_block(mx_w), _mqa_block(bf16_w)))
+
+    monkeypatch.setattr(sm103_projection, "is_sm103", lambda _device: False)
+    # 1. shared_prefill_scratch (min=64, max=4096) -> fused MXFP8 only, elide BF16 q_normed.
+    assert decoder_indexer_q_scratch_flags(
+        all_mx_weights, 64, 4096, activation_mode="auto", session=None, device="cuda"
+    ) == (True, False)
+    # 2. shared_verify_scratch (min=4, max=64) -> spans A16 (< 29) and fused MXFP8 (>= 29).
+    assert decoder_indexer_q_scratch_flags(
+        all_mx_weights, 4, 64, activation_mode="auto", session=None, device="cuda"
+    ) == (True, True)
+    # 3. small-batch decode (min=1, max=16) -> A16 only, BF16 q_normed retained.
+    assert decoder_indexer_q_scratch_flags(
+        all_mx_weights, 1, 16, activation_mode="auto", session=None, device="cuda"
+    ) == (False, True)
+    # 4. native_dense_activations=True -> quantized at all batch sizes, elide BF16 q_normed.
+    native_session = SimpleNamespace(native_dense_activations=True)
+    assert decoder_indexer_q_scratch_flags(
+        all_mx_weights, 1, 16, activation_mode="auto", session=native_session, device="cuda"
+    ) == (True, False)
+    # 5. mixed BF16/MXFP8 blocks -> keep both q_mx and BF16 q_normed.
+    assert decoder_indexer_q_scratch_flags(
+        mixed_weights, 64, 4096, activation_mode="auto", session=None, device="cuda"
+    ) == (True, True)
+    # 6. SM103 -> disable fused MXFP8 emission and retain BF16 q_normed.
+    monkeypatch.setattr(sm103_projection, "is_sm103", lambda _device: True)
+    assert decoder_indexer_q_scratch_flags(
+        all_mx_weights, 64, 4096, activation_mode="auto", session=None, device="cuda"
+    ) == (False, True)

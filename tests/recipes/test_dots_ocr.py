@@ -605,11 +605,13 @@ def test_dots_ocr_architecture_gating_sm103_sm121_sm120(monkeypatch):
 
     monkeypatch.setattr(torch.cuda, "get_device_capability", lambda _dev=None: (12, 1))
     assert ck.supports_sm12x_fused_mxfp8(cuda0) is True
-    assert ck.supports_sm120_fp8_vit_attn(cuda0) is False
+    assert ck.supports_sm120_fp8_vit_attn(cuda0) is True
 
+    for cap in ((10, 3), (9, 0), (12, 2)):
+        monkeypatch.setattr(torch.cuda, "get_device_capability", lambda _dev=None, c=cap: c)
+        assert ck.supports_sm120_fp8_vit_attn(cuda0) is False
     monkeypatch.setattr(torch.cuda, "get_device_capability", lambda _dev=None: (10, 3))
     assert ck.supports_sm12x_fused_mxfp8(cuda0) is False
-    assert ck.supports_sm120_fp8_vit_attn(cuda0) is False
     assert ck.supports_sm12x_fused_mxfp8(torch.device("cpu")) is False
     assert ck.supports_sm120_fp8_vit_attn(torch.device("cpu")) is False
 
@@ -622,15 +624,16 @@ def test_dots_ocr_architecture_gating_sm103_sm121_sm120(monkeypatch):
         RECIPE.parameters,
         online_mxfp8=replace(RECIPE.parameters.online_mxfp8, enabled=True, scope="bf16kv-fp8vit"),
     )
-    monkeypatch.setattr(torch.cuda, "get_device_capability", lambda _dev=None: (12, 0))
-    assert _resolve_device_precision(default_mxfp8, cuda0, vision=True) == (True, True, False, True, "bfloat16")
-    assert _resolve_device_precision(explicit_fp8vit, cuda0, vision=True) == (True, True, False, True, "bfloat16")
+    for cap in ((12, 0), (12, 1)):
+        monkeypatch.setattr(torch.cuda, "get_device_capability", lambda _dev=None, c=cap: c)
+        assert _resolve_device_precision(default_mxfp8, cuda0, vision=True) == (True, True, False, True, "bfloat16")
+        assert _resolve_device_precision(explicit_fp8vit, cuda0, vision=True) == (True, True, False, True, "bfloat16")
 
-    for cap in ((10, 3), (12, 1)):
+    for cap in ((10, 3), (9, 0), (12, 2)):
         monkeypatch.setattr(torch.cuda, "get_device_capability", lambda _dev=None, c=cap: c)
         assert _resolve_device_precision(default_mxfp8, cuda0, vision=True) == (True, True, False, False, "bfloat16")
         assert _resolve_device_precision(explicit_fp8vit, cuda0, vision=False) == (True, True, False, False, "bfloat16")
-        with pytest.raises(ValueError, match="requires SM120"):
+        with pytest.raises(ValueError, match="requires SM120 or SM121"):
             _resolve_device_precision(explicit_fp8vit, cuda0, vision=True)
 
     # 3. PreparedDecoderLayer and PreparedVision disable _fused_mxfp8 (encoded=None) on SM103.
@@ -913,3 +916,375 @@ def test_prepared_decoder_falls_back_when_active_sms_below_megakernel_floor(monk
     )
     assert dec_b2._use_megakernel is False
     assert len(dec_b2.layers) == 2
+
+
+@pytest.mark.parametrize("n_layers", (1, 3))
+def test_dots_ocr_non_sampling_prefill_skips_last_layer_tail(monkeypatch, n_layers: int):
+    """Non-sampling prefill writes final-layer KV across chunks and skips its unused attention/MLP tail."""
+    from hyperflare_recipes.recipes.dots_ocr import decoder as dots_decoder
+
+    calls: list[tuple[int, str]] = []
+    kv_writes: dict[bool, dict[int, tuple[torch.Tensor, torch.Tensor]]] = {}
+
+    def fake_kv_write(qkv, bias, positions, slots, cos_table, sin_table, query, key_cache, value_cache):
+        layer_idx = int(bias[0].item())
+        calls.append((layer_idx, "kv_write"))
+        pos_scale = (positions.to(torch.bfloat16) + 1.0).unsqueeze(1)
+        query.copy_((qkv[:, :4] * pos_scale).view_as(query))
+        key_cache.index_copy_(0, slots, qkv[:, : key_cache.shape[1]] * pos_scale)
+        value_cache.index_copy_(
+            0, slots, qkv[:, key_cache.shape[1] : key_cache.shape[1] + value_cache.shape[1]] + pos_scale * 0.125
+        )
+
+    monkeypatch.setattr(dots_decoder, "cute_llm_qkv_bias_rope_kv_write", fake_kv_write)
+
+    tokens, hidden = 4, 8
+    total_slots = tokens * 2
+    for sample in (True, False):
+        calls.clear()
+        layers = []
+        k_caches = []
+        v_caches = []
+        for idx in range(n_layers):
+            layer = dots_decoder.PreparedDecoderLayer.__new__(dots_decoder.PreparedDecoderLayer)
+            layer.index = idx
+            layer._fused_mxfp8 = False
+            layer.qkv_bias = torch.full((hidden,), float(idx), dtype=torch.bfloat16)
+            kc = torch.zeros((total_slots, 4), dtype=torch.bfloat16)
+            vc = torch.zeros((total_slots, 4), dtype=torch.bfloat16)
+            layer.key_cache = kc
+            layer.value_cache = vc
+            layer.q_shape = (tokens, 1, 4)
+
+            def _make_in_norm(i):
+                def _fn(res, prev=None):
+                    calls.append((i, "input_norm"))
+                    if prev is not None:
+                        res.add_(prev)
+                    return res + (i + 1) * 0.25
+
+                return _fn
+
+            def _make_qkv(i):
+                def _fn(normed):
+                    calls.append((i, "qkv"))
+                    return normed * (1.0 + 0.1 * i)
+
+                return _fn
+
+            def _make_attn(i):
+                def _fn(query, **kwargs):
+                    calls.append((i, "attention"))
+                    return query * 0.5
+
+                return _fn
+
+            def _make_o_proj(i):
+                def _fn(flat):
+                    calls.append((i, "o_proj"))
+                    return torch.cat([flat, flat * 0.5], dim=1) + 0.1 * (i + 1)
+
+                return _fn
+
+            def _make_post_norm(i):
+                def _fn(res, attn_out):
+                    calls.append((i, "post_norm"))
+                    res.add_(attn_out)
+                    return res
+
+                return _fn
+
+            def _make_mlp(i):
+                def _fn(normed):
+                    calls.append((i, "mlp"))
+                    return normed * 0.25 + 0.2 * (i + 1)
+
+                return _fn
+
+            layer.input_norm = _make_in_norm(idx)
+            layer.qkv = _make_qkv(idx)
+            layer.attention = _make_attn(idx)
+            layer.o_proj = _make_o_proj(idx)
+            layer.post_norm = _make_post_norm(idx)
+            layer.mlp = _make_mlp(idx)
+            layers.append(layer)
+            k_caches.append(kc)
+            v_caches.append(vc)
+
+        dec = dots_decoder.PreparedDecoder.__new__(dots_decoder.PreparedDecoder)
+        dec._use_megakernel = False
+        dec.sample = sample
+        dec.vision = None
+        dec.layers = layers
+        dec.cos_table = torch.zeros((16, 2))
+        dec.sin_table = torch.zeros((16, 2))
+        dec.embedding = lambda *, token_ids, num_rows: (
+            torch.arange(tokens * hidden, dtype=torch.bfloat16).view(tokens, hidden) * 0.01
+            + token_ids.to(torch.bfloat16).unsqueeze(1) * 0.1
+        )
+        dec.schedules = lambda lengths, qsl: None
+        dec.norm = lambda res, idx: res.index_select(0, idx)
+        dec.head = lambda sampled: sampled * 2.0
+
+        # Execute two prefill chunks into contiguous KV slots (0..3 and 4..7).
+        for chunk in (0, 1):
+            start = chunk * tokens
+            metadata = SimpleNamespace(
+                lengths=torch.tensor([start + tokens], dtype=torch.int32),
+                starts=torch.tensor([start], dtype=torch.int32),
+                positions=torch.arange(start, start + tokens, dtype=torch.int32),
+                token_page_table=torch.zeros((tokens, 1), dtype=torch.int32),
+                token_ids=torch.arange(start, start + tokens, dtype=torch.int32),
+                live_counts=torch.tensor([tokens], dtype=torch.int32),
+                page_table=torch.zeros((1, 1), dtype=torch.int32),
+                query_start_loc=torch.tensor([0, tokens], dtype=torch.int32),
+                sample_indices=torch.tensor([tokens - 1], dtype=torch.int32),
+            )
+            out = dec(metadata)
+            if sample:
+                assert out[0] is not None and out[1] is not None
+                assert torch.equal(out[1], out[0] * 2.0)
+            else:
+                assert out == (None, None, None, None)
+
+        kv_writes[sample] = {i: (k_caches[i].clone(), v_caches[i].clone()) for i in range(n_layers)}
+        last_idx = n_layers - 1
+        if sample:
+            assert (last_idx, "attention") in calls and (last_idx, "o_proj") in calls and (last_idx, "mlp") in calls
+        else:
+            for idx in range(last_idx):
+                assert (idx, "kv_write") in calls and (idx, "attention") in calls and (idx, "mlp") in calls
+            assert (last_idx, "input_norm") in calls and (last_idx, "qkv") in calls and (last_idx, "kv_write") in calls
+            assert (last_idx, "attention") not in calls
+            assert (last_idx, "o_proj") not in calls
+            assert (last_idx, "post_norm") not in calls
+            assert (last_idx, "mlp") not in calls
+
+    # Every layer's committed KV cache (including the final layer across both chunks) must be bit-identical.
+    for idx in range(n_layers):
+        assert torch.equal(kv_writes[False][idx][0], kv_writes[True][idx][0])
+        assert torch.equal(kv_writes[False][idx][1], kv_writes[True][idx][1])
+
+
+@pytest.mark.parametrize("quantized", [False, True])
+def test_dots_ocr_model_weights_batches_flushes_and_matches_fields(monkeypatch, quantized):
+    from hyperflare_recipes.recipes.dots_ocr import weights as dots_weights
+
+    nl, n_v = 2, 2
+    h_dim, i_dim, n_heads, n_kv, head_dim, vocab = 32, 64, 2, 2, 16, 48
+    q_dim = n_heads * head_dim
+    kv_dim = n_kv * head_dim
+    v_dim, v_inter, m_dim = 24, 48, 96
+    gen = torch.Generator().manual_seed(2026 if not quantized else 2027)
+
+    def rand(shape):
+        return torch.randn(shape, generator=gen, dtype=torch.bfloat16)
+
+    sources: dict[str, torch.Tensor] = {
+        "model.embed_tokens.weight": rand((vocab, h_dim)),
+        "model.norm.weight": rand((h_dim,)),
+        "lm_head.weight": rand((vocab, h_dim)),
+    }
+    for i in range(nl):
+        p = f"model.layers.{i}"
+        sources[f"{p}.input_layernorm.weight"] = rand((h_dim,))
+        sources[f"{p}.post_attention_layernorm.weight"] = rand((h_dim,))
+        sources[f"{p}.self_attn.q_proj.weight"] = rand((q_dim, h_dim))
+        sources[f"{p}.self_attn.k_proj.weight"] = rand((kv_dim, h_dim))
+        sources[f"{p}.self_attn.v_proj.weight"] = rand((kv_dim, h_dim))
+        sources[f"{p}.self_attn.q_proj.bias"] = rand((q_dim,))
+        sources[f"{p}.self_attn.k_proj.bias"] = rand((kv_dim,))
+        sources[f"{p}.self_attn.v_proj.bias"] = rand((kv_dim,))
+        sources[f"{p}.self_attn.o_proj.weight"] = rand((h_dim, h_dim))
+        sources[f"{p}.mlp.gate_proj.weight"] = rand((i_dim, h_dim))
+        sources[f"{p}.mlp.up_proj.weight"] = rand((i_dim, h_dim))
+        sources[f"{p}.mlp.down_proj.weight"] = rand((h_dim, i_dim))
+    sources["vision_tower.patch_embed.patchifier.proj.weight"] = rand((v_dim, 3, 2, 2))
+    sources["vision_tower.patch_embed.patchifier.proj.bias"] = rand((v_dim,))
+    sources["vision_tower.patch_embed.patchifier.norm.weight"] = rand((v_dim,))
+    for i in range(n_v):
+        p = f"vision_tower.blocks.{i}"
+        sources[f"{p}.norm1.weight"] = rand((v_dim,))
+        sources[f"{p}.norm2.weight"] = rand((v_dim,))
+        sources[f"{p}.attn.qkv.weight"] = rand((3 * v_dim, v_dim))
+        sources[f"{p}.attn.proj.weight"] = rand((v_dim, v_dim))
+        sources[f"{p}.mlp.fc1.weight"] = rand((v_inter, v_dim))
+        sources[f"{p}.mlp.fc3.weight"] = rand((v_inter, v_dim))
+        sources[f"{p}.mlp.fc2.weight"] = rand((v_dim, v_inter))
+    sources["vision_tower.post_trunk_norm.weight"] = rand((v_dim,))
+    sources["vision_tower.merger.ln_q.weight"] = rand((v_dim,))
+    sources["vision_tower.merger.ln_q.bias"] = rand((v_dim,))
+    sources["vision_tower.merger.mlp.0.weight"] = rand((m_dim, m_dim))
+    sources["vision_tower.merger.mlp.0.bias"] = rand((m_dim,))
+    sources["vision_tower.merger.mlp.2.weight"] = rand((h_dim, m_dim))
+    sources["vision_tower.merger.mlp.2.bias"] = rand((h_dim,))
+
+    flushes_by_label: list[tuple[str, int]] = []
+    temp_flags: dict[str, bool] = {}
+
+    class _RecordingLoader:
+        def __init__(self, _manifest, _device, *, prefixes=(), progress=None, progress_label=""):
+            self._prefixes = prefixes
+            self._label = progress_label
+            self._pending: list[tuple[torch.Tensor, torch.Tensor]] = []
+            self._flushes = 0
+            self._session = SimpleNamespace(flush=self._flush)
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *exc):
+            flushes_by_label.append((self._label, self._flushes))
+            return False
+
+        def _require_open(self):
+            pass
+
+        def _flush(self):
+            self._flushes += 1
+            for dst, src in self._pending:
+                dst.copy_(src)
+            self._pending.clear()
+
+        def _queue_tensor(self, name, *, dtype=None, extent=None, temporary=False):
+            assert any(name.startswith(pref) for pref in self._prefixes), name
+            src = sources[name]
+            dst = torch.empty_like(src, dtype=src.dtype if dtype is None else dtype)
+            temp_flags[name] = bool(temporary)
+            self._pending.append((dst, src))
+            return dst
+
+        def load_tensors(self, names, *, extents=None, temporary=False):
+            del extents
+            out = tuple(self._queue_tensor(name, temporary=temporary) for name in names)
+            self._flush()
+            return out
+
+        def load_tensor(self, name, **_kw):
+            raise AssertionError(f"unbatched load_tensor({name!r}) should not be called")
+
+    monkeypatch.setattr(dots_weights, "DirectWeightLoader", _RecordingLoader)
+    monkeypatch.setattr(dots_weights, "persistent_empty", lambda shape, **kw: torch.empty(shape, **kw))
+    monkeypatch.setattr(dots_weights, "persistent_cat", lambda tensors, dim=0: torch.cat(list(tensors), dim=dim))
+    monkeypatch.setattr(dots_weights, "record_numeric_tensor", lambda _t: None)
+    monkeypatch.setattr(torch.cuda, "memory_allocated", lambda _dev=None: 0)
+
+    def _fake_quantize_linear(tensor: torch.Tensor):
+        return ("mxfp8", tensor.clone())
+
+    def _fake_quantize_rows(mat: torch.Tensor, *, retain_scale_rows: bool = True):
+        del retain_scale_rows
+        rows, cols = mat.shape
+        return SimpleNamespace(
+            values=mat.to(torch.float8_e4m3fn),
+            scale_rows=torch.full((rows, cols // 32), 7, dtype=torch.uint8),
+            scale_mma=torch.full((rows, cols // 32), 9, dtype=torch.uint8),
+        )
+
+    monkeypatch.setattr(dots_weights, "quantize_bf16_linear_as_mxfp8", _fake_quantize_linear)
+    monkeypatch.setattr(dots_weights, "quantize_mxfp8_rows_torch", _fake_quantize_rows)
+    monkeypatch.setattr(dots_weights.mxfp8, "dense_rows_storage_shapes", lambda m, k: ((m, k), (m, k // 32), (m, k // 32)))
+    monkeypatch.setattr(dots_weights.mxfp8, "dense_scale_storage", lambda t: t)
+    monkeypatch.setattr(dots_weights.mxfp8, "dense_rows_from_bases", lambda v, sr, sm: (v, sr, sm))
+    monkeypatch.setattr(dots_weights, "MXFP8LinearWeight", lambda view, k, kp, m: ("mx_slice", view, k, kp, m))
+
+    cfg = DotsOCRConfig(
+        text={
+            "hidden_size": h_dim,
+            "intermediate_size": i_dim,
+            "num_hidden_layers": nl,
+            "num_attention_heads": n_heads,
+            "num_key_value_heads": n_kv,
+            "vocab_size": vocab,
+            "rms_norm_eps": 1e-6,
+            "rope_theta": 1_000_000.0,
+        },
+        vision={"num_hidden_layers": n_v},
+        online_mxfp8=quantized,
+        mxfp8_vision=quantized,
+        mxfp8_head=quantized,
+    )
+    loaded = dots_weights.ModelWeights.load(object(), cfg, torch.device("cpu"), vision=True)
+
+    assert flushes_by_label == [
+        ("Load Dots.OCR LLM weights", 1 + nl),
+        ("Load Dots.OCR vision weights", 1 + n_v),
+    ]
+    assert set(temp_flags) == set(sources)
+    assert temp_flags["model.embed_tokens.weight"] is False
+    assert temp_flags["model.norm.weight"] is False
+    assert temp_flags["lm_head.weight"] is quantized
+    assert torch.equal(loaded.embedding, sources["model.embed_tokens.weight"])
+    assert torch.equal(loaded.norm, sources["model.norm.weight"])
+    if quantized:
+        assert loaded.head[0] == "mxfp8" and torch.equal(loaded.head[1], sources["lm_head.weight"])
+        assert loaded.stacked_mxfp8 is not None
+    else:
+        assert torch.equal(loaded.head, sources["lm_head.weight"])
+        assert loaded.stacked_mxfp8 is None
+
+    for i, layer in enumerate(loaded.layers):
+        p = f"model.layers.{i}"
+        assert torch.equal(layer.input_norm, sources[f"{p}.input_layernorm.weight"])
+        assert torch.equal(layer.post_attention_norm, sources[f"{p}.post_attention_layernorm.weight"])
+        expected_qkv = torch.cat(
+            (sources[f"{p}.self_attn.q_proj.weight"], sources[f"{p}.self_attn.k_proj.weight"], sources[f"{p}.self_attn.v_proj.weight"]),
+            dim=0,
+        )
+        expected_bias = torch.cat(
+            (sources[f"{p}.self_attn.q_proj.bias"], sources[f"{p}.self_attn.k_proj.bias"], sources[f"{p}.self_attn.v_proj.bias"]),
+            dim=0,
+        )
+        expected_gu = torch.cat((sources[f"{p}.mlp.gate_proj.weight"], sources[f"{p}.mlp.up_proj.weight"]), dim=0)
+        assert torch.equal(layer.qkv_bias, expected_bias)
+        if quantized:
+            assert temp_flags[f"{p}.input_layernorm.weight"] is True
+            assert temp_flags[f"{p}.self_attn.o_proj.weight"] is True
+            assert torch.equal(layer.qkv[1][0], expected_qkv.to(torch.float8_e4m3fn))
+            assert torch.equal(layer.output[1][0], sources[f"{p}.self_attn.o_proj.weight"].to(torch.float8_e4m3fn))
+            assert torch.equal(layer.mlp.gate_up[1][0], expected_gu.to(torch.float8_e4m3fn))
+            assert torch.equal(layer.mlp.down[1][0], sources[f"{p}.mlp.down_proj.weight"].to(torch.float8_e4m3fn))
+            assert torch.equal(loaded.stacked_mxfp8.norm1_all[i], sources[f"{p}.input_layernorm.weight"])
+            assert torch.equal(loaded.stacked_mxfp8.norm2_all[i], sources[f"{p}.post_attention_layernorm.weight"])
+            assert torch.equal(loaded.stacked_mxfp8.b_qkv_all[i], expected_bias)
+        else:
+            assert temp_flags[f"{p}.input_layernorm.weight"] is False
+            assert temp_flags[f"{p}.self_attn.o_proj.weight"] is False
+            assert temp_flags[f"{p}.mlp.down_proj.weight"] is False
+            assert temp_flags[f"{p}.self_attn.q_proj.weight"] is True
+            assert torch.equal(layer.qkv, expected_qkv)
+            assert torch.equal(layer.output, sources[f"{p}.self_attn.o_proj.weight"])
+            assert torch.equal(layer.mlp.gate_up, expected_gu)
+            assert torch.equal(layer.mlp.down, sources[f"{p}.mlp.down_proj.weight"])
+
+    vw = loaded.vision
+    assert vw is not None
+    assert torch.equal(vw.patch_weight, sources["vision_tower.patch_embed.patchifier.proj.weight"].flatten(1))
+    assert torch.equal(vw.patch_bias, sources["vision_tower.patch_embed.patchifier.proj.bias"])
+    assert torch.equal(vw.patch_norm, sources["vision_tower.patch_embed.patchifier.norm.weight"])
+    assert torch.equal(vw.post_trunk_norm, sources["vision_tower.post_trunk_norm.weight"])
+    assert torch.equal(vw.merger_ln_weight, sources["vision_tower.merger.ln_q.weight"])
+    assert torch.equal(vw.merger_ln_bias, sources["vision_tower.merger.ln_q.bias"])
+    assert torch.equal(vw.merger_fc0_weight, sources["vision_tower.merger.mlp.0.weight"])
+    assert torch.equal(vw.merger_fc0_bias, sources["vision_tower.merger.mlp.0.bias"])
+    assert torch.equal(vw.merger_fc2_weight, sources["vision_tower.merger.mlp.2.weight"])
+    assert torch.equal(vw.merger_fc2_bias, sources["vision_tower.merger.mlp.2.bias"])
+    for i, blk in enumerate(vw.layers):
+        p = f"vision_tower.blocks.{i}"
+        assert temp_flags[f"{p}.norm1.weight"] is False
+        assert temp_flags[f"{p}.norm2.weight"] is False
+        assert temp_flags[f"{p}.attn.qkv.weight"] is quantized
+        assert temp_flags[f"{p}.mlp.fc1.weight"] is True
+        assert torch.equal(blk.norm1, sources[f"{p}.norm1.weight"])
+        assert torch.equal(blk.norm2, sources[f"{p}.norm2.weight"])
+        expected_fc13 = torch.cat((sources[f"{p}.mlp.fc1.weight"], sources[f"{p}.mlp.fc3.weight"]), dim=0)
+        if quantized:
+            assert blk.qkv[0] == "mxfp8" and torch.equal(blk.qkv[1], sources[f"{p}.attn.qkv.weight"])
+            assert blk.proj[0] == "mxfp8" and torch.equal(blk.proj[1], sources[f"{p}.attn.proj.weight"])
+            assert blk.mlp.gate_up[0] == "mxfp8" and torch.equal(blk.mlp.gate_up[1], expected_fc13)
+            assert blk.mlp.down[0] == "mxfp8" and torch.equal(blk.mlp.down[1], sources[f"{p}.mlp.fc2.weight"])
+        else:
+            assert torch.equal(blk.qkv, sources[f"{p}.attn.qkv.weight"])
+            assert torch.equal(blk.proj, sources[f"{p}.attn.proj.weight"])
+            assert torch.equal(blk.mlp.gate_up, expected_fc13)
+            assert torch.equal(blk.mlp.down, sources[f"{p}.mlp.fc2.weight"])

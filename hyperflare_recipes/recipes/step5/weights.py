@@ -133,6 +133,16 @@ class Step5WeightLoader(DirectWeightLoader):
             raise ValueError(f"{name}: expected a {width}-element FP32 normalization parameter")
         return self.load_tensor(name, dtype=dtype)
 
+    def _load_norms(self, specs):
+        for name, width, _ in specs:
+            source = self._sources[name]
+            if source.shape != (width,) or source.dtype != torch.float32:
+                raise ValueError(f"{name}: expected a {width}-element FP32 normalization parameter")
+        self._require_open()
+        targets = tuple(self._queue_tensor(name, dtype=dtype) for name, _, dtype in specs)
+        self._session.flush()
+        return targets
+
     def head(self, name):
         source = self._sources[name]
         if source.dtype != torch.bfloat16 or source.shape != (self.config.vocabulary, self.config.hidden):
@@ -146,11 +156,16 @@ class Step5WeightLoader(DirectWeightLoader):
     def load_predictor(self, index):
         layer = self.config.layers + index
         prefix = f"model.layers.{layer}"
+        enorm, hnorm, norm = self._load_norms((
+            (prefix + ".enorm.weight", self.config.hidden, None),
+            (prefix + ".hnorm.weight", self.config.hidden, None),
+            (prefix + ".transformer.shared_head.norm.weight", self.config.hidden, None),
+        ))
         return {"layer": self.load_layer(layer),
-            "enorm": self.norm(prefix + ".enorm.weight", self.config.hidden),
-            "hnorm": self.norm(prefix + ".hnorm.weight", self.config.hidden),
+            "enorm": enorm,
+            "hnorm": hnorm,
             "projection": self.load_linear(prefix + ".eh_proj"),
-            "norm": self.norm(prefix + ".transformer.shared_head.norm.weight", self.config.hidden),
+            "norm": norm,
             "head": self.head(prefix + ".transformer.shared_head.output.weight")}
 
     def load_linear_group(self, prefixes, *, row_ranges=None, column_range=None, temporary=False):
@@ -200,7 +215,15 @@ class Step5WeightLoader(DirectWeightLoader):
         projections = tuple(attention + "." + p + "_proj" for p in ("q", "k", "v", "g"))
         projection_rows = rows
         output = self.load_linear(attention + ".o_proj", columns=rows[0])
-        indexer = None
+        routed = layer in c["moe_layer_list"]
+        norm_specs = [
+            (attention + ".q_norm.weight", a.dimension, None),
+            (attention + ".k_norm.weight", a.dimension, None),
+            (prefix + ".input_layernorm.weight", c["hidden_size"], None),
+            (prefix + ".post_attention_layernorm.weight", c["hidden_size"], None),
+        ]
+        if routed:
+            norm_specs.append((prefix + ".moe.router_bias", c["moe_num_experts"], None))
         if a.window < 0:
             sparse = self.config.sparse
             dim = sparse["proxy_dim"]
@@ -208,21 +231,30 @@ class Step5WeightLoader(DirectWeightLoader):
             h0, h1 = k0 * per_group, k1 * per_group
             projections += tuple(attention + ".sparse_indexer_" + p for p in ("q", "k", "z", "w"))
             projection_rows += ((h0 * dim, h1 * dim), None, None, (h0, h1))
-            indexer = {"q_norm": self.norm(attention + ".sparse_indexer_q_norm.weight", dim, dtype=torch.bfloat16),
-                "k_norm": self.norm(attention + ".sparse_indexer_k_norm.weight", dim, dtype=torch.bfloat16),
-                "k_bias": self.norm(attention + ".sparse_indexer_k_norm.bias", dim, dtype=torch.bfloat16)}
+            norm_specs.extend((
+                (attention + ".sparse_indexer_q_norm.weight", dim, torch.bfloat16),
+                (attention + ".sparse_indexer_k_norm.weight", dim, torch.bfloat16),
+                (attention + ".sparse_indexer_k_norm.bias", dim, torch.bfloat16),
+            ))
+        loaded_norms = iter(self._load_norms(norm_specs))
+        q_norm = next(loaded_norms)
+        k_norm = next(loaded_norms)
+        input_norm = next(loaded_norms)
+        post_attention_norm = next(loaded_norms)
+        correction = next(loaded_norms) if routed else None
+        indexer = (
+            {"q_norm": next(loaded_norms), "k_norm": next(loaded_norms), "k_bias": next(loaded_norms)}
+            if a.window < 0
+            else None
+        )
         qkvg = self.load_linear_group(projections, row_ranges=projection_rows)
-        routed = layer in c["moe_layer_list"]
         mlp = self.mlp(prefix + (".share_expert" if routed else ".mlp"),
                        c["share_expert_dim"] if routed else c["intermediate_size"])
-        router = correction = experts = None
+        router = experts = None
         if routed:
             router = self.load_linear(prefix + ".moe.gate")
-            correction = self.norm(prefix + ".moe.router_bias", c["moe_num_experts"])
             experts = self.load_experts(prefix + ".moe", c["swiglu_limits"][layer])
-        return LayerWeights(qkvg, output, self.norm(attention + ".q_norm.weight", a.dimension),
-            self.norm(attention + ".k_norm.weight", a.dimension), self.norm(prefix + ".input_layernorm.weight", c["hidden_size"]),
-            self.norm(prefix + ".post_attention_layernorm.weight", c["hidden_size"]),
+        return LayerWeights(qkvg, output, q_norm, k_norm, input_norm, post_attention_norm,
             mlp, router, correction, experts, indexer)
 
     def load_experts(self, prefix, limit):

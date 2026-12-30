@@ -21,6 +21,8 @@ import itertools
 
 import torch
 
+from hyperflare_recipes.components._cuda_device import cuda_device_context
+
 _STREAMS = {}  # (device index, purpose, low_priority, high_priority) -> torch.cuda.ExternalStream
 _TASKS = {}    # handle -> Task
 _EVENTS = {}   # handle -> torch.cuda.Event recorded after the task's last launch
@@ -318,10 +320,12 @@ def _wait_on(
     if event is None:
         raise RuntimeError("side-stream wait_on without a preceding launch of the same task")
     if target_stream == 0:
-        if torch.cuda.is_available() and torch.cuda.is_current_stream_capturing():
-            raise RuntimeError(
-                "side-stream wait_on(target_stream=0) cannot target the legacy default stream during CUDA graph capture"
-            )
+        if torch.cuda.is_available():
+            with cuda_device_context(dependency.device, tensor=dependency):
+                if torch.cuda.is_current_stream_capturing():
+                    raise RuntimeError(
+                        "side-stream wait_on(target_stream=0) cannot target the legacy default stream during CUDA graph capture"
+                    )
         stream = torch.cuda.default_stream(dependency.device)
     else:
         stream = torch.cuda.ExternalStream(target_stream, device=dependency.device)

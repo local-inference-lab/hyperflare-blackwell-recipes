@@ -4,6 +4,7 @@
 
 """Prepare Kimi K3 text and image graphs with tensor-parallel decoder storage."""
 
+from contextlib import contextmanager
 from dataclasses import dataclass, field, fields as dataclass_fields, replace
 import hashlib
 import json
@@ -41,6 +42,7 @@ from hyperflare_recipes.components.head_exchange import create_head_exchange
 from .routing import create_route_runtime
 from ignition.preparation.rank_group import minimum_across_ranks
 from ignition.preparation.capture import capture_forwards
+from hyperflare_recipes.components.capture_cleanup import reset_failed_preparation_graphs
 from ignition.preparation.rebuild_manifest import declare_weights
 from ignition.preparation.checkpoint import inspect_indexed_checkpoint
 from ignition.preparation.disposable import storage_ranges
@@ -204,6 +206,10 @@ class PreparationConfig(BasePreparationConfig):
     def vision(self) -> bool:
         return self.parameters.vision is not None and not self.parameters.vision.language_model_only
 
+    @property
+    def bpe_shadow_guard(self):
+        return self.parameters.bpe_shadow_guard
+
     def __post_init__(self):
         if not isinstance(self.parameters, Kimi3Parameters):
             raise TypeError("Kimi PreparationConfig requires Kimi3Parameters")
@@ -352,12 +358,32 @@ def _register_speculative_graphs(speculation, shapes, inputs, register):
             # Preserve the complete local GEMM. Only this prefix enters the fused sampler.
             round_forwards = replace(round_forwards, draft=partial(round_forwards.draft, gather_rows=packed - 1))
         operation = PreparedParallelDraftRound(speculation, batch, width, name, target_token_capacity=packed,
-                                              forwards=round_forwards)
+                                              forwards=round_forwards,
+                                              bpe_shadow_guard=speculation.weights.bpe_shadow_guard)
         operation.prepare()
         register(name, operation, "speculative", batch, width, (*inputs.buffers(), "sampling_grammar_mask"),
                  enabled=True, packed_tokens=packed)
         gc.collect()
         torch.cuda.empty_cache()
+
+
+@contextmanager
+def _defer_tuning_storage(deferred_pool, *, device, session, grammar_delivery, tiered):
+    """Restore vision storage even if draining failed tuning work raises."""
+    deferred_pool.release_backing()
+    try:
+        yield
+    except BaseException as error:
+        try:
+            _close_failed_preparation({}, device=device, grammar_delivery=grammar_delivery, tiered=tiered, session=session)
+        finally:
+            try:
+                deferred_pool.materialize()
+            except BaseException as cleanup:
+                error.add_note(f"Vision storage restoration failed: {cleanup!r}")
+        raise
+    else:
+        deferred_pool.materialize()
 
 
 @torch.no_grad()
@@ -417,7 +443,8 @@ def prepare_rank(snapshot, config, *, rank, group, progress=None, core_storage):
                                     expert_scale_compression=config.expert_scale_compression,
                                     offload_packer=tiered.packer,
                                     share_expert_slabs=tiered.shares_resident_slabs,
-                                    replicate_routers=replicate_routers)
+                                    replicate_routers=replicate_routers,
+                                    bpe_shadow_guard=config.bpe_shadow_guard)
         del manifest
         release_unused()
     if tiered.enabled:
@@ -605,6 +632,8 @@ def prepare_rank(snapshot, config, *, rank, group, progress=None, core_storage):
             expert_scale_compression=tuning_scale_compression)
         forward_namespace = dict(tiered.identity_fields())
         forward_namespace.update(_draft_forward_fields(weights.config, drafting))
+        if weights.bpe_shadow_guard is not None and weights.bpe_shadow_guard.enabled:
+            forward_namespace["bpe_shadow_guard"] = weights.bpe_shadow_guard.identity_descriptor()
         identity = target_tuning_identity(weights.config, headers, shard.world_size,
             online_mxfp8_scope=config.online_mxfp8_scope, context_parallel_size=config.context_parallel_size,
             expert_scale_compression=tuning_scale_compression,
@@ -726,8 +755,9 @@ def prepare_rank(snapshot, config, *, rank, group, progress=None, core_storage):
              + len(config.speculative_round_shapes) + len(patches))
     if config.benchmark_selection is not None:
         count = prefill_graph_count(prefill_sizes, scoring, terminal=terminal_capacities) + len(batch_sizes) + len(config.speculative_round_shapes)
-    deferred_pool.release_backing()
-    try:
+    with _defer_tuning_storage(
+        deferred_pool, device=device, session=session, grammar_delivery=grammar_delivery, tiered=tiered,
+    ):
         with phase(progress, "Construct graph catalog", total=count) as stage:
             def add(name, forward, kind, rows, tokens, fields, *, enabled=None, packed_tokens=0):
                 if kind == "scored_prefill":
@@ -764,7 +794,8 @@ def prepare_rank(snapshot, config, *, rank, group, progress=None, core_storage):
                                 coordinator=coordinator, session=session, name=name + ".generation", workspace=arena,
                                 context_factory=(None if speculation is None or not enabled
                                                  else speculation.forwards.context),
-                                sample=sample, absorb_context=enabled)
+                                sample=sample, absorb_context=enabled,
+                                bpe_shadow_guard=mode_weights.bpe_shadow_guard)
                             add(name, forward, graph_kind, rows, capacity if mode == "prefill" else 1,
                                 (*forward_inputs, *(vision_prefill.buffers() if mode == "prefill" and patches else ())),
                                 enabled=enabled)
@@ -792,7 +823,8 @@ def prepare_rank(snapshot, config, *, rank, group, progress=None, core_storage):
                         name = f"resume{capacity}" + suffix
                         forward = PreparedResume(mode_weights, requests, pool, inputs, completion, frame, sequence,
                             rows=capacity, runtime=collective, vocabulary_runtime=vocabulary_collective,
-                            coordinator=coordinator, session=session, name=name, activation_mode="auto")
+                            coordinator=coordinator, session=session, name=name, activation_mode="auto",
+                            bpe_shadow_guard=mode_weights.bpe_shadow_guard)
                         add(name, forward, "resume", capacity, 1, (*row_inputs, "sampling_grammar_mask"), enabled=enabled)
                     for mode in (("init",) if config.benchmark_selection is not None else ("init", "restore", "snapshot")):
                         name = f"{mode}{capacity}" + suffix
@@ -842,16 +874,6 @@ def prepare_rank(snapshot, config, *, rank, group, progress=None, core_storage):
 
         gc.collect()
         torch.cuda.empty_cache()
-    except BaseException as error:
-        if grammar_delivery is not None:
-            grammar_delivery.close()
-        try:
-            deferred_pool.materialize()
-        except BaseException as cleanup:
-            error.add_note(f"Vision storage restoration failed: {cleanup!r}")
-        raise
-    else:
-        deferred_pool.materialize()
     stream, graph_pool = torch.cuda.Stream(device=device), core_storage.graph_pool.id
     if config.compile_decoder:
         deferred_pool.release_backing()
@@ -868,6 +890,7 @@ def prepare_rank(snapshot, config, *, rank, group, progress=None, core_storage):
 
     from hyperflare_recipes.components.pdl_compile import pdl_compile_options
 
+    graphs = {}
     try:
         graphs, compiled = capture_forwards(forwards, signatures, session=session, device=device,
             stream=stream, pool=graph_pool, collective=collective, coordinator=coordinator,
@@ -883,9 +906,7 @@ def prepare_rank(snapshot, config, *, rank, group, progress=None, core_storage):
             serving_graph_names=tuple(graphs.keys()),
         )
     except BaseException:
-        if grammar_delivery is not None:
-            grammar_delivery.close()
-        tiered.close()
+        _close_failed_preparation(graphs, device=device, grammar_delivery=grammar_delivery, tiered=tiered, session=session)
         raise
     finally:
         deferred_pool.materialize()
@@ -949,8 +970,11 @@ def prepare_rank(snapshot, config, *, rank, group, progress=None, core_storage):
     aliases = (("weights.draft.embedding", "weights.embedding"),) if (
         drafting and getattr(weights.draft, "embedding", None) is weights.embedding) else ()
     state = None if config.benchmark_selection is None else _benchmark_state(buffers, pool, requests, speculation)
+    weight_components = ('embedding', 'norm', 'head', 'output_res_score', 'vision', 'draft')
+    if weights.bpe_shadow_guard is not None:
+        weight_components = (*weight_components, 'bpe_shadow_guard')
     return PreparedModel(rebuild_weights=declare_weights(weights,
-        components=('embedding', 'norm', 'head', 'output_res_score', 'vision', 'draft'), aliases=aliases),
+        components=weight_components, aliases=aliases),
         device=config.devices[rank], graphs=graphs, buffers=buffers, signatures=signatures,
         max_active=config.max_active, grammar_delivery=grammar_delivery, session=session, server_config=server_config, memory_report=memory,
         **tiered_export,
@@ -985,3 +1009,10 @@ def prepare_rank(snapshot, config, *, rank, group, progress=None, core_storage):
                    vision_inputs, vision_prefill, vision_state, deferred_pool,
                    speculation, context_collective, markov_collective, latent_runtimes,
                    draft_context_collective, convolution_collective, *tiered.resources()))
+
+
+def _close_failed_preparation(graphs, *, device, grammar_delivery, tiered, session=None):
+    reset_failed_preparation_graphs(graphs, device=device, owners=(grammar_delivery, tiered, session))
+    if grammar_delivery is not None:
+        grammar_delivery.close()
+    tiered.close()

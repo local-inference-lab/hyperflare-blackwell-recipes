@@ -620,8 +620,11 @@ class PreparedContextGather:
             scatter_records(s.records, end, slab, shards, first, min_end=min_end)
 
 
-# Rows per collective slice: bounds exchange staging and gathered-head scratch for chunked prefill.
+# Rows per collective slice: bounds exchange staging and gathered-head scratch for decode and RoCE.
 SLICE_ROWS = 512
+# Single-host PCIe candidate gathers widen to 2048 rows (+24 MiB/GPU IPC staging) to cut
+# prefill all-gather launches and cross-rank barriers by 4x (176 -> 44 per 8K chunk).
+CANDIDATE_SLICE_ROWS = 2048
 # Prefill attention under context parallelism gathers the whole context into a local slab, then
 # absorbs, attends with this rank's heads only, and expands in query slices that bound its scratch.
 PREFILL_SLICE_ROWS = 2048
@@ -645,3 +648,7 @@ class ContextParallel:
 
     def slices(self, rows):
         return [(start, min(start + SLICE_ROWS, rows)) for start in range(0, rows, SLICE_ROWS)]
+
+    def candidate_slices(self, rows):
+        step = SLICE_ROWS if self.remote else CANDIDATE_SLICE_ROWS
+        return [(start, min(start + step, rows)) for start in range(0, rows, step)]

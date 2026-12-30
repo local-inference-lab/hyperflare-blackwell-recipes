@@ -364,14 +364,23 @@ class GlobalKVTapWeights:
                     f"GlobalKVTap checkpoint tensor {key_prefix}{suffix!r} must be unquantized floating-point "
                     f"(bfloat16, float32, or float16), got {src_dtype}"
                 )
+        loader._require_open()
+        in_norm = loader._queue_tensor(f"{key_prefix}in_norm.weight", dtype=torch.bfloat16)
+        q_down = loader._queue_tensor(f"{key_prefix}q_down.weight", dtype=torch.bfloat16)
+        q_norm = loader._queue_tensor(f"{key_prefix}q_norm.weight", dtype=torch.bfloat16)
+        q_up = loader._queue_tensor(f"{key_prefix}q_up.weight", dtype=torch.bfloat16)
+        o_down = loader._queue_tensor(f"{key_prefix}o_down.weight", dtype=torch.bfloat16)
+        o_up = loader._queue_tensor(f"{key_prefix}o_up.weight", dtype=torch.bfloat16)
+        attn_sink = loader._queue_tensor(f"{key_prefix}attn_sink", dtype=torch.float32)
+        loader._session.flush()
         return cls._validate_and_build(
-            in_norm=loader.load_tensor(f"{key_prefix}in_norm.weight", dtype=torch.bfloat16),
-            q_down=loader.load_tensor(f"{key_prefix}q_down.weight", dtype=torch.bfloat16),
-            q_norm=loader.load_tensor(f"{key_prefix}q_norm.weight", dtype=torch.bfloat16),
-            q_up=loader.load_tensor(f"{key_prefix}q_up.weight", dtype=torch.bfloat16),
-            attn_sink=loader.load_tensor(f"{key_prefix}attn_sink", dtype=torch.float32),
-            o_down=loader.load_tensor(f"{key_prefix}o_down.weight", dtype=torch.bfloat16),
-            o_up=loader.load_tensor(f"{key_prefix}o_up.weight", dtype=torch.bfloat16),
+            in_norm=in_norm,
+            q_down=q_down,
+            q_norm=q_norm,
+            q_up=q_up,
+            attn_sink=attn_sink,
+            o_down=o_down,
+            o_up=o_up,
             head_dim=head_dim,
             kv_source_layer=kv_source_layer,
             index_source_layer=index_source_layer,

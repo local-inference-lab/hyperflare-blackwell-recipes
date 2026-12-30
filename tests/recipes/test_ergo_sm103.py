@@ -1211,6 +1211,7 @@ def test_ergo_moe_oversized_prefill_chunk_and_tail_dispatch(monkeypatch):
 def test_ergo_sparse_down_decode_two_row_rmsnorm_bounds_and_ue8m0_endpoints(tmp_path):
     """Verify multi-row decode RMSNorm parity against reference, scatter bounds, and UE8M0 0/255 endpoints."""
     device = _require_sm103()
+    from b12x.preparation import get_active_sm_count
     from hyperflare_recipes.components.ergo_split_down import (
         pack_down_neuron_major,
         pack_down_scales_4bit,
@@ -1219,7 +1220,7 @@ def test_ergo_sparse_down_decode_two_row_rmsnorm_bounds_and_ue8m0_endpoints(tmp_
     from hyperflare_recipes.reference.ergo import dequantize_mxfp4
 
     mod = prepare_split_down(_kernel_cache(tmp_path), device=device)
-    assert mod.prepare_persistent_prefill(device.index) == torch.cuda.get_device_properties(device).multi_processor_count
+    assert mod.prepare_persistent_prefill(device.index) is None
 
     # 1. Two rows with very different norms in the SAME expert block (valid_m=2) across BOTH decode paths,
     #    checked against an independent PyTorch FP32 reference (catches smem_sq[0] race across warps).
@@ -1372,13 +1373,14 @@ def test_ergo_sparse_down_decode_two_row_rmsnorm_bounds_and_ue8m0_endpoints(tmp_
     dense_act[0, 0] = torch.tensor(float(2**120), dtype=torch.bfloat16, device=device)
     persist_vbuf = torch.zeros((256 * 512,), dtype=torch.float32, device=device)
     y_prefill_ep0 = torch.zeros((1, 8192), dtype=torch.bfloat16, device=device)
+    active_sms = int(get_active_sm_count(device))
     mod.run_prefill_down(
         w_six_hbm, w_host, one_slot, sb0, sd0,
         dense_act, meta_ep, torch.tensor([2], dtype=torch.int32, device=device),
         ones_norm, one_idx, one_w,
         torch.zeros((1, 8, 8192), dtype=torch.bfloat16, device=device),
         torch.zeros((1, 8), dtype=torch.float32, device=device),
-        None, y_prefill_ep0, 128, 1e-12, persist_vbuf,
+        None, y_prefill_ep0, 128, 1e-12, persist_vbuf, active_sms,
     )
     torch.cuda.synchronize()
     assert torch.allclose(y_prefill_ep0.float(), torch.ones_like(y_prefill_ep0.float()), atol=2e-2)
@@ -1391,7 +1393,7 @@ def test_ergo_sparse_down_decode_two_row_rmsnorm_bounds_and_ue8m0_endpoints(tmp_
         ones_norm, one_idx, one_w,
         torch.zeros((1, 8, 8192), dtype=torch.bfloat16, device=device),
         torch.zeros((1, 8), dtype=torch.float32, device=device),
-        None, y_prefill_ep255, 128, 1e-12, persist_vbuf,
+        None, y_prefill_ep255, 128, 1e-12, persist_vbuf, active_sms,
     )
     torch.cuda.synchronize()
     assert torch.isnan(y_prefill_ep255).all()

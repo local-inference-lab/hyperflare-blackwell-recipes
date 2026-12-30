@@ -260,13 +260,21 @@ class PreparedRelativeDecodeAttention:
             )
         )
 
+        q_shape, q_dtype = tuple(query.shape), query.dtype
+        new_k_shape, new_k_dtype = tuple(new_key.shape), new_key.dtype
+        new_v_shape, new_v_dtype = tuple(new_value.shape), new_value.dtype
+        bias_shape, bias_dtype = tuple(relative_logits.shape), relative_logits.dtype
+        gate_shape, gate_dtype = tuple(gate.shape), gate.dtype
+        sink_shape, sink_dtype = tuple(sink_2d.shape), sink_2d.dtype
+        gated_shape, gated_dtype = tuple(gated.shape), gated.dtype
+
         def benchmark(state):
             from b12x.attention.relative_decode._preparation import scratch_specs
 
             def inputs():
-                b_q = torch.zeros_like(query)
-                b_nk = torch.zeros_like(new_key)
-                b_nv = torch.zeros_like(new_value)
+                b_q = torch.empty(q_shape, dtype=q_dtype, device=device).normal_(std=0.2)
+                b_nk = torch.empty(new_k_shape, dtype=new_k_dtype, device=device).normal_(std=0.2)
+                b_nv = torch.empty(new_v_shape, dtype=new_v_dtype, device=device).normal_(std=0.2)
                 cache_blocks = max(batch + 1, 2) if self.is_window else max(batch * 2, 2)
                 b_kc = torch.zeros(
                     (cache_blocks, page_or_window, self.kv_heads, self.head_dim),
@@ -288,7 +296,7 @@ class PreparedRelativeDecodeAttention:
                     else self.dummy_sr
                 )
                 b_starts = torch.full((batch,), min(page_or_window, 128), dtype=torch.int64, device=device)
-                total_q = int(query.shape[0])
+                total_q = int(q_shape[0])
                 active = min(batch, total_q)
                 per = max(1, min(self.max_q_per_req, total_q // max(1, active)))
                 b_cu = torch.zeros((batch + 1,), dtype=torch.int32, device=device)
@@ -296,11 +304,11 @@ class PreparedRelativeDecodeAttention:
                     b_cu[1 : active + 1] = torch.arange(1, active + 1, dtype=torch.int32, device=device) * per
                     if active < batch:
                         b_cu[active + 1 :] = active * per
-                b_bias = torch.zeros_like(relative_logits)
-                b_gate = torch.zeros_like(gate)
-                b_sink = torch.zeros_like(sink_2d)
-                b_gated = torch.empty_like(gated)
-                return dict(
+                b_bias = torch.zeros(bias_shape, dtype=bias_dtype, device=device)
+                b_gate = torch.empty(gate_shape, dtype=gate_dtype, device=device).normal_(std=0.2)
+                b_sink = torch.zeros(sink_shape, dtype=sink_dtype, device=device)
+                b_gated = torch.empty(gated_shape, dtype=gated_dtype, device=device)
+                operands = dict(
                     q=b_q,
                     new_k=b_nk,
                     new_v=b_nv,
@@ -317,15 +325,17 @@ class PreparedRelativeDecodeAttention:
                     sink=b_sink,
                     gated=b_gated,
                 )
+                return operands, b_q.clone()
 
-            operands = benchmark_resource(session, ("inkling2_relative_decode", name), inputs)
+            operands, seed = benchmark_resource(session, ("inkling2_relative_decode", name), inputs)
             specs = scratch_specs(state.query, state.config, device)
             sc = resolve_scratch(specs, workspace)
             binding = state.bind(plan=self.plan, scratch=sc, softmax_scale=self.softmax_scale, **operands)
             return PreparedCall(
                 run=lambda: state.run(binding),
                 output=operands["gated"],
-                owners=(*prime_owners(workspace, sc, binding), operands),
+                produce=lambda: operands["q"].copy_(seed),
+                owners=(*prime_owners(workspace, sc, binding), operands, seed),
             )
 
         declare(

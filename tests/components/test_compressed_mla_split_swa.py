@@ -589,6 +589,10 @@ def test_resolve_split_swa_h24_single_source_and_finalizer_guard(monkeypatch) ->
     monkeypatch.setattr(ds_attention.torch.cuda, "get_device_capability", lambda dev: (12, 1))
     assert ds_attention.resolve_split_swa_h24(
         scratch=attn_scratch, tokens=8, mode="verify", max_query_tokens=8, mla_compute_mode="bf16", device=cuda_dev
+    ) is True
+    monkeypatch.setattr(ds_attention.torch.cuda, "get_device_capability", lambda dev: (9, 0))
+    assert ds_attention.resolve_split_swa_h24(
+        scratch=attn_scratch, tokens=8, mode="verify", max_query_tokens=8, mla_compute_mode="bf16", device=cuda_dev
     ) is False
     monkeypatch.setattr(ds_attention.torch.cuda, "get_device_capability", lambda dev: (12, 0))
     monkeypatch.setattr(ds_attention, "supports_split_swa_h24", lambda: False)
@@ -641,8 +645,8 @@ def test_split_swa_h24_end_to_end_mla_and_cache_writer_cuda_parity(
       that zeroing ``staging_compact[1]`` or ``history_ring[3]`` fails ``blk=1`` parity.
     """
     device = torch.device("cuda:0")
-    if torch.cuda.get_device_capability(device) != (12, 0):
-        pytest.skip("split-SWA H24 decode kernel targets SM120")
+    if torch.cuda.get_device_capability(device) not in ((12, 0), (12, 1)):
+        pytest.skip("split-SWA H24 decode kernel targets SM120/SM121")
 
     from b12x.attention._shared.mla.compressed_reference import pack_deepseek_v41_cache_reference
     from ignition.preparation.scratch import ScratchArena

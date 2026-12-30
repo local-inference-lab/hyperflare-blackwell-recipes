@@ -139,7 +139,7 @@ def test_prepared_mtp_fused_input_norm_gate_and_wiring(monkeypatch):
             for device in (torch.device("cpu"), torch.device("cuda", 0)):
                 for cap in ((12, 0), (12, 1), (10, 3)):
                     mtp, _ = _make_mtp(mode, rows, device, cap)
-                    expected = mode == "decode" and rows <= 8 and device.type == "cuda" and cap == (12, 0)
+                    expected = mode == "decode" and rows <= 8 and device.type == "cuda" and cap in ((12, 0), (12, 1))
                     assert mtp.fused_input_norm is expected, (mode, rows, device, cap)
 
     seen_fused = []
@@ -153,7 +153,7 @@ def test_prepared_mtp_fused_input_norm_gate_and_wiring(monkeypatch):
     monkeypatch.setattr(mtp_mod, "rms_norm", lambda x, w, out, eps, **kw: out.zero_())
     monkeypatch.setattr(mtp_mod.glm_pool, "update_pools", lambda *args, **kwargs: None)
 
-    for cap, expected_fused in (((12, 0), True), ((12, 1), False)):
+    for cap, expected_fused in (((12, 0), True), ((12, 1), True), ((10, 3), False)):
         seen_fused.clear()
         mtp, meta = _make_mtp("decode", 2, torch.device("cuda", 0), cap)
         assert mtp.fused_input_norm is expected_fused
@@ -161,20 +161,21 @@ def test_prepared_mtp_fused_input_norm_gate_and_wiring(monkeypatch):
         assert seen_fused == [expected_fused]
 
     # absorb_sharded must stay unfused even when fused_input_norm is True.
-    seen_fused.clear()
-    mtp_fused, meta = _make_mtp("decode", 2, torch.device("cuda", 0), (12, 0))
-    assert mtp_fused.fused_input_norm is True
-    mtp_fused.shard_qkv_a_proj = lambda x: torch.zeros((x.shape[0], 2176), dtype=torch.bfloat16)
-    mtp_fused.shard_gate_proj = lambda x: torch.zeros((x.shape[0], 128), dtype=torch.bfloat16)
-    mtp_fused.cache_gather = lambda x: x
-    mtp_fused.absorb_sharded(
-        meta.indexed,
-        torch.zeros(2, dtype=torch.int64),
-        torch.arange(2, dtype=torch.int64),
-        torch.zeros((2, 4096), dtype=torch.bfloat16),
-        torch.tensor(2, dtype=torch.int32),
-    )
-    assert seen_fused == [False]
+    for cap in ((12, 0), (12, 1)):
+        seen_fused.clear()
+        mtp_fused, meta = _make_mtp("decode", 2, torch.device("cuda", 0), cap)
+        assert mtp_fused.fused_input_norm is True
+        mtp_fused.shard_qkv_a_proj = lambda x: torch.zeros((x.shape[0], 2176), dtype=torch.bfloat16)
+        mtp_fused.shard_gate_proj = lambda x: torch.zeros((x.shape[0], 128), dtype=torch.bfloat16)
+        mtp_fused.cache_gather = lambda x: x
+        mtp_fused.absorb_sharded(
+            meta.indexed,
+            torch.zeros(2, dtype=torch.int64),
+            torch.arange(2, dtype=torch.int64),
+            torch.zeros((2, 4096), dtype=torch.bfloat16),
+            torch.tensor(2, dtype=torch.int32),
+        )
+        assert seen_fused == [False]
 
 
 def test_draft_input_norm_interpreter():
@@ -184,12 +185,92 @@ def test_draft_input_norm_interpreter():
     assert result.returncode == 0, result.stdout + result.stderr
 
 
-@pytest.mark.skipif(os.environ.get("FLARE_RUN_CUDA_TESTS") != "1", reason="requires an assigned SM120 device")
+@pytest.mark.skipif(
+    os.environ.get("FLARE_RUN_CUDA_TESTS") != "1" or not torch.cuda.is_available(),
+    reason="requires an assigned SM120 or SM121 CUDA device",
+)
 @pytest.mark.parametrize("compiled", [False, True])
 def test_draft_input_norm_cuda(compiled):
-    if torch.cuda.get_device_capability() != (12, 0):
-        pytest.skip("requires SM120")
+    if torch.cuda.get_device_capability() not in ((12, 0), (12, 1)):
+        pytest.skip("requires SM120 or SM121")
     _check_inputs("cuda", compiled=compiled)
+
+
+class _DraftInputNormStage:
+    def __init__(self, embedded, hidden, positions, weights, eps):
+        self.embedded = embedded
+        self.hidden = hidden
+        self.positions = positions
+        self.weights = weights
+        self.eps = eps
+
+    def __call__(self):
+        from hyperflare_recipes.recipes.glm53.mtp import _draft_inputs
+
+        return _draft_inputs(
+            self.embedded, self.hidden, self.positions, self.weights, self.eps, fused=True
+        )
+
+
+@pytest.mark.skipif(
+    os.environ.get("FLARE_RUN_CUDA_TESTS") != "1" or not torch.cuda.is_available(),
+    reason="requires an assigned SM120 or SM121 CUDA device",
+)
+@pytest.mark.parametrize("rows", [1, 4, 8])
+@pytest.mark.parametrize("gain_dtype", [torch.bfloat16, torch.float32])
+def test_draft_input_norm_aot_cudagraph_cuda(rows, gain_dtype):
+    if torch.cuda.get_device_capability() not in ((12, 0), (12, 1)):
+        pytest.skip("requires SM120 or SM121")
+
+    from ignition.preparation.aot import aot_forward
+    from hyperflare_recipes.recipes.glm53.mtp import _draft_inputs
+
+    device = torch.device("cuda", torch.cuda.current_device())
+    rng = torch.Generator().manual_seed(53 + rows)
+    embedded = torch.randn((rows, 4096), generator=rng).to(device, torch.bfloat16)
+    hidden = torch.randn((rows, 4096), generator=rng).to(device, torch.bfloat16)
+    positions = torch.arange(0, rows, dtype=torch.int64, device=device)
+    if rows > 1:
+        positions[-1] = -1
+    weights = {
+        "enorm": torch.randn(4096, generator=rng).to(device, gain_dtype),
+        "hnorm": torch.randn(4096, generator=rng).to(device, gain_dtype),
+    }
+
+    stage = _DraftInputNormStage(embedded, hidden, positions, weights, 1e-5)
+    compiled = aot_forward(stage, options={"compile_threads": 1, "max_autotune": False})
+    assert compiled.guard_check(stage)
+
+    output = torch.empty((rows, 8192), dtype=torch.bfloat16, device=device)
+
+    def _run():
+        output.copy_(compiled(stage))
+
+    _run()
+    torch.cuda.synchronize()
+    graph = torch.cuda.CUDAGraph()
+    with torch.cuda.graph(graph):
+        _run()
+    torch.cuda.synchronize()
+
+    # Replay 1: position 0 present (embedded row 0 must mask to exact zero).
+    output.fill_(float("nan"))
+    graph.replay()
+    torch.cuda.synchronize()
+    expected_masked = _draft_inputs(embedded, hidden, positions, weights, 1e-5, fused=False)
+    _assert_within_one_ulp(output, expected_masked, (rows, gain_dtype, "aot_cudagraph_masked"))
+    assert not output[0, :4096].any()
+    assert output[0, 4096:].any()
+
+    # Mutate inputs in place and replay 2: no position 0 (all rows active).
+    embedded.copy_(torch.randn((rows, 4096), generator=rng).to(device, torch.bfloat16))
+    hidden.copy_(torch.randn((rows, 4096), generator=rng).to(device, torch.bfloat16))
+    positions.copy_(torch.arange(1, 1 + rows, dtype=torch.int64, device=device))
+    output.fill_(float("nan"))
+    graph.replay()
+    torch.cuda.synchronize()
+    expected_unmasked = _draft_inputs(embedded, hidden, positions, weights, 1e-5, fused=False)
+    _assert_within_one_ulp(output, expected_unmasked, (rows, gain_dtype, "aot_cudagraph_unmasked"))
 
 
 if __name__ == "__main__":

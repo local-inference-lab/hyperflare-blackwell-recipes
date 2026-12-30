@@ -141,11 +141,15 @@ class DraftWeights:
         with DraftWeightLoader(manifest, device, progress=progress, progress_label="Load DSpark weights") as loader:
             loader.quantization
 
-            def vector(name, width):
-                value = loader.load_tensor(name)
-                if value.dtype != torch.bfloat16 or value.shape != (width,):
+            def check_vector(name, width):
+                src = loader._sources[name]
+                if src.dtype != torch.bfloat16 or src.shape != (width,):
                     raise ValueError(f"{name} requires BF16 shape [{width}]")
-                return value
+
+            def load_vectors(specs):
+                for name, width in specs:
+                    check_vector(name, width)
+                return loader.load_tensors(tuple(name for name, _ in specs))
 
             def maybe_mxfp8(weight, enabled):
                 if enabled and isinstance(weight, torch.Tensor) and weight.dtype == torch.bfloat16:
@@ -181,24 +185,48 @@ class DraftWeights:
                         q_mlp,
                     ),
                 )
-                norms = [vector(attention + name + ".weight", d.head_dim)
-                         for name in ("q_norm", "k_norm", "k_norm_ctx")]
-                norms += [vector(prefix + "." + name + ".weight", hidden)
-                          for name in ("dflare_norm", "input_layernorm", "post_attention_layernorm")]
+                norms = load_vectors((
+                    (attention + "q_norm.weight", d.head_dim),
+                    (attention + "k_norm.weight", d.head_dim),
+                    (attention + "k_norm_ctx.weight", d.head_dim),
+                    (prefix + ".dflare_norm.weight", hidden),
+                    (prefix + ".input_layernorm.weight", hidden),
+                    (prefix + ".post_attention_layernorm.weight", hidden),
+                ))
                 layers.append(DraftLayerWeights(qkv, context, output, *norms, mlp))
-            fuse = loader.load_tensor("fuse_weight", temporary=True)
-            if fuse.shape != (d.layers + 1, len(d.auxiliary_layers)) or fuse.dtype != torch.bfloat16:
-                raise ValueError("Inkling2 fuse_weight must provide one BF16 target-tap mixture per draft layer and recurrence")
-            alpha = persistent_copy(fuse.float().softmax(-1).bfloat16())
-            state = loader.load_tensor("markov_head.rnn_proj.weight", temporary=True)
+
             rank = d.markov_rank
-            if state.dtype != torch.bfloat16 or state.shape != (3 * rank, 2 * rank + 2 * hidden):
+            fuse_src = loader._sources["fuse_weight"]
+            if fuse_src.shape != (d.layers + 1, len(d.auxiliary_layers)) or fuse_src.dtype != torch.bfloat16:
+                raise ValueError("Inkling2 fuse_weight must provide one BF16 target-tap mixture per draft layer and recurrence")
+            state_src = loader._sources["markov_head.rnn_proj.weight"]
+            if state_src.dtype != torch.bfloat16 or state_src.shape != (3 * rank, 2 * rank + 2 * hidden):
                 raise ValueError("Inkling2 recurrent projection must consume state, predecessor embedding, draft hidden, and target context")
-            embedding = loader.load_tensor("markov_head.markov_w1.weight")
-            if embedding.dtype != torch.bfloat16 or embedding.shape != (config.vocabulary, rank):
+            emb_src = loader._sources["markov_head.markov_w1.weight"]
+            if emb_src.dtype != torch.bfloat16 or emb_src.shape != (config.vocabulary, rank):
                 raise ValueError("Inkling2 predecessor embedding must be a BF16 vocabulary by recurrent-rank matrix")
-            hidden_out = loader.load_tensor("markov_head.hidden_out.weight", temporary=True)
-            hidden_bias = vector("markov_head.hidden_out.bias", hidden)
+            for name, width in (
+                ("markov_head.hidden_out.bias", hidden),
+                ("markov_head.rnn_proj.bias", 3 * rank),
+                ("markov_head.dflare_norm.weight", hidden),
+                ("mask_embed", hidden),
+                ("norm.weight", hidden),
+            ):
+                check_vector(name, width)
+
+            loader._require_open()
+            fuse = loader._queue_tensor("fuse_weight", temporary=True)
+            state = loader._queue_tensor("markov_head.rnn_proj.weight", temporary=True)
+            embedding = loader._queue_tensor("markov_head.markov_w1.weight")
+            hidden_out = loader._queue_tensor("markov_head.hidden_out.weight", temporary=True)
+            hidden_bias = loader._queue_tensor("markov_head.hidden_out.bias")
+            rnn_bias = loader._queue_tensor("markov_head.rnn_proj.bias")
+            context_norm = loader._queue_tensor("markov_head.dflare_norm.weight")
+            mask_embedding = loader._queue_tensor("mask_embed")
+            final_norm = loader._queue_tensor("norm.weight")
+            loader._session.flush()
+
+            alpha = persistent_copy(fuse.float().softmax(-1).bfloat16())
             head, head_bias = fold_recurrent_head(
                 target_head, hidden_out, hidden_bias, temporary=markov_head_quantization is not None
             )
@@ -219,13 +247,13 @@ class DraftWeights:
                 state_weight=persistent_copy(state[:, :2 * rank].contiguous()),
                 hidden_weight=hidden_weight,
                 context_weight=context_weight,
-                bias=persistent_copy(vector("markov_head.rnn_proj.bias", 3 * rank).float()),
+                bias=persistent_copy(rnn_bias.float()),
                 head=head,
                 head_bias=head_bias,
-                context_norm=vector("markov_head.dflare_norm.weight", hidden),
+                context_norm=context_norm,
             )
             draft_head = None
             if draft_head_quantization is not None:
                 from hyperflare_recipes.components.vocabulary import mxfp8_draft_head, nvfp4_draft_head
                 draft_head = {"nvfp4": nvfp4_draft_head, "mxfp8": mxfp8_draft_head}[draft_head_quantization](target_head)
-            return cls(alpha, vector("mask_embed", hidden), vector("norm.weight", hidden), tuple(layers), recurrent, draft_head)
+            return cls(alpha, mask_embedding, final_norm, tuple(layers), recurrent, draft_head)

@@ -260,11 +260,23 @@ def test_mxfp4_indexer_validates_request_ids_and_fixture_bind_arguments(monkeypa
     # Without request_ids, single-request / intra-request page sharing is preserved.
     shared_orig = {k: v for k, v in original.items() if k != "request_ids"}
     shared_orig["page_table"] = torch.empty((rows, blocks), dtype=torch.int32)
+    shared_orig["force_newest_rows"] = torch.zeros((rows,), dtype=torch.int32)
     shared_inputs = mxfp4_fixture.Inputs(fake_state, shared_orig)
     assert shared_inputs.arguments["index_k_cache"].shape[0] == blocks
+    assert int(shared_inputs.arguments["force_newest_rows"].min()) == 1
     torch.testing.assert_close(
         shared_inputs.arguments["page_table"],
         torch.arange(blocks, dtype=torch.int32)[None].expand(rows, -1),
+        rtol=0, atol=0,
+    )
+
+    # Single-request benchmark fixtures also enforce max_cache_bytes by wrapping page_table modulo pool_pages.
+    small_cap = 3 * 64 * 68
+    capped_shared = mxfp4_fixture.Inputs(fake_state, shared_orig, max_cache_bytes=small_cap)
+    assert capped_shared.arguments["index_k_cache"].shape[0] == 3
+    torch.testing.assert_close(
+        capped_shared.arguments["page_table"],
+        (torch.arange(blocks, dtype=torch.int32)[None] % 3).expand(rows, -1),
         rtol=0, atol=0,
     )
 

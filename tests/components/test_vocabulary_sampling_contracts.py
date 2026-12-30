@@ -775,7 +775,12 @@ def test_vocabulary_sampling_sm120_ptx_compilation_and_div_rn(monkeypatch):
     tp4_runtime = SimpleNamespace(world_size=4)
 
     # Target softmax: eager, deferred, raw_lse, confidence, TP world=4, compact indices, async grammar.
-    for deferred, rt in ((False, None), (True, tp4_runtime)):
+    for deferred, rt, fused in (
+        (False, None, False),
+        (True, tp4_runtime, False),
+        (False, None, True),
+        (True, tp4_runtime, True),
+    ):
         logits = torch.zeros((batch, 3, vocab), dtype=torch.float32)
         probs = torch.empty_like(logits)
         valid = torch.empty((batch, 3), dtype=torch.bool)
@@ -786,10 +791,29 @@ def test_vocabulary_sampling_sm120_ptx_compilation_and_div_rn(monkeypatch):
         lp_req = torch.ones((batch,), dtype=torch.int32)
         op = vs.PreparedVocabularySoftmax(
             logits, probs, valid, state, slots, gens, live, drafts,
-            start=0, runtime=rt, session=None, coordinator=None, name=f"ptx.target.d{int(deferred)}",
+            start=0, runtime=rt, session=None, coordinator=None,
+            name=f"ptx.target.d{int(deferred)}.f{int(fused)}",
             norm_stats=ns, confidence=conf, raw_lse=raw_lse, logprob_requested=lp_req,
+            fused_summary=fused,
         )
         op.prepare()
+
+    # Target softmax fused_summary=True + raw_lse with BLOCKS > 512 (exercises chunked reduction loop).
+    big_vocab = 135168
+    big_state = _fake_request_state(1, big_vocab)
+    big_logits = torch.zeros((1, 1, big_vocab), dtype=torch.float32)
+    op_big_fused = vs.PreparedVocabularySoftmax(
+        big_logits, torch.empty_like(big_logits), torch.empty((1, 1), dtype=torch.bool),
+        big_state, torch.zeros((1,), dtype=torch.int32), torch.full((1,), 7, dtype=torch.int64),
+        torch.tensor([1], dtype=torch.int32), None,
+        start=0, runtime=None, session=None, coordinator=None, name="ptx.target.raw_lse.gt512",
+        norm_stats=torch.empty((1, 1, vs.NORM_STATS_WORDS), dtype=torch.float32),
+        raw_lse=torch.empty((1, 1), dtype=torch.float32),
+        logprob_requested=torch.ones((1,), dtype=torch.int32),
+        fused_summary=True,
+    )
+    assert op_big_fused.blocks > 512
+    op_big_fused.prepare()
 
     fake_gd = SimpleNamespace(
         mask_words=(vocab + 31) // 32,
@@ -2237,6 +2261,84 @@ def test_triton_kernels_hygiene_and_cuda_compile_coherence():
         res = ver()
         torch.cuda.synchronize()
         assert res.accepted_drafts.shape == (batch,)
+
+
+def test_fused_summary_with_raw_lse_and_launch_op_contracts(monkeypatch):
+    from hyperflare_recipes.components import vocabulary_sampling as vs
+    from ignition.components.sampling import DeviceRequestState
+
+    # 1. fused_summary stays enabled with raw_lse when apply_filters=False, disabled when apply_filters=True.
+    batch, width, vocab = 2, 2, 4096
+    state = DeviceRequestState.allocate("cpu", vocab_size=vocab, capacity=4)
+    logits = torch.zeros((batch, width, vocab), dtype=torch.float32)
+    probs = torch.empty_like(logits)
+    valid = torch.empty((batch, width), dtype=torch.bool)
+    slots = torch.arange(batch, dtype=torch.int32)
+    gens = torch.ones((batch,), dtype=torch.int64)
+    live = torch.tensor([batch], dtype=torch.int32)
+    raw_lse = torch.empty((batch, width), dtype=torch.float32)
+    logprob_req = torch.tensor([1, 0, 0, 0], dtype=torch.int32)
+
+    op_fused = vs.PreparedVocabularySoftmax(
+        logits, probs, valid, state, slots, gens, live, None,
+        start=0, runtime=None, session=None, coordinator=None, name="raw_lse.fused",
+        raw_lse=raw_lse, logprob_requested=logprob_req, fused_summary=True,
+    )
+    assert op_fused.fused_summary is True
+    assert op_fused.has_raw_lse is True
+    # 4 <= B*W <= 16 with local >= 512 selects 512-wide score block (avoids TP4/TP8 under-occupancy).
+    assert op_fused.block == 512
+
+    op_filtered = vs.PreparedVocabularySoftmax(
+        logits, probs, valid, state, slots, gens, live, None,
+        start=0, runtime=None, session=None, coordinator=None, name="raw_lse.filtered",
+        raw_lse=raw_lse, apply_filters=True, fused_summary=True,
+    )
+    assert op_filtered.fused_summary is False
+    assert op_filtered.block == vs._DEFAULT_BLOCK
+
+    # B*W == 3 < 4 stays on default 256-wide block; B*W == 24 > 16 uses 2048-wide block.
+    small_logits = torch.zeros((1, 3, vocab), dtype=torch.float32)
+    op_small = vs.PreparedVocabularySoftmax(
+        small_logits, torch.empty_like(small_logits), torch.empty((1, 3), dtype=torch.bool),
+        state, torch.zeros((1,), dtype=torch.int32), torch.ones((1,), dtype=torch.int64),
+        torch.tensor([1], dtype=torch.int32), None,
+        start=0, runtime=None, session=None, coordinator=None, name="raw_lse.small",
+        raw_lse=torch.empty((1, 3), dtype=torch.float32), fused_summary=True,
+    )
+    assert op_small.fused_summary is True
+    assert op_small.block == vs._DEFAULT_BLOCK
+
+    large_state = DeviceRequestState.allocate("cpu", vocab_size=vocab, capacity=4)
+    large_logits = torch.zeros((4, 6, vocab), dtype=torch.float32)
+    op_large = vs.PreparedVocabularySoftmax(
+        large_logits, torch.empty_like(large_logits), torch.empty((4, 6), dtype=torch.bool),
+        large_state, torch.arange(4, dtype=torch.int32), torch.ones((4,), dtype=torch.int64),
+        torch.tensor([4], dtype=torch.int32), None,
+        start=0, runtime=None, session=None, coordinator=None, name="raw_lse.large",
+        raw_lse=torch.empty((4, 6), dtype=torch.float32), fused_summary=True,
+    )
+    assert op_large.fused_summary is True
+    assert op_large.block == 2048
+
+    # 2. _launch_op falls back cleanly to Triton JIT when op.compiled is None outside compilation,
+    #    and fails closed if CUDA graph capture is active.
+    invoked: list[tuple[object, tuple, dict]] = []
+
+    class _FakeKernel:
+        def __getitem__(self, grid):
+            def _run(*args, **kwargs):
+                invoked.append((grid, args, kwargs))
+            return _run
+
+    fake_op = SimpleNamespace(kernel=_FakeKernel(), compiled=None, grid=(4,), options={"num_warps": 4})
+    vs._launch_op(fake_op, (1, 2))
+    assert invoked == [((4,), (1, 2), {"num_warps": 4})]
+
+    monkeypatch.setattr(torch.cuda, "is_available", lambda: True)
+    monkeypatch.setattr(torch.cuda, "is_current_stream_capturing", lambda: True)
+    with pytest.raises(RuntimeError, match="cannot lazily compile during CUDA graph capture"):
+        vs._launch_op(fake_op, (1, 2))
 
 
 if __name__ == "__main__":

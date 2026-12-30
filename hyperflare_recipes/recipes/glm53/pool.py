@@ -8,6 +8,7 @@ from dataclasses import dataclass
 
 import torch
 
+from hyperflare_recipes.components.paged_state import PagedStateStorage
 from hyperflare_recipes.components.recurrent import DeltaState
 from ignition.components.state import StateLayout, StateStorage
 
@@ -16,32 +17,39 @@ from .mla import MLAState
 from .state import DecoderState
 
 
-def continuation_layout(layer_types, world_size, *, mtp=False):
+def continuation_layout(layer_types, world_size, *, mtp=False, draft_config=None):
     if world_size not in (1, 2, 4):
         raise ValueError("GLM continuation storage requires one, two or four ranks")
     layer_types = tuple(layer_types)
     if not layer_types:
         raise ValueError("GLM continuation storage requires attention layers")
     heads = 64 // world_size
+    speculating = mtp or draft_config is not None
+    has_mtp = mtp and draft_config is None
     regions = []
     for index, kind in enumerate(layer_types):
         if kind == "linear_attention":
             regions.extend((
                 (f"layer{index}.recurrent", (heads, 128, 128), torch.float32),
-                (f"layer{index}.convolution", (3 * heads * 128, 10 if mtp else 3), torch.bfloat16),
+                (f"layer{index}.convolution", (3 * heads * 128, 10 if speculating else 3), torch.bfloat16),
             ))
         elif kind == "indexed_attention":
             regions.extend((
-                (f"layer{index}.index_tail", (2, 12 if mtp else 4, 128), torch.bfloat16),
+                (f"layer{index}.index_tail", (2, 12 if speculating else 4, 128), torch.bfloat16),
                 (f"layer{index}.latent_page", (4, 64, 528), torch.uint8),
                 (f"layer{index}.index_page", (64, 132), torch.uint8),
             ))
         else:
             raise ValueError(f"unsupported canonical GLM attention type: {kind}")
-    if mtp:
+    if has_mtp:
         regions.extend((("draft.index_tail", (2, 12, 128), torch.bfloat16),
                         ("draft.latent_page", (2, 4, 64, 528), torch.uint8),
                         ("draft.index_page", (2, 64, 132), torch.uint8)))
+    if draft_config is not None:
+        from hyperflare_recipes.components.dflash2_geometry import draft_context_specs
+        from hyperflare_recipes.components.parallel import TensorParallelShard
+
+        regions.extend(draft_context_specs(draft_config, TensorParallelShard(0, world_size), dtype=torch.bfloat16))
     regions.extend((("last_hidden", (4096,), torch.bfloat16), ("consumed_tokens", (1,), torch.int64)))
     return StateLayout.from_specs(regions)
 
@@ -59,21 +67,25 @@ class ContinuationPool(StateStorage):
     consumed_tokens: torch.Tensor
     last_hidden: torch.Tensor
     draft: MLAState | None = None
+    reserved_backing: torch.Tensor | None = None
 
     @classmethod
-    def allocate(cls, layer_types, world_size, slots, pages, device, *, mtp=False, storage=None, maximum_pages=None,
-                 context_ranks=1, virtual=None):
+    def allocate(cls, layer_types, world_size, slots, pages, device, *, mtp=False, draft_config=None,
+                 storage=None, maximum_pages=None, context_ranks=1, virtual=None):
         """`storage` places everything in a core; `virtual`, an in-process VirtualStorage, holds
         only the KV pages. Either gives each page pool `maximum_pages` of shape and backs `pages`."""
         layer_types = tuple(layer_types)
         if type(pages) is not int or pages <= 0:
             raise ValueError("GLM continuation storage requires positive page capacity")
         core_storage = storage
-        storage = StateStorage.allocate(continuation_layout(layer_types, world_size, mtp=mtp), slots, device, storage=storage)
+        layout = continuation_layout(layer_types, world_size, mtp=mtp, draft_config=draft_config)
         page_storage = core_storage if core_storage is not None else virtual
         maximum = pages if page_storage is None else maximum_pages
         if maximum is None or maximum < pages:
             raise ValueError("GLM virtual page capacity must cover prepared pages on every rank")
+        storage = PagedStateStorage.allocate(
+            layout, (), slots, pages, device, storage=core_storage, maximum_pages=maximum,
+        )
         def page_tensor(name, shape, **options):
             if page_storage is None:
                 return torch.zeros((pages, *shape), dtype=torch.uint8, device=device)
@@ -91,13 +103,17 @@ class ContinuationPool(StateStorage):
                          if context_ranks > 1 else None)
                 layers.append(MLAState(cache, IndexState(index_cache, storage.region(f"layer{index}.index_tail")), peers))
         draft = None
-        if mtp:
+        if mtp and draft_config is None:
             draft = MLAState(page_tensor("kv-draft-latent", (4, 64, 528)).view(-1, 64, 528),
                 IndexState(page_tensor("kv-draft-index", (64, 132), pin_in_device=True),
                            storage.region("draft.index_tail")))
-        storage.memory_capacity[1] = pages
         return cls(storage.backing, storage.layout, storage.memory_capacity, DecoderState(tuple(layers)),
-                   storage.region("consumed_tokens"), storage.region("last_hidden"), draft)
+                   storage.region("consumed_tokens"), storage.region("last_hidden"), draft, storage.reserved_backing)
+
+    def reserved_region(self, name):
+        if self.reserved_backing is None:
+            return self.region(name)
+        return PagedStateStorage.reserved_region(self, name)
 
     def share_pages(self, storage, group):
         """Bind peer cache addresses after the core's physical page prefixes have been allocated."""

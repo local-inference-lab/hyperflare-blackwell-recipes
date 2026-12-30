@@ -144,19 +144,22 @@ class MiMoWeightLoader(DirectWeightLoader):
         qkv = self.load_qkv(layer)
         output = self.load_linear(prefix + ".self_attn.o_proj",
                                   columns=shard.partition(a.heads * a.value_dim, alignment=a.value_dim))
-        sink = self.load_tensor(prefix + ".self_attn.attention_sink_bias", dtype=torch.float32,
-                               extent=slice(*shard.partition(a.heads))) if a.sinks else None
-        input_norm, post_norm = self.load_tensors((prefix + ".input_layernorm.weight",
-                                                 prefix + ".post_attention_layernorm.weight"))
-        mlp = router = correction = experts = None
-        if c["moe_layer_freq"][layer]:
+        routed = bool(c["moe_layer_freq"][layer])
+        self._require_open()
+        sink = (self._queue_tensor(prefix + ".self_attn.attention_sink_bias", dtype=torch.float32,
+                                   extent=slice(*shard.partition(a.heads))) if a.sinks else None)
+        input_norm = self._queue_tensor(prefix + ".input_layernorm.weight")
+        post_norm = self._queue_tensor(prefix + ".post_attention_layernorm.weight")
+        router = self._queue_tensor(prefix + ".mlp.gate.weight") if routed else None
+        correction = self._queue_tensor(prefix + ".mlp.gate.e_score_correction_bias") if routed else None
+        self._session.flush()
+        mlp = experts = None
+        if routed:
             experts = self.load_fp4_experts(
                 [f"{prefix}.mlp.experts.{i}" for i in range(c["n_routed_experts"])],
                 hidden_size=c["hidden_size"], intermediate_size=c["moe_intermediate_size"],
                 format="mxfp4", activation_mode="a8",
                 intermediate_range=shard.partition(c["moe_intermediate_size"], alignment=32))
-            router, correction = self.load_tensors((prefix + ".mlp.gate.weight",
-                                                    prefix + ".mlp.gate.e_score_correction_bias"))
         else:
             interval = shard.partition(c["intermediate_size"], alignment=128)
             mlp = MLPWeights(self.load_linear_group((prefix + ".mlp.gate_proj", prefix + ".mlp.up_proj"),

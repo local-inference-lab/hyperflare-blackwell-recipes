@@ -132,7 +132,7 @@ def _project_sm103_dg(
     wait_for_readiness(v0, event0, timestamps, frame, interval0, frame, frame, 0)
     if v1 is not None:
         wait_for_readiness(v1, event1, timestamps, frame, interval1, frame, frame, 0)
-    lib = prepare_swizzle(Path(kernel_cache) if kernel_cache else None)
+    lib = prepare_swizzle(Path(kernel_cache) if kernel_cache else None, device=v0.device)
     lib.launch_pack_engram_f8_pdl(v0, v1, s0, s1, valid, v_packed, sf_storage, aligned_m, False)
     rows = v0.shape[0]
     scales = sf_storage[:, :rows].mT
@@ -185,7 +185,7 @@ def _project_sm103_ll(
     wait_for_readiness(v0, event0, timestamps, frame, interval0, frame, frame, 0)
     if v1 is not None:
         wait_for_readiness(v1, event1, timestamps, frame, interval1, frame, frame, 0)
-    lib = prepare_swizzle(Path(kernel_cache) if kernel_cache else None)
+    lib = prepare_swizzle(Path(kernel_cache) if kernel_cache else None, device=v0.device)
     lib.launch_pack_engram_f8_pdl(v0, v1, s0, s1, valid, v_packed, sf_f8, 0, True)
     state = require_prepared(plan_from_handle(plan_handle), LOW_LATENCY_FP8_COMPONENT, v0.device)
     ws = workspace if state.needs_workspace else None
@@ -289,7 +289,7 @@ class DeliveredFP8Projection(nn.Module):
         if not is_sm103(device):
             return
         cache_path = None if kernel_cache is None else Path(kernel_cache).resolve()
-        prepare_swizzle(cache_path)
+        prepare_swizzle(cache_path, device=device)
         self._sm103 = True
         self._kernel_cache_str = "" if cache_path is None else str(cache_path)
         out_features, in_features = self.weight.shape

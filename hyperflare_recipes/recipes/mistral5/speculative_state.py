@@ -4,7 +4,8 @@
 """Short-convolution speculative rollback state for Mistral 5's 32 Gated DeltaProduct layers.
 
 ``ConvSpeculativeState`` snapshots 32-layer causal short-conv history
-(``[32, max_seqs, 3, conv_dim]`` BF16) before speculative verification and
+(``[32, max_seqs, 3, conv_dim]`` BF16, or ``[32, max_seqs, 1, conv_dim]`` BF16 for
+``h0``-only ``tail_only=True`` snapshots) before speculative verification and
 executes single-launch rollback/commit for every ``accepted_len in [0, max_width]``
 with zero host syncs and zero dynamic allocations. Supports both standard
 3-column conv caches (``[slots, 3, C]`` or ``[slots, C, 3]`` via recorded
@@ -50,37 +51,66 @@ def _snapshot_conv_history_32l_kernel(
     MAX_SEQS: tl.constexpr,
     CONV_DIM: tl.constexpr,
     STATE_LEN: tl.constexpr,
+    SNAP_LEN: tl.constexpr,
+    STATE_COLS: tl.constexpr,
     POS_STRIDE: tl.constexpr,
     CHAN_STRIDE: tl.constexpr,
     HAS_NULL_SLOT: tl.constexpr,
     NULL_SLOT: tl.constexpr,
     BLOCK_C: tl.constexpr,
+    BLOCK_ELEMS: tl.constexpr,
 ):
-    """Snapshot pre-verify causal short-conv history across all GDP layers in one launch."""
-    lr = tl.program_id(0).to(tl.int64)
-    tile = tl.program_id(1).to(tl.int64)
-    layer = lr // MAX_SEQS
-    row = lr % MAX_SEQS
-    if layer >= NUM_LAYERS:
+    """Snapshot pre-verify causal short-conv history across all GDP layers in one launch.
+
+    Writes zeros into ``snapshot[layer, row]`` when ``source_slots_ptr[row]`` is
+    negative or equals ``NULL_SLOT`` (for example, fresh sequences whose initial
+    history is zero) so stale values from prior rounds cannot leak into a
+    subsequent ``accepted_len == 0`` rollback.
+    """
+    tile = tl.program_id(0).to(tl.int64)
+    row = tl.program_id(1).to(tl.int64)
+    layer = tl.program_id(2).to(tl.int64)
+    if (layer >= NUM_LAYERS) | (row >= MAX_SEQS):
         return
     num_seqs = tl.load(num_seqs_ptr).to(tl.int32)
     if row >= num_seqs:
         return
     slot = tl.load(source_slots_ptr + row).to(tl.int64)
     invalid = (slot < 0) | (HAS_NULL_SLOT & (slot == NULL_SLOT))
-    if invalid:
-        return
+    safe_slot = tl.where(invalid, 0, slot)
 
-    c = tile * BLOCK_C + tl.arange(0, BLOCK_C)
-    c_mask = c < CONV_DIM
     base_ptr = tl.load(conv_base_addrs_ptr + layer).to(tl.pointer_type(tl.bfloat16))
     slot_stride = tl.load(conv_slot_strides_ptr + layer).to(tl.int64)
-    src_base = slot * slot_stride + c * CHAN_STRIDE
-    dst_base = layer * snap_layer_stride + row * snap_row_stride + c
+    snap_base = layer * snap_layer_stride + row * snap_row_stride
 
-    for pos in tl.static_range(STATE_LEN):
-        val = tl.load(base_ptr + src_base + pos * POS_STRIDE, mask=c_mask, other=0.0)
-        tl.store(snapshot_ptr + dst_base + pos * snap_pos_stride, val, mask=c_mask)
+    if POS_STRIDE == 1 and CHAN_STRIDE == STATE_COLS:
+        # Contiguous [slots, CONV_DIM, STATE_COLS] cache: load flat coalesced chunks
+        # and project the required leading columns [0, SNAP_LEN) into snapshot.
+        elem_i32 = tile.to(tl.int32) * BLOCK_ELEMS + tl.arange(0, BLOCK_ELEMS)
+        total_elems = CONV_DIM * STATE_COLS
+        in_bounds = elem_i32 < total_elems
+        c = elem_i32 // STATE_COLS
+        p = elem_i32 - c * STATE_COLS
+        val = tl.load(
+            base_ptr + safe_slot * slot_stride + elem_i32.to(tl.int64),
+            mask=(~invalid) & in_bounds,
+            other=0.0,
+        )
+        if SNAP_LEN == 1:
+            tl.store(snapshot_ptr + snap_base + c.to(tl.int64), val, mask=in_bounds & (p == 0))
+        else:
+            tl.store(
+                snapshot_ptr + snap_base + p.to(tl.int64) * snap_pos_stride + c.to(tl.int64),
+                val,
+                mask=in_bounds & (p < SNAP_LEN),
+            )
+    else:
+        c = tile * BLOCK_C + tl.arange(0, BLOCK_C)
+        c_mask = c < CONV_DIM
+        src_base = safe_slot * slot_stride + c * CHAN_STRIDE
+        for pos in tl.static_range(SNAP_LEN):
+            val = tl.load(base_ptr + src_base + pos * POS_STRIDE, mask=(~invalid) & c_mask, other=0.0)
+            tl.store(snapshot_ptr + snap_base + pos * snap_pos_stride + c, val, mask=c_mask)
 
 
 @triton.jit
@@ -243,11 +273,10 @@ def _commit_conv_history_32l_kernel(
     ``k = clamp(accepted_len, 0, MAX_WIDTH)`` of ``[h0, h1, h2, x0, ..., x_{MAX_WIDTH-1}]``
     into ``conv_state[final_slot]`` across all GDP layers in a single launch.
     """
-    lr = tl.program_id(0).to(tl.int64)
-    tile = tl.program_id(1).to(tl.int64)
-    layer = lr // MAX_SEQS
-    row = lr % MAX_SEQS
-    if layer >= NUM_LAYERS:
+    tile = tl.program_id(0).to(tl.int64)
+    row = tl.program_id(1).to(tl.int64)
+    layer = tl.program_id(2).to(tl.int64)
+    if (layer >= NUM_LAYERS) | (row >= MAX_SEQS):
         return
     num_seqs = tl.load(num_seqs_ptr).to(tl.int32)
     if row >= num_seqs:
@@ -300,19 +329,21 @@ def _rollback_conv_tail_32l_kernel(
     HAS_NULL_SLOT: tl.constexpr,
     NULL_SLOT: tl.constexpr,
     BLOCK_C: tl.constexpr,
+    TAIL_ONLY: tl.constexpr = False,
 ):
     """Commit/rollback 32 layers of b12x short_conv [slots, C, 3 + max_spec] caches in one launch.
 
     After ``b12x.sequence.short_conv`` speculative verification writes
-    ``[h1, h2, x0, ..., x_{MAX_WIDTH-1}]`` into columns ``0..(2 + max_spec)``, restores ``[h0, h1, h2]``
-    from ``snapshot`` when ``accepted_len == 0`` or shifts columns
-    ``(k - 1) .. (k + 1)`` into ``0..2`` when ``accepted_len == k in 1..MAX_WIDTH``.
+    ``[h1, h2, x0, ..., x_{MAX_WIDTH-1}]`` into columns ``0..(2 + max_spec)``,
+    restores ``[h0, h1, h2]`` when ``accepted_len == 0`` (from ``snapshot[0..2]``
+    when ``TAIL_ONLY=False``, or from ``snapshot[0]`` plus ``conv_state[src, c, 0..1]``
+    when ``TAIL_ONLY=True``) or shifts columns ``(k - 1) .. (k + 1)`` into ``0..2``
+    when ``accepted_len == k in 1..MAX_WIDTH``.
     """
-    lr = tl.program_id(0).to(tl.int64)
-    tile = tl.program_id(1).to(tl.int64)
-    layer = lr // MAX_SEQS
-    row = lr % MAX_SEQS
-    if layer >= NUM_LAYERS:
+    tile = tl.program_id(0).to(tl.int64)
+    row = tl.program_id(1).to(tl.int64)
+    layer = tl.program_id(2).to(tl.int64)
+    if (layer >= NUM_LAYERS) | (row >= MAX_SEQS):
         return
     num_seqs = tl.load(num_seqs_ptr).to(tl.int32)
     if row >= num_seqs:
@@ -335,31 +366,55 @@ def _rollback_conv_tail_32l_kernel(
     c_mask = c < CONV_DIM
     base_ptr = tl.load(conv_base_addrs_ptr + layer).to(tl.pointer_type(tl.bfloat16))
     slot_stride = tl.load(conv_slot_strides_ptr + layer).to(tl.int64)
-    src_base = src_slot * slot_stride + c * CHAN_STRIDE
-    dst_base = dst_slot * slot_stride + c * CHAN_STRIDE
-    snap_base = layer * snap_layer_stride + row * snap_row_stride + c
+    snap_row_base = layer * snap_layer_stride + row * snap_row_stride
 
-    # Load all three committed columns into registers before writing dst_slot to avoid aliasing.
-    is_zero = k == 0
-    shift = tl.maximum(k - 1, 0)
-    v0 = tl.where(
-        is_zero,
-        tl.load(snapshot_ptr + snap_base + 0 * snap_pos_stride, mask=is_zero & c_mask, other=0.0),
-        tl.load(base_ptr + src_base + (shift + 0) * POS_STRIDE, mask=(~is_zero) & c_mask, other=0.0),
-    )
-    v1 = tl.where(
-        is_zero,
-        tl.load(snapshot_ptr + snap_base + 1 * snap_pos_stride, mask=is_zero & c_mask, other=0.0),
-        tl.load(base_ptr + src_base + (shift + 1) * POS_STRIDE, mask=(~is_zero) & c_mask, other=0.0),
-    )
-    v2 = tl.where(
-        is_zero,
-        tl.load(snapshot_ptr + snap_base + 2 * snap_pos_stride, mask=is_zero & c_mask, other=0.0),
-        tl.load(base_ptr + src_base + (shift + 2) * POS_STRIDE, mask=(~is_zero) & c_mask, other=0.0),
-    )
-    tl.store(base_ptr + dst_base + 0 * POS_STRIDE, v0, mask=c_mask)
-    tl.store(base_ptr + dst_base + 1 * POS_STRIDE, v1, mask=c_mask)
-    tl.store(base_ptr + dst_base + 2 * POS_STRIDE, v2, mask=c_mask)
+    if POS_STRIDE == 1:
+        # Coalesced 2D [BLOCK_C, 4] tile across contiguous position columns.
+        # Dim 1 (p) is distributed across threads, so the CTA barrier before
+        # storing ensures every read of conv_state[src_slot] completes before
+        # any thread overwrites conv_state[dst_slot] on the in-place path.
+        p = tl.arange(0, 4).to(tl.int64)
+        p_mask = p < STATE_LEN
+        mask_2d = c_mask[:, None] & p_mask[None, :]
+        src_row_offs = src_slot * slot_stride + c[:, None] * CHAN_STRIDE
+        dst_offs = dst_slot * slot_stride + c[:, None] * CHAN_STRIDE + p[None, :]
+        if k == 0:
+            if TAIL_ONLY:
+                h0 = tl.load(snapshot_ptr + snap_row_base + c, mask=c_mask, other=0.0)
+                src_p = tl.maximum(p - 1, 0)
+                tail_mask = c_mask[:, None] & (p[None, :] >= 1) & p_mask[None, :]
+                tail_vals = tl.load(base_ptr + src_row_offs + src_p[None, :], mask=tail_mask, other=0.0)
+                vals = tl.where(p[None, :] == 0, h0[:, None], tail_vals)
+            else:
+                snap_offs = snap_row_base + p[:, None] * snap_pos_stride + c[None, :]
+                snap_vals = tl.load(snapshot_ptr + snap_offs, mask=p_mask[:, None] & c_mask[None, :], other=0.0)
+                vals = tl.trans(snap_vals)
+        else:
+            shift = (k - 1).to(tl.int64)
+            vals = tl.load(base_ptr + src_row_offs + (shift + p)[None, :], mask=mask_2d, other=0.0)
+        tl.debug_barrier()
+        tl.store(base_ptr + dst_offs, vals, mask=mask_2d)
+    else:
+        src_base = src_slot * slot_stride + c * CHAN_STRIDE
+        dst_base = dst_slot * slot_stride + c * CHAN_STRIDE
+        snap_base = snap_row_base + c
+        # Load all three committed columns into registers before writing dst_slot to avoid aliasing.
+        if k == 0:
+            v0 = tl.load(snapshot_ptr + snap_base + 0 * snap_pos_stride, mask=c_mask, other=0.0)
+            if TAIL_ONLY:
+                v1 = tl.load(base_ptr + src_base + 0 * POS_STRIDE, mask=c_mask, other=0.0)
+                v2 = tl.load(base_ptr + src_base + 1 * POS_STRIDE, mask=c_mask, other=0.0)
+            else:
+                v1 = tl.load(snapshot_ptr + snap_base + 1 * snap_pos_stride, mask=c_mask, other=0.0)
+                v2 = tl.load(snapshot_ptr + snap_base + 2 * snap_pos_stride, mask=c_mask, other=0.0)
+        else:
+            shift = (k - 1).to(tl.int64)
+            v0 = tl.load(base_ptr + src_base + (shift + 0) * POS_STRIDE, mask=c_mask, other=0.0)
+            v1 = tl.load(base_ptr + src_base + (shift + 1) * POS_STRIDE, mask=c_mask, other=0.0)
+            v2 = tl.load(base_ptr + src_base + (shift + 2) * POS_STRIDE, mask=c_mask, other=0.0)
+        tl.store(base_ptr + dst_base + 0 * POS_STRIDE, v0, mask=c_mask)
+        tl.store(base_ptr + dst_base + 1 * POS_STRIDE, v1, mask=c_mask)
+        tl.store(base_ptr + dst_base + 2 * POS_STRIDE, v2, mask=c_mask)
 
 
 # ---------------------------------------------------------------------------
@@ -370,10 +425,12 @@ def _rollback_conv_tail_32l_kernel(
 class ConvSpeculativeState:
     """Multi-layer causal short-conv snapshot and accepted-length rollback/commit state.
 
-    Maintains ``snapshot [num_layers, max_seqs, 3, conv_dim]`` BF16 and
-    ``verify_inputs [num_layers, max_seqs, max_width, conv_dim]`` BF16 so all GDP
-    layers snapshot and commit/roll back in single CUDA launches with zero host
-    syncs across every ``accepted_len in [0, max_width]``.
+    Maintains ``snapshot [num_layers, max_seqs, snapshot_len, conv_dim]`` BF16
+    (``snapshot_len=3`` by default, or ``snapshot_len=1`` when ``tail_only=True``
+    stores only ``h0`` alongside ``b12x.sequence.short_conv`` speculative-tail caches)
+    and optional ``verify_inputs [num_layers, max_seqs, max_width, conv_dim]`` BF16
+    so all GDP layers snapshot and commit/roll back in single CUDA launches with
+    zero host syncs across every ``accepted_len in [0, max_width]``.
     """
 
     def __init__(
@@ -388,32 +445,37 @@ class ConvSpeculativeState:
         null_state_index: int | None = None,
         allocate_verify_inputs: bool = True,
         snapshot: torch.Tensor | None = None,
+        tail_only: bool = False,
     ) -> None:
         if any(type(v) is not int or v <= 0 for v in (num_layers, max_seqs, conv_dim, max_width, state_len)):
             raise ValueError("ConvSpeculativeState dimensions must be positive integers")
         if state_len != GDP_CONV_STATE_LEN:
             raise ValueError(f"Mistral 5 GDP short-conv requires state_len={GDP_CONV_STATE_LEN}, got {state_len}")
+        if tail_only and allocate_verify_inputs:
+            raise ValueError("ConvSpeculativeState tail_only=True requires allocate_verify_inputs=False")
         self.num_layers = num_layers
         self.max_seqs = max_seqs
         self.conv_dim = conv_dim
         self.max_width = max_width
         self.state_len = state_len
+        self.tail_only = bool(tail_only)
+        self.snapshot_len = 1 if self.tail_only else state_len
         self.null_state_index = null_state_index
         self.device = torch.device(device)
 
         if snapshot is None:
             self.snapshot = torch.zeros(
-                (num_layers, max_seqs, state_len, conv_dim), dtype=torch.bfloat16, device=self.device
+                (num_layers, max_seqs, self.snapshot_len, conv_dim), dtype=torch.bfloat16, device=self.device
             )
         else:
-            expected_shape = (num_layers, max_seqs, state_len, conv_dim)
+            expected_shape = (num_layers, max_seqs, self.snapshot_len, conv_dim)
             if (
                 snapshot.shape != expected_shape
                 or snapshot.dtype != torch.bfloat16
                 or snapshot.device != self.device
                 or snapshot.stride(3) != 1
                 or snapshot.stride(2) < conv_dim
-                or snapshot.stride(1) < state_len * snapshot.stride(2)
+                or snapshot.stride(1) < self.snapshot_len * snapshot.stride(2)
                 or snapshot.stride(0) < max_seqs * snapshot.stride(1)
             ):
                 raise ValueError(
@@ -435,8 +497,12 @@ class ConvSpeculativeState:
         self._chan_stride: int = 0
         self._state_cols: int = 0
         self._block_c = 256
-        self._grid_32l = (num_layers * max_seqs, triton.cdiv(conv_dim, self._block_c), 1)
-        self._grid_1l = (max_seqs, triton.cdiv(conv_dim, self._block_c), 1)
+        self._tail_block_c = 128
+        self._block_elems = 1024
+        self._commit_tiles = triton.cdiv(conv_dim, self._block_c)
+        self._snap_tiles = self._commit_tiles
+        self._tail_tiles = self._commit_tiles
+        self._grid_1l = (max_seqs, self._commit_tiles, 1)
 
         self._snap_prog = None
         self._snap_opts: dict[str, object] = {}
@@ -505,6 +571,11 @@ class ConvSpeculativeState:
             addrs.append(int(t.data_ptr()))
             strides.append(int(t.stride(0)))
 
+        if self.tail_only and state_cols < self.state_len + (self.max_width - 1):
+            raise ValueError(
+                f"tail_only=True requires conv_state cols >= {self.state_len + self.max_width - 1}, got {state_cols}"
+            )
+
         self._bound_states = layers
         self._pos_stride = pos_stride
         self._chan_stride = chan_stride
@@ -519,16 +590,25 @@ class ConvSpeculativeState:
         dummy_acc = torch.zeros((self.max_seqs,), dtype=torch.int32, device=self.device)
         dummy_nseqs = torch.zeros((1,), dtype=torch.int32, device=self.device)
 
+        snap_coalesced = (pos_stride == 1) and (chan_stride == state_cols)
+        self._snap_tiles = (
+            triton.cdiv(self.conv_dim * state_cols, self._block_elems)
+            if snap_coalesced
+            else self._commit_tiles
+        )
         self._snap_opts = dict(
             NUM_LAYERS=self.num_layers,
             MAX_SEQS=self.max_seqs,
             CONV_DIM=self.conv_dim,
             STATE_LEN=self.state_len,
+            SNAP_LEN=self.snapshot_len,
+            STATE_COLS=state_cols,
             POS_STRIDE=pos_stride,
             CHAN_STRIDE=chan_stride,
             HAS_NULL_SLOT=has_null,
             NULL_SLOT=null_val,
             BLOCK_C=self._block_c,
+            BLOCK_ELEMS=self._block_elems,
             num_warps=4,
         )
         self._snap_prog = prepare_triton(
@@ -543,7 +623,7 @@ class ConvSpeculativeState:
                 self.snapshot.stride(1),
                 self.snapshot.stride(2),
             ),
-            self._grid_32l,
+            (self._snap_tiles, self.max_seqs, self.num_layers),
             **self._snap_opts,
         ).compiled
 
@@ -578,7 +658,7 @@ class ConvSpeculativeState:
                     self.verify_inputs.stride(1),
                     self.verify_inputs.stride(2),
                 ),
-                self._grid_32l,
+                (self._commit_tiles, self.max_seqs, self.num_layers),
                 **self._commit_opts,
             ).compiled
 
@@ -607,17 +687,20 @@ class ConvSpeculativeState:
             ).compiled
 
         if state_cols >= self.state_len + (self.max_width - 1):
+            tail_block_c = self._tail_block_c if pos_stride == 1 else self._block_c
+            self._tail_tiles = triton.cdiv(self.conv_dim, tail_block_c)
             self._tail_opts = dict(
                 NUM_LAYERS=self.num_layers,
                 MAX_SEQS=self.max_seqs,
                 MAX_WIDTH=self.max_width,
                 CONV_DIM=self.conv_dim,
                 STATE_LEN=self.state_len,
+                TAIL_ONLY=self.tail_only,
                 POS_STRIDE=pos_stride,
                 CHAN_STRIDE=chan_stride,
                 HAS_NULL_SLOT=has_null,
                 NULL_SLOT=null_val,
-                BLOCK_C=self._block_c,
+                BLOCK_C=tail_block_c,
                 num_warps=4,
             )
             self._tail_prog = prepare_triton(
@@ -634,7 +717,7 @@ class ConvSpeculativeState:
                     self.snapshot.stride(1),
                     self.snapshot.stride(2),
                 ),
-                self._grid_32l,
+                (self._tail_tiles, self.max_seqs, self.num_layers),
                 **self._tail_opts,
             ).compiled
 
@@ -642,10 +725,24 @@ class ConvSpeculativeState:
         if not self._bound_states:
             raise RuntimeError("ConvSpeculativeState requires bind_conv_states() before use")
 
+    def _resolve_batch_limit(self, batch_limit: int | None) -> int:
+        if batch_limit is None:
+            return self.max_seqs
+        if type(batch_limit) is not int or batch_limit <= 0 or batch_limit > self.max_seqs:
+            raise ValueError(f"batch_limit must be an int in 1..{self.max_seqs}, got {batch_limit!r}")
+        return batch_limit
+
     @torch.no_grad()
-    def snapshot_history(self, source_state_indices: torch.Tensor, num_seqs: torch.Tensor) -> None:
-        """Snapshot pre-verify 3-token conv history across all GDP layers in one launch."""
+    def snapshot_history(
+        self,
+        source_state_indices: torch.Tensor,
+        num_seqs: torch.Tensor,
+        *,
+        batch_limit: int | None = None,
+    ) -> None:
+        """Snapshot pre-verify conv history across all GDP layers in one launch."""
         self._require_bound()
+        limit = self._resolve_batch_limit(batch_limit)
         launch_triton(
             _snapshot_conv_history_32l_kernel,
             self._snap_prog,
@@ -659,7 +756,7 @@ class ConvSpeculativeState:
                 self.snapshot.stride(1),
                 self.snapshot.stride(2),
             ),
-            self._grid_32l,
+            (self._snap_tiles, limit, self.num_layers),
             **self._snap_opts,
         )
 
@@ -822,7 +919,7 @@ class ConvSpeculativeState:
                 self.verify_inputs.stride(1),
                 self.verify_inputs.stride(2),
             ),
-            self._grid_32l,
+            (self._commit_tiles, self.max_seqs, self.num_layers),
             **self._commit_opts,
         )
 
@@ -834,14 +931,16 @@ class ConvSpeculativeState:
         num_seqs: torch.Tensor,
         *,
         final_state_indices: torch.Tensor | None = None,
+        batch_limit: int | None = None,
     ) -> None:
-        """Commit/roll back 32 layers of b12x short_conv [slots, C, 6] caches in one launch."""
+        """Commit/roll back 32 layers of b12x short_conv [slots, C, 3 + max_spec] caches in one launch."""
         self._require_bound()
         if self._tail_prog is None:
             raise RuntimeError(
                 f"rollback_speculative_tail requires conv_state cols >= {self.state_len + self.max_width - 1}, "
                 f"got {self._state_cols}"
             )
+        limit = self._resolve_batch_limit(batch_limit)
         dst_slots = source_state_indices if final_state_indices is None else final_state_indices
         launch_triton(
             _rollback_conv_tail_32l_kernel,
@@ -858,7 +957,7 @@ class ConvSpeculativeState:
                 self.snapshot.stride(1),
                 self.snapshot.stride(2),
             ),
-            self._grid_32l,
+            (self._tail_tiles, limit, self.num_layers),
             **self._tail_opts,
         )
 

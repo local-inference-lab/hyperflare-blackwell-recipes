@@ -19,6 +19,7 @@ import torch
 import torch.nn.functional as F
 import triton
 import triton.language as tl
+from b12x.preparation import get_active_sm_count
 from flashinfer.activation import silu_and_mul
 from flashinfer.gemm import mm_bf16
 from flashinfer.gemm.gemm_base import DEFAULT_WORKSPACE_SIZE
@@ -259,7 +260,7 @@ class PreparedSm103Attention(torch.nn.Module):
         device = weights.output.device if isinstance(weights.output, torch.Tensor) else weights.output.weight.values.device
         self.ones_gain = shared_attn_scratch["ones_gain"]
         self.num_sms = (
-            int(torch.cuda.get_device_properties(device).multi_processor_count)
+            int(get_active_sm_count(device))
             if compute_sms is None
             else int(compute_sms)
         )
@@ -581,7 +582,7 @@ def allocate_sm103_decoder_scratch(
     del decode_width
     H, HKV, D = text.heads, text.kv_heads, text.head_dim
     num_sms = (
-        int(torch.cuda.get_device_properties(device).multi_processor_count)
+        int(get_active_sm_count(device))
         if compute_sms is None
         else int(compute_sms)
     )
@@ -1609,7 +1610,7 @@ class Sm103DraftAttention:
         self.tokens = self.rows * self.block
         self.kv_cache = pool.kv_cache(index, draft=True)
         num_sms = (
-            int(torch.cuda.get_device_properties(device).multi_processor_count)
+            int(get_active_sm_count(device))
             if compute_sms is None
             else int(compute_sms)
         )
@@ -1647,7 +1648,7 @@ class Sm103DraftAttention:
             self.out_buf = torch.empty((self.tokens, self.heads * self.dim), dtype=torch.bfloat16, device=device)
             self.lse_buf = None if self.local else torch.empty((self.tokens, self.heads), dtype=torch.float32, device=device)
         self.dspark_ext = (
-            sm103_dspark_kernel.prepare(Path(kernel_cache))
+            sm103_dspark_kernel.prepare(Path(kernel_cache), device=device)
             if (kernel_cache is not None and not self.local and self.block == 8 and self.dim == 128 and device.type == "cuda")
             else None
         )
@@ -2118,7 +2119,7 @@ class PreparedSm103RecurrentProposalHead:
             **proj_kw,
         ).functional(session=session)
         self.dspark_ext = (
-            sm103_dspark_kernel.prepare(Path(kernel_cache))
+            sm103_dspark_kernel.prepare(Path(kernel_cache), device=device)
             if (kernel_cache is not None and device.type == "cuda")
             else None
         )

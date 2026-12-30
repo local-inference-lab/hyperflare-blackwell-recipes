@@ -43,10 +43,24 @@ def _supports_readonly_fn_fused_m18() -> bool:
     return bool(getattr(_split_lagged, "MHC_SPLIT_LAGGED_SUPPORTS_FUSED_M18", False))
 
 
-_FUSED_MHC_AR_OWNERS: weakref.WeakValueDictionary[int, "PreparedFusedMhcAllReducePostYNorm"] = (
-    weakref.WeakValueDictionary()
-)
+_FUSED_MHC_AR_OWNERS: weakref.WeakValueDictionary[
+    int, "PreparedFusedMhcAllReducePostYNorm | PreparedFusedNonLaggedMhcAllReduce"
+] = weakref.WeakValueDictionary()
 _FUSED_MHC_AR_HANDLES = itertools.count()
+_NONLAGGED_MHC_RUNNERS: dict[tuple, object] = {}
+
+# Measured SM120 winning token ranges (min_tokens, max_tokens) per TP world size
+# for the two-kernel fused non-lagged mHC AllReduce path. Topologies outside this
+# table stay on the standalone AllReduce + mHC path.
+NONLAGGED_AR_MHC_TOKEN_BOUNDS: dict[int, tuple[int, int]] = {
+    2: (1, 64),
+    4: (1, 4),
+}
+
+
+def nonlagged_mhc_allreduce_token_bounds(world_size: int) -> tuple[int, int] | None:
+    """Return the measured ``(min_tokens, max_tokens)`` activation range for ``world_size``."""
+    return NONLAGGED_AR_MHC_TOKEN_BOUNDS.get(world_size)
 
 
 def _is_roce_or_dma_runtime(runtime) -> bool:
@@ -306,11 +320,11 @@ def _is_roce_fused_mhc_runtime(runtime) -> bool:
     if getattr(runtime, "_proxy", None) is None:
         return False
     try:
-        from ignition.components import roce
-        from ignition.components.roce import (
+        from b12x.comm.roce import (
             _cute_intrinsics as _roce_cute_intrinsics,
             _oneshot_cute as _roce_oneshot_cute,
         )
+        from ignition.components import roce
     except ImportError:
         return False
     if not isinstance(runtime, roce.AllReduce):
@@ -664,7 +678,7 @@ def _roce_all_reduce_mhc_post_y_norm_core(
     torch.Tensor | None,
 ]:
     """Execute fused RoCE one-shot all-reduce + mHC post-Y RMSNorm [+ MXFP8]."""
-    from b12x._lib.utils.device import get_active_sm_count
+    from b12x.preparation import get_active_sm_count
     from hyperflare_recipes.components import _roce_mhc_post_y_norm_cute
 
     with runtime._lock:
@@ -910,6 +924,57 @@ def roce_all_reduce_mhc_post_y_norm(
 _DEFAULT_ROCE_ALL_REDUCE = roce_all_reduce_mhc_post_y_norm
 
 
+def _fused_mhc_allreduce_channel_fits(
+    runtime,
+    tokens: int,
+    hidden: int,
+    norm_dtype: torch.dtype,
+    *,
+    device: torch.device | None,
+    max_tokens: int,
+    supports_fn,
+    min_tokens: int = 1,
+) -> bool:
+    """Validate single-channel PCIe oneshot sentinel capacity and device support."""
+    channel = _resolve_oneshot_channel(runtime)
+    if channel is None:
+        return False
+
+    tokens = int(tokens)
+    hidden = int(hidden)
+    if not (min_tokens <= tokens <= max_tokens) or hidden <= 0 or hidden % 8 != 0:
+        return False
+
+    world_size = getattr(runtime, "world_size", None)
+    rank = getattr(runtime, "rank", None)
+    if (
+        type(world_size) is not int
+        or world_size != getattr(channel, "world_size", None)
+        or type(rank) is not int
+        or rank != getattr(channel, "rank", None)
+    ):
+        return False
+
+    payload_bytes = tokens * hidden * 2
+    runtime_max = getattr(runtime, "max_size", None)
+    if runtime_max is not None and payload_bytes > int(runtime_max):
+        return False
+
+    sentinel_cap = _channel_sentinel_capacity_bytes(channel)
+    if sentinel_cap is None or payload_bytes > sentinel_cap:
+        return False
+
+    target_device = device if device is not None else getattr(channel, "device", None)
+    if (
+        target_device is None
+        or target_device != getattr(channel, "device", None)
+        or target_device != getattr(runtime, "device", None)
+    ):
+        return False
+
+    return bool(supports_fn(target_device, tokens, hidden, norm_dtype, world_size))
+
+
 def supports_fused_mhc_allreduce(
     runtime,
     tokens: int,
@@ -941,37 +1006,16 @@ def supports_fused_mhc_allreduce(
     if supports_fn is None or compile_fn is None or params_fn is None:
         return False
 
-    channel = _resolve_oneshot_channel(runtime)
-    if channel is None:
-        return False
-
-    tokens = int(tokens)
-    hidden = int(hidden)
     max_tokens = int(getattr(_split_lagged, "CLUSTER_AR_MHC_MAX_TOKENS", 32))
-    if not (1 <= tokens <= max_tokens) or hidden <= 0 or hidden % 8 != 0:
-        return False
-
-    world_size = getattr(runtime, "world_size", None)
-    rank = getattr(runtime, "rank", None)
-    if (type(world_size) is not int or world_size != getattr(channel, "world_size", None)
-            or type(rank) is not int or rank != getattr(channel, "rank", None)):
-        return False
-
-    payload_bytes = tokens * hidden * 2
-    runtime_max = getattr(runtime, "max_size", None)
-    if runtime_max is not None and payload_bytes > int(runtime_max):
-        return False
-
-    sentinel_cap = _channel_sentinel_capacity_bytes(channel)
-    if sentinel_cap is None or payload_bytes > sentinel_cap:
-        return False
-
-    target_device = device if device is not None else getattr(channel, "device", None)
-    if (target_device is None or target_device != getattr(channel, "device", None)
-            or target_device != getattr(runtime, "device", None)):
-        return False
-
-    return bool(supports_fn(target_device, tokens, hidden, norm_dtype, world_size))
+    return _fused_mhc_allreduce_channel_fits(
+        runtime,
+        tokens,
+        hidden,
+        norm_dtype,
+        device=device,
+        max_tokens=max_tokens,
+        supports_fn=supports_fn,
+    )
 
 
 def pack_mxfp8_scale_mma(scale_rows: torch.Tensor, hidden: int) -> torch.Tensor:
@@ -1817,27 +1861,22 @@ def _check_fused_mhc_operand(
     dtypes: tuple[torch.dtype, ...],
     device: torch.device,
     align: int,
+    owner: str = "PreparedFusedMhcAllReducePostYNorm",
 ) -> None:
     if tensor.device != device:
-        raise ValueError(
-            f"PreparedFusedMhcAllReducePostYNorm {name} must be on {device}, got {tensor.device}"
-        )
+        raise ValueError(f"{owner} {name} must be on {device}, got {tensor.device}")
     if tensor.dtype not in dtypes:
         raise ValueError(
-            f"PreparedFusedMhcAllReducePostYNorm {name} requires dtype in {dtypes}, got {tensor.dtype}"
+            f"{owner} {name} requires dtype in {dtypes}, got {tensor.dtype}"
         )
     if tuple(tensor.shape) != shape:
         raise ValueError(
-            f"PreparedFusedMhcAllReducePostYNorm {name} requires shape {shape}, got {tuple(tensor.shape)}"
+            f"{owner} {name} requires shape {shape}, got {tuple(tensor.shape)}"
         )
     if not tensor.is_contiguous():
-        raise ValueError(
-            f"PreparedFusedMhcAllReducePostYNorm {name} must be row-major contiguous"
-        )
+        raise ValueError(f"{owner} {name} must be row-major contiguous")
     if tensor.numel() > 0 and tensor.data_ptr() % align != 0:
-        raise ValueError(
-            f"PreparedFusedMhcAllReducePostYNorm {name} must be {align}-byte aligned"
-        )
+        raise ValueError(f"{owner} {name} must be {align}-byte aligned")
 
 
 class PreparedFusedMhcAllReducePostYNorm:
@@ -2578,3 +2617,764 @@ def link_fused_mhc_layers(layers) -> None:
             ):
                 prev_layer.defer_ffn_sinkhorn = True
                 next_layer.prev_ffn_hc = prev_layer.ffn_hc
+
+
+def _resolve_nonlagged_mhc_public_api():
+    """Return the public ``b12x.norm.mhc`` non-lagged fused AllReduce symbols, or ``None``."""
+    try:
+        from b12x.norm import mhc as _mhc_public
+
+        supports_fn = getattr(_mhc_public, "supports_nonlagged_allreduce_mhc", None)
+        if supports_fn is None:
+            return None
+        compile_fn = getattr(_mhc_public, "compile_nonlagged_allreduce_mhc", None)
+        max_tokens = getattr(_mhc_public, "NONLAGGED_AR_MHC_MAX_TOKENS", None)
+        partial_cols = getattr(_mhc_public, "NONLAGGED_AR_MHC_PARTIAL_COLS", None)
+        partials_shape_fn = getattr(_mhc_public, "nonlagged_ar_mhc_partials_shape", None)
+        params_fn = getattr(_mhc_public, "oneshot_channel_sentinel_params", None)
+    except (ImportError, AttributeError):
+        return None
+
+    if (
+        compile_fn is None
+        or max_tokens is None
+        or partial_cols is None
+        or partials_shape_fn is None
+        or params_fn is None
+    ):
+        return None
+
+    return (
+        int(max_tokens),
+        int(partial_cols),
+        compile_fn,
+        partials_shape_fn,
+        supports_fn,
+    )
+
+
+def fused_nonlagged_mhc_allreduce_fits(
+    runtime,
+    tokens: int,
+    hidden: int,
+    norm_dtype: torch.dtype,
+    *,
+    device: torch.device | None = None,
+    sinkhorn_iters: int | None = None,
+    _ignore_token_bounds: bool = False,
+) -> bool:
+    """Return True when two-kernel PDL fused Lamport AllReduce + non-lagged mHC fits."""
+    if sinkhorn_iters is not None and (
+        type(sinkhorn_iters) is not int or sinkhorn_iters < 1
+    ):
+        return False
+    if int(hidden) <= 0 or int(hidden) % 32 != 0:
+        return False
+    api = _resolve_nonlagged_mhc_public_api()
+    if api is None:
+        return False
+    kernel_max_tokens, _, _, partials_shape_fn, supports_fn = api
+    channel = _resolve_oneshot_channel(runtime)
+    if channel is None:
+        return False
+    world_size = getattr(runtime, "world_size", None)
+    if type(world_size) is not int or world_size < 2:
+        return False
+    if _ignore_token_bounds:
+        min_tokens = 1
+        max_tokens = kernel_max_tokens
+    else:
+        bounds = nonlagged_mhc_allreduce_token_bounds(world_size)
+        if bounds is None:
+            return False
+        min_tokens, policy_max_tokens = bounds
+        max_tokens = min(kernel_max_tokens, policy_max_tokens)
+    if int(tokens) < min_tokens or int(tokens) > max_tokens:
+        return False
+    target_device = device if device is not None else getattr(channel, "device", None)
+    if target_device is not None and not isinstance(target_device, torch.device):
+        try:
+            target_device = torch.device(target_device)
+        except Exception:
+            return False
+    if isinstance(target_device, torch.device) and target_device.type == "cuda":
+        try:
+            if torch.cuda.get_device_capability(target_device) != (12, 0):
+                return False
+            from b12x.preparation import get_active_sm_count
+
+            sm_count = int(get_active_sm_count(target_device))
+            if sm_count <= 0:
+                return False
+            _, _, splits = partials_shape_fn(int(tokens), int(hidden), sm_count)
+            if int(splits) <= 0:
+                return False
+        except Exception:
+            return False
+    return _fused_mhc_allreduce_channel_fits(
+        runtime,
+        tokens,
+        hidden,
+        norm_dtype,
+        device=device,
+        min_tokens=min_tokens,
+        max_tokens=max_tokens,
+        supports_fn=supports_fn,
+    )
+
+
+@torch.library.custom_op(
+    "flare::nonlagged_mhc_allreduce_post_pre",
+    mutates_args=("partials", "out", "post_out", "comb_out", "y"),
+)
+def _nonlagged_mhc_allreduce_post_pre(
+    x: torch.Tensor,
+    input_addend: torch.Tensor | None,
+    residual: torch.Tensor,
+    prev_post: torch.Tensor,
+    prev_comb: torch.Tensor,
+    fn: torch.Tensor,
+    scale: torch.Tensor,
+    bias: torch.Tensor,
+    norm_weight: torch.Tensor,
+    partials: torch.Tensor,
+    out: torch.Tensor,
+    post_out: torch.Tensor,
+    comb_out: torch.Tensor,
+    y: torch.Tensor,
+    dependencies: list[torch.Tensor],
+    handle: int,
+) -> None:
+    owner = _FUSED_MHC_AR_OWNERS[handle]
+    owner._launch(
+        x,
+        input_addend,
+        residual,
+        prev_post,
+        prev_comb,
+        fn,
+        scale,
+        bias,
+        norm_weight,
+        partials,
+        out,
+        post_out,
+        comb_out,
+        y,
+    )
+
+
+@_nonlagged_mhc_allreduce_post_pre.register_fake
+def _fake_nonlagged_mhc_allreduce_post_pre(
+    x,
+    input_addend,
+    residual,
+    prev_post,
+    prev_comb,
+    fn,
+    scale,
+    bias,
+    norm_weight,
+    partials,
+    out,
+    post_out,
+    comb_out,
+    y,
+    dependencies,
+    handle,
+):
+    pass
+
+
+class PreparedFusedNonLaggedMhcAllReduce:
+    """Fused Lamport-sentinel PCIe AllReduce + non-lagged mHC post_pre + Gram RMSNorm.
+
+    Replaces a standalone single-channel PCIe ``OneshotAllReduce`` (with optional
+    BF16 input addend) followed by non-lagged ``PreparedMHC`` (``post_pre``) with
+    two SM120 PDL-chained kernels that overlap peer PCIe transfers with ``fn`` and
+    ``residual`` loads and avoid materializing the reduced ``[tokens, hidden]``
+    activation in HBM.
+
+    Pre-compiles and loads all Lamport double-buffer phase variants
+    ``(device_slot_selection=False, slot_bias=0)`` and
+    ``(device_slot_selection=True, slot_bias in {0, 1})`` during preparation
+    finalization so CUDA graph capture performs zero compilation and tracks the
+    live channel epoch identically to ``PCIeOneshotAllReduce``.
+    """
+
+    @staticmethod
+    def fits(
+        runtime,
+        tokens: int,
+        hidden: int,
+        norm_dtype: torch.dtype,
+        *,
+        device: torch.device | None = None,
+        sinkhorn_iters: int | None = None,
+        _ignore_token_bounds: bool = False,
+    ) -> bool:
+        return fused_nonlagged_mhc_allreduce_fits(
+            runtime,
+            tokens,
+            hidden,
+            norm_dtype,
+            device=device,
+            sinkhorn_iters=sinkhorn_iters,
+            _ignore_token_bounds=_ignore_token_bounds,
+        )
+
+    def __init__(
+        self,
+        inputs,
+        weights: MHCWeights,
+        *,
+        runtime,
+        session,
+        rms_eps: float,
+        hc_eps: float,
+        sinkhorn_iters: int,
+        norm_eps: float,
+        has_addend: bool = False,
+        release_dependents: bool = True,
+        _ignore_token_bounds: bool = False,
+    ):
+        owner = type(self).__name__
+        api = _resolve_nonlagged_mhc_public_api()
+        if api is None:
+            raise ValueError(
+                f"{owner} runtime, geometry, or b12x build is not supported"
+            )
+        _, partial_cols, _, partials_shape_fn, _ = api
+
+        if len(inputs) != 4:
+            raise ValueError(
+                f"{owner} requires 4 post_pre inputs (x, residual, prev_post, prev_comb)"
+            )
+        x, residual, prev_post, prev_comb = inputs
+        if (
+            residual.ndim != 3
+            or residual.shape[1] != 4
+            or residual.dtype != torch.bfloat16
+        ):
+            raise ValueError(f"{owner} residual requires BF16 [tokens, 4, hidden]")
+        tokens, _, hidden = residual.shape
+        if x.shape != (tokens, hidden) or x.dtype != torch.bfloat16:
+            raise ValueError(f"{owner} branch input requires BF16 [tokens, hidden]")
+        if prev_post.shape != (tokens, 4) or prev_post.dtype != torch.float32:
+            raise ValueError(f"{owner} prev_post requires FP32 [tokens, 4]")
+        if prev_comb.shape != (tokens, 4, 4) or prev_comb.dtype != torch.float32:
+            raise ValueError(f"{owner} prev_comb requires FP32 [tokens, 4, 4]")
+        if (
+            weights.fn.shape != (24, 4 * hidden)
+            or weights.fn.dtype != torch.float32
+            or weights.scale.shape != (3,)
+            or weights.scale.dtype != torch.float32
+            or weights.base.shape != (24,)
+            or weights.base.dtype != torch.float32
+            or weights.norm.shape != (hidden,)
+            or weights.norm.dtype not in (torch.bfloat16, torch.float32)
+        ):
+            raise ValueError(f"{owner} weights must match mHC contract")
+        if type(sinkhorn_iters) is not int or sinkhorn_iters < 1:
+            raise ValueError(
+                f"{owner} requires positive integer sinkhorn_iters, got {sinkhorn_iters!r}"
+            )
+        if not self.fits(
+            runtime,
+            tokens,
+            hidden,
+            weights.norm.dtype,
+            device=residual.device,
+            sinkhorn_iters=sinkhorn_iters,
+            _ignore_token_bounds=_ignore_token_bounds,
+        ):
+            raise ValueError(
+                f"{owner} runtime, geometry, or b12x build is not supported"
+            )
+        for tensor in (weights.fn, weights.scale, weights.base, weights.norm):
+            record_numeric_tensor(tensor)
+
+        self.runtime = runtime
+        self.weights = weights
+        self.device = residual.device
+        self.tokens = int(tokens)
+        self.hidden = int(hidden)
+        self.world_size = int(runtime.world_size)
+        self.rank = int(runtime.rank)
+        self.rms_eps = float(rms_eps)
+        self.hc_eps = float(hc_eps)
+        self.sinkhorn_iters = sinkhorn_iters
+        self.norm_eps = float(norm_eps)
+        self.has_addend = bool(has_addend)
+        self.release_dependents = bool(release_dependents)
+        self.partial_cols = int(partial_cols)
+        self._active_sm_count: int | None = None
+        if self.device.type == "cuda":
+            from b12x.preparation import get_active_sm_count
+
+            sm_count = int(get_active_sm_count(self.device))
+            if sm_count <= 0:
+                raise ValueError(
+                    f"{owner} requires positive active SM count, got {sm_count}"
+                )
+            _, partial_cols_cuda, splits = partials_shape_fn(
+                self.tokens, self.hidden, sm_count
+            )
+            if int(splits) <= 0:
+                raise ValueError(
+                    f"{owner} requires positive split count for "
+                    f"tokens={self.tokens}, hidden={self.hidden}, active_sms={sm_count}"
+                )
+            self._active_sm_count = sm_count
+            self.partial_cols = int(partial_cols_cuda)
+            self.splits = int(splits)
+        else:
+            self.splits = self.hidden // 32
+        self._runners: dict[tuple[bool, int], object] = {}
+        self.handle = next(_FUSED_MHC_AR_HANDLES)
+        _FUSED_MHC_AR_OWNERS[self.handle] = self
+        register_finalizer(session, self._finalize)
+
+    def _channel(self):
+        channel = _resolve_oneshot_channel(self.runtime)
+        if channel is None:
+            raise RuntimeError(
+                f"{type(self).__name__} requires a live single-channel PCIe oneshot channel"
+            )
+        return channel
+
+    def functional(self, *, session=None):
+        return self
+
+    def _runner_cache_key(self, device_slot_selection: bool, slot_bias: int) -> tuple:
+        ordinal = int(self.device.index or 0)
+        bias = int(slot_bias) & 1 if device_slot_selection else 0
+        return (
+            self.device.type,
+            ordinal,
+            self._active_sm_count,
+            self.hidden,
+            self.world_size,
+            self.rank,
+            self.tokens,
+            self.rms_eps,
+            self.hc_eps,
+            self.norm_eps,
+            self.sinkhorn_iters,
+            self.weights.norm.dtype,
+            self.has_addend,
+            bool(device_slot_selection),
+            bias,
+            self.release_dependents,
+        )
+
+    def _compile_variant(self, device_slot_selection: bool, slot_bias: int):
+        api = _resolve_nonlagged_mhc_public_api()
+        if api is None:
+            raise ValueError(
+                f"{type(self).__name__} runtime, geometry, or b12x build is not supported"
+            )
+        _, _, compile_nonlagged_allreduce_mhc, _, _ = api
+
+        ordinal = int(self.device.index or 0)
+        bias = int(slot_bias) & 1 if device_slot_selection else 0
+        extra_kwargs: dict[str, object] = {}
+        if self._active_sm_count is not None:
+            try:
+                params = inspect.signature(compile_nonlagged_allreduce_mhc).parameters
+            except (TypeError, ValueError):
+                params = ()
+            if "available_sms" in params:
+                extra_kwargs["available_sms"] = self._active_sm_count
+        return compile_nonlagged_allreduce_mhc(
+            ordinal,
+            self.hidden,
+            self.world_size,
+            self.rank,
+            self.tokens,
+            self.rms_eps,
+            self.hc_eps,
+            self.norm_eps,
+            self.sinkhorn_iters,
+            self.weights.norm.dtype,
+            has_allreduce=True,
+            has_addend=self.has_addend,
+            device_slot_selection=device_slot_selection,
+            slot_bias=bias,
+            release_dependents=self.release_dependents,
+            **extra_kwargs,
+        )
+
+    def _finalize(self) -> None:
+        from b12x.preparation import load_programs
+
+        for dev_sel, bias in ((False, 0), (True, 0), (True, 1)):
+            key = self._runner_cache_key(dev_sel, bias)
+            runner = _NONLAGGED_MHC_RUNNERS.get(key)
+            if runner is None:
+                runner = self._compile_variant(dev_sel, bias)
+                _NONLAGGED_MHC_RUNNERS[key] = runner
+            load_programs(runner)
+            self._runners[(dev_sel, bias)] = runner
+
+    def _check_addend_arg(self, input_addend: torch.Tensor | None) -> None:
+        owner = type(self).__name__
+        if self.has_addend and input_addend is None:
+            raise ValueError(f"{owner} with has_addend=True requires input_addend")
+        if not self.has_addend and input_addend is not None:
+            raise ValueError(
+                f"{owner} with has_addend=False does not accept input_addend"
+            )
+
+    def _validate_runtime_launch(
+        self,
+        channel,
+        x: torch.Tensor,
+        input_addend: torch.Tensor | None,
+        residual: torch.Tensor,
+        prev_post: torch.Tensor,
+        prev_comb: torch.Tensor,
+        fn: torch.Tensor,
+        scale: torch.Tensor,
+        bias: torch.Tensor,
+        norm_weight: torch.Tensor,
+        partials: torch.Tensor,
+        out: torch.Tensor,
+        post_out: torch.Tensor,
+        comb_out: torch.Tensor,
+        y: torch.Tensor,
+    ) -> None:
+        owner = type(self).__name__
+        if (
+            residual.ndim != 3
+            or residual.shape[1] != 4
+            or residual.shape[2] != self.hidden
+        ):
+            raise ValueError(
+                f"{owner} residual requires shape [tokens, 4, {self.hidden}], "
+                f"got {tuple(residual.shape)}"
+            )
+        tokens = int(residual.shape[0])
+        if tokens != self.tokens:
+            raise ValueError(f"{owner} requires tokens == {self.tokens}, got {tokens}")
+        hidden = self.hidden
+        device = self.device
+        _check_fused_mhc_operand(
+            "x",
+            x,
+            shape=(tokens, hidden),
+            dtypes=(torch.bfloat16,),
+            device=device,
+            align=16,
+            owner=owner,
+        )
+        self._check_addend_arg(input_addend)
+        if input_addend is not None:
+            _check_fused_mhc_operand(
+                "input_addend",
+                input_addend,
+                shape=(tokens, hidden),
+                dtypes=(torch.bfloat16,),
+                device=device,
+                align=16,
+                owner=owner,
+            )
+        _check_fused_mhc_operand(
+            "residual",
+            residual,
+            shape=(tokens, 4, hidden),
+            dtypes=(torch.bfloat16,),
+            device=device,
+            align=16,
+            owner=owner,
+        )
+        _check_fused_mhc_operand(
+            "prev_post",
+            prev_post,
+            shape=(tokens, 4),
+            dtypes=(torch.float32,),
+            device=device,
+            align=4,
+            owner=owner,
+        )
+        _check_fused_mhc_operand(
+            "prev_comb",
+            prev_comb,
+            shape=(tokens, 4, 4),
+            dtypes=(torch.float32,),
+            device=device,
+            align=4,
+            owner=owner,
+        )
+        _check_fused_mhc_operand(
+            "norm_weight",
+            norm_weight,
+            shape=(hidden,),
+            dtypes=(self.weights.norm.dtype,),
+            device=device,
+            align=2 if self.weights.norm.dtype == torch.bfloat16 else 4,
+            owner=owner,
+        )
+        _check_fused_mhc_operand(
+            "fn",
+            fn,
+            shape=(24, 4 * hidden),
+            dtypes=(torch.float32,),
+            device=device,
+            align=4,
+            owner=owner,
+        )
+        _check_fused_mhc_operand(
+            "scale",
+            scale,
+            shape=(3,),
+            dtypes=(torch.float32,),
+            device=device,
+            align=4,
+            owner=owner,
+        )
+        _check_fused_mhc_operand(
+            "bias",
+            bias,
+            shape=(24,),
+            dtypes=(torch.float32,),
+            device=device,
+            align=4,
+            owner=owner,
+        )
+        _check_fused_mhc_operand(
+            "partials",
+            partials,
+            shape=(tokens, self.partial_cols, self.splits),
+            dtypes=(torch.float32,),
+            device=device,
+            align=16,
+            owner=owner,
+        )
+        _check_fused_mhc_operand(
+            "out",
+            out,
+            shape=(tokens, 4, hidden),
+            dtypes=(torch.bfloat16,),
+            device=device,
+            align=16,
+            owner=owner,
+        )
+        _check_fused_mhc_operand(
+            "post_out",
+            post_out,
+            shape=(tokens, 4),
+            dtypes=(torch.float32,),
+            device=device,
+            align=4,
+            owner=owner,
+        )
+        _check_fused_mhc_operand(
+            "comb_out",
+            comb_out,
+            shape=(tokens, 4, 4),
+            dtypes=(torch.float32,),
+            device=device,
+            align=4,
+            owner=owner,
+        )
+        _check_fused_mhc_operand(
+            "y",
+            y,
+            shape=(tokens, hidden),
+            dtypes=(torch.bfloat16,),
+            device=device,
+            align=16,
+            owner=owner,
+        )
+        payload_bytes = tokens * hidden * 2
+        runtime_max = getattr(self.runtime, "max_size", None)
+        if runtime_max is not None and payload_bytes > int(runtime_max):
+            raise ValueError(
+                f"{owner} payload ({payload_bytes} bytes) "
+                f"exceeds runtime max_size ({int(runtime_max)} bytes)"
+            )
+        if (
+            getattr(channel, "rank", None),
+            getattr(channel, "world_size", None),
+            getattr(channel, "device", None),
+        ) != (self.rank, self.world_size, self.device):
+            raise ValueError(
+                f"{owner} channel does not match the prepared rank and device"
+            )
+        required_phases = ((False, 0), (True, 0), (True, 1))
+        if any(self._runners.get(phase) is None for phase in required_phases):
+            raise RuntimeError(
+                f"{owner} missing precompiled runner for one or more channel phases; "
+                "finalize preparation before execution"
+            )
+        sentinel_cap = _channel_sentinel_capacity_bytes(channel)
+        if sentinel_cap is None:
+            raise ValueError(f"{owner} requires live Lamport sentinel storage")
+        if payload_bytes > sentinel_cap:
+            raise ValueError(
+                f"{owner} payload ({payload_bytes} bytes) "
+                f"exceeds live sentinel shard capacity ({sentinel_cap} bytes)"
+            )
+
+    def _launch(
+        self,
+        x: torch.Tensor,
+        input_addend: torch.Tensor | None,
+        residual: torch.Tensor,
+        prev_post: torch.Tensor,
+        prev_comb: torch.Tensor,
+        fn: torch.Tensor,
+        scale: torch.Tensor,
+        bias: torch.Tensor,
+        norm_weight: torch.Tensor,
+        partials: torch.Tensor,
+        out: torch.Tensor,
+        post_out: torch.Tensor,
+        comb_out: torch.Tensor,
+        y: torch.Tensor,
+    ) -> None:
+        from b12x.norm.mhc import oneshot_channel_sentinel_params
+
+        channel = self._channel()
+        self._validate_runtime_launch(
+            channel,
+            x,
+            input_addend,
+            residual,
+            prev_post,
+            prev_comb,
+            fn,
+            scale,
+            bias,
+            norm_weight,
+            partials,
+            out,
+            post_out,
+            comb_out,
+            y,
+        )
+        (
+            peer_table_address,
+            signal_table_address,
+            shard_packs,
+            payload_ready_region_packs,
+            device_slot_selection,
+            slot_bias,
+        ) = oneshot_channel_sentinel_params(channel)
+        key = (
+            bool(device_slot_selection),
+            int(slot_bias) & 1 if device_slot_selection else 0,
+        )
+        runner = self._runners[key]
+        stream = (
+            torch.cuda.current_stream(residual.device)
+            if residual.device.type == "cuda"
+            else None
+        )
+        runner(
+            peer_table_address,
+            signal_table_address,
+            x,
+            residual,
+            prev_post,
+            prev_comb,
+            fn,
+            scale,
+            bias,
+            norm_weight,
+            partials,
+            out,
+            post_out,
+            comb_out,
+            y,
+            shard_packs=shard_packs,
+            payload_ready_region_packs=payload_ready_region_packs,
+            input_addend=input_addend,
+            stream=stream,
+        )
+
+    def __call__(
+        self,
+        x: torch.Tensor,
+        residual: torch.Tensor,
+        prev_post: torch.Tensor,
+        prev_comb: torch.Tensor,
+        *,
+        input_addend: torch.Tensor | None = None,
+        dependencies=(),
+    ):
+        self._check_addend_arg(input_addend)
+        if residual.ndim != 3 or residual.shape[1] != 4:
+            raise ValueError(
+                f"{type(self).__name__} residual requires [tokens, 4, hidden]"
+            )
+        tokens, _, hidden = residual.shape
+        device = residual.device
+        partials = torch.empty(
+            (tokens, self.partial_cols, self.splits),
+            dtype=torch.float32,
+            device=device,
+        )
+        out = torch.empty((tokens, 4, hidden), dtype=residual.dtype, device=device)
+        post_out = torch.empty((tokens, 4), dtype=torch.float32, device=device)
+        comb_out = torch.empty((tokens, 4, 4), dtype=torch.float32, device=device)
+        y = torch.empty((tokens, hidden), dtype=residual.dtype, device=device)
+        _nonlagged_mhc_allreduce_post_pre(
+            x,
+            input_addend,
+            residual,
+            prev_post,
+            prev_comb,
+            self.weights.fn,
+            self.weights.scale,
+            self.weights.base,
+            self.weights.norm,
+            partials,
+            out,
+            post_out,
+            comb_out,
+            y,
+            list(dependencies),
+            self.handle,
+        )
+        return out, post_out, comb_out, y
+
+
+def fused_nonlagged_mhc_deferrable(prev_layer, runtime) -> bool:
+    """Return True when ``prev_layer`` can hand off its unreduced FFN output to a fused next layer."""
+    return (
+        prev_layer is not None
+        and runtime is not None
+        and not getattr(prev_layer, "pipelined", False)
+        and getattr(prev_layer, "post", object()) is None
+        and getattr(prev_layer, "fused_mhc_runtime", None) is runtime
+    )
+
+
+def link_fused_nonlagged_mhc_layers(layers) -> None:
+    """Defer serial decode FFN AllReduce into the following layer's fused non-lagged mHC."""
+    for prev_layer, next_layer in zip(layers, layers[1:]):
+        attn_fused = getattr(next_layer, "attn_fused_mhc", None)
+        if (
+            attn_fused is not None
+            and not getattr(next_layer, "pipelined", False)
+            and getattr(next_layer, "has_carry", False)
+            and fused_nonlagged_mhc_deferrable(prev_layer, attn_fused.runtime)
+        ):
+            prev_layer.defer_mlp_reduce = True
+        elif (
+            getattr(prev_layer, "mlp_reduce", object()) is None
+            and not getattr(prev_layer, "pipelined", False)
+        ):
+            raise RuntimeError(
+                "serial decode layer omitted mlp_reduce declaration without a following fused non-lagged mHC layer"
+            )
+    if (
+        layers
+        and getattr(layers[-1], "mlp_reduce", object()) is None
+        and not getattr(layers[-1], "pipelined", False)
+    ):
+        raise RuntimeError(
+            "final serial decode layer omitted mlp_reduce declaration without a following layer"
+        )

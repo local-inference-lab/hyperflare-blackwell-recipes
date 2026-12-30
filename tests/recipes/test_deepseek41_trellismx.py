@@ -1358,23 +1358,25 @@ def test_compute_manifest_sha256_fallback_hashes_file_contents_for_same_size_sid
 
 
 def test_load_ds41_trellis_experts_verify_sha256_contract(monkeypatch):
-    """Native un-resharded sidecars with complete sha256_* metadata enable verify_sha256;
-    resharded sidecars or sidecars omitting sha256_* pass verify_sha256=False."""
+    """Native un-resharded sidecars verify sha256_* digests on host without moving stream banks to device;
+    resharded sidecars or sidecars omitting sha256_* skip verification."""
     import contextlib
+    import hashlib
     import sys
     import types
     import hyperflare_recipes.recipes.deepseek41.trellismx as tmx_mod
 
-    seen_verify: list[bool] = []
+    seen_calls: list[tuple[bool, dict[str, object]]] = []
+    p8_calls: list[int] = []
 
     fake_trellismx = types.ModuleType("b12x.moe.fused_moe.trellismx")
     fake_trellismx.prepare_trellismx_experts = lambda payload, meta, **kw: (
-        seen_verify.append(bool(kw["verify_sha256"])) or SimpleNamespace()
+        seen_calls.append((bool(kw["verify_sha256"]), dict(payload))) or SimpleNamespace()
     )
     fake_p8 = types.ModuleType("b12x.moe.fused_moe.trellismx_p8")
     fake_p8.attach_trellismx_p8_runtime = lambda prep, rt, **kw: ("attached", prep, rt)
     fake_p8_rt = types.ModuleType("b12x.moe.fused_moe.trellismx_p8_runtime")
-    fake_p8_rt.P8NativeTPMoE = lambda *a, **kw: SimpleNamespace()
+    fake_p8_rt.P8NativeTPMoE = lambda *a, **kw: (p8_calls.append(1) or SimpleNamespace())
     fake_p8_rt.P8TensorSource = lambda *a, **kw: SimpleNamespace()
     fake_p8_rt.in_tree_p8_backend = lambda: "backend"
 
@@ -1384,22 +1386,91 @@ def test_load_ds41_trellis_experts_verify_sha256_contract(monkeypatch):
     monkeypatch.setattr(tmx_mod, "layer_transient_scope", contextlib.nullcontext)
     monkeypatch.setattr(tmx_mod, "persist_p8_runtime_fields", lambda rt, include_streams=True: None)
     monkeypatch.setattr(tmx_mod, "_persist_tiny_prepared_fields", lambda prep: prep)
-    monkeypatch.setattr(tmx_mod, "ds41_inline_csf_options", lambda: None)
+    monkeypatch.setattr(tmx_mod, "ds41_inline_csf_options", lambda *a, **kw: None)
 
-    dummy_tensors = {"w13": torch.zeros((2,), dtype=torch.uint8)}
-    for needs_reshard, meta, expected in (
-        (False, {"sha256_w13": "0" * 64}, True),
-        (False, {}, False),
-        (True, {"sha256_w13": "0" * 64}, False),
+    suh = torch.tensor([1.0, -2.0], dtype=torch.float16)
+    stream = torch.tensor([7, 11, 13, 17], dtype=torch.int16)
+    valid_meta = {
+        "sha256_gate_up_suh_fp16": hashlib.sha256(suh.view(torch.uint8).numpy().tobytes()).hexdigest(),
+        "sha256_w13_trellis_k2": hashlib.sha256(stream.view(torch.uint8).numpy().tobytes()).hexdigest(),
+    }
+
+    moved_keys: list[str] = []
+
+    class _RecordingTensor(torch.Tensor):
+        @staticmethod
+        def __new__(cls, data: torch.Tensor, key: str):
+            out = torch.Tensor._make_subclass(cls, data, require_grad=False)
+            out._test_key = key
+            return out
+
+        def to(self, *args, **kwargs):
+            moved_keys.append(self._test_key)
+            return super().to(*args, **kwargs)
+
+    # 1. Native sidecar with valid sha256_* passes host verification, calls prepare_trellismx_experts
+    #    with verify_sha256=False, and moves only boundary tensors (never stream banks) via .to(device=...).
+    src_native = SimpleNamespace(needs_tp2_reshard=False, manifest_sha256="a" * 64)
+    monkeypatch.setattr(
+        tmx_mod,
+        "load_trellismx_layer_payload",
+        lambda _s, layer, rank: (
+            {
+                "gate_up_suh_fp16": _RecordingTensor(suh.clone(), "gate_up_suh_fp16"),
+                "w13_trellis_k2": _RecordingTensor(stream.clone(), "w13_trellis_k2"),
+            },
+            dict(valid_meta),
+        ),
+    )
+    tmx_mod.load_ds41_trellis_experts(
+        src_native, layer=0, rank=0, world_size=2,
+        num_experts=4, hidden_size=64, global_intermediate_size=64,
+        top_k=2, swiglu_limit=7.0, device=torch.device("cpu"),
+    )
+    assert seen_calls[-1][0] is False
+    assert moved_keys == ["gate_up_suh_fp16"]
+
+    # 2. Tampered boundary tensor and tampered stream bank both fail fast before P8NativeTPMoE runs.
+    for tamper_key in ("gate_up_suh_fp16", "w13_trellis_k2"):
+        p8_before = len(p8_calls)
+        bad_meta = dict(valid_meta)
+        bad_meta[f"sha256_{tamper_key}"] = "0" * 64
+        monkeypatch.setattr(
+            tmx_mod,
+            "load_trellismx_layer_payload",
+            lambda _s, layer, rank, _m=bad_meta: (
+                {"gate_up_suh_fp16": suh.clone(), "w13_trellis_k2": stream.clone()},
+                _m,
+            ),
+        )
+        with pytest.raises(ValueError, match=rf"TrellisMX {tamper_key} sha256 .* does not match"):
+            tmx_mod.load_ds41_trellis_experts(
+                src_native, layer=0, rank=0, world_size=2,
+                num_experts=4, hidden_size=64, global_intermediate_size=64,
+                top_k=2, swiglu_limit=7.0, device=torch.device("cpu"),
+            )
+        assert len(p8_calls) == p8_before
+
+    # 3. Missing sha256_* metadata or resharded sidecars skip host verification.
+    for needs_reshard, meta in (
+        (False, {}),
+        (True, {"sha256_gate_up_suh_fp16": "0" * 64, "sha256_w13_trellis_k2": "0" * 64}),
     ):
         src = SimpleNamespace(needs_tp2_reshard=needs_reshard, manifest_sha256="a" * 64)
-        monkeypatch.setattr(tmx_mod, "load_trellismx_layer_payload", lambda _s, layer, rank, _m=meta: (dummy_tensors, _m))
+        monkeypatch.setattr(
+            tmx_mod,
+            "load_trellismx_layer_payload",
+            lambda _s, layer, rank, _m=meta: (
+                {"gate_up_suh_fp16": suh.clone(), "w13_trellis_k2": stream.clone()},
+                _m,
+            ),
+        )
         tmx_mod.load_ds41_trellis_experts(
             src, layer=0, rank=0, world_size=2,
             num_experts=4, hidden_size=64, global_intermediate_size=64,
             top_k=2, swiglu_limit=7.0, device=torch.device("cpu"),
         )
-        assert seen_verify[-1] is expected
+        assert seen_calls[-1][0] is False
 
 
 def test_tiered_moe_runtime_trellis_import_error_names_flashinfer_pr228(tmp_path, monkeypatch):
@@ -1467,7 +1538,7 @@ def test_tiered_moe_runtime_trellis_import_error_names_flashinfer_pr228(tmp_path
 
 
 def test_load_trellismx_layer_payload_releases_page_cache_on_integrated_gpu(tmp_path, monkeypatch):
-    """Both direct and reshard payloads defer release until consumers free mmap-backed tensors on integrated CUDA."""
+    """Both direct and reshard payloads defer page-cache release to the consumer helper on integrated CUDA."""
     import contextlib
     import sys
     import types
@@ -1487,8 +1558,9 @@ def test_load_trellismx_layer_payload_releases_page_cache_on_integrated_gpu(tmp_
     events: list[tuple[str, object]] = []
     monkeypatch.setattr(host_memory, "release_page_cache", lambda paths: events.append(("release", tuple(paths))))
 
-    # 1. Explicit integrated CUDA device: neither direct nor reshard load releases while returned tensors
-    #    (including replicated mmap aliases) remain live; consumer helper releases (p0,) and (p0, p1) after free.
+    # 1. Explicit integrated CUDA device: neither direct nor reshard load calls release_page_cache while
+    #    returned anonymous CPU payload buffers remain live; consumer helper drops pages cached by buffered
+    #    fallback reads or manifest hashing for (p0,) and (p0, p1) after free.
     monkeypatch.setattr(torch.cuda, "is_initialized", lambda: False)
     monkeypatch.setattr(torch.cuda, "get_device_properties", lambda _d: SimpleNamespace(is_integrated=True))
     direct_tensors, _ = load_trellismx_layer_payload(src_tp2, layer=0, rank=0)
@@ -1556,7 +1628,7 @@ def test_load_trellismx_layer_payload_releases_page_cache_on_integrated_gpu(tmp_
     monkeypatch.setattr(tmx_mod, "layer_transient_scope", contextlib.nullcontext)
     monkeypatch.setattr(tmx_mod, "persist_p8_runtime_fields", lambda rt, include_streams=True: None)
     monkeypatch.setattr(tmx_mod, "_persist_tiny_prepared_fields", lambda prep: prep)
-    monkeypatch.setattr(tmx_mod, "ds41_inline_csf_options", lambda: None)
+    monkeypatch.setattr(tmx_mod, "ds41_inline_csf_options", lambda *a, **kw: None)
 
     class _FakeDevTensor:
         def to(self, *, device):
@@ -1602,7 +1674,7 @@ def test_deepseek_weight_loader_releases_trellismx_page_cache_after_offload_inge
     p1 = src_tp2.root_dir / "layer-000-rank-1.safetensors"
 
     events: list[tuple[str, object]] = []
-    monkeypatch.setattr(tmx_mod, "ds41_inline_csf_options", lambda: None)
+    monkeypatch.setattr(tmx_mod, "ds41_inline_csf_options", lambda *a, **kw: None)
     monkeypatch.setattr(weights_mod, "_retain_wo_scale_rows", lambda: False)
     monkeypatch.setattr(weights_mod, "should_pack_unpadded_k64", lambda *_a, **_kw: False)
     monkeypatch.setattr(tmx_mod.gc, "collect", lambda: events.append(("gc_collect", None)) or 0)
@@ -1655,3 +1727,565 @@ def test_deepseek_weight_loader_releases_trellismx_page_cache_after_offload_inge
     monkeypatch.setattr(torch.cuda, "get_device_properties", lambda _d: SimpleNamespace(is_integrated=False))
     _make_loader(src_tp2, world_size=2).load_layer(0)
     assert events == [("ingest", 0)]
+
+
+def test_direct_safetensors_loader_bit_exact_fallbacks_alignment_and_stream_skip(tmp_path, monkeypatch):
+    """Direct sidecar loader matches safe_open bit-for-bit across O_DIRECT, EINVAL fallbacks,
+    misaligned offsets, load_streams=False gap skipping, independent small-tensor storage, and error cleanup."""
+    import errno
+    import os
+    from safetensors import safe_open
+    import hyperflare_recipes.recipes.deepseek41.trellismx as tmx_mod
+
+    # Build a file with an odd-length uint8 tensor, an empty tensor, a >1 MiB stream bank, and a trailing small tensor.
+    gen = torch.Generator().manual_seed(123)
+    raw = {
+        "gate_up_suh_fp16": torch.randn((64,), generator=gen).to(torch.float16),
+        "w13_scale_csf_exceptions": torch.randint(0, 256, (137,), generator=gen, dtype=torch.uint8),
+        "w2_scale_csf_exceptions": torch.empty((0,), dtype=torch.uint8),
+        "w13_trellis_k2": torch.randint(-32768, 32768, (1, 1, 128, 128, 64), generator=gen, dtype=torch.int16),
+        "down_svh_fp16": torch.randn((64,), generator=gen).to(torch.float16),
+    }
+    meta = {"schema": "test", "layer": "0", "rank": "0", "tp_size": "2"}
+    st_path = tmp_path / "layer-000-rank-0.safetensors"
+    save_file(raw, str(st_path), metadata=meta)
+
+    with safe_open(str(st_path), framework="pt", device="cpu") as fh:
+        ref = {k: fh.get_tensor(k).clone() for k in fh.keys()}
+        ref_meta = dict(fh.metadata() or {})
+
+    # 1. Default path (O_DIRECT on supported FS, buffered fallback on tmpfs) is bit-exact and isolates
+    #    non-stream allocations from stream buffer storage.
+    got, got_meta = tmx_mod._load_safetensors_direct_cpu(st_path, load_streams=True)
+    assert got_meta == ref_meta
+    assert set(got) == set(ref)
+    for k, expected in ref.items():
+        assert got[k].dtype == expected.dtype and got[k].shape == expected.shape
+        assert torch.equal(got[k], expected)
+    stream_ptr = got["w13_trellis_k2"].untyped_storage().data_ptr()
+    for small_key in ("gate_up_suh_fp16", "w13_scale_csf_exceptions", "down_svh_fp16"):
+        assert got[small_key].untyped_storage().data_ptr() != stream_ptr
+
+    # 2. Simulated tmpfs O_DIRECT open EINVAL fallback returns identical tensors.
+    real_open = os.open
+    o_direct = getattr(os, "O_DIRECT", 0)
+    if o_direct:
+        open_flags: list[int] = []
+
+        def _einval_on_open(p, flags, *args, **kwargs):
+            open_flags.append(flags)
+            if flags & o_direct:
+                raise OSError(errno.EINVAL, "Invalid argument")
+            return real_open(p, flags, *args, **kwargs)
+
+        monkeypatch.setattr(os, "open", _einval_on_open)
+        got_tmpfs, _ = tmx_mod._load_safetensors_direct_cpu(st_path, load_streams=True)
+        assert any(f & o_direct for f in open_flags) and any(not (f & o_direct) for f in open_flags)
+        for k, expected in ref.items():
+            assert torch.equal(got_tmpfs[k], expected)
+        monkeypatch.setattr(os, "open", real_open)
+
+        # 3. Simulated overlayfs/FUSE O_DIRECT read EINVAL fallback reopens buffered cleanly
+        #    (strips O_DIRECT in the mocked initial open so used_direct=True holds even on tmpfs).
+        real_preadv = os.preadv
+        pread_attempts = [0]
+        fuse_open_flags: list[int] = []
+
+        def _open_allow_direct(p, flags, *args, **kwargs):
+            fuse_open_flags.append(flags)
+            return real_open(p, flags & ~o_direct, *args, **kwargs)
+
+        def _einval_first_preadv(fd, bufs, offset):
+            pread_attempts[0] += 1
+            if pread_attempts[0] == 1:
+                raise OSError(errno.EINVAL, "Invalid argument")
+            return real_preadv(fd, bufs, offset)
+
+        with monkeypatch.context() as mp:
+            mp.setattr(os, "open", _open_allow_direct)
+            mp.setattr(os, "preadv", _einval_first_preadv)
+            got_fuse, _ = tmx_mod._load_safetensors_direct_cpu(st_path, load_streams=True)
+        assert len(fuse_open_flags) == 2
+        assert bool(fuse_open_flags[0] & o_direct)
+        assert not (fuse_open_flags[1] & o_direct)
+        assert pread_attempts[0] >= 2
+        for k, expected in ref.items():
+            assert torch.equal(got_fuse[k], expected)
+
+    # 4. Non-POSIX safe_open anonymous fallback returns independent cloned tensors.
+    got_fallback, got_fb_meta = tmx_mod._load_safetensors_via_safe_open_anon(st_path, load_streams=True)
+    assert got_fb_meta == ref_meta
+    for k, expected in ref.items():
+        assert torch.equal(got_fallback[k], expected)
+
+    # 5. load_streams=False skips reading the >1 MiB stream bank bytes from disk.
+    real_preadv = os.preadv
+    bytes_read = [0]
+
+    def _counting_preadv(fd, bufs, offset):
+        n = real_preadv(fd, bufs, offset)
+        bytes_read[0] += n
+        return n
+
+    monkeypatch.setattr(os, "preadv", _counting_preadv)
+    no_streams, _ = tmx_mod._load_safetensors_direct_cpu(st_path, load_streams=False)
+    monkeypatch.setattr(os, "preadv", real_preadv)
+    assert "w13_trellis_k2" not in no_streams
+    assert set(no_streams) == set(ref) - {"w13_trellis_k2"}
+    assert bytes_read[0] < ref["w13_trellis_k2"].nbytes // 2
+
+    # 6. Error during span read closes fd and releases mmap cleanly without leaking.
+    closed_fds: list[int] = []
+    opened_fds: list[int] = []
+    real_open = os.open
+    real_close = os.close
+    real_preadv = os.preadv
+
+    def _track_open(p, flags, *a, **kw):
+        fd = real_open(p, flags, *a, **kw)
+        opened_fds.append(fd)
+        return fd
+
+    def _track_close(fd):
+        closed_fds.append(fd)
+        return real_close(fd)
+
+    read_calls = [0]
+
+    def _fail_second_read(fd, bufs, offset):
+        read_calls[0] += 1
+        if read_calls[0] >= 2:
+            raise OSError(errno.EIO, "simulated I/O error")
+        return real_preadv(fd, bufs, offset)
+
+    monkeypatch.setattr(os, "open", _track_open)
+    monkeypatch.setattr(os, "close", _track_close)
+    monkeypatch.setattr(os, "preadv", _fail_second_read)
+    with pytest.raises(OSError, match="simulated I/O error"):
+        tmx_mod._load_safetensors_direct_cpu(st_path, load_streams=True)
+    assert set(opened_fds).issubset(set(closed_fds))
+
+
+def test_direct_safetensors_loader_no_double_close_on_buffered_reopen_failure(tmp_path, monkeypatch):
+    """Failed buffered reopen after O_DIRECT preadv EINVAL propagates the open error and closes the fd once."""
+    import errno
+    import os
+
+    import hyperflare_recipes.recipes.deepseek41.trellismx as tmx_mod
+
+    o_direct = getattr(os, "O_DIRECT", 0)
+    if os.name != "posix" or not hasattr(os, "preadv") or not o_direct:
+        pytest.skip("requires POSIX os.preadv and os.O_DIRECT")
+
+    st_path = tmp_path / "layer-000-rank-0.safetensors"
+    save_file({"gate_up_suh_fp16": torch.zeros((16,), dtype=torch.float16)}, str(st_path))
+
+    real_open = os.open
+    real_close = os.close
+    opened_fds: list[int] = []
+    closed_fds: list[int] = []
+    open_flags: list[int] = []
+
+    def _open_then_enoent(p, flags, *args, **kwargs):
+        open_flags.append(flags)
+        if flags & o_direct:
+            fd = real_open(p, flags & ~o_direct, *args, **kwargs)
+            opened_fds.append(fd)
+            return fd
+        raise OSError(errno.ENOENT, "No such file")
+
+    def _einval_preadv(_fd, _bufs, _offset):
+        raise OSError(errno.EINVAL, "Invalid argument")
+
+    def _track_close(fd):
+        closed_fds.append(fd)
+        return real_close(fd)
+
+    monkeypatch.setattr(os, "open", _open_then_enoent)
+    monkeypatch.setattr(os, "preadv", _einval_preadv)
+    monkeypatch.setattr(os, "close", _track_close)
+
+    with pytest.raises(OSError) as exc_info:
+        tmx_mod._load_safetensors_direct_cpu(st_path, load_streams=True)
+
+    assert exc_info.value.errno == errno.ENOENT
+    assert len(open_flags) == 2
+    assert bool(open_flags[0] & o_direct) and not (open_flags[1] & o_direct)
+    assert len(opened_fds) == 1
+    assert closed_fds == opened_fds
+
+
+def test_direct_safetensors_loader_misaligned_weight_bank_clones_cleanly(tmp_path, monkeypatch):
+    """A weight-bank tensor at an odd byte offset executes the misaligned clone path without pinning its span mmap."""
+    import json
+    import mmap
+    import os
+
+    import hyperflare_recipes.recipes.deepseek41.trellismx as tmx_mod
+
+    if os.name != "posix" or not hasattr(os, "preadv") or not hasattr(mmap, "MAP_ANONYMOUS"):
+        pytest.skip("requires POSIX os.preadv and MAP_ANONYMOUS")
+
+    gen = torch.Generator().manual_seed(456)
+    expected_prefix = torch.randint(0, 256, (137,), generator=gen, dtype=torch.uint8)
+    expected_k2 = torch.randint(-32768, 32768, (32,), generator=gen, dtype=torch.int16)
+    prefix_bytes = expected_prefix.numpy().tobytes()
+    k2_bytes = expected_k2.numpy().tobytes()
+    assert len(prefix_bytes) == 137 and len(k2_bytes) == 64
+
+    header_obj = {
+        "__metadata__": {"schema": "misaligned-test"},
+        "prefix_u8": {"dtype": "U8", "shape": [137], "data_offsets": [0, 137]},
+        "w13_trellis_k2": {"dtype": "I16", "shape": [32], "data_offsets": [137, 137 + 64]},
+    }
+    header_bytes = json.dumps(header_obj, separators=(",", ":")).encode("utf-8")
+    pad = (-len(header_bytes)) % 8
+    header_bytes += b" " * pad
+    assert (8 + len(header_bytes)) % 8 == 0
+
+    st_path = tmp_path / "misaligned-layer-000-rank-0.safetensors"
+    st_path.write_bytes(len(header_bytes).to_bytes(8, "little") + header_bytes + prefix_bytes + k2_bytes)
+
+    real_mmap = mmap.mmap
+    created_mmaps: list[mmap.mmap] = []
+
+    def _tracking_mmap(*args, **kwargs):
+        mm = real_mmap(*args, **kwargs)
+        created_mmaps.append(mm)
+        return mm
+
+    monkeypatch.setattr(tmx_mod.mmap, "mmap", _tracking_mmap)
+
+    got, meta = tmx_mod._load_safetensors_direct_cpu(st_path, load_streams=True)
+
+    assert meta == {"schema": "misaligned-test"}
+    assert torch.equal(got["prefix_u8"], expected_prefix)
+    assert got["w13_trellis_k2"].dtype == torch.int16
+    assert got["w13_trellis_k2"].shape == (32,)
+    assert torch.equal(got["w13_trellis_k2"], expected_k2)
+    assert got["w13_trellis_k2"].untyped_storage().data_ptr() % 2 == 0
+    assert got["w13_trellis_k2"].untyped_storage().data_ptr() != got["prefix_u8"].untyped_storage().data_ptr()
+    # Every anonymous mmap (header and span) must be closed because the misaligned weight bank was cloned.
+    assert len(created_mmaps) >= 2
+    assert all(mm.closed for mm in created_mmaps)
+
+
+def test_direct_safetensors_loader_rejects_malformed_layout_and_metadata(tmp_path):
+    """Direct safetensors reader matches safe_open layout and __metadata__ validation invariants."""
+    import json
+    import mmap
+    import os
+
+    import hyperflare_recipes.recipes.deepseek41.trellismx as tmx_mod
+
+    if os.name != "posix" or not hasattr(os, "preadv") or not hasattr(mmap, "MAP_ANONYMOUS"):
+        pytest.skip("requires POSIX os.preadv and MAP_ANONYMOUS")
+
+    def _write_raw_st(name: str, header_obj: dict[str, object], payload: bytes) -> Path:
+        raw_hdr = json.dumps(header_obj, separators=(",", ":")).encode("utf-8")
+        p = tmp_path / name
+        p.write_bytes(len(raw_hdr).to_bytes(8, "little") + raw_hdr + payload)
+        return p
+
+    # 1. Overlapping tensor data_offsets are rejected (both load_streams=True and False).
+    overlap_path = _write_raw_st(
+        "overlap.safetensors",
+        {
+            "a": {"dtype": "U8", "shape": [2], "data_offsets": [0, 2]},
+            "b": {"dtype": "U8", "shape": [2], "data_offsets": [0, 2]},
+        },
+        b"\x01\x02",
+    )
+    with pytest.raises(ValueError, match="data_offsets layout"):
+        tmx_mod._load_safetensors_direct_cpu(overlap_path, load_streams=True)
+
+    # 2. Overlapping unselected weight-bank tensor is still rejected when load_streams=False.
+    overlap_stream_path = _write_raw_st(
+        "overlap_stream.safetensors",
+        {
+            "meta_u8": {"dtype": "U8", "shape": [2], "data_offsets": [0, 2]},
+            "w13_trellis_k2": {"dtype": "U8", "shape": [2], "data_offsets": [1, 3]},
+        },
+        b"\x01\x02\x03",
+    )
+    with pytest.raises(ValueError, match="data_offsets layout"):
+        tmx_mod._load_safetensors_direct_cpu(overlap_stream_path, load_streams=False)
+
+    # 3. Uncovered gaps and trailing bytes are rejected.
+    gap_path = _write_raw_st(
+        "gap.safetensors",
+        {
+            "a": {"dtype": "U8", "shape": [2], "data_offsets": [0, 2]},
+            "b": {"dtype": "U8", "shape": [2], "data_offsets": [4, 6]},
+        },
+        b"\x01\x02\x00\x00\x03\x04",
+    )
+    with pytest.raises(ValueError, match="data_offsets layout"):
+        tmx_mod._load_safetensors_direct_cpu(gap_path, load_streams=True)
+
+    trailing_path = _write_raw_st(
+        "trailing.safetensors",
+        {"a": {"dtype": "U8", "shape": [2], "data_offsets": [0, 2]}},
+        b"\x01\x02\x00\x00",
+    )
+    with pytest.raises(ValueError, match="incomplete safetensors payload"):
+        tmx_mod._load_safetensors_direct_cpu(trailing_path, load_streams=True)
+
+    # 4. Zero-byte tensor placed inside another tensor's byte range is rejected,
+    #    while zero-byte tensors on valid boundaries succeed cleanly.
+    zero_inside_path = _write_raw_st(
+        "zero_inside.safetensors",
+        {
+            "a": {"dtype": "U8", "shape": [4], "data_offsets": [0, 4]},
+            "z": {"dtype": "U8", "shape": [0], "data_offsets": [2, 2]},
+        },
+        b"\x01\x02\x03\x04",
+    )
+    with pytest.raises(ValueError, match="data_offsets layout"):
+        tmx_mod._load_safetensors_direct_cpu(zero_inside_path, load_streams=True)
+
+    zero_ok_path = _write_raw_st(
+        "zero_ok.safetensors",
+        {
+            "z0": {"dtype": "U8", "shape": [0], "data_offsets": [0, 0]},
+            "a": {"dtype": "U8", "shape": [2], "data_offsets": [0, 2]},
+            "z1": {"dtype": "U8", "shape": [0], "data_offsets": [2, 2]},
+        },
+        b"\x07\x08",
+    )
+    got_zero, _ = tmx_mod._load_safetensors_direct_cpu(zero_ok_path, load_streams=True)
+    assert got_zero["z0"].numel() == 0 and got_zero["z1"].numel() == 0
+    assert torch.equal(got_zero["a"], torch.tensor([7, 8], dtype=torch.uint8))
+
+    # 5. Non-string __metadata__ values or non-mapping __metadata__ are rejected.
+    bad_meta_val = _write_raw_st(
+        "bad_meta_val.safetensors",
+        {
+            "__metadata__": {"tp_size": 2},
+            "a": {"dtype": "U8", "shape": [2], "data_offsets": [0, 2]},
+        },
+        b"\x01\x02",
+    )
+    with pytest.raises(ValueError, match="__metadata__"):
+        tmx_mod._load_safetensors_direct_cpu(bad_meta_val, load_streams=True)
+
+    bad_meta_type = _write_raw_st(
+        "bad_meta_type.safetensors",
+        {
+            "__metadata__": ["not", "a", "mapping"],
+            "a": {"dtype": "U8", "shape": [2], "data_offsets": [0, 2]},
+        },
+        b"\x01\x02",
+    )
+    with pytest.raises(ValueError, match="__metadata__"):
+        tmx_mod._load_safetensors_direct_cpu(bad_meta_type, load_streams=True)
+
+    # 6. Valid safetensors dtype on a skipped stream tensor succeeds when load_streams=False.
+    skipped_fnuz_path = _write_raw_st(
+        "skipped_fnuz.safetensors",
+        {
+            "meta_u8": {"dtype": "U8", "shape": [2], "data_offsets": [0, 2]},
+            "w13_trellis_k2": {"dtype": "F8_E4M3FNUZ", "shape": [2], "data_offsets": [2, 4]},
+        },
+        b"\x05\x06\xaa\xbb",
+    )
+    got_skipped, _ = tmx_mod._load_safetensors_direct_cpu(skipped_fnuz_path, load_streams=False)
+    assert set(got_skipped) == {"meta_u8"}
+    assert torch.equal(got_skipped["meta_u8"], torch.tensor([5, 6], dtype=torch.uint8))
+
+    # 7. Oversized shape dimensions (>= 2**64) and left-to-right usize multiplication overflow
+    #    before a zero dimension match safetensors.safe_open 1:1.
+    oversized_dim_path = _write_raw_st(
+        "oversized_dim.safetensors",
+        {
+            "meta_u8": {"dtype": "U8", "shape": [2], "data_offsets": [0, 2]},
+            "w13_trellis_k2": {
+                "dtype": "U8",
+                "shape": [0, 1 << 64],
+                "data_offsets": [2, 2],
+            },
+        },
+        b"\x05\x06",
+    )
+    with pytest.raises(ValueError, match="invalid safetensors metadata"):
+        tmx_mod._load_safetensors_direct_cpu(oversized_dim_path, load_streams=False)
+
+    overflow_prod_path = _write_raw_st(
+        "overflow_prod.safetensors",
+        {
+            "meta_u8": {"dtype": "U8", "shape": [2], "data_offsets": [0, 2]},
+            "w13_trellis_k2": {
+                "dtype": "U8",
+                "shape": [1 << 62, 4, 0],
+                "data_offsets": [2, 2],
+            },
+        },
+        b"\x05\x06",
+    )
+    with pytest.raises(ValueError, match="shape overflow"):
+        tmx_mod._load_safetensors_direct_cpu(overflow_prod_path, load_streams=False)
+
+    zero_before_large_path = _write_raw_st(
+        "zero_before_large.safetensors",
+        {
+            "meta_u8": {"dtype": "U8", "shape": [2], "data_offsets": [0, 2]},
+            "w13_trellis_k2": {
+                "dtype": "U8",
+                "shape": [0, 1 << 61],
+                "data_offsets": [2, 2],
+            },
+        },
+        b"\x05\x06",
+    )
+    got_zero_large, _ = tmx_mod._load_safetensors_direct_cpu(
+        zero_before_large_path, load_streams=False
+    )
+    assert torch.equal(got_zero_large["meta_u8"], torch.tensor([5, 6], dtype=torch.uint8))
+
+
+def test_load_ds41_trellis_experts_cuda_parity_and_tamper_detection(tmp_path):
+    """Real CUDA parity check: load_ds41_trellis_experts matches reference P8 + prepare_trellismx_experts
+    bit-for-bit, leaves zero file mmap VMAs pinned, handles TP=2->TP=1 reshard, and rejects tampered sha256."""
+    import hashlib
+    import os
+
+    if os.environ.get("FLARE_RUN_CUDA_TESTS") != "1" or not torch.cuda.is_available():
+        pytest.skip("requires FLARE_RUN_CUDA_TESTS=1 and a CUDA GPU")
+
+    from b12x.moe._shared.p8.rates import PAIR_MIX_INCREMENT, PAIR_MIX_MULTIPLIER
+    from b12x.moe.fused_moe.trellismx import prepare_trellismx_experts
+    from b12x.moe.fused_moe.trellismx_p8 import (
+        attach_trellismx_p8_runtime,
+        trellismx_p8_attachment,
+        verify_trellismx_p8_attachment,
+    )
+    from b12x.moe.fused_moe.trellismx_p8_runtime import P8NativeTPMoE, P8TensorSource, in_tree_p8_backend
+    from safetensors import safe_open
+    from hyperflare_recipes.recipes.deepseek41.trellismx import (
+        ds41_inline_csf_options,
+        load_ds41_trellis_experts,
+    )
+
+    experts, hidden, local_inter = 4, 512, 256
+    sub, layers = _write_synthetic_sidecar_dir(
+        tmp_path, tp_size=2, num_layers=1, experts=experts, hidden=hidden, local_inter=local_inter, seed=19,
+    )
+    for tp2_rank, plain in enumerate(layers[0]):
+        p = sub / f"layer-000-rank-{tp2_rank}.safetensors"
+        with safe_open(str(p), framework="pt", device="cpu") as fh:
+            meta = dict(fh.metadata() or {})
+            payload = {k: fh.get_tensor(k).clone() for k in fh.keys()}
+        payload["coupled_sign_draw_u8"].fill_(1)
+        meta.update(
+            law="procedural-npk",
+            alphabet="e4m3",
+            compander_scale="2.0",
+            scale="ue8m0-k32",
+            pair_mix_multiplier=str(PAIR_MIX_MULTIPLIER),
+            pair_mix_increment=str(PAIR_MIX_INCREMENT),
+            rate_assignment_sha256=hashlib.sha256(payload["expert_rate_u8"].numpy()).hexdigest(),
+            experts_k2="1",
+            experts_p25="1",
+            experts_k3="1",
+            experts_k4="1",
+            slice_begin=str(tp2_rank * local_inter),
+            slice_end=str((tp2_rank + 1) * local_inter),
+        )
+        for k, v in payload.items():
+            meta[f"sha256_{k}"] = hashlib.sha256(
+                memoryview(v.contiguous().reshape(-1).view(torch.uint8).numpy())
+            ).hexdigest()
+        meta["sha256_w13_scale_ue8m0"] = hashlib.sha256(
+            memoryview(plain["s13"].contiguous().numpy())
+        ).hexdigest()
+        meta["sha256_w2_scale_ue8m0"] = hashlib.sha256(
+            memoryview(plain["s2"].contiguous().numpy())
+        ).hexdigest()
+        save_file(payload, str(p), metadata=meta)
+
+    device = torch.device("cuda", 0)
+    src_tp2 = resolve_trellismx_source(tmp_path, world_size=2, num_layers=1)
+    assert src_tp2 is not None
+    attached = load_ds41_trellis_experts(
+        src_tp2,
+        layer=0,
+        rank=0,
+        world_size=2,
+        hidden_size=hidden,
+        global_intermediate_size=2 * local_inter,
+        num_experts=experts,
+        top_k=2,
+        swiglu_limit=10.0,
+        device=device,
+    )
+    verify_trellismx_p8_attachment(attached)
+
+    # Confirm zero pinned file mmap VMAs for the loaded sidecar.
+    p0 = sub / "layer-000-rank-0.safetensors"
+    maps_path = Path("/proc/self/maps")
+    if maps_path.is_file():
+        assert not any(str(p0) in line for line in maps_path.read_text().splitlines())
+
+    # Compare every persistent runtime tensor bit-for-bit against independent safe_open reference.
+    with safe_open(str(p0), framework="pt", device="cpu") as fh:
+        ref_meta = dict(fh.metadata() or {})
+        ref_cpu = {k: fh.get_tensor(k).clone() for k in fh.keys()}
+    ref_rt = P8NativeTPMoE(
+        P8TensorSource(ref_cpu, ref_meta),
+        layer=0, tp_rank=0, world_size=2, device=device,
+        topk=2, hidden=hidden, intermediate=local_inter, swiglu_limit=10.0,
+        options=ds41_inline_csf_options(local_intermediate=local_inter),
+    )
+    ref_dev = {k: v.to(device=device) for k, v in ref_cpu.items()}
+    ref_prep = prepare_trellismx_experts(
+        ref_dev, ref_meta,
+        num_experts=experts, hidden_size=hidden, intermediate_size=local_inter,
+        top_k=2, device=device, global_intermediate_size=2 * local_inter, verify_sha256=True,
+    )
+    ref_attached = attach_trellismx_p8_runtime(ref_prep, ref_rt, backend=in_tree_p8_backend())
+    got_rt = trellismx_p8_attachment(attached).runtime
+    for attr in (
+        "w13_stream", "w2_stream", "w13_sfb", "w2_sfb", "scale_component_packed",
+        "expert_rate", "w13_expert_base_upload", "w2_expert_base",
+    ):
+        assert torch.equal(getattr(got_rt, attr), getattr(ref_rt, attr)), f"mismatch on {attr}"
+    assert got_rt.sidecar_manifest_sha256 == src_tp2.manifest_sha256
+    del ref_attached, ref_prep, ref_rt, ref_dev, attached
+
+    # Confirm TP=2 -> TP=1 reshard path succeeds on CUDA and passes attachment verification.
+    src_tp1 = resolve_trellismx_source(tmp_path, world_size=1, num_layers=1)
+    assert src_tp1 is not None and src_tp1.needs_tp2_reshard
+    attached_tp1 = load_ds41_trellis_experts(
+        src_tp1,
+        layer=0,
+        rank=0,
+        world_size=1,
+        hidden_size=hidden,
+        global_intermediate_size=2 * local_inter,
+        num_experts=experts,
+        top_k=2,
+        swiglu_limit=10.0,
+        device=device,
+    )
+    verify_trellismx_p8_attachment(attached_tp1)
+    del attached_tp1
+
+    # Tamper one byte of w13_trellis_k2 on disk while keeping old metadata sha256 -> must raise ValueError.
+    with safe_open(str(p0), framework="pt", device="cpu") as fh:
+        tamper_meta = dict(fh.metadata() or {})
+        tamper_tensors = {k: fh.get_tensor(k).clone() for k in fh.keys()}
+    tamper_tensors["w13_trellis_k2"].reshape(-1)[0] ^= 1
+    save_file(tamper_tensors, str(p0), metadata=tamper_meta)
+    with pytest.raises(ValueError, match=r"TrellisMX w13_trellis_k2 sha256 .* does not match"):
+        load_ds41_trellis_experts(
+            src_tp2,
+            layer=0,
+            rank=0,
+            world_size=2,
+            hidden_size=hidden,
+            global_intermediate_size=2 * local_inter,
+            num_experts=experts,
+            top_k=2,
+            swiglu_limit=10.0,
+            device=device,
+        )

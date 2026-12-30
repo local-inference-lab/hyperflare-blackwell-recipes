@@ -113,12 +113,14 @@ matching the official `generation_config.json` and model card).
   (`bf16kv`, `llm-bf16kv-bf16vit`, `llm-fp8kv-bf16vit`, `all-head-bf16kv-bf16vit`,
   `all-head-fp8kv-bf16vit`, `all-head-bf16kv-fp8attn`, `all-head-fp8kv-fp8attn`,
   `all-head-bf16kv-fp8vit`, `all-head-fp8kv-fp8vit`, `llm-only`) select explicit
-  MXFP8 weight planes, FP8 KV cache, and SM120 FP8-TMA ViT ragged attention
+  MXFP8 weight planes, FP8 KV cache, and SM120/SM121 FP8-TMA ViT ragged attention
   (`compile_sm120_fmha_fp8_ragged_kernel` with calibrated static scales
   `RADIO_FP8_QK_SCALE=2.0` / `RADIO_FP8_V_SCALE=4.0`, dynamic-range bounds
   `|Q|, |K| <= 224.0` and `|V| <= 112.0`).
 - **Qualification:** Qualified at TP1 on SM120 (RTX PRO 6000 Blackwell) across
   Layer 1 CPU tests, Layer 2 CUDA kernel/megakernel clamp and real-checkpoint
   parity tests, 69-graph `qualify/disposable_replay.py` sentinel replay, and
-  Layer 3 `ignition export` + live `flare run` document OCR serving. SM103 and
-  SM121 have not been qualified yet.
+  Layer 3 `ignition export` + live `flare run` document OCR serving. On SM121
+  (GB10), Layer 2 CUDA kernel, megakernel clamp, and FP8-TMA ViT `CUDAGraph`
+  parity tests pass; Layer 3 `ignition export` and live `flare run` on SM121
+  and SM103 remain open in [docs/TODO.txt](../TODO.txt).

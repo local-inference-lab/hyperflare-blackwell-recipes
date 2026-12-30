@@ -109,7 +109,7 @@ def compile_vec_residual_mix(payload, tactic, ordinal):
             Int64(query.hidden),
             Int32(1),
             Int32(1),
-            current_cuda_stream(),
+            current_cuda_stream(ordinal),
             compile_spec=KernelCompileSpec.from_key("flare.inkling2_vec_residual_mix", 3, key),
         )
     return dict(vec=raw)
@@ -129,26 +129,30 @@ class VecResidualMixState:
 
         tokens = int(last.shape[0])
         query_rows = int(queries.shape[0])
-        run_compiled(
-            self.programs["vec"],
-            (
-                make_ptr(BFloat16, blocks.data_ptr(), cute.AddressSpace.gmem, assumed_align=16),
-                make_ptr(BFloat16, last.data_ptr(), cute.AddressSpace.gmem, assumed_align=16),
-                make_ptr(BFloat16, addend.data_ptr(), cute.AddressSpace.gmem, assumed_align=16),
-                make_ptr(Float32, queries.data_ptr(), cute.AddressSpace.gmem, assumed_align=16),
-                make_ptr(Float32, weight.data_ptr(), cute.AddressSpace.gmem, assumed_align=16),
-                make_ptr(BFloat16, output.data_ptr(), cute.AddressSpace.gmem, assumed_align=16),
-                Int64(blocks.stride(0)),
-                Int64(blocks.stride(1)),
-                Int64(last.stride(0)),
-                Int64(addend.stride(0)),
-                Int64(output.stride(0)),
-                Int64(output.stride(1)),
-                Int32(tokens),
-                Int32(query_rows),
-                current_cuda_stream(),
-            ),
-        )
+        target = torch.device(output.device)
+        if target.type != "cuda":
+            raise ValueError(f"inkling2_vec_residual_mix requires CUDA tensors, got {target!r}")
+        with torch.cuda.device(target):
+            run_compiled(
+                self.programs["vec"],
+                (
+                    make_ptr(BFloat16, blocks.data_ptr(), cute.AddressSpace.gmem, assumed_align=16),
+                    make_ptr(BFloat16, last.data_ptr(), cute.AddressSpace.gmem, assumed_align=16),
+                    make_ptr(BFloat16, addend.data_ptr(), cute.AddressSpace.gmem, assumed_align=16),
+                    make_ptr(Float32, queries.data_ptr(), cute.AddressSpace.gmem, assumed_align=16),
+                    make_ptr(Float32, weight.data_ptr(), cute.AddressSpace.gmem, assumed_align=16),
+                    make_ptr(BFloat16, output.data_ptr(), cute.AddressSpace.gmem, assumed_align=16),
+                    Int64(blocks.stride(0)),
+                    Int64(blocks.stride(1)),
+                    Int64(last.stride(0)),
+                    Int64(addend.stride(0)),
+                    Int64(output.stride(0)),
+                    Int64(output.stride(1)),
+                    Int32(tokens),
+                    Int32(query_rows),
+                    current_cuda_stream(target),
+                ),
+            )
 
 
 @torch.library.custom_op("flare::inkling2_vec_residual_mix", mutates_args=("output",))

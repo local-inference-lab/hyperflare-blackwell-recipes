@@ -97,10 +97,19 @@ independently without a shared model framework:
     `split_down_pre_route` and `split_down_post_route` when `split_down=True`)
     via cold-L2 `race_compositions` once per unique `(hidden, sh_intermediate,
     routed_signature, rows, active_sms)` and materialized child-plan cohort
-    when autotuning is enabled (`nemotron_h` and `glm53` wire this after
+    when autotuning is enabled (`deepseek4`, `deepseek41`, `ergo`, `glm53`,
+    `glm54`, `minimax_m3`, `nemotron_h`, `qwen38`, and `step5` wire this after
     `session.tune()`, while `--autotune-effort off` keeps conservative defaults
-    with zero extra compilation; DeepSeek V4.1 retains its static split-down
-    and 1–4 / 5–64 / 65–128 row crossovers pending follow-up wiring).
+    with zero extra compilation).
+  - DeepSeek V4.1 tunes standard FFNs with stream overlap through 128 physical
+    rows in decode, verify, draft, and overlap-enabled CUDA prefill. Decode,
+    verify, and draft include both split-down orders through 16 rows when RoCE
+    L2 prefetch is enabled. Split mHC supplies MXFP8 expert inputs when the
+    selected plan accepts them. Uncompiled decoders, offloaded or hot-mapped
+    experts, and experts prepared with explicit input scales keep their
+    default schedules. Standard FFNs run serially above 128 rows or without
+    overlap. Row-sharded DMA and RoCE prefill, pipelined FFNs, and persistent
+    decode use separate execution paths outside the tuner.
   - `mhc.py` (`PreparedMHC`) supports fused post/pre hyperconnection mixing;
     `vocabulary.py` (`PreparedVocabularyProjection`) shards contiguous
     vocabulary partitions across TP ranks before designated-rank sampling.
@@ -134,21 +143,26 @@ independently without a shared model framework:
   uncapped scalar for rank-2 v1 files.
   [Mistral 5](models/mistral.md#runtime-steering) applies schema-v2
   `post_o_proj` steering across all post-reduction dense residual writers in
-  each selected fused backbone block (`0..len(blocks)-1`). Declare the sidecar
+  each selected fused backbone block (`0..len(blocks)-1`).
+  [Muse Glimmer](models/gemma4-and-muse.md#muse_glimmer-muse-glimmer-15-30b-nvfp4)
+  applies schema-v2 `post_o_proj` steering to post-MLP block residual outputs
+  across selected layers (`0..51`). Declare the sidecar
   tensors as weights
   and include the file digest in target weight identity so a rebuild cannot
   reuse different directions from the same path.
   `grammar_delivery.py` (`attach_recipe_grammar_delivery`,
   `resolve_grammar_delivery`, `grammar_delivery_enabled`) sizes
   `max_packed_rows` across recipe speculative shape catalogs and attaches
-  asynchronous in-graph grammar delivery onto `DeviceRequestState`; single-rank
-  recipes that already allocate a `ReadinessTimings` table (such as `qwen38`
-  PLE/Tether PLE and `deepseek41` Engram) reserve a disjoint `readiness_interval`
-  for grammar readiness. Pass `shard=shard` uniformly across recipe bootstraps
-  so multi-rank exports (`shard.world_size > 1`) omit
-  `Execution.grammar_delivery` (and any extra readiness interval) and stay on
-  synchronous grammar delivery, matching Helios's single-rank
-  `grammar_delivery` topology contract.
+  asynchronous in-graph grammar delivery onto `DeviceRequestState` across
+  single-rank, single-host multi-rank TP (up to 16 local ranks), and multi-host
+  TP topologies; recipes that already allocate a `ReadinessTimings` table (such
+  as `qwen38` PLE/Tether PLE and `deepseek41` Engram) reserve a disjoint
+  `readiness_interval` for grammar readiness on every rank. Pass `shard=shard`
+  uniformly across recipe bootstraps so every tensor-parallel rank emits an
+  identical `Execution.grammar_delivery` descriptor and matching per-graph
+  flags for Helios's cross-rank topology validation (multi-rank cores
+  require Helios at or after `NVIDIA/hyperflare-inference#1364`, commit
+  `e3fd1a29`).
 - **Mixed rank catalogs during TP tuning:** When ranks hold unequal local
   catalogs on identical devices with matching scratch limits,
   `RecordedPreparationSession._mixed_tuning_batches` exchanges dependency-closed
@@ -157,9 +171,9 @@ independently without a shared model framework:
   or collective requests afterward while non-owning ranks still join completion
   and failure relays.
 - **Temporary lifetimes:** Prefer invocation-local tensors allocated in compiled
-  forwards over caller-owned scratch pools. Step, Muse, and MiMo retain
-  caller-owned graph-buffer pools whose cursors must reuse storage only after
-  the last consumer while keeping concurrent branches and draft context
+  forwards over caller-owned scratch pools. Ergo Parallax and Muse Glimmer
+  retain caller-owned graph-buffer pools whose cursors must reuse storage only
+  after the last consumer while keeping concurrent branches and draft context
   disjoint. Preserve model-specific retention boundaries (Qwen image validation
   before active metadata and prefill target residuals through feedback
   absorption; recurrent correction/compressor records through accepted-state
@@ -235,8 +249,9 @@ FLARE_TEST_TEMPLATE_DIR=/tmp/flare-test-templates \
 Comparative serving benchmarks against other runtimes must use exported cores
 through `flare run` (never `ignition debug-serve`). Within this repository, use:
 
-- **`ignition bench MODEL`:** Supported on `qwen3.8-27b`, `qwen3.5-2b`, `qwen3.5-4b`, and
-  `qwen3.5-9b` (`--prefill` only), `kimi-k3.1-pro`, and `nemotron-bolt-24gb`
+- **`ignition bench MODEL`:** Supported on `qwen3.8-27b`, `qwen3.5-9b`,
+  `qwen3.5-2b` (`--prefill` only), `qwen3.5-4b` (`--prefill` only),
+  `kimi-k3.1-pro`, and `nemotron-bolt-24gb`
   (`benchmark_world_sizes` on `Recipe`); times complete speculative rounds or
   `--prefill --prefill-chunk-size N` chunks with CUDA events without export or
   HTTP ([benchmark CLI](https://github.com/NVIDIA/hyperflare-inference/blob/main/docs/cli-design.md#gpu-graph-latency-benchmark)).

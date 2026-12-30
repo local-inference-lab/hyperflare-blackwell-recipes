@@ -261,7 +261,7 @@ def test_deepseek41_row_shard_dma_roce_and_ffn_gathered_steering(tmp_path: Path)
             if residual is not None:
                 self.saw_residual = True
                 return self.out + residual
-            return self.out
+            return self.out.clone()
 
     shared_mock = _ResidualShared(shared_fixed)
     ffn_stub = SimpleNamespace(
@@ -320,7 +320,7 @@ def test_deepseek41_row_shard_dma_roce_and_ffn_gathered_steering(tmp_path: Path)
             mode="decode",
             init_window_cache=lambda meta, dev: None,
             run_shard_qkv_q=lambda norm, **kw: (norm, norm, None),
-            run_shard_mla_wo=lambda q, wv, *a, half_idx=0, **kw: raw_att_a if half_idx == 0 else raw_att_b,
+            run_shard_mla_wo=lambda q, wv, *a, half_idx=0, **kw: (raw_att_a if half_idx == 0 else raw_att_b).clone(),
             run_half=lambda src, *a, half_idx=0, **kw: raw_att_a if half_idx == 0 else raw_att_b,
         )
         dma_stub = SimpleNamespace(
@@ -417,7 +417,7 @@ def test_deepseek41_row_shard_dma_roce_and_ffn_gathered_steering(tmp_path: Path)
             shared=roce_shared_mock,
             attention_hc=lambda src, *, pre_mix=None, pre_out=None: (src, src, src, src),
             attn_gather=lambda x: x,
-            attention=lambda norm, *a, **kw: (raw_roce_att, (), None),
+            attention=lambda norm, *a, **kw: (raw_roce_att.clone(), (), None),
             attention_reduce=lambda x: x,
             ffn_hc=lambda att, r, p, c, *, pre_mix=None, pre_out=None: (seen_roce_att.append(att) or (r, p, c, att)),
             _prepare_ffn_shard=lambda norm, mask, valid: (norm, norm),
@@ -1978,7 +1978,7 @@ def _make_qwen38_decoder_stub(
             self.rows_out = rows_out
             self.slice_indices = slice_indices
 
-        def start(self, x, *, dependencies=(), anchors=()):
+        def start(self, x, *, dependencies=(), anchors=(), clone=True):
             return x
 
         def finish(self, pending, dep, *, dependencies=()):
@@ -2053,7 +2053,7 @@ def _make_qwen38_decoder_stub(
     dec._tail_reductions = (_FakeCR(), _FakeCR())
     dec.row_shard_att_pack = tuple(SimpleNamespace(mode="bf16") for _ in dec.layers)
     dec.row_shard_ffn_pack = tuple("bf16" for _ in dec.layers)
-    dec._prepare_ffn_shard = lambda moe, mixed_shard: mixed_shard
+    dec._prepare_ffn_shard = lambda moe, mixed_shard, *, num_valid_tokens=None: mixed_shard
     dec._run_ffn_gathered = lambda moe, packed_full: torch.zeros((packed_full.shape[0], hidden_size), dtype=torch.bfloat16)
     dec.final_res_gather_a = _FakeCR(rows_out=half)
     dec.final_res_gather_b = _FakeCR(rows_out=half)

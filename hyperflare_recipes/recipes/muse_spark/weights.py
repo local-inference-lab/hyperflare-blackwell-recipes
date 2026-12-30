@@ -90,6 +90,14 @@ class MuseSparkWeightLoader(DirectWeightLoader):
     def _selected_names(self):
         return {n for n in super()._selected_names() if n.startswith(PREFIX + ".") or n == "lm_head.weight"}
 
+    def _load_small_tensors(self, specs):
+        if getattr(self, "_session", None) is not None:
+            self._require_open()
+            targets = tuple(self._queue_tensor(name, dtype=dtype) for name, dtype in specs)
+            self._session.flush()
+            return targets
+        return tuple(self.load_tensor(name, dtype=dtype) for name, dtype in specs)
+
     def load_layer(self, layer):
         c, shard = self.config.text, self.shard
         prefix = f"{PREFIX}.layers.{layer}"
@@ -101,16 +109,32 @@ class MuseSparkWeightLoader(DirectWeightLoader):
         qkv = self.load_linear_group(tuple(attn + "." + name + "_proj" for name in ("q", "k", "v", "gate")),
                                      row_ranges=((q0, q1), kv, kv, (q0, q1)))
         mlp = prefix + ".mlp"
-        def tensor(suffix, *, fp32=False):
-            return self.load_tensor(prefix + "." + suffix, dtype=torch.float32 if fp32 else None)
+        (
+            input_norm,
+            pre_feedforward_norm,
+            post_feedforward_norm,
+            attention_gate,
+            feedforward_gate,
+            router,
+            correction,
+            pre_expert_norm,
+            post_expert_norm,
+        ) = self._load_small_tensors((
+            (prefix + ".input_layernorm.weight", None),
+            (prefix + ".pre_feedforward_layernorm.weight", None),
+            (prefix + ".post_feedforward_layernorm.weight", None),
+            (prefix + ".post_attention_residual_gate.gate", torch.float32),
+            (prefix + ".post_feedforward_residual_gate.gate", torch.float32),
+            (prefix + ".mlp.gate.weight", None),
+            (prefix + ".mlp.gate.e_score_correction_bias", None),
+            (prefix + ".mlp.pre_expert_norm.weight", None),
+            (prefix + ".mlp.experts.post_expert_norm.weight", None),
+        ))
         return LayerWeights(qkv, self.load_linear(attn + ".o_proj", columns=(q0, q1)),
-            tensor("input_layernorm.weight"), tensor("pre_feedforward_layernorm.weight"),
-            tensor("post_feedforward_layernorm.weight"), tensor("post_attention_residual_gate.gate", fp32=True),
-            tensor("post_feedforward_residual_gate.gate", fp32=True), tensor("mlp.gate.weight"),
-            tensor("mlp.gate.e_score_correction_bias"),
+            input_norm, pre_feedforward_norm, post_feedforward_norm, attention_gate,
+            feedforward_gate, router, correction,
             self.load_linear(mlp + ".pre_expert_proj", rows=shard.partition(c["moe_hidden_size"], alignment=64)),
-            tensor("mlp.pre_expert_norm.weight"), self.load_experts(layer),
-            tensor("mlp.experts.post_expert_norm.weight"),
+            pre_expert_norm, self.load_experts(layer), post_expert_norm,
             self.load_linear(mlp + ".post_expert_proj", rows=shard.partition(c["hidden_size"], alignment=64)))
 
     def load_experts(self, layer, *, expert_ids=None):

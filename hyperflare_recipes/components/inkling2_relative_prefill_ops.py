@@ -235,12 +235,19 @@ class PreparedRelativePrefillAttention:
             )
         )
 
+        q_shape, q_dtype = tuple(query.shape), query.dtype
+        kc_shape = tuple(key_cache.shape)
+        bias_shape, bias_dtype = tuple(relative_logits.shape), relative_logits.dtype
+        gate_shape, gate_dtype = tuple(gate.shape), gate.dtype
+        sink_shape, sink_dtype = tuple(sink_2d.shape), sink_2d.dtype
+        gated_shape, gated_dtype = tuple(gated.shape), gated.dtype
+
         def benchmark(state):
             from b12x.attention.relative_prefill._preparation import scratch_specs
 
             def inputs():
-                b_q = torch.zeros_like(query)
-                total_q = int(query.shape[0])
+                b_q = torch.empty(q_shape, dtype=q_dtype, device=device).normal_(std=0.2)
+                total_q = int(q_shape[0])
                 active = min(batch, total_q)
                 per = max(1, total_q // active)
                 b_cu = torch.zeros((batch + 1,), dtype=torch.int32, device=device)
@@ -250,9 +257,9 @@ class PreparedRelativePrefillAttention:
                 if active < batch:
                     b_cu[active + 1 :] = active * per
                 if is_window:
-                    staged_cap = int(key_cache.shape[1])
+                    staged_cap = int(kc_shape[1])
                     b_kc = torch.zeros(
-                        (batch, staged_cap, key_cache.shape[2], key_cache.shape[3]),
+                        (batch, staged_cap, kc_shape[2], kc_shape[3]),
                         dtype=torch.float8_e4m3fn,
                         device=device,
                     )
@@ -264,7 +271,7 @@ class PreparedRelativePrefillAttention:
                 else:
                     b_pages = max(2, (per + page_size - 1) // page_size)
                     b_kc = torch.zeros(
-                        (b_pages, page_size, key_cache.shape[2], key_cache.shape[3]),
+                        (b_pages, page_size, kc_shape[2], kc_shape[3]),
                         dtype=torch.float8_e4m3fn,
                         device=device,
                     )
@@ -277,11 +284,11 @@ class PreparedRelativePrefillAttention:
                     )
                     b_lengths = torch.zeros((batch,), dtype=torch.int32, device=device)
                     b_lengths[:active] = per
-                b_bias = torch.zeros_like(relative_logits)
-                b_gate = torch.zeros_like(gate)
-                b_sink = torch.zeros_like(sink_2d)
-                b_gated = torch.empty_like(gated)
-                return dict(
+                b_bias = torch.zeros(bias_shape, dtype=bias_dtype, device=device)
+                b_gate = torch.empty(gate_shape, dtype=gate_dtype, device=device).normal_(std=0.2)
+                b_sink = torch.zeros(sink_shape, dtype=sink_dtype, device=device)
+                b_gated = torch.empty(gated_shape, dtype=gated_dtype, device=device)
+                operands = dict(
                     q=b_q,
                     k_cache=b_kc,
                     v_cache=b_vc,
@@ -293,8 +300,9 @@ class PreparedRelativePrefillAttention:
                     sink=b_sink,
                     gated=b_gated,
                 )
+                return operands, b_q.clone()
 
-            operands = benchmark_resource(session, ("inkling2_relative_prefill", name), inputs)
+            operands, seed = benchmark_resource(session, ("inkling2_relative_prefill", name), inputs)
             specs = scratch_specs(state.query, state.config, device)
             sc = resolve_scratch(specs, workspace)
             binding = state.bind(
@@ -303,7 +311,8 @@ class PreparedRelativePrefillAttention:
             return PreparedCall(
                 run=lambda: state.run(binding),
                 output=operands["gated"],
-                owners=(*prime_owners(workspace, sc, binding), operands),
+                produce=lambda: operands["q"].copy_(seed),
+                owners=(*prime_owners(workspace, sc, binding), operands, seed),
             )
 
         declare(

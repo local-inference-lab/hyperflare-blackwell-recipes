@@ -18,6 +18,7 @@ import torch
 import torch.nn.functional as F
 
 from hyperflare_recipes.components.collectives import PreparedAllReduce
+from hyperflare_recipes.components.lcm_partitions import partition_2d
 from hyperflare_recipes.components.linear import UnquantizedProjection
 from hyperflare_recipes.components.mlp import MLPScratch, PreparedMLP
 from hyperflare_recipes.components.parallel import TensorParallelShard
@@ -31,7 +32,13 @@ from ignition.preparation.persistent import (
     persistent_copy,
     persistent_empty,
 )
-from ignition.preparation.rebuild_manifest import weight_container
+from ignition.preparation.rebuild_manifest import (
+    Opaque,
+    Replicated,
+    annotate_partition,
+    partition_dim1,
+    weight_container,
+)
 from ignition.preparation.tensor_metadata import record_numeric_tensor
 
 VISION_WEIGHT_PREFIXES: tuple[str, ...] = (
@@ -1486,7 +1493,72 @@ class ReferencePixtralVisionModel:
         return output
 
 
+def annotate_pixtral_vision_weights(
+    vision: PixtralVisionWeights,
+    *,
+    lcm_shards: int | None,
+) -> None:
+    """Attach generic LCM shard partition descriptors to every declared Pixtral vision weight tensor."""
+    shard = vision.shard
+    if lcm_shards is None or lcm_shards <= 1 or lcm_shards % shard.world_size != 0:
+        return
+    spec = vision.spec
+    world = shard.world_size
+    atoms_per_rank = lcm_shards // world
+    my_shards = tuple(range(shard.rank * atoms_per_rank, (shard.rank + 1) * atoms_per_rank))
+    count = len(my_shards)
+    replicated = Replicated()
+    opaque = Opaque()
+
+    for tensor in (
+        vision.patch_conv,
+        vision.ln_pre,
+        vision.pre_mm_projector_norm,
+        vision.patch_merger,
+        vision.adapter_w_in,
+        vision.adapter_w_out,
+    ):
+        annotate_partition(tensor, replicated)
+
+    h = spec.hidden_size
+    local_h = h // world
+    local_m = spec.intermediate_size // world
+    attn_ok = (
+        spec.num_attention_heads % lcm_shards == 0
+        and local_h * world == h
+        and local_h % count == 0
+    )
+    mlp_ok = (
+        spec.intermediate_size % lcm_shards == 0
+        and local_m * world == spec.intermediate_size
+        and local_m % count == 0
+    )
+
+    for layer in vision.layers:
+        annotate_partition(layer.attention_norm, replicated)
+        annotate_partition(layer.ffn_norm, replicated)
+        if attn_ok and layer.qkv.is_contiguous() and tuple(layer.qkv.shape) == (3 * local_h, h):
+            annotate_partition(layer.qkv, partition_2d(layer.qkv, lcm_shards, my_shards, outer_rows=3))
+        else:
+            annotate_partition(layer.qkv, opaque)
+        if attn_ok and layer.wo.is_contiguous() and tuple(layer.wo.shape) == (h, local_h):
+            annotate_partition(layer.wo, partition_dim1(layer.wo, lcm_shards, my_shards))
+        else:
+            annotate_partition(layer.wo, opaque)
+        gate_up = layer.mlp.gate_up
+        if mlp_ok and gate_up.is_contiguous() and tuple(gate_up.shape) == (2 * local_m, h):
+            annotate_partition(gate_up, partition_2d(gate_up, lcm_shards, my_shards, outer_rows=2))
+        else:
+            annotate_partition(gate_up, opaque)
+        down = layer.mlp.down
+        if mlp_ok and down.is_contiguous() and tuple(down.shape) == (h, local_m):
+            annotate_partition(down, partition_dim1(down, lcm_shards, my_shards))
+        else:
+            annotate_partition(down, opaque)
+
+
 __all__ = [
+    "annotate_pixtral_vision_weights",
     "PixtralLayerWeights",
     "PixtralVisionSpec",
     "PixtralVisionWeights",

@@ -19,8 +19,7 @@ from dataclasses import replace
 import torch
 from b12x import gemm
 from b12x.gemm import blockscaled, wo_projection
-from b12x._lib.utils.device import get_active_sm_count
-from b12x.preparation import PreparedCall
+from b12x.preparation import PreparedCall, get_active_sm_count
 from b12x.preparation.types import plan_from_handle
 from b12x.quantization import mxfp8
 

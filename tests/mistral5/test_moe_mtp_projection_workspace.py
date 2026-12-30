@@ -68,7 +68,7 @@ def test_latent_moe_dispatches_routed_down_up_via_prepare_projection(monkeypatch
     monkeypatch.setattr(linear, "UnquantizedProjection", _FakeUnquantizedProjection)
     monkeypatch.setattr(m5_moe, "UnquantizedProjection", _FakeUnquantizedProjection)
     monkeypatch.setattr(m5_moe, "PreparedRouter", lambda *a, **kw: SimpleNamespace(functional=lambda **f: None))
-    monkeypatch.setattr(m5_moe, "PreparedTorchRMSNorm", lambda *a, **kw: SimpleNamespace(functional=lambda **f: None))
+    monkeypatch.setattr(m5_moe, "PreparedRMSNorm", lambda *a, **kw: SimpleNamespace(functional=lambda: SimpleNamespace()))
     monkeypatch.setattr(m5_moe, "PreparedUngatedMLP", lambda *a, **kw: SimpleNamespace(functional=lambda **f: None))
     monkeypatch.setattr(m5_moe, "record_numeric_tensor", lambda tensor: None)
     monkeypatch.setattr(
@@ -235,7 +235,7 @@ def test_mtp_lane_dispatches_routed_down_up_via_prepare_projection(monkeypatch, 
     object.__setattr__(pool, "window_size", 16)
     lane_ws = ScratchArena("cpu")
 
-    monkeypatch.setattr(m5_mtp, "w2_weight_supports_fused_mxfp8", lambda *a, **kw: False)
+    monkeypatch.setattr(m5_mtp, "weight_supports_fused_mxfp8", lambda *a, **kw: False)
     monkeypatch.setattr(m5_mtp, "uses_quantized_dense_activation", lambda *a, **kw: False)
 
     try:

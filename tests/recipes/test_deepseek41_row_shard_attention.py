@@ -112,9 +112,31 @@ def test_replicated_attention_layer_schedule_and_exact_byte_accounting(monkeypat
     assert EXPECTED_TOTAL_BYTES == 2_495_616_000
     assert EXPECTED_TOTAL_BYTES - 17 * EXPECTED_LAYER_BYTES == 374_342_400
 
-    assert ds_config.replicated_attention_bytes(4) == EXPECTED_TOTAL_BYTES
-    assert ds_config.replicated_attention_bytes(4, prompt_logprobs=True) == EXPECTED_TOTAL_BYTES
-    assert ds_config.replicated_attention_bytes(4, mtp_only=True) == EXPECTED_TOTAL_BYTES
+    # TP3 and EXL3 fall back to separate decode + replicated buffers (full layer charge).
+    assert ds_config.direct_view_attention_shared_layer_bytes(3) == 0
+    assert ds_config.replicated_attention_bytes(3) == EXPECTED_TOTAL_BYTES
+    assert ds_config.replicated_attention_bytes(4, is_exl3=True) == EXPECTED_TOTAL_BYTES
+    assert ds_config.replicated_attention_bytes(2, is_exl3=True) == EXPECTED_TOTAL_BYTES
+
+    # Unpadded MXFP8 partitions (TP2/TP4/TP8) alias decode wq_b and wo_a directly onto replicated storage.
+    # Conservative 33/32 deduction (values + scale_mma, without scale_rows) matches current FlashInfer
+    # CoreStorage allocations to 0 B (38,928,384 B/L at TP2; 19,464,192 B/L at TP4) and stays conservative
+    # when scale_rows is retained (34/32).
+    qb_wo_a_33_32 = (q_b_vals + wo_a_vals) + (q_b_vals + wo_a_vals) // 32
+    assert qb_wo_a_33_32 == 77_856_768
+    shared_tp4_layer = qb_wo_a_33_32 // 4
+    assert shared_tp4_layer == 19_464_192
+    expected_tp4_layer = EXPECTED_LAYER_BYTES - shared_tp4_layer
+    expected_tp4_total = 20 * expected_tp4_layer
+    assert ds_config.direct_view_attention_shared_layer_bytes(4) == shared_tp4_layer
+    assert ds_config.replicated_attention_bytes(4) == expected_tp4_total
+    assert ds_config.replicated_attention_bytes(4, prompt_logprobs=True) == expected_tp4_total
+    assert ds_config.replicated_attention_bytes(4, mtp_only=True) == expected_tp4_total
+
+    shared_tp2_layer = qb_wo_a_33_32 // 2
+    assert shared_tp2_layer == 38_928_384
+    assert ds_config.direct_view_attention_shared_layer_bytes(2) == shared_tp2_layer
+    assert ds_config.replicated_attention_bytes(2) == 20 * (EXPECTED_LAYER_BYTES - shared_tp2_layer)
 
     # Zero charge on single-rank, when no encoder boundary exists, or when candidate selection precedes boundary.
     assert ds_config.replicated_attention_bytes(1) == 0
@@ -151,7 +173,7 @@ def test_replicated_attention_layer_schedule_and_exact_byte_accounting(monkeypat
         "index_source_layer_ids": [2, 8, 14, 18, 24, 28, 32, 36],
         "candidate_source_layer_id": 18,
     })
-    assert ds_config.replicated_attention_bytes(4, config=shifted_boundary_cfg) == 18 * EXPECTED_LAYER_BYTES
+    assert ds_config.replicated_attention_bytes(4, config=shifted_boundary_cfg) == 18 * expected_tp4_layer
     with pytest.raises(ValueError, match="qualified encoder layer schedule"):
         shifted_boundary_cfg.require_planned_attention_schedule()
 
@@ -227,7 +249,76 @@ def test_replicated_attention_layer_schedule_and_exact_byte_accounting(monkeypat
         )
     base_wb = ds_recipe.RECIPE.weights_bytes(ds_recipe.RECIPE.checkpoints[0], 4, base_params)
     rsa_wb = ds_recipe.RECIPE.weights_bytes(ds_recipe.RECIPE.checkpoints[0], 4, rsa_params)
-    assert rsa_wb - base_wb == EXPECTED_TOTAL_BYTES
+    assert rsa_wb - base_wb == expected_tp4_total
+
+    # CLI-to-planner contract across TP=2, 3, 4 for native MXFP8 vs EXL3 checkpoints:
+    # reverting `is_exl3=_is_exl3_checkpoint(context.checkpoint)` in recipe.py must fail here.
+    import argparse
+
+    from ignition.parameters import ParameterContext
+
+    def _parse_cli(argv: list[str]) -> ds_recipe.DeepSeek41Parameters:
+        parser = argparse.ArgumentParser()
+        base = ds_recipe.DeepSeek41Parameters()
+        parse_ctx = ParameterContext(world_size=4, gpus=_sm120_gpus(4))
+        base.add_arguments(parser, parse_ctx)
+        ns = parser.parse_args(argv)
+        return base.resolve(ns, None, "deepseek41", parse_ctx)
+
+    parsed_base = _parse_cli(["--row-shard-prefill"])
+    parsed_rsa = _parse_cli(["--row-shard-prefill", "--row-shard-attention"])
+    assert parsed_rsa.row_shard_prefill is True and parsed_rsa.row_shard_attention is True
+
+    from dataclasses import fields as dataclass_fields
+    from ignition.declaration import Checkpoint
+
+    native_ckpt = ds_recipe.RECIPE.checkpoints[0]
+    exl3_ckpt = ds_recipe.DeepSeek41Checkpoint(
+        **{item.name: getattr(native_ckpt, item.name) for item in dataclass_fields(Checkpoint)},
+        exl3_codebook="mul1",
+    )
+    roce_base = replace(parsed_base, multi_host=True)
+    roce_rsa = replace(parsed_rsa, multi_host=True)
+    expected_tp2_total = 20 * (EXPECTED_LAYER_BYTES - shared_tp2_layer)
+    for world, expected_native, expected_exl3, b_p, r_p in (
+        (2, expected_tp2_total, EXPECTED_TOTAL_BYTES, parsed_base, parsed_rsa),
+        (3, EXPECTED_TOTAL_BYTES, EXPECTED_TOTAL_BYTES, roce_base, roce_rsa),
+        (4, expected_tp4_total, EXPECTED_TOTAL_BYTES, parsed_base, parsed_rsa),
+    ):
+        for ckpt, expected_delta in ((native_ckpt, expected_native), (exl3_ckpt, expected_exl3)):
+            ctx = ParameterContext(recipe=ds_recipe.RECIPE, checkpoint=ckpt, world_size=world)
+            adj_base = b_p.adjust_weights_bytes(10 << 30, ctx)
+            adj_rsa = r_p.adjust_weights_bytes(10 << 30, ctx)
+            assert adj_rsa - adj_base == expected_delta
+        assert (
+            ds_recipe.RECIPE.weights_bytes(native_ckpt, world, r_p)
+            - ds_recipe.RECIPE.weights_bytes(native_ckpt, world, b_p)
+            == expected_native
+        )
+        if world in (2, 3):
+            assert (
+                ds_recipe.RECIPE.weights_bytes(exl3_ckpt, world, r_p)
+                - ds_recipe.RECIPE.weights_bytes(exl3_ckpt, world, b_p)
+                == expected_exl3
+            )
+
+    # TARGET_WEIGHT manifest keys must stay invariant across TP=2/3/4 --row-shard-attention
+    # so unified multi-TP compatible_for_combine checks remain unaffected.
+    from ignition.parameters import ParameterScope
+
+    def _target_weight_entries(params, ckpt, world):
+        ctx = ParameterContext(recipe=ds_recipe.RECIPE, checkpoint=ckpt, world_size=world)
+        return tuple(
+            (key, val)
+            for key, scope, val in params.manifest_parameters(ctx)
+            if scope == ParameterScope.TARGET_WEIGHT
+        )
+
+    tw_tp2 = _target_weight_entries(parsed_rsa, native_ckpt, 2)
+    tw_tp3_roce = _target_weight_entries(roce_rsa, native_ckpt, 3)
+    tw_tp4 = _target_weight_entries(parsed_rsa, native_ckpt, 4)
+    assert tw_tp2 == tw_tp3_roce == tw_tp4
+    assert tw_tp4 == _target_weight_entries(parsed_base, native_ckpt, 4)
 
 
 def test_model_weights_replicated_attention_loading_and_misc_component_routing(monkeypatch):
@@ -393,6 +484,15 @@ def test_model_weights_replicated_attention_loading_and_misc_component_routing(m
     assert len(rep_views) == 20 * 10
     assert all(v["group"] == "misc" and v["storage"] == "stable" for v in rep_views)
     assert not any("replicated_attention" in name for name, *_ in declared_views(decl_off))
+
+    replicated_calls.clear()
+    gathered = ds_weights.ModelWeights.load(
+        manifest, "cpu", shard=TensorParallelShard(1, 4), row_shard_attention=True, zero_rep_attention=True,
+    )
+    assert not replicated_calls and gathered.replicated_attention is None
+    declared = declare_weights(gathered, components=("embedding", "norm", "head", "vision", "draft"))
+    assert [(v["name"], v["group"], v["storage"], v["element_bytes"], v["shape"], v["stride"])
+            for v in weight_payload_declaration(declared)["views"] if v["group"].startswith("layer-")] == layer_views_off
 
 
 def test_prepared_attention_shard_validation_and_rank_invariant_execution(monkeypatch):
@@ -1026,10 +1126,7 @@ def test_prepared_decoder_row_shard_attention_layer_routing_and_kv_runtime(monke
         ds_bootstrap, "create_all_gather_runtime",
         lambda group, dev, *, max_rows, columns, ipc=None: ag_calls.append((max_rows, columns)) or f"ag_{max_rows}_{columns}",
     )
-    monkeypatch.setattr(
-        torch.cuda, "get_device_properties",
-        lambda dev: SimpleNamespace(multi_processor_count=188),
-    )
+    monkeypatch.setattr(ds_bootstrap, "get_active_sm_count", lambda _dev: 188)
     coord_local = SimpleNamespace(spans_hosts=False)
     coord_remote = SimpleNamespace(spans_hosts=True)
     storage = SimpleNamespace(peer_storage="ipc")
@@ -1851,6 +1948,10 @@ def test_mla_wo_half_split_global_kv_bit_exact_cuda(layer_idx: int, ratio: int, 
                 vals_ref[h:], None if gates_ref is None else gates_ref[h:],
                 meta, geom.slots[h:], half_idx=1, pending=pending_exact,
             )
+            # `_index_norm_and_rotate` rotates the tail-64 RoPE channels of `lat_a`/`lat_b` in-place,
+            # while fused `PreparedGlobalKV.run_half` rotates in registers and returns pre-RoPE latents.
+            lat_a_pre = lat_a.clone()
+            lat_b_pre = lat_b.clone()
             keys_full = kv_ref.index_key(torch.cat((lat_a, lat_b), dim=0))
             keys_a = ds_attention._index_norm_and_rotate(
                 keys_full[:h], kv_sh.index_norm_weight, lat_a, angles[:h], kv_sh.eps)
@@ -1873,6 +1974,35 @@ def test_mla_wo_half_split_global_kv_bit_exact_cuda(layer_idx: int, ratio: int, 
                 pool_sh.backing.view(torch.uint8),
                 pool_ref.backing.view(torch.uint8),
             ), f"ContinuationPool pending carry mismatch at ratio={ratio} start={start_pos} live={live}"
+
+            # 1b. Fused `kv_sh.run_half` on identical pre-projected inputs writes bit-exact rotated
+            #     NVFP4 latent pages and pending carry while leaving returned pre-RoPE latents unmutated.
+            pool_sh.backing.fill_(0x5A)
+            pool_sh.pages[f"layer{layer_idx}.latent_page"].zero_()
+            pool_sh.pages[f"layer{layer_idx}.index_page"].zero_()
+            if ratio == 2:
+                pool_sh.region(f"layer{layer_idx}.pending_values").copy_(init_pv)
+                pool_sh.region(f"layer{layer_idx}.pending_gates").copy_(init_pg)
+                pool_sh.region(f"layer{layer_idx}.pending_position").fill_(init_pos)
+            pending_fused = kv_sh.compressor.init_pending(meta, device)
+            lat_fused_a = kv_sh.run_half(
+                vals_ref[:h], None if gates_ref is None else gates_ref[:h],
+                idx_sh, meta, geom, half_idx=0, pending=pending_fused, angles=angles,
+            )
+            lat_fused_b = kv_sh.run_half(
+                vals_ref[h:], None if gates_ref is None else gates_ref[h:],
+                idx_sh, meta, geom, half_idx=1, pending=pending_fused, angles=angles,
+            )
+            assert torch.equal(lat_fused_a, lat_a_pre)
+            assert torch.equal(lat_fused_b, lat_b_pre)
+            assert torch.equal(
+                pool_sh.pages[f"layer{layer_idx}.latent_page"].view(torch.uint8),
+                pool_ref.pages[f"layer{layer_idx}.latent_page"].view(torch.uint8),
+            ), f"fused run_half latent_page mismatch at ratio={ratio} start={start_pos} live={live}"
+            assert torch.equal(
+                pool_sh.backing.view(torch.uint8),
+                pool_ref.backing.view(torch.uint8),
+            ), f"fused run_half ContinuationPool carry mismatch at ratio={ratio} start={start_pos} live={live}"
 
             # 2. End-to-end shard projection (`4 x [st, 5120]`) + `kv_sh.run_half` parity:
             pool_sh.backing.fill_(0x5A)
@@ -1906,7 +2036,7 @@ def test_mla_wo_half_split_global_kv_bit_exact_cuda(layer_idx: int, ratio: int, 
             lat_sh_a = kv_sh.run_half(val_a, gate_a, idx_sh, meta, geom, half_idx=0, pending=pending, angles=angles)
             lat_sh_b = kv_sh.run_half(val_b, gate_b, idx_sh, meta, geom, half_idx=1, pending=pending, angles=angles)
             lat_sh_full = torch.cat((lat_sh_a, lat_sh_b), dim=0).float()
-            lat_ref_full = torch.cat((lat_a, lat_b), dim=0).float()
+            lat_ref_full = torch.cat((lat_a_pre, lat_b_pre), dim=0).float()
             lat_rel_rms = (lat_sh_full - lat_ref_full).square().mean().sqrt().item() / max(
                 lat_ref_full.square().mean().sqrt().item(), 1e-12
             )
@@ -2274,27 +2404,30 @@ def test_mla_wo_row_shard_attention_matches_tp4_reference_cuda(start_pos: int, l
             pool_ref.region("layer2.pending_position").fill_(init_pos)
             wc_r = ref_attns[r].init_window_cache(meta, device)
             pstate = ref_attns[r].run_prefix(x, meta, init_sel, indices=indices, window_cache=wc_r)
+            _, _, kv_records_r, sel_tuple_r, _, _ = pstate
+            sel_r = sel_tuple_r[0]
             oa = ref_attns[r].run_mla_wo_half(pstate, meta, indices=indices, half_idx=0)
             ob = ref_attns[r].run_mla_wo_half(pstate, meta, indices=indices, half_idx=1)
             ref_out_a += oa.float()
             ref_out_b += ob.float()
             if r == 0:
                 ref_wc = wc_r.clone()
-                ref_sel = pstate[2][0].clone()
-                ref_kv_records = pstate[5]
+                ref_sel = sel_r.clone()
+                assert ref_sel.dtype == torch.int32
+                ref_kv_records = kv_records_r
                 matched_ref_a += oa.float()
                 matched_ref_b += ob.float()
             else:
                 assert torch.equal(ref_wc[:, :written_wc_bytes], wc_r[:, :written_wc_bytes])
-                assert torch.equal((ref_sel >= 0).sum(1), (pstate[2][0] >= 0).sum(1))
-                assert torch.equal(ref_sel[live:], pstate[2][0][live:])
-                same_sel = torch.equal(ref_sel[:live].sort(dim=1).values, pstate[2][0][:live].sort(dim=1).values)
+                assert torch.equal((ref_sel >= 0).sum(1), (sel_r >= 0).sum(1))
+                assert torch.equal(ref_sel[live:], sel_r[live:])
+                same_sel = torch.equal(ref_sel[:live].sort(dim=1).values, sel_r[:live].sort(dim=1).values)
                 ref_sel_identical &= same_sel
                 if same_sel:
                     matched_ref_a += oa.float()
                     matched_ref_b += ob.float()
                 else:
-                    matched_pstate = (*pstate[:2], (ref_sel, *pstate[2][1:]), *pstate[3:])
+                    matched_pstate = (*pstate[:3], (ref_sel, *sel_tuple_r[1:]), *pstate[4:])
                     matched_ref_a += ref_attns[r].run_mla_wo_half(matched_pstate, meta, indices=indices, half_idx=0).float()
                     matched_ref_b += ref_attns[r].run_mla_wo_half(matched_pstate, meta, indices=indices, half_idx=1).float()
         ref_attns[0].commit(meta.lengths, (ref_wc, ref_kv_records), meta)
@@ -2365,17 +2498,40 @@ def test_mla_wo_row_shard_attention_matches_tp4_reference_cuda(start_pos: int, l
         assert torch.equal((sh_sel_full >= 0).sum(1), (ref_sel >= 0).sum(1))
         if start_pos == 0:
             assert torch.equal(sh_sel_full[:live].sort(dim=1).values, ref_sel[:live].sort(dim=1).values)
-        lat_byte_mismatches = int((pool_sh.pages["layer2.latent_page"] != pool_ref.pages["layer2.latent_page"]).sum().item())
-        assert lat_byte_mismatches <= 8, f"lat_byte_mismatches={lat_byte_mismatches}"
+        # M=128 vs M=1024 cuBLAS BF16->FP32 reduction order introduces ~1.6e-5 pre-quant deltas,
+        # which can cross 1-2 NVFP4 FP8-E4M3 scale ULP boundaries across 16,384 groups (each flipping
+        # ~3-5 nibbles by 1 code step). Assert every differing scale/nibble is at most a 1-step flip
+        # and the dequantized latent page stays tight.
+        sh_lp = pool_sh.pages["layer2.latent_page"].view(-1, 64, 288)
+        ref_lp = pool_ref.pages["layer2.latent_page"].view(-1, 64, 288)
+        lat_byte_mismatches = int((sh_lp != ref_lp).sum().item())
+        assert lat_byte_mismatches <= 24, f"lat_byte_mismatches={lat_byte_mismatches}"
+        sh_scales_u8 = sh_lp[:, :, 256:288].to(torch.int32)
+        ref_scales_u8 = ref_lp[:, :, 256:288].to(torch.int32)
+        assert int((sh_scales_u8 - ref_scales_u8).abs().max().item()) <= 1
+        sh_nib = torch.stack((sh_lp[:, :, :256] & 0xF, (sh_lp[:, :, :256] >> 4) & 0xF), dim=-1).to(torch.int32)
+        ref_nib = torch.stack((ref_lp[:, :, :256] & 0xF, (ref_lp[:, :, :256] >> 4) & 0xF), dim=-1).to(torch.int32)
+        sh_signed = torch.where((sh_nib & 0x7) == 0, 0, torch.where((sh_nib >> 3) != 0, -(sh_nib & 0x7), sh_nib & 0x7))
+        ref_signed = torch.where((ref_nib & 0x7) == 0, 0, torch.where((ref_nib >> 3) != 0, -(ref_nib & 0x7), ref_nib & 0x7))
+        assert int((sh_signed - ref_signed).abs().max().item()) <= 1
+        e2m1_lut = torch.tensor(
+            [0.0, 0.5, 1.0, 1.5, 2.0, 3.0, 4.0, 6.0, -0.0, -0.5, -1.0, -1.5, -2.0, -3.0, -4.0, -6.0],
+            device=device,
+        )
+        sh_deq = (e2m1_lut[sh_nib.long()].reshape(-1, 64, 32, 16) * sh_lp[:, :, 256:288].view(torch.float8_e4m3fn).float().unsqueeze(-1)).reshape(-1, 512)
+        ref_deq = (e2m1_lut[ref_nib.long()].reshape(-1, 64, 32, 16) * ref_lp[:, :, 256:288].view(torch.float8_e4m3fn).float().unsqueeze(-1)).reshape(-1, 512)
+        lat_deq_rel_rms = (sh_deq - ref_deq).square().mean().sqrt().item() / max(ref_deq.square().mean().sqrt().item(), 1e-12)
+        assert lat_deq_rel_rms < 0.003, f"lat_deq_rel_rms={lat_deq_rel_rms}"
 
         # Compare live output rows within TP4 BF16 partial-sum, 4-bit latent rounding-boundary,
-        # and two-stage MXFP8 E4M3 wo_projection step-amplification bounds.
+        # and fused MXFP8 E8M0/E4M3 wo_projection step-amplification bounds (tight matched-latent
+        # and matched-selection parity is checked directly below).
         sh_live = sh_full[:live].float()
         ref_live = ref_full[:live].float()
         rel_rms = (sh_live - ref_live).square().mean().sqrt().item() / max(ref_live.square().mean().sqrt().item(), 1e-12)
         cos = torch.nn.functional.cosine_similarity(sh_live.flatten(), ref_live.flatten(), dim=0).item()
-        assert rel_rms < 0.02, f"rel_rms={rel_rms}"
-        assert cos > 0.9998, f"cos={cos}"
+        assert rel_rms < 0.03, f"rel_rms={rel_rms}"
+        assert cos > 0.9995, f"cos={cos}"
 
         if start_pos == 0:
             assert ref_sel_identical

@@ -100,7 +100,11 @@ def test_multi_host_ranks_parse_for_rank_zero_and_its_peers():
     rank_zero = parse(["debug-serve", "glm-5.3-flash", "--ranks", "4", "--rendezvous", "10.0.0.1:29600"])
     assert (rank_zero.model, rank_zero.ranks, rank_zero.rendezvous) == ("glm-5.3-flash", 4, "10.0.0.1:29600")
     peer = parse(["join", "10.0.0.1:29600", "--rank", "3", "--ranks", "4"])
-    assert (peer.rendezvous, peer.rank, peer.ranks, peer.gpu) == ("10.0.0.1:29600", 3, 4, 0)
+    assert (peer.rendezvous, peer.rank, peer.ranks, peer.gpu) == ("10.0.0.1:29600", 3, 4, None)
+    explicit_gpu = parse(["join", "10.0.0.1:29600", "--rank", "3", "--ranks", "4", "--gpu", "2"])
+    assert (explicit_gpu.rendezvous, explicit_gpu.rank, explicit_gpu.ranks, explicit_gpu.gpu) == (
+        "10.0.0.1:29600", 3, 4, 2
+    )
 
 
 def test_runtime_memory_flags_do_not_select_preparation_or_diagnostic_behavior(capsys):

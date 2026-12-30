@@ -13,6 +13,70 @@ from hyperflare_recipes.components.collectives import _roce_reserve_sms
 from hyperflare_recipes.recipes.deepseek41 import decoder
 
 
+def _setup_prepared_layer_sm_reservation_harness(
+    monkeypatch, *, rows: int, world_size: int, is_roce_fn,
+):
+    """Stub PreparedLayer subcomponents and capture fused_moe.plan_execution capacities."""
+    capacities = []
+
+    class Component:
+        plan = None
+        single = True
+        up_projection = SimpleNamespace(plan=None)
+        down_projection = SimpleNamespace(plan=None)
+        activation_plan = None
+
+        def __init__(self, *args, **kwargs):
+            pass
+
+        def plans(self):
+            return ()
+
+        def functional(self, **kwargs):
+            return self
+
+    class ExecutionPlan:
+        def request(self, **kwargs):
+            return SimpleNamespace(name=kwargs["name"])
+
+    def plan_execution(*, capacity, **kwargs):
+        capacities.append(capacity)
+        return ExecutionPlan()
+
+    for name in (
+        "PreparedMHC", "PreparedAttention", "PreparedGatherShards", "PreparedReduceScatter",
+        "PreparedAllReduce", "ConcurrentAllReduce", "ConcurrentGatherShards", "ConcurrentReduceScatter",
+        "UnquantizedProjection", "PreparedRouter", "PreparedMLP", "ConcurrentSharedExpert",
+    ):
+        monkeypatch.setattr(decoder, name, Component)
+    monkeypatch.setattr(collectives, "_roce", is_roce_fn)
+    monkeypatch.setattr(decoder, "_mhc_weights", lambda *args: None)
+    monkeypatch.setattr(decoder, "register_finalizer", lambda *args, **kwargs: None)
+    monkeypatch.setattr(moe, "declare", lambda *args: None)
+    monkeypatch.setattr(moe, "register_finalizer", lambda *args, **kwargs: None)
+    monkeypatch.setattr(fused_moe, "materialize_scale_templates", lambda experts: None)
+    monkeypatch.setattr(fused_moe, "plan_execution", plan_execution)
+
+    routed_experts = SimpleNamespace(
+        w1_fp4=None, w2_fp4=None, w1_blockscale=None, w2_blockscale=None,
+        w1_alphas=None, w2_alphas=None, a1_gscale=None, a2_gscale=None,
+        representation=None, nvfp4_csf=None,
+        plan=SimpleNamespace(activation=SimpleNamespace(outer_scale="token")),
+        num_experts=384, has_csf_blocks=False,
+    )
+    weights = SimpleNamespace(engram=None, attention=None, experts=SimpleNamespace(
+        vision_correction=None, router=None, correction=None, experts=routed_experts, shared=None,
+    ))
+    text = dict(rms_norm_eps=1e-6, hc_eps=1e-6, hc_sinkhorn_iters=20,
+                scoring_func="sqrtsoftplus", norm_topk_prob=True, routed_scaling_factor=2.5, swiglu_limit=10.)
+    scratch = decoder.Scratch.allocate(rows, 1, world_size, "meta")
+    metadata = SimpleNamespace(
+        token_ids=torch.empty(rows, dtype=torch.int64, device="meta"),
+        live_counts=torch.empty(2, dtype=torch.int32, device="meta"),
+    )
+    return capacities, weights, text, scratch, metadata
+
+
 @pytest.mark.parametrize(
     (
         "mode", "pipelined_ffn", "row_shard_dma", "row_shard_roce",
@@ -60,63 +124,9 @@ def test_layer_declares_moe_sm_reservation(
     monkeypatch, mode, pipelined_ffn, row_shard_dma, row_shard_roce,
     is_roce, overlap, runtime, expected_reserve,
 ):
-    capacities = []
-
-    class Component:
-        plan = None
-        single = True
-        up_projection = SimpleNamespace(plan=None)
-        down_projection = SimpleNamespace(plan=None)
-        activation_plan = None
-
-        def __init__(self, *args, **kwargs):
-            pass
-
-        def plans(self):
-            return ()
-
-        def functional(self, **kwargs):
-            return self
-
-    class ExecutionPlan:
-        def request(self, **kwargs):
-            return SimpleNamespace(name=kwargs["name"])
-
-    def plan_execution(*, capacity, **kwargs):
-        capacities.append(capacity)
-        return ExecutionPlan()
-
-    for name in (
-        "PreparedMHC", "PreparedAttention", "PreparedGatherShards", "PreparedReduceScatter",
-        "PreparedAllReduce", "ConcurrentAllReduce", "ConcurrentGatherShards", "ConcurrentReduceScatter",
-        "UnquantizedProjection", "PreparedRouter", "PreparedMLP",
-    ):
-        monkeypatch.setattr(decoder, name, Component)
-    monkeypatch.setattr(collectives, "_roce", lambda rt: rt is not None and is_roce)
-    monkeypatch.setattr(decoder, "_mhc_weights", lambda *args: None)
-    monkeypatch.setattr(decoder, "register_finalizer", lambda *args, **kwargs: None)
-    monkeypatch.setattr(moe, "declare", lambda *args: None)
-    monkeypatch.setattr(moe, "register_finalizer", lambda *args, **kwargs: None)
-    monkeypatch.setattr(fused_moe, "materialize_scale_templates", lambda experts: None)
-    monkeypatch.setattr(fused_moe, "plan_execution", plan_execution)
-
-    routed_experts = SimpleNamespace(
-        w1_fp4=None, w2_fp4=None, w1_blockscale=None, w2_blockscale=None,
-        w1_alphas=None, w2_alphas=None, a1_gscale=None, a2_gscale=None,
-        representation=None, nvfp4_csf=None,
-        plan=SimpleNamespace(activation=SimpleNamespace(outer_scale="token")),
-        num_experts=384, has_csf_blocks=False,
-    )
-    weights = SimpleNamespace(engram=None, attention=None, experts=SimpleNamespace(
-        vision_correction=None, router=None, correction=None, experts=routed_experts, shared=None,
-    ))
-    text = dict(rms_norm_eps=1e-6, hc_eps=1e-6, hc_sinkhorn_iters=20,
-                scoring_func="sqrtsoftplus", norm_topk_prob=True, routed_scaling_factor=2.5, swiglu_limit=10.)
     rows = 1024 if (pipelined_ffn or row_shard_roce) else 8
-    scratch = decoder.Scratch.allocate(rows, 1, 4, "meta")
-    metadata = SimpleNamespace(
-        token_ids=torch.empty(rows, dtype=torch.int64, device="meta"),
-        live_counts=torch.empty(2, dtype=torch.int32, device="meta"),
+    capacities, weights, text, scratch, metadata = _setup_prepared_layer_sm_reservation_harness(
+        monkeypatch, rows=rows, world_size=4, is_roce_fn=lambda rt: rt is not None and is_roce,
     )
     if row_shard_dma:
         shard_size = rows // 8
@@ -186,63 +196,9 @@ def test_row_shard_roce_non_overlapping_layer_keeps_zero_reserve_sms_with_active
 ):
     from ignition.preparation.scratch import ScratchArena
 
-    capacities = []
-
-    class Component:
-        plan = None
-        single = True
-        up_projection = SimpleNamespace(plan=None)
-        down_projection = SimpleNamespace(plan=None)
-        activation_plan = None
-
-        def __init__(self, *args, **kwargs):
-            pass
-
-        def plans(self):
-            return ()
-
-        def functional(self, **kwargs):
-            return self
-
-    class ExecutionPlan:
-        def request(self, **kwargs):
-            return SimpleNamespace(name=kwargs["name"])
-
-    def plan_execution(*, capacity, **kwargs):
-        capacities.append(capacity)
-        return ExecutionPlan()
-
-    for name in (
-        "PreparedMHC", "PreparedAttention", "PreparedGatherShards", "PreparedReduceScatter",
-        "PreparedAllReduce", "ConcurrentAllReduce", "ConcurrentGatherShards", "ConcurrentReduceScatter",
-        "UnquantizedProjection", "PreparedRouter", "PreparedMLP",
-    ):
-        monkeypatch.setattr(decoder, name, Component)
-    monkeypatch.setattr(collectives, "_roce", lambda rt: True)
-    monkeypatch.setattr(decoder, "_mhc_weights", lambda *args: None)
-    monkeypatch.setattr(decoder, "register_finalizer", lambda *args, **kwargs: None)
-    monkeypatch.setattr(moe, "declare", lambda *args: None)
-    monkeypatch.setattr(moe, "register_finalizer", lambda *args, **kwargs: None)
-    monkeypatch.setattr(fused_moe, "materialize_scale_templates", lambda experts: None)
-    monkeypatch.setattr(fused_moe, "plan_execution", plan_execution)
-
-    routed_experts = SimpleNamespace(
-        w1_fp4=None, w2_fp4=None, w1_blockscale=None, w2_blockscale=None,
-        w1_alphas=None, w2_alphas=None, a1_gscale=None, a2_gscale=None,
-        representation=None, nvfp4_csf=None,
-        plan=SimpleNamespace(activation=SimpleNamespace(outer_scale="token")),
-        num_experts=384, has_csf_blocks=False,
-    )
-    weights = SimpleNamespace(engram=None, attention=None, experts=SimpleNamespace(
-        vision_correction=None, router=None, correction=None, experts=routed_experts, shared=None,
-    ))
-    text = dict(rms_norm_eps=1e-6, hc_eps=1e-6, hc_sinkhorn_iters=20,
-                scoring_func="sqrtsoftplus", norm_topk_prob=True, routed_scaling_factor=2.5, swiglu_limit=10.)
     rows = 1024
-    scratch = decoder.Scratch.allocate(rows, 1, 4, "meta")
-    metadata = SimpleNamespace(
-        token_ids=torch.empty(rows, dtype=torch.int64, device="meta"),
-        live_counts=torch.empty(2, dtype=torch.int32, device="meta"),
+    capacities, weights, text, scratch, metadata = _setup_prepared_layer_sm_reservation_harness(
+        monkeypatch, rows=rows, world_size=4, is_roce_fn=lambda rt: True,
     )
     shard_rows = (
         torch.empty(rows // 4, dtype=torch.int64, device="meta"),
@@ -284,6 +240,387 @@ def test_row_shard_roce_non_overlapping_layer_keeps_zero_reserve_sms_with_active
         row_shard_roce=True, shard_rows=shard_rows, ffn_overlaps_roce=False,
     )
     assert capacities[-1].reserve_sms == 6
+
+
+@pytest.mark.parametrize("mode", ["decode", "verify", "draft"])
+def test_decode_layer_keeps_zero_reserve_sms_with_active_arena_parallel(monkeypatch, mode):
+    """Non-pipelined decode/verify/draft layers must not inherit unrelated arena overlap SM reservations."""
+    from ignition.preparation.scratch import ScratchArena
+
+    rows = 8
+    capacities, weights, text, scratch, metadata = _setup_prepared_layer_sm_reservation_harness(
+        monkeypatch, rows=rows, world_size=2, is_roce_fn=lambda rt: True,
+    )
+
+    # An unrelated attention gather registered reserve_sms=4 on the shared decode arena.
+    arena = ScratchArena("cpu", overlap=True)
+    arena.register_parallel(SimpleNamespace(name="gates_gather"), SimpleNamespace(name="project_values"), reserve_sms=4)
+    assert arena.reserve_sms_floor == 4
+
+    for requested in (None, 0):
+        layer = decoder.PreparedLayer(
+            0, weights, None, scratch, metadata, SimpleNamespace(config=SimpleNamespace(text=text)), None,
+            shard=SimpleNamespace(world_size=2), mode=mode, runtime=None, coordinator=None,
+            session=object(), name=f"layer0_{mode}_{requested}", workspace=arena, carry=False, defer_post=True,
+            reserve_sms=requested,
+        )
+        assert capacities[-1].reserve_sms == 0
+        # Non-collective concurrent shared expert overlap (reserve_sms=0) remains allowed.
+        arena.register_parallel(layer.experts.plan, SimpleNamespace(name="shared_proj"))
+        # Registering a collective overlap requiring reserved SMs against decode experts still fails closed.
+        with pytest.raises(ValueError, match="requires at least 4 reserved SMs"):
+            arena.register_parallel(SimpleNamespace(name="roce_collective"), layer.experts.plan, reserve_sms=4)
+
+    # Explicit caller reserve_sms is still honored when provided.
+    decoder.PreparedLayer(
+        1, weights, None, scratch, metadata, SimpleNamespace(config=SimpleNamespace(text=text)), None,
+        shard=SimpleNamespace(world_size=2), mode=mode, runtime=None, coordinator=None,
+        session=object(), name=f"layer1_{mode}_explicit", workspace=arena, carry=False, defer_post=True,
+        reserve_sms=2,
+    )
+    assert capacities[-1].reserve_sms == 2
+
+    # Explicit arena-wide min_reserve_sms still dominates exact_reserve_sms=True.
+    arena_floor = ScratchArena("cpu", overlap=True, min_reserve_sms=6)
+    decoder.PreparedLayer(
+        2, weights, None, scratch, metadata, SimpleNamespace(config=SimpleNamespace(text=text)), None,
+        shard=SimpleNamespace(world_size=2), mode=mode, runtime=None, coordinator=None,
+        session=object(), name=f"layer2_{mode}_floor", workspace=arena_floor, carry=False, defer_post=True,
+    )
+    assert capacities[-1].reserve_sms == 6
+
+    # Scoped ScratchArena reservations do not leak unrelated parallel edges into
+    # non-pipelined prefill when reserve_sms=None/0, while explicit reserve_sms=4
+    # (passed by PreparedDecoder for packed Engram block-0 prefetch) is honored and
+    # registering an unreserved prefill expert plan in a parallel edge still fails closed.
+    prefill_layer = decoder.PreparedLayer(
+        3, weights, None, scratch, metadata, SimpleNamespace(config=SimpleNamespace(text=text)), None,
+        shard=SimpleNamespace(world_size=2), mode="prefill", runtime=None, coordinator=None,
+        session=object(), name="layer3_prefill_scoped", workspace=arena, carry=False, defer_post=True,
+    )
+    assert capacities[-1].reserve_sms == 0
+    with pytest.raises(ValueError, match="requires at least 4 reserved SMs"):
+        arena.register_parallel(SimpleNamespace(name="engram_blk0"), prefill_layer.experts.plan, reserve_sms=4)
+
+    prefill_overlapped = decoder.PreparedLayer(
+        4, weights, None, scratch, metadata, SimpleNamespace(config=SimpleNamespace(text=text)), None,
+        shard=SimpleNamespace(world_size=2), mode="prefill", runtime=None, coordinator=None,
+        session=object(), name="layer4_prefill_explicit", workspace=arena, carry=False, defer_post=True,
+        reserve_sms=4,
+    )
+    assert capacities[-1].reserve_sms == 4
+    arena.register_parallel(SimpleNamespace(name="engram_blk0"), prefill_overlapped.experts.plan, reserve_sms=4)
+
+
+@pytest.mark.parametrize(
+    ("mode", "is_roce", "engram_rt", "prev_experts_reserve", "expect_registered", "expected_reserve"),
+    [
+        pytest.param("prefill", False, SimpleNamespace(), 2, True, 2, id="prefill-dma-passes-reserve-2"),
+        pytest.param("prefill", True, SimpleNamespace(pipe_blocks=4), 4, True, 4, id="prefill-roce-passes-reserve-4"),
+        pytest.param("prefill", False, SimpleNamespace(), 0, True, 2, id="prefill-fails-closed-on-zero-reserve"),
+        pytest.param("decode", False, SimpleNamespace(), 0, False, 0, id="decode-skips-packed-engram-blk0"),
+        pytest.param("verify", False, SimpleNamespace(), 0, False, 0, id="verify-skips-packed-engram-blk0"),
+    ],
+)
+def test_packed_engram_blk0_prefetch_requires_prefill_and_passes_reserve_sms(
+    monkeypatch, mode, is_roce, engram_rt, prev_experts_reserve, expect_registered, expected_reserve,
+):
+    """packed_engram_blk0_prefetches only registers in mode=='prefill' and forwards collective reserve_sms."""
+    from hyperflare_recipes.recipes.deepseek41.tp3_policy import DeepSeek41TP3Policy, PrefillSchedulePolicy
+    from ignition.preparation.scratch import ScratchArena
+
+    rows = 16
+    arena = ScratchArena("cpu", overlap=True)
+    registered_calls: list[tuple[object, object, int]] = []
+    real_register_parallel = arena.register_parallel
+
+    def _spy_register_parallel(a, b, *, reserve_sms=0):
+        registered_calls.append((a, b, reserve_sms))
+        return real_register_parallel(a, b, reserve_sms=reserve_sms)
+
+    monkeypatch.setattr(arena, "register_parallel", _spy_register_parallel)
+    monkeypatch.setattr(collectives, "_roce", lambda rt: rt is not None and is_roce)
+    monkeypatch.setattr(decoder, "PreparedTableRequests", lambda *a, **kw: SimpleNamespace(supports_split_publish=False))
+    monkeypatch.setattr(decoder, "PreparedEmbedding", lambda *a, **kw: SimpleNamespace(functional=lambda **fkw: SimpleNamespace()))
+    monkeypatch.setattr(decoder, "Rotary", lambda *a, **kw: SimpleNamespace())
+    monkeypatch.setattr(decoder, "AttentionIndices", lambda *a, **kw: SimpleNamespace(functional=lambda: None))
+    monkeypatch.setattr(
+        decoder,
+        "PreparedRingCommit",
+        lambda *a, **kw: SimpleNamespace(staging=torch.empty((2, 1, 1), dtype=torch.uint8), functional=lambda: None),
+    )
+    monkeypatch.setattr(decoder.PreparedDecoder, "_prepare_head", lambda self, **kw: None)
+    monkeypatch.setattr(decoder, "register_finalizer", lambda *a, **kw: None)
+    monkeypatch.setattr(decoder, "configure_engram_side", lambda *a, **kw: None)
+    monkeypatch.setattr(decoder, "_link_fused_mhc_layers", lambda *a, **kw: None)
+    monkeypatch.setattr(decoder, "mma_pad_layouts", lambda *a, **kw: ())
+    monkeypatch.setattr(decoder, "persistent_mma_pads", lambda *a, **kw: ())
+
+    experts_plan = SimpleNamespace(name="layer0.experts")
+    shared_up_plan = SimpleNamespace(name="layer0.shared.up")
+    shared_down_plan = SimpleNamespace(name="layer0.shared.down")
+    router_plan = SimpleNamespace(name="layer0.router")
+    router_q_plan = SimpleNamespace(name="layer0.router.q")
+    engram_blk0_plan = SimpleNamespace(name="layer1.engram.blk0_gather")
+    layer1_engram = SimpleNamespace(
+        has_packed_stream_block_projection=True,
+        cr_proj_block_packed=object(),
+        proj_block_packed_gather=SimpleNamespace(plan=engram_blk0_plan, runtime=engram_rt),
+        reduce=None,
+        chunked=False,
+    )
+
+    def _fake_prepared_layer(index, *args, **kwargs):
+        if index == 0:
+            arena.register_cooperative_plan(experts_plan, reserve_sms=prev_experts_reserve)
+            return SimpleNamespace(
+                row_shard_dma=False,
+                pipelined_ffn=False,
+                pipelined_attn=None,
+                boundary=None,
+                engram=None,
+                attention=SimpleNamespace(plans=lambda: ()),
+                experts=SimpleNamespace(plan=experts_plan),
+                shared=SimpleNamespace(plans=lambda: (shared_up_plan, shared_down_plan)),
+                router_projection=SimpleNamespace(plan=router_plan, quantizer_plan=router_q_plan),
+            )
+        return SimpleNamespace(
+            row_shard_dma=False,
+            pipelined_ffn=False,
+            pipelined_attn=None,
+            boundary=None,
+            engram=layer1_engram,
+            attention=SimpleNamespace(plans=lambda: ()),
+            experts=SimpleNamespace(plan=SimpleNamespace(name="layer1.experts")),
+            shared=None,
+            router_projection=None,
+        )
+
+    monkeypatch.setattr(decoder, "PreparedLayer", _fake_prepared_layer)
+
+    weights = SimpleNamespace(
+        config=SimpleNamespace(
+            decoder_start=None,
+            sources=(),
+            draft=None,
+            text=dict(compress_ratios=[0, 0], vocab_size=128, rms_norm_eps=1e-6),
+        ),
+        shard=SimpleNamespace(world_size=2),
+        layers=(
+            SimpleNamespace(engram=None, attention={}, experts=None),
+            SimpleNamespace(engram=SimpleNamespace(), attention={}, experts=None),
+        ),
+        draft=None,
+        embedding=torch.empty((128, 5120), dtype=torch.bfloat16, device="meta"),
+        norm=torch.empty((5120,), dtype=torch.bfloat16, device="meta"),
+        head=torch.empty((64, 5120), dtype=torch.bfloat16, device="meta"),
+        replicated_attention=None,
+    )
+    scratch = decoder.Scratch.allocate(rows, 64, 2, "meta")
+    metadata = SimpleNamespace(
+        starts=torch.tensor([0, 8], dtype=torch.int32),
+        positions=torch.arange(rows, dtype=torch.int32),
+        token_ids=torch.zeros(rows, dtype=torch.int64),
+        state_rows=torch.zeros(2, dtype=torch.int32),
+        live_counts=torch.tensor([rows, rows], dtype=torch.int32),
+        max_query_tokens=8,
+    )
+    pool = SimpleNamespace(
+        reserved_backing=torch.empty(0, dtype=torch.uint8),
+        layout=SimpleNamespace(region=lambda name: SimpleNamespace(offset=0)),
+    )
+    policy = DeepSeek41TP3Policy(world_size=2, prefill_chunk_size=rows, row_shard_prefill=False, row_shard_attention=False, prefill=PrefillSchedulePolicy(packed_stream_engram_wg=True))
+
+    def _build():
+        return decoder.PreparedDecoder(
+            weights,
+            None,
+            scratch,
+            metadata,
+            pool,
+            mode=mode,
+            runtime=None,
+            vocabulary_runtime=None,
+            coordinator=None,
+            session=object(),
+            name="dec",
+            workspace=arena,
+            policy=policy,
+        )
+
+    if expect_registered and prev_experts_reserve < expected_reserve:
+        with pytest.raises(ValueError, match=f"requires at least {expected_reserve} reserved SMs"):
+            _build()
+        return
+
+    dec = _build()
+    if expect_registered:
+        assert dec.packed_engram_blk0_prefetches == {0: (1, layer1_engram)}
+        assert arena.reserve_sms_floor == expected_reserve
+        assert registered_calls == [
+            (engram_blk0_plan, experts_plan, expected_reserve),
+            (engram_blk0_plan, shared_up_plan, expected_reserve),
+            (engram_blk0_plan, shared_down_plan, expected_reserve),
+            (engram_blk0_plan, router_plan, expected_reserve),
+            (engram_blk0_plan, router_q_plan, expected_reserve),
+        ]
+    else:
+        assert dec.packed_engram_blk0_prefetches == {}
+        assert arena.reserve_sms_floor == 0
+        assert registered_calls == []
+
+
+@pytest.mark.parametrize("use_engram_gather_runtime", [False, True], ids=["layer-dma", "engram-gather-dma"])
+def test_packed_engram_blk0_predecessor_reserves_sms_on_fresh_arena(monkeypatch, use_engram_gather_runtime):
+    """Standalone packed-prefill PreparedDecoder explicitly reserves SMs on Layer 0 before Layer 1 Engram."""
+    from hyperflare_recipes.recipes.deepseek41.tp3_policy import DeepSeek41TP3Policy, PrefillSchedulePolicy
+    from ignition.preparation.scratch import ScratchArena
+
+    rows = 16
+    arena = ScratchArena("cpu", overlap=True)
+    assert arena.reserve_sms_floor == 0
+
+    dma_rt = SimpleNamespace(kind="dma")
+    non_dma_rt = SimpleNamespace(kind="non_dma")
+    layer_rt = non_dma_rt if use_engram_gather_runtime else dma_rt
+    gather_rt = dma_rt if use_engram_gather_runtime else None
+
+    monkeypatch.setattr(decoder, "_is_dma_runtime", lambda rt: rt is dma_rt)
+    monkeypatch.setattr(collectives, "_roce", lambda rt: False)
+    monkeypatch.setattr(collectives, "_sm_p2p_all_gather", lambda rt: False)
+    monkeypatch.setattr(decoder, "PreparedTableRequests", lambda *a, **kw: SimpleNamespace(supports_split_publish=False))
+    monkeypatch.setattr(decoder, "PreparedEmbedding", lambda *a, **kw: SimpleNamespace(functional=lambda **fkw: SimpleNamespace()))
+    monkeypatch.setattr(decoder, "Rotary", lambda *a, **kw: SimpleNamespace())
+    monkeypatch.setattr(decoder, "AttentionIndices", lambda *a, **kw: SimpleNamespace(functional=lambda: None))
+    monkeypatch.setattr(
+        decoder,
+        "PreparedRingCommit",
+        lambda *a, **kw: SimpleNamespace(staging=torch.empty((3, 1, 1), dtype=torch.uint8), functional=lambda: None),
+    )
+    monkeypatch.setattr(decoder.PreparedDecoder, "_prepare_head", lambda self, **kw: None)
+    monkeypatch.setattr(decoder, "register_finalizer", lambda *a, **kw: None)
+    monkeypatch.setattr(decoder, "configure_engram_side", lambda *a, **kw: None)
+    monkeypatch.setattr(decoder, "_link_fused_mhc_layers", lambda *a, **kw: None)
+    monkeypatch.setattr(decoder, "mma_pad_layouts", lambda *a, **kw: ())
+    monkeypatch.setattr(decoder, "persistent_mma_pads", lambda *a, **kw: ())
+
+    experts0_plan = SimpleNamespace(name="layer0.experts")
+    shared0_plan = SimpleNamespace(name="layer0.shared")
+    router0_plan = SimpleNamespace(name="layer0.router")
+    engram_blk0_plan = SimpleNamespace(name="layer1.engram.blk0_gather")
+    layer1_engram = SimpleNamespace(
+        has_packed_stream_block_projection=True,
+        cr_proj_block_packed=object(),
+        proj_block_packed_gather=SimpleNamespace(plan=engram_blk0_plan, runtime=dma_rt),
+        reduce=None,
+        chunked=False,
+    )
+    received_reserve_sms: dict[int, int] = {}
+
+    def _fake_prepared_layer(index, *args, **kwargs):
+        reserve = kwargs["reserve_sms"]
+        received_reserve_sms[index] = reserve
+        exp_plan = experts0_plan if index == 0 else SimpleNamespace(name=f"layer{index}.experts")
+        arena.register_cooperative_plan(exp_plan, reserve_sms=reserve)
+        return SimpleNamespace(
+            row_shard_dma=False,
+            pipelined_ffn=False,
+            pipelined_attn=None,
+            boundary=None,
+            engram=layer1_engram if index == 1 else None,
+            attention=SimpleNamespace(plans=lambda: ()),
+            experts=SimpleNamespace(plan=exp_plan),
+            shared=SimpleNamespace(plans=lambda: (shared0_plan,)) if index == 0 else None,
+            router_projection=SimpleNamespace(plan=router0_plan, quantizer_plan=None) if index == 0 else None,
+        )
+
+    monkeypatch.setattr(decoder, "PreparedLayer", _fake_prepared_layer)
+
+    weights = SimpleNamespace(
+        config=SimpleNamespace(
+            decoder_start=None,
+            sources=(),
+            draft=None,
+            text=dict(compress_ratios=[0, 0, 0], vocab_size=128, rms_norm_eps=1e-6),
+        ),
+        shard=SimpleNamespace(world_size=3),
+        layers=(
+            SimpleNamespace(engram=None, attention={}, experts=None),
+            SimpleNamespace(engram=SimpleNamespace(), attention={}, experts=None),
+            SimpleNamespace(engram=None, attention={}, experts=None),
+        ),
+        draft=None,
+        embedding=torch.empty((128, 5120), dtype=torch.bfloat16, device="meta"),
+        norm=torch.empty((5120,), dtype=torch.bfloat16, device="meta"),
+        head=torch.empty((64, 5120), dtype=torch.bfloat16, device="meta"),
+        replicated_attention=None,
+    )
+    scratch = decoder.Scratch.allocate(rows, 64, 2, "meta")
+    metadata = SimpleNamespace(
+        starts=torch.tensor([0, 8], dtype=torch.int32),
+        positions=torch.arange(rows, dtype=torch.int32),
+        token_ids=torch.zeros(rows, dtype=torch.int64),
+        state_rows=torch.zeros(2, dtype=torch.int32),
+        live_counts=torch.tensor([rows, rows], dtype=torch.int32),
+        max_query_tokens=8,
+    )
+    pool = SimpleNamespace(
+        reserved_backing=torch.empty(0, dtype=torch.uint8),
+        layout=SimpleNamespace(region=lambda name: SimpleNamespace(offset=0)),
+    )
+    policy = DeepSeek41TP3Policy(
+        world_size=3,
+        prefill_chunk_size=rows,
+        row_shard_prefill=False,
+        row_shard_attention=False,
+        prefill=PrefillSchedulePolicy(packed_stream_engram_wg=True),
+    )
+
+    dec = decoder.PreparedDecoder(
+        weights,
+        None,
+        scratch,
+        metadata,
+        pool,
+        mode="prefill",
+        runtime=layer_rt,
+        engram_gather_runtime=gather_rt,
+        vocabulary_runtime=None,
+        coordinator=None,
+        session=object(),
+        name="dec_packed_fresh",
+        workspace=arena,
+        policy=policy,
+    )
+    assert received_reserve_sms == {0: 2, 1: 0, 2: 0}
+    assert dec.packed_engram_blk0_prefetches == {0: (1, layer1_engram)}
+    assert arena.reserve_sms_floor == 2
+
+    # Decode mode must stay at reserve_sms=0 on every layer even with the same DMA runtimes.
+    decode_arena = ScratchArena("cpu", overlap=True)
+    received_reserve_sms.clear()
+    arena_ref = arena
+    arena = decode_arena
+    dec_decode = decoder.PreparedDecoder(
+        weights,
+        None,
+        scratch,
+        metadata,
+        pool,
+        mode="decode",
+        runtime=layer_rt,
+        engram_gather_runtime=gather_rt,
+        vocabulary_runtime=None,
+        coordinator=None,
+        session=object(),
+        name="dec_decode_fresh",
+        workspace=decode_arena,
+        policy=policy,
+    )
+    assert received_reserve_sms == {0: 0, 1: 0, 2: 0}
+    assert dec_decode.packed_engram_blk0_prefetches == {}
+    assert decode_arena.reserve_sms_floor == 0
+    assert arena_ref is not decode_arena
 
 
 def test_row_shard_roce_engram_overlap_targets_selects_only_overlapping_layers(monkeypatch):
@@ -334,10 +671,34 @@ def test_resolve_moe_reserve_sms_edge_cases():
         moe.resolve_moe_reserve_sms(arena, None)
     assert moe.resolve_moe_reserve_sms(arena, None, allow_none=True) == 0
 
-    # overlap=False delegates to workspace.resolve_reserve_sms() without dropping caller floor.
+    # overlap=False returns caller reserve_sms without inheriting min_reserve_sms.
     no_overlap = ScratchArena("cpu", overlap=False, min_reserve_sms=6)
+    assert moe.resolve_moe_reserve_sms(no_overlap, 0, exact_reserve_sms=False) == 0
+    assert moe.resolve_moe_reserve_sms(no_overlap, 6, exact_reserve_sms=False) == 6
     assert moe.resolve_moe_reserve_sms(no_overlap, 0, exact_reserve_sms=True) == 0
     assert moe.resolve_moe_reserve_sms(no_overlap, 6, exact_reserve_sms=True) == 6
+
+    # Unrelated parallel edges on an overlap arena do not leak into serial MoE calls,
+    # while per-plan edges apply when plan is supplied and exact_reserve_sms=False.
+    scoped = ScratchArena("cpu", overlap=True)
+    gather_plan = SimpleNamespace(name="attn_gather")
+    attn_plan = SimpleNamespace(name="attn_proj")
+    serial_moe_plan = SimpleNamespace(name="serial_decode_moe")
+    scoped.register_parallel(gather_plan, attn_plan, reserve_sms=4)
+    assert scoped.reserve_sms_floor == 4
+    assert moe.resolve_moe_reserve_sms(scoped, 0) == 0
+    assert moe.resolve_moe_reserve_sms(scoped, 0, plan=serial_moe_plan) == 0
+    assert moe.resolve_moe_reserve_sms(scoped, 0, plan=gather_plan) == 4
+    assert moe.resolve_moe_reserve_sms(scoped, 0, plan=gather_plan, exact_reserve_sms=True) == 0
+    scoped.register_cooperative_plan(serial_moe_plan, reserve_sms=0)
+    with pytest.raises(ValueError, match="requires at least 4 reserved SMs"):
+        scoped.register_parallel(SimpleNamespace(name="roce_gather"), serial_moe_plan, reserve_sms=4)
+
+    # Explicit arena-wide min_reserve_sms still dominates both default and exact calls.
+    floored = ScratchArena("cpu", overlap=True, min_reserve_sms=6)
+    assert moe.resolve_moe_reserve_sms(floored, 0) == 6
+    assert moe.resolve_moe_reserve_sms(floored, 8) == 8
+    assert moe.resolve_moe_reserve_sms(floored, 0, exact_reserve_sms=True) == 6
 
     # Dual-probe prefers public min_reserve_sms before private _min_reserve_sms.
     class PublicFloorArena(ScratchArena):
@@ -346,11 +707,14 @@ def test_resolve_moe_reserve_sms_edge_cases():
             return 8
 
     pub_arena = PublicFloorArena("cpu", min_reserve_sms=2)
+    assert moe.resolve_moe_reserve_sms(pub_arena, 0) == 8
     assert moe.resolve_moe_reserve_sms(pub_arena, 0, exact_reserve_sms=True) == 8
 
     # Missing both attributes fails closed with AttributeError rather than silently dropping floor.
     broken = ScratchArena.__new__(ScratchArena)
     broken.overlap = True
+    with pytest.raises(AttributeError, match="min_reserve_sms"):
+        moe.resolve_moe_reserve_sms(broken, 0)
     with pytest.raises(AttributeError, match="min_reserve_sms"):
         moe.resolve_moe_reserve_sms(broken, 0, exact_reserve_sms=True)
 
@@ -561,8 +925,8 @@ def test_prepared_decoder_row_shard_roce_engram_overlap_parity(monkeypatch):
 
 
 @pytest.mark.skipif(
-    os.environ.get("FLARE_RUN_CUDA_TESTS") != "1",
-    reason="requires an explicitly assigned CUDA device",
+    os.environ.get("FLARE_RUN_CUDA_TESTS") != "1" or not torch.cuda.is_available(),
+    reason="requires FLARE_RUN_CUDA_TESTS=1 and CUDA",
 )
 @torch.no_grad()
 def test_exact_reserve_sms_zero_cuda_graph_replay():
@@ -605,7 +969,7 @@ def test_exact_reserve_sms_zero_cuda_graph_replay():
     def _stub_plan(name: str):
         return SimpleNamespace(name=name, memory_requirements=lambda: SimpleNamespace(scratch_nbytes=0))
 
-    def _capture(exact_reserve_sms: bool):
+    def _capture(reserve_sms: int, exact_reserve_sms: bool):
         arena = ScratchArena(device, overlap=True)
         arena.register_parallel(_stub_plan("prev_gather"), _stub_plan("prev_router"), reserve_sms=4)
         out = torch.empty((M, H), dtype=torch.bfloat16, device=device)
@@ -621,9 +985,9 @@ def test_exact_reserve_sms_zero_cuda_graph_replay():
         op = moe.PreparedRoutedExperts(
             x, experts, ids, probs, out,
             session=session, name="experts", workspace=arena,
-            reserve_sms=0, exact_reserve_sms=exact_reserve_sms,
+            reserve_sms=reserve_sms, exact_reserve_sms=exact_reserve_sms,
         )
-        assert op.reserve_sms == (0 if exact_reserve_sms else 4)
+        assert op.reserve_sms == reserve_sms
         session.tune(show_progress=False)
         arena.release_preparation()
         op()
@@ -634,8 +998,8 @@ def test_exact_reserve_sms_zero_cuda_graph_replay():
         torch.cuda.synchronize(device)
         return session, arena, graph, out
 
-    s_base, a_base, g_base, out_base = _capture(False)
-    s_exact, a_exact, g_exact, out_exact = _capture(True)
+    s_base, a_base, g_base, out_base = _capture(4, False)
+    s_exact, a_exact, g_exact, out_exact = _capture(0, True)
     try:
         for _ in range(3):
             x.normal_(0, 0.25)
@@ -661,6 +1025,158 @@ def test_exact_reserve_sms_zero_cuda_graph_replay():
             # Both graphs use BF16 atomic reduction (1 ULP = 2^-7 = 0.0078125).
             pair_rms = (out_exact.float() - out_base.float()).square().mean().sqrt().item() / out_base.float().square().mean().sqrt().item()
             assert pair_rms < (1.0 / 128.0), f"CUDA graph replay parity drift: pair_rms={pair_rms}"
+    finally:
+        s_exact.__exit__(None, None, None)
+        s_base.__exit__(None, None, None)
+
+
+@pytest.mark.skipif(
+    os.environ.get("FLARE_RUN_CUDA_TESTS") != "1" or not torch.cuda.is_available(),
+    reason="requires FLARE_RUN_CUDA_TESTS=1 and CUDA",
+)
+@torch.no_grad()
+def test_exact_reserve_sms_zero_cuda_graph_replay_with_concurrent_shared():
+    """PreparedRoutedExperts(exact_reserve_sms=True) replays cleanly alongside ConcurrentSharedExpert on ds41-decode-shared."""
+    from b12x.moe import fused_moe as fm
+    from b12x.moe._shared.kernels.reference import moe_reference_w4a8_mx
+    from hyperflare_recipes.components import side_streams
+    from hyperflare_recipes.components.expert_overlap import ConcurrentSharedExpert
+    from hyperflare_recipes.components.mlp import MLPScratch, PreparedMLP
+    from hyperflare_recipes.components.weights import MLPWeights
+    from ignition.preparation.scratch import ScratchArena
+    from ignition.preparation.tuning import RecordedPreparationSession
+
+    device = torch.device("cuda:0")
+    E, H, inter, K, M, S_I = 16, 512, 256, 2, 16, 256
+    torch.manual_seed(29)
+
+    w13 = torch.randint(0, 256, (E, 2 * inter, H // 2), dtype=torch.uint8, device=device)
+    w2 = torch.randint(0, 256, (E, H, inter // 2), dtype=torch.uint8, device=device)
+    s13 = torch.full((E, 2 * inter, H // 32), 124, dtype=torch.uint8, device=device).view(torch.float8_e8m0fnu)
+    s2 = torch.full((E, H, inter // 32), 124, dtype=torch.uint8, device=device).view(torch.float8_e8m0fnu)
+    gs = torch.ones(E, dtype=torch.float32, device=device)
+    w13_ref, w2_ref = w13.clone(), w2.clone()
+    s13_ref, s2_ref = s13.clone(), s2.clone()
+
+    plan = fm.plan_weights(
+        source=fm.PackedSource(format="fp4_e8m0_k32", w13_layout="w13"),
+        activation=fm.ActivationSpec(mode="a8", nonlinearity="silu", io_dtype=torch.bfloat16),
+        geometry=fm.MoEGeometry(num_experts=E, hidden_size=H, intermediate_size=inter),
+    )
+    experts = fm.prepare_weights(
+        plan=plan,
+        weights=fm.PackedWeights(
+            w13=w13, w2=w2, w13_block_scales=s13, w2_block_scales=s2,
+            w13_global_scales=gs, w2_global_scales=gs,
+        ),
+    )
+
+    sh_gate_up = (torch.randn((2 * S_I, H), dtype=torch.bfloat16, device=device) * (0.5 / (H ** 0.5))).contiguous()
+    sh_down = (torch.randn((H, S_I), dtype=torch.bfloat16, device=device) * (0.5 / (S_I ** 0.5))).contiguous()
+    sh_weights = MLPWeights(gate_up=sh_gate_up, down=sh_down)
+
+    x = torch.randn((M, H), dtype=torch.bfloat16, device=device) * 0.25
+    ids = torch.randint(0, E, (M, K), dtype=torch.int32, device=device)
+    probs = torch.softmax(torch.randn((M, K), dtype=torch.float32, device=device), dim=-1)
+
+    def _stub_plan(name: str):
+        return SimpleNamespace(name=name, memory_requirements=lambda: SimpleNamespace(scratch_nbytes=0))
+
+    decode_shared_stream = side_streams.side_stream(device, "ds41-decode-shared", low_priority=True)
+
+    def _capture(reserve_sms: int, exact_reserve_sms: bool):
+        arena = ScratchArena(device, overlap=True)
+        arena.register_parallel(_stub_plan("prev_gather"), _stub_plan("prev_router"), reserve_sms=4)
+        out_routed = torch.empty((M, H), dtype=torch.bfloat16, device=device)
+        sh_scratch = MLPScratch.allocate(M, H, S_I, device)
+        session = RecordedPreparationSession(
+            device=device,
+            checkpoint="ds41-reserve-sms-concurrent-shared-cuda",
+            workload_schema="unit-sm-reserve-concurrent-shared",
+            numerical_policy="default",
+            compile_workers=1,
+        )
+        session.__enter__()
+        session.register_scratch(arena)
+        op = moe.PreparedRoutedExperts(
+            x, experts, ids, probs, out_routed,
+            session=session, name="experts", workspace=arena,
+            reserve_sms=reserve_sms, exact_reserve_sms=exact_reserve_sms,
+        )
+        assert op.reserve_sms == reserve_sms
+        shared_mlp = PreparedMLP(
+            x, sh_weights, sh_scratch.gate_up, sh_scratch.intermediate, sh_scratch.output,
+            session=session, name="shared", workspace=arena,
+            swiglu_limit=10.0, round_silu=False, activation_mode="auto",
+        )
+        concurrent_shared = ConcurrentSharedExpert(
+            shared_mlp,
+            parallel_plans=(op.plan,),
+            session=session,
+            workspace=arena,
+            defer_launch=False,
+            split_down=True,
+            stream=decode_shared_stream,
+        )
+        session.tune(show_progress=False)
+        arena.release_preparation()
+
+        def _step():
+            concurrent_shared.start(x)
+            routed = op()
+            shared = concurrent_shared.finish(x, routed)
+            return routed, shared
+
+        _step()
+        torch.cuda.synchronize(device)
+        graph = torch.cuda.CUDAGraph()
+        with torch.cuda.graph(graph):
+            g_routed, g_shared = _step()
+        torch.cuda.synchronize(device)
+        return session, arena, graph, g_routed, g_shared, (op, shared_mlp, concurrent_shared, sh_scratch)
+
+    s_base, a_base, g_base, routed_base, shared_base, _keep_base = _capture(4, False)
+    s_exact, a_exact, g_exact, routed_exact, shared_exact, _keep_exact = _capture(0, True)
+    try:
+        for _ in range(3):
+            x.normal_(0, 0.25)
+            ids.random_(0, E)
+            probs.copy_(torch.softmax(torch.randn((M, K), dtype=torch.float32, device=device), dim=-1))
+            a_base.tensor.fill_(255)
+            a_exact.tensor.fill_(255)
+            routed_base.fill_(float("nan"))
+            shared_base.fill_(float("nan"))
+            routed_exact.fill_(float("nan"))
+            shared_exact.fill_(float("nan"))
+            alloc_before = torch.cuda.memory_stats(device)["allocation.all.allocated"]
+            g_base.replay()
+            g_exact.replay()
+            torch.cuda.synchronize(device)
+            assert torch.cuda.memory_stats(device)["allocation.all.allocated"] == alloc_before
+
+            ref_routed = moe_reference_w4a8_mx(
+                x, w13_ref, s13_ref.view(torch.uint8), None, gs, w2_ref, s2_ref.view(torch.uint8), None, gs,
+                ids, probs, E, H, inter, activation="silu",
+            )
+            ref_rms = ref_routed.square().mean().sqrt().item()
+            assert ref_rms > 0.0
+            assert (routed_base.float() - ref_routed).square().mean().sqrt().item() / ref_rms < 0.02
+            assert (routed_exact.float() - ref_routed).square().mean().sqrt().item() / ref_rms < 0.02
+            pair_routed_rms = (
+                (routed_exact.float() - routed_base.float()).square().mean().sqrt().item()
+                / routed_base.float().square().mean().sqrt().item()
+            )
+            assert pair_routed_rms < (1.0 / 128.0), f"routed parity drift: {pair_routed_rms}"
+
+            gu_ref = x.float() @ sh_gate_up.float().t()
+            gate_ref, up_ref = gu_ref.chunk(2, dim=-1)
+            mid_ref = (torch.nn.functional.silu(gate_ref) * up_ref).clamp(-10.0, 10.0)
+            ref_shared = mid_ref @ sh_down.float().t()
+            sh_rms = ref_shared.square().mean().sqrt().item()
+            assert sh_rms > 0.0
+            assert (shared_base.float() - ref_shared).square().mean().sqrt().item() / sh_rms < 0.02
+            assert (shared_exact.float() - ref_shared).square().mean().sqrt().item() / sh_rms < 0.02
+            assert torch.equal(shared_exact.view(torch.uint16), shared_base.view(torch.uint16))
     finally:
         s_exact.__exit__(None, None, None)
         s_base.__exit__(None, None, None)

@@ -140,20 +140,36 @@ class ModelWeights:
             if type(count) is not int or not 1 <= count <= c.text.layers:
                 raise ValueError("decoder layer count must fit the checkpoint")
             first, last = shard.padded_partition(c.text.vocabulary, alignment=64)
-            def vocabulary_rows(name, temporary=False):
+            def queue_vocabulary_rows(name, temporary=False):
                 allocate = torch.zeros if temporary else persistent_zeros
                 value = allocate((last - first, c.text.hidden), dtype=torch.bfloat16, device=device)
                 stop = min(last, c.text.vocabulary)
                 loader._copy(value[:stop - first], loader._sources[name][first:stop])
-                loader._session.flush()
                 return value
-            embedding = vocabulary_rows(TEXT_PREFIX + ".embed_tokens.weight")
-            head = vocabulary_rows("lm_head.weight", temporary=scope.head is not None)
-            scale_scratch = loader.scale_scratch
+            embedding = queue_vocabulary_rows(TEXT_PREFIX + ".embed_tokens.weight")
+            head = queue_vocabulary_rows("lm_head.weight", temporary=scope.head is not None)
+            loader._session.flush()
             loaded = tuple(loader.load_layer(index) for index in range(count))
-            norm = loader.load_tensor(TEXT_PREFIX + ".norm.weight")
-            embed_norm = loader.load_tensor(TEXT_PREFIX + ".embed_norm.weight")
-            query = scaled_query(loader.load_tensor(TEXT_PREFIX + ".final_input.query"), c.text.hidden)
+            scale_scratch = (
+                loader.allocated_scale_scratch
+                if hasattr(loader, "allocated_scale_scratch")
+                else loader.scale_scratch
+            )
+            if (
+                expert_scale_compression is not None
+                and c.text.loop is None
+                and isinstance(loader, InklingWeightLoader)
+                and not scale_scratch
+            ):
+                raise ValueError(
+                    "Inkling 2 --expert-scale-compression csf requires at least one NVFP4 routed expert layer"
+                )
+            norm, embed_norm, final_query = loader.load_tensors((
+                TEXT_PREFIX + ".norm.weight",
+                TEXT_PREFIX + ".embed_norm.weight",
+                TEXT_PREFIX + ".final_input.query",
+            ))
+            query = scaled_query(final_query, c.text.hidden)
             tower = None
             if vision:
                 import json
@@ -223,9 +239,24 @@ class InklingWeightLoader(DirectWeightLoader):
         self.config.validate_shard(shard)
         if expert_scale_compression not in (None, "csf"):
             raise ValueError("Inkling 2 expert scale compression must be None or 'csf'")
+        if (
+            expert_scale_compression is not None
+            and self.config.text.loop is None
+            and not any(
+                f"{TEXT_PREFIX}.layers.{index}.mlp.experts.0.up_proj.weight_scale_2" in manifest.tensors
+                for index in range(self.config.text.layers)
+            )
+        ):
+            raise ValueError(
+                "Inkling 2 --expert-scale-compression csf requires at least one NVFP4 routed expert layer"
+            )
         self.shard, self.vision = shard, vision
         self.attention_codec = attention_codec
         self.expert_scale_compression = expert_scale_compression
+
+    @property
+    def allocated_scale_scratch(self):
+        return self.__dict__.get("scale_scratch", ())
 
     @cached_property
     def scale_scratch(self):
@@ -270,42 +301,50 @@ class InklingWeightLoader(DirectWeightLoader):
             placed[role] = self.load_linear(a + "." + name, rows=extent, temporary=True)
         placed["output"] = self.load_linear(a + ".o_proj", columns=query_rows,
                                             temporary=self.attention_codec is not None)
+        self._require_open()
         for role, name in (("query_clip_scale", "q_l2_clip.scale"),
                            ("relative_clip_scale", "rel_l2_clip.scale")):
-            placed[role] = self.load_tensor(a + "." + name, extent=slice(q0, q1))
-        placed["relative_projection"] = self.load_tensor(a + ".rel_logits_proj.proj")
+            placed[role] = self._queue_tensor(a + "." + name, extent=slice(q0, q1))
+        placed["relative_projection"] = self._queue_tensor(a + ".rel_logits_proj.proj")
         if c.local(index):
             for kind in ("key", "value"):
                 n = "k" if kind == "key" else "v"
-                placed[kind + "_convolution"] = self.load_tensor(
+                placed[kind + "_convolution"] = self._queue_tensor(
                     a + f".{n}_sconv.conv1d.weight", extent=slice(*key_rows))
-            norms = (self.load_tensor(prefix + ".input_layernorm.weight"),)
+            norms = (self._queue_tensor(prefix + ".input_layernorm.weight"),)
         else:
             for kind in ("key", "value"):
                 n = "k" if kind == "key" else "v"
-                placed[kind + "_convolution_static"] = self.load_tensor(
+                placed[kind + "_convolution_static"] = self._queue_tensor(
                     a + f".{n}_sconv.static_weight", extent=(slice(None), slice(*key_rows)))
-                placed[kind + "_convolution_dynamic"] = self.load_tensor(
+                placed[kind + "_convolution_dynamic"] = self._queue_tensor(
                     a + f".{n}_sconv.weight_proj",
                     extent=slice(k0 * c.convolution_width, k1 * c.convolution_width), temporary=True)
-            norms = tuple(self.load_tensor(prefix + f".{n}_input_layernorm.weight") for n in ("q", "k", "v"))
+            norms = tuple(self._queue_tensor(prefix + f".{n}_input_layernorm.weight") for n in ("q", "k", "v"))
+        raw_attention_query = None if index == 0 else self._queue_tensor(prefix + ".attention_input.query")
+        router_raw = self._queue_tensor(prefix + ".mlp.gate.weight", temporary=True)
+        correction = self._queue_tensor(prefix + ".mlp.gate.e_score_correction_bias")
+        post_attn_conv = self._queue_tensor(prefix + ".post_attention_convolution.conv1d.weight")
+        post_mlp_conv = self._queue_tensor(prefix + ".post_mlp_convolution.conv1d.weight")
+        post_attn_norm = self._queue_tensor(prefix + ".post_attention_layernorm.weight")
+        raw_mlp_query = self._queue_tensor(prefix + ".mlp_input.query")
+        self._session.flush()
+
         attention = attention_weights(placed, local=c.local(index), heads=q1 - q0, kv_heads=k1 - k0,
                                       dim=c.head_dim, width=c.convolution_width,
                                       separate_inputs=c.loop is not None and c.loop.core_start <= index < c.loop.core_end,
                                       projection_codec=self.attention_codec)
-        attention_query = None if index == 0 else scaled_query(
-            self.load_tensor(prefix + ".attention_input.query"), c.hidden)
-        router = self.load_tensor(prefix + ".mlp.gate.weight", temporary=True)
-        if router.dtype == torch.float32 and bool(torch.equal(router.bfloat16().float(), router)):
-            router = persistent_copy(router.bfloat16())
+        attention_query = None if raw_attention_query is None else scaled_query(raw_attention_query, c.hidden)
+        if router_raw.dtype == torch.float32 and bool(torch.equal(router_raw.bfloat16().float(), router_raw)):
+            router = persistent_copy(router_raw.bfloat16())
         else:
-            router = persistent_copy(router)
+            router = persistent_copy(router_raw)
+        del router_raw
         return LayerWeights(attention,
-            load_experts(self, index, shard=s, scale_compression=self.expert_scale_compression,
-                         scale_scratch=self.scale_scratch or None),
+            load_experts(self, index, shard=s, scale_compression=self.expert_scale_compression),
             router,
-            self.load_tensor(prefix + ".mlp.gate.e_score_correction_bias"),
-            self.load_tensor(prefix + ".post_attention_convolution.conv1d.weight"),
-            self.load_tensor(prefix + ".post_mlp_convolution.conv1d.weight"), norms,
-            self.load_tensor(prefix + ".post_attention_layernorm.weight"), attention_query,
-            scaled_query(self.load_tensor(prefix + ".mlp_input.query"), c.hidden))
+            correction,
+            post_attn_conv,
+            post_mlp_conv, norms,
+            post_attn_norm, attention_query,
+            scaled_query(raw_mlp_query, c.hidden))

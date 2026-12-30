@@ -609,3 +609,211 @@ def test_reconstruct_ds41_attention_triton_kernels_cuda_parity():
     assert torch.equal(woa_s.permute(3, 4, 1, 5, 2, 0).cpu(), ref["woa_sc"])
     assert torch.equal(wob_v.view(torch.uint8).cpu(), ref["wob_vals"])
     assert torch.equal(wob_s.permute(3, 4, 1, 5, 2, 0).cpu(), ref["wob_sc"])
+
+
+def test_weight_gather_non_views3_sass_and_cudagraph_replay(tmp_path):
+    """Verify LDG.EF + LDG.128 + write-back STG + STACK:0 + CUDAGraph replay across all 4 non-views3 kernels."""
+    import re
+    import shutil
+    import subprocess
+
+    from hyperflare_recipes.components.weight_gather import (
+        _compact_wob_last_rank_kernel,
+        _fused_unpack_qb_kernel,
+        _fused_unpack_woa_kernel,
+        _fused_unpack_wob_kernel,
+    )
+
+    device = torch.device("cuda")
+    torch.manual_seed(19)
+
+    cuobjdump = shutil.which("cuobjdump")
+    if cuobjdump is None:
+        for base in (os.environ.get("CUDA_HOME"), os.environ.get("CUDA_PATH"), "/usr/local/cuda"):
+            if base:
+                candidate = os.path.join(base, "bin", "cuobjdump")
+                if os.path.exists(candidate):
+                    cuobjdump = candidate
+                    break
+
+    def _audit(name: str, compiled, *, expect_128: bool) -> None:
+        assert compiled.n_spills == 0, f"{name}: n_spills={compiled.n_spills}"
+        if cuobjdump is None or "cubin" not in compiled.asm:
+            return
+        cubin = tmp_path / f"{name}.cubin"
+        cubin.write_bytes(compiled.asm["cubin"])
+        res = subprocess.check_output([cuobjdump, "--dump-resource-usage", str(cubin)], text=True)
+        assert "STACK:0" in res, f"{name}: unexpected stack spill:\n{res}"
+        sass = subprocess.check_output([cuobjdump, "--dump-sass", str(cubin)], text=True)
+        ldg_ef = len(re.findall(r"\bLDG\.E[^\n]*\.EF\b", sass))
+        ldg_128 = len(re.findall(r"\bLDG\.E[^\n]*\.128\b", sass))
+        stg_ef = len(re.findall(r"\bSTG\.E[^\n]*\.EF\b", sass))
+        assert ldg_ef > 0, f"{name}: expected LDG.E*.EF in SASS"
+        if expect_128:
+            assert ldg_128 > 0, f"{name}: expected 128-bit LDG.E*.128 in SASS"
+        assert stg_ef == 0, f"{name}: expected 0 STG.E*.EF on live DST writes, got {stg_ef}"
+
+    # 1. _compact_wob_last_rank_kernel
+    hidden, l_cols, la_cols, m_tiles, l_kt, la_kt = 256, 3072, 2048, 2, 24, 16
+    full_v = (hidden * l_cols) // 4
+    last_v = (hidden * la_cols) // 4
+    full_s = (m_tiles * l_kt * 512) // 4
+    src_cw = torch.randint(-2**30, 2**30, (full_v + full_s,), dtype=torch.int32, device=device)
+    dst_cw = torch.empty_like(src_cw)
+    cw_kw = dict(
+        HIDDEN=hidden,
+        LOCAL_COLS_I32=l_cols // 4,
+        LAST_COLS_I32=la_cols // 4,
+        M_TILES=m_tiles,
+        LOCAL_KTILES=l_kt,
+        LAST_KTILES=la_kt,
+        FULL_VALS_I32=full_v,
+        LAST_VALS_I32=last_v,
+        BLOCK_I32=512,
+        num_warps=4,
+    )
+    c_cw = _compact_wob_last_rank_kernel[(hidden + m_tiles,)](src_cw, dst_cw, **cw_kw)
+
+    # 2. _fused_unpack_wob_kernel
+    full_cols, full_kt = 8192, 64
+    wob_stride = full_v + full_s
+    src_wob = torch.randint(-2**30, 2**30, (3 * wob_stride,), dtype=torch.int32, device=device)
+    dst_wob_v = torch.empty((hidden * full_cols) // 4, dtype=torch.int32, device=device)
+    dst_wob_s = torch.empty((m_tiles * full_kt * 512) // 4, dtype=torch.int32, device=device)
+    wob_kw = dict(
+        WORLD=3,
+        HIDDEN=hidden,
+        LOCAL_COLS_I32=l_cols // 4,
+        LAST_COLS_I32=la_cols // 4,
+        FULL_COLS_I32=full_cols // 4,
+        M_TILES=m_tiles,
+        LOCAL_KTILES=l_kt,
+        LAST_KTILES=la_kt,
+        FULL_KTILES=full_kt,
+        RANK_VALS_STRIDE_I32=wob_stride,
+        RANK_SC_STRIDE_I32=wob_stride,
+        SC_LAST_DELTA_I32=last_v - full_v,
+        BLOCK_I32=256,
+        num_warps=4,
+    )
+    c_wob = _fused_unpack_wob_kernel[(hidden + m_tiles,)](
+        src_wob, src_wob[full_v:], dst_wob_v, dst_wob_s, **wob_kw
+    )
+
+    # 3. _fused_unpack_woa_kernel
+    o_groups, loc_g, w1_g, o_rank, g_width, woa_m, woa_k = 8, 3, 2, 64, 1024, 2, 8
+    w1_v = (w1_g * o_rank * g_width) // 4
+    w1_s = (w1_g * woa_m * woa_k * 512) // 4
+    w1_stride = w1_v + w1_s
+    w2_v = (1 * o_rank * g_width) // 4
+    w2_s = (1 * woa_m * woa_k * 512) // 4
+    w2_stride = w2_v + w2_s
+    src_w1 = torch.randint(-2**30, 2**30, (3 * w1_stride,), dtype=torch.int32, device=device)
+    src_w2 = torch.randint(-2**30, 2**30, (3 * w2_stride,), dtype=torch.int32, device=device)
+    dst_woa_v = torch.empty((o_groups * o_rank * g_width) // 4, dtype=torch.int32, device=device)
+    dst_woa_s = torch.empty((o_groups * woa_m * woa_k * 512) // 4, dtype=torch.int32, device=device)
+    woa_kw = dict(
+        WORLD=3,
+        O_GROUPS=o_groups,
+        LOCAL_GROUPS=loc_g,
+        W1_GROUPS=w1_g,
+        O_RANK=o_rank,
+        GROUP_WIDTH_I32=g_width // 4,
+        M_TILES=woa_m,
+        K_TILES=woa_k,
+        W1_VALS_STRIDE_I32=w1_stride,
+        W1_SC_STRIDE_I32=w1_stride,
+        W2_VALS_STRIDE_I32=w2_stride,
+        W2_SC_STRIDE_I32=w2_stride,
+        W1_SC_LAST_DELTA_I32=0,
+        W2_SC_LAST_DELTA_I32=0,
+        ROWS_PER_CTA=16,
+        BLOCK_I32=512,
+        num_warps=4,
+    )
+    c_woa = _fused_unpack_woa_kernel[(o_groups * (o_rank // 16) + o_groups * woa_m,)](
+        src_w1, src_w1[w1_v:], src_w2, src_w2[w2_v:], dst_woa_v, dst_woa_s, **woa_kw
+    )
+
+    # 4. _fused_unpack_qb_kernel
+    full_q_rows, loc_q_rows, q_rank, full_q_mt, loc_q_mt, q_kt = 1024, 384, 1280, 8, 3, 10
+    qb_v_per = (loc_q_rows * q_rank) // 4
+    qb_last_v = ((full_q_rows - 2 * loc_q_rows) * q_rank) // 4
+    qb_s_per = (loc_q_mt * q_kt * 512) // 4
+    qb_stride = qb_v_per + qb_s_per
+    src_qb = torch.randint(-2**30, 2**30, (3 * qb_stride,), dtype=torch.int32, device=device)
+    dst_qb_v = torch.empty((full_q_rows * q_rank) // 4, dtype=torch.int32, device=device)
+    dst_qb_s = torch.empty((full_q_mt * q_kt * 512) // 4, dtype=torch.int32, device=device)
+    qb_kw = dict(
+        WORLD=3,
+        FULL_Q_ROWS=full_q_rows,
+        LOCAL_Q_ROWS=loc_q_rows,
+        Q_K_I32=q_rank // 4,
+        FULL_Q_MTILES=full_q_mt,
+        LOCAL_Q_MTILES=loc_q_mt,
+        Q_KTILES=q_kt,
+        VALS_I32_PER_RANK=qb_v_per,
+        LAST_VALS_I32=qb_last_v,
+        RANK_STRIDE_I32=qb_stride,
+        ROWS_PER_CTA=32,
+        BLOCK_I32=512,
+        num_warps=4,
+    )
+    c_qb = _fused_unpack_qb_kernel[(full_q_rows // 32 + full_q_mt,)](
+        src_qb, dst_qb_v, dst_qb_s, **qb_kw
+    )
+    torch.cuda.synchronize(device)
+
+    _audit("compact_wob", c_cw, expect_128=True)
+    _audit("unpack_wob", c_wob, expect_128=False)
+    _audit("unpack_woa", c_woa, expect_128=True)
+    _audit("unpack_qb", c_qb, expect_128=True)
+
+    # CUDAGraph capture + replay with mutated source buffers and pre-poisoned destinations.
+    graph = torch.cuda.CUDAGraph()
+    with torch.cuda.graph(graph):
+        _compact_wob_last_rank_kernel[(hidden + m_tiles,)](src_cw, dst_cw, **cw_kw)
+        _fused_unpack_wob_kernel[(hidden + m_tiles,)](
+            src_wob, src_wob[full_v:], dst_wob_v, dst_wob_s, **wob_kw
+        )
+        _fused_unpack_woa_kernel[(o_groups * (o_rank // 16) + o_groups * woa_m,)](
+            src_w1, src_w1[w1_v:], src_w2, src_w2[w2_v:], dst_woa_v, dst_woa_s, **woa_kw
+        )
+        _fused_unpack_qb_kernel[(full_q_rows // 32 + full_q_mt,)](
+            src_qb, dst_qb_v, dst_qb_s, **qb_kw
+        )
+    torch.cuda.synchronize(device)
+
+    src_cw.random_(-2**30, 2**30)
+    src_wob.random_(-2**30, 2**30)
+    src_w1.random_(-2**30, 2**30)
+    src_w2.random_(-2**30, 2**30)
+    src_qb.random_(-2**30, 2**30)
+    for out in (dst_cw, dst_wob_v, dst_wob_s, dst_woa_v, dst_woa_s, dst_qb_v, dst_qb_s):
+        out.fill_(-1)
+
+    graph.replay()
+    torch.cuda.synchronize(device)
+    got = [t.clone() for t in (dst_cw, dst_wob_v, dst_wob_s, dst_woa_v, dst_woa_s, dst_qb_v, dst_qb_s)]
+
+    for out in (dst_cw, dst_wob_v, dst_wob_s, dst_woa_v, dst_woa_s, dst_qb_v, dst_qb_s):
+        out.fill_(-2)
+    _compact_wob_last_rank_kernel[(hidden + m_tiles,)](src_cw, dst_cw, **cw_kw)
+    _fused_unpack_wob_kernel[(hidden + m_tiles,)](
+        src_wob, src_wob[full_v:], dst_wob_v, dst_wob_s, **wob_kw
+    )
+    _fused_unpack_woa_kernel[(o_groups * (o_rank // 16) + o_groups * woa_m,)](
+        src_w1, src_w1[w1_v:], src_w2, src_w2[w2_v:], dst_woa_v, dst_woa_s, **woa_kw
+    )
+    _fused_unpack_qb_kernel[(full_q_rows // 32 + full_q_mt,)](
+        src_qb, dst_qb_v, dst_qb_s, **qb_kw
+    )
+    torch.cuda.synchronize(device)
+    for g_out, e_out in zip(
+        got[1:], (dst_wob_v, dst_wob_s, dst_woa_v, dst_woa_s, dst_qb_v, dst_qb_s), strict=True
+    ):
+        assert torch.equal(g_out, e_out)
+    compact_len = last_v + (m_tiles * la_kt * 512) // 4
+    assert torch.equal(got[0][:compact_len], dst_cw[:compact_len])
+    assert bool((got[0][compact_len:] == -1).all())
+    assert bool((dst_cw[compact_len:] == -2).all())

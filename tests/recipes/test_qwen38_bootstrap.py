@@ -953,3 +953,508 @@ def test_collective_runtimes_omits_dma_all_reduce_under_tiered_offload(monkeypat
     assert off_rt.collective == "ar-rt"
     assert dma_calls == []
     assert ar_calls[-1]["max_tokens"] >= 4096
+
+
+def _qwen38_unique_storage_bytes(*objs) -> int:
+    seen: dict[int, int] = {}
+
+    def walk(value):
+        if isinstance(value, torch.Tensor):
+            storage = value.untyped_storage()
+            seen[storage.data_ptr()] = storage.nbytes()
+        elif isinstance(value, (list, tuple)):
+            for item in value:
+                walk(item)
+        elif hasattr(value, "__dataclass_fields__"):
+            for name in value.__dataclass_fields__:
+                walk(getattr(value, name))
+
+    for obj in objs:
+        walk(obj)
+    return sum(seen.values())
+
+
+def _qwen38_assert_disjoint_tensors(tensors: list[torch.Tensor]) -> None:
+    spans: list[tuple[int, int]] = []
+    for tensor in tensors:
+        if tensor.numel() == 0:
+            continue
+        start = tensor.untyped_storage().data_ptr() + tensor.storage_offset() * tensor.element_size()
+        end = start + tensor.numel() * tensor.element_size()
+        spans.append((start, end))
+    spans.sort()
+    for (s0, e0), (s1, e1) in zip(spans, spans[1:]):
+        assert e0 <= s1, f"unexpected overlapping scratch spans [{s0:#x}, {e0:#x}) and [{s1:#x}, {e1:#x})"
+
+
+@pytest.mark.parametrize("geometry_name", ["QWEN38_GEOMETRY", "QWEN4_35B_GEOMETRY"])
+@pytest.mark.parametrize("world_size", [1, 4])
+def test_qwen38_vision_and_decoder_scratch_graph_buffer_pool_aliasing(geometry_name, world_size):
+    """VisionScratch aliases BF16 chunks with DecoderScratch while keeping per-cursor tensors disjoint."""
+    from ignition.preparation.scratch import GraphBufferPool
+    from hyperflare_recipes.recipes.qwen38 import geometry as geom_mod
+    from hyperflare_recipes.recipes.qwen38.decoder import DecoderScratch
+    from hyperflare_recipes.recipes.qwen38.vision import VisionScratch
+
+    g = getattr(geom_mod, geometry_name)
+    patches, tokens, sample_rows = 1024, 256, 8
+
+    pool = GraphBufferPool("cpu", chunk_bytes=2 << 20)
+    decoder_buffers = pool.cursor()
+    vision = VisionScratch.allocate(
+        patches, "cpu", out_hidden_size=g.vision_out_hidden_size, buffers=pool.cursor()
+    )
+    decoder = DecoderScratch.allocate(
+        tokens,
+        "cpu",
+        sample_rows=sample_rows,
+        world_size=world_size,
+        hyperconnection_lowrank=g.hc_lowrank,
+        geometry=g,
+        pack_gdn_ba=True,
+        pack_router_and_gate=True,
+        buffers=decoder_buffers,
+    )
+
+    # Every field inside VisionScratch must be mutually disjoint.
+    _qwen38_assert_disjoint_tensors([getattr(vision, f) for f in vision.__dataclass_fields__])
+
+    # Every non-view field inside DecoderScratch shares one cursor and must remain mutually disjoint.
+    non_view_decoder = [
+        decoder.embedding,
+        decoder.residual,
+        decoder.hidden,
+        decoder.sample_hidden,
+        decoder.logits,
+        *([] if decoder.local_logits is None else [decoder.local_logits]),
+        decoder.hyperconnection.normalized,
+        decoder.hyperconnection.down_and_injection,
+        decoder.hyperconnection.bottleneck,
+        decoder.hyperconnection.gate_workspace,
+        decoder.hyperconnection.block_input,
+        *([] if decoder.hyperconnection.gate_logits is None else [decoder.hyperconnection.gate_logits]),
+        decoder.gdn.projected_qkvz.untyped_storage(),  # checked via full packed backing below
+    ]
+    # Replace storage placeholder with the concrete non-view tensors across GDN, QSA, PLE, and MoE.
+    non_view_decoder.pop()
+    non_view_decoder.extend([
+        decoder.gdn.convolved_qkv,
+        decoder.gdn.recurrence,
+        decoder.gdn.gated,
+        decoder.gdn.output,
+        decoder.qsa.projected_qkv,
+        decoder.qsa.projected_index,
+        decoder.qsa.query,
+        decoder.qsa.key,
+        decoder.qsa.attended,
+        decoder.qsa.selected_positions,
+        decoder.qsa.gated,
+        decoder.qsa.partial,
+        decoder.qsa.partial_lse,
+        *[getattr(decoder.ple, f) for f in decoder.ple.__dataclass_fields__],
+        decoder.moe.combined_router_logits,
+        decoder.moe.router.selected_logits,
+        decoder.moe.router.ids,
+        decoder.moe.router.weights,
+        decoder.moe.routed_output,
+        decoder.moe.shared.gate_up,
+        decoder.moe.shared.intermediate,
+        decoder.moe.shared.projected,
+        decoder.moe.shared.gate_logits,
+        decoder.moe.shared.output,
+    ])
+    _qwen38_assert_disjoint_tensors(non_view_decoder)
+
+    # Hyperconnection priming contract requires scratch.residual to be disjoint from HyperconnectionScratch.
+    gain = torch.ones((4 * g.hidden_size,), dtype=torch.float32)
+    priming = decoder.hyperconnection.priming_arguments(decoder.residual, gain)
+    assert priming["grouped_rmsnorm"][0] is decoder.residual
+
+    # VisionScratch shares BF16 storages with DecoderScratch, reducing total backing bytes.
+    vision_storages = {getattr(vision, f).untyped_storage().data_ptr() for f in vision.__dataclass_fields__}
+    decoder_bf16_storages = {
+        t.untyped_storage().data_ptr() for t in non_view_decoder if t.dtype == torch.bfloat16
+    }
+    assert vision_storages & decoder_bf16_storages, "VisionScratch must alias DecoderScratch BF16 chunks"
+
+    separate_vision = [
+        VisionScratch.allocate(cap, "cpu", out_hidden_size=g.vision_out_hidden_size)
+        for cap in (patches, patches // 4, patches // 16, patches // 64)
+    ]
+    separate_decoder = DecoderScratch.allocate(
+        tokens,
+        "cpu",
+        sample_rows=sample_rows,
+        world_size=world_size,
+        hyperconnection_lowrank=g.hc_lowrank,
+        geometry=g,
+        pack_gdn_ba=True,
+        pack_router_and_gate=True,
+    )
+    separate_bytes = _qwen38_unique_storage_bytes(separate_vision, separate_decoder)
+    pooled_bytes = _qwen38_unique_storage_bytes(vision, decoder)
+    assert pooled_bytes < separate_bytes, f"expected pooled ({pooled_bytes}) < separate ({separate_bytes})"
+
+    # rows() preserves shapes and aliases the same underlying chunks.
+    for cap in (patches, patches // 4, patches // 16, patches // 64):
+        sub = vision.rows(cap)
+        assert sub.patches.shape == (cap, 1536) and sub.output.shape == (cap // 4, g.vision_out_hidden_size)
+        assert sub.patches.untyped_storage().data_ptr() == vision.patches.untyped_storage().data_ptr()
+
+
+def test_qwen38_bootstrap_aliases_vision_scratch_and_retires_scratch_pool(monkeypatch):
+    """_prepare_model allocates VisionScratch once inside scratch_pool(), slices rows(), and retires after owner release."""
+    import contextlib
+    from dataclasses import replace
+    from pathlib import Path
+    from types import SimpleNamespace
+    from hyperflare_recipes.recipes.qwen38 import bootstrap as bootstrap_mod
+    from hyperflare_recipes.recipes.qwen38 import vision_state as vs_mod
+
+    events: list[tuple] = []
+    recorded_allocs: list[tuple[str, object, int]] = []
+    vision_row_caps: list[int] = []
+
+    class _FakeScratchPool:
+        def __init__(self):
+            self.depth = 0
+            self.retired = False
+
+        def __enter__(self):
+            self.depth += 1
+            events.append(("enter_scratch_pool", self.depth))
+            return self
+
+        def __exit__(self, *args):
+            self.depth -= 1
+            events.append(("exit_scratch_pool", self.depth))
+            return False
+
+        def retire(self):
+            self.retired = True
+            events.append(("retire_scratch_pool",))
+
+    fake_scratch_pool = _FakeScratchPool()
+
+    class _FakeCoreStorage:
+        peer_storage = None
+        graph_pool = SimpleNamespace(id=0)
+
+        @contextlib.contextmanager
+        def transient(self, *, allow_pinned: bool = False):
+            yield
+
+        def scratch_pool(self):
+            return fake_scratch_pool
+
+        def host_allocate(self, *args, **kwargs):
+            return None
+
+    class _FakeGraphBufferPool:
+        def __init__(self, device, *, chunk_bytes=64 << 20):
+            self.device = device
+            self.chunk_bytes = chunk_bytes
+            self.cursors: list[object] = []
+
+        def cursor(self):
+            c = SimpleNamespace(pool=self, index=len(self.cursors))
+            self.cursors.append(c)
+            return c
+
+    class _FakeSession:
+        def __enter__(self):
+            return self
+
+        def register_scratch(self, *a, **kw):
+            return None
+
+        def tune(self, *a, **kw):
+            events.append(("session_tune",))
+            return {"selection_counts": {}}
+
+        def close(self):
+            return None
+
+    class _FakeArena:
+        nbytes = 0
+
+        def release_preparation(self):
+            events.append(("workspaces_release_preparation",))
+
+    fake_session = _FakeSession()
+    stop = RuntimeError("stop after scratch_pool.retire")
+
+    monkeypatch.setattr(torch.cuda, "set_device", lambda device: None)
+    monkeypatch.setattr(torch.cuda, "empty_cache", lambda: None)
+    monkeypatch.setattr(torch.cuda, "mem_get_info", lambda device: (1 << 36, 1 << 36))
+    monkeypatch.setattr(
+        torch.cuda,
+        "get_device_properties",
+        lambda device: SimpleNamespace(is_integrated=False, major=12, minor=1),
+    )
+    monkeypatch.setattr(torch.cuda, "Stream", lambda *a, **kw: (_ for _ in ()).throw(stop))
+    monkeypatch.setattr(torch, "zeros", lambda *a, **kw: torch.empty(1))
+
+    g = bootstrap_mod.QWEN38_GEOMETRY
+    manifest = SimpleNamespace(
+        metadata_sha256={"config.json": "cfg"},
+        headers_sha256="hdr",
+        geometry=g,
+        snapshot=Path("/unused"),
+        config={},
+        quantized_layers=(),
+        tensors={},
+    )
+    fake_weights = SimpleNamespace(
+        tree=SimpleNamespace(
+            config=SimpleNamespace(text_config=SimpleNamespace(), vision_config=SimpleNamespace())
+        ),
+        layers=(),
+        vision=object(),
+        target_lm_head=object(),
+        allocated_bytes=0,
+        dense_activation_mode="auto",
+        steering=None,
+    )
+    fake_table = SimpleNamespace(
+        prefetch_mailbox=None,
+        buffers=lambda: {},
+        close=lambda: None,
+        mailbox=SimpleNamespace(host_view=torch.empty(1)),
+    )
+    fake_state = SimpleNamespace(
+        backing=torch.empty(1),
+        memory_capacity=torch.zeros(2, dtype=torch.int64),
+        gdn={0: SimpleNamespace(recurrent=torch.empty(1))},
+        reset_for_preparation=lambda: None,
+    )
+    fake_requests = SimpleNamespace(
+        grammar_mask=torch.empty(1),
+        capacity=1,
+    )
+    fake_inputs = SimpleNamespace(
+        buffers=lambda: {},
+        vision_feature_slot=torch.empty(1),
+        vision_token_indices=torch.empty(64),
+        row_slot_ids=torch.empty(1),
+        row_generations=torch.empty(1),
+        query_lengths=torch.empty(1),
+        live_rows=torch.empty(1),
+    )
+
+    monkeypatch.setattr(bootstrap_mod, "inspect_qwen38_checkpoint", lambda snapshot: manifest)
+    monkeypatch.setattr(
+        bootstrap_mod,
+        "phase",
+        lambda *a, **kw: contextlib.nullcontext(SimpleNamespace(update=lambda **k: None, console=None)),
+    )
+    monkeypatch.setattr(
+        "hyperflare_recipes.components.tiered_moe_offload.TieredMoeAttachment.configure",
+        classmethod(
+            lambda cls, *a, **kw: SimpleNamespace(
+                enabled=False,
+                packer=None,
+                bind_weights=lambda w, **k: None,
+                identity_fields=lambda: {},
+                register_buffers=lambda b: None,
+                close=lambda: None,
+            )
+        ),
+    )
+    monkeypatch.setattr(bootstrap_mod.ModelWeights, "load", lambda *a, **kw: fake_weights)
+    monkeypatch.setattr(bootstrap_mod.PLETable, "load", lambda *a, **kw: fake_table)
+    monkeypatch.setattr(bootstrap_mod, "preparation_session", lambda *a, **kw: fake_session)
+    monkeypatch.setattr(
+        bootstrap_mod.HybridStateLayout,
+        "build",
+        lambda *a, **kw: SimpleNamespace(row_bytes=64, snapshot_capacity=lambda b: 1),
+    )
+    monkeypatch.setattr(bootstrap_mod.HybridStatePool, "allocate", lambda *a, **kw: fake_state)
+    monkeypatch.setattr(bootstrap_mod, "register_benchmark_state", lambda *a, **kw: None)
+    monkeypatch.setattr(bootstrap_mod.DeviceRequestState, "allocate", lambda *a, **kw: fake_requests)
+    monkeypatch.setattr(bootstrap_mod.DecoderInputs, "allocate", lambda *a, **kw: fake_inputs)
+    monkeypatch.setattr(bootstrap_mod, "ScratchArena", lambda *a, **kw: _FakeArena())
+    monkeypatch.setattr(bootstrap_mod, "_validate_rotary_context", lambda *a, **kw: None)
+    monkeypatch.setattr(bootstrap_mod.RotaryTables, "allocate", lambda *a, **kw: SimpleNamespace())
+    monkeypatch.setattr(
+        bootstrap_mod.QSAState,
+        "allocate",
+        lambda *a, **kw: SimpleNamespace(
+            main_k_cache=torch.empty(1), main_v_cache=torch.empty(1), compressed_k_cache=torch.empty(1)
+        ),
+    )
+    monkeypatch.setattr(
+        bootstrap_mod.AdmissionBuffers, "allocate", lambda *a, **kw: SimpleNamespace(__dataclass_fields__=())
+    )
+    monkeypatch.setattr(
+        bootstrap_mod.StateTransferMetadata, "allocate", lambda *a, **kw: SimpleNamespace(__dataclass_fields__=())
+    )
+    monkeypatch.setattr(
+        bootstrap_mod.CompletionOutputs, "allocate", lambda *a, **kw: SimpleNamespace(buffers=lambda: {})
+    )
+    monkeypatch.setattr(bootstrap_mod, "attach_recipe_grammar_delivery", lambda *a, **kw: None)
+    monkeypatch.setattr(
+        "ignition.components.readiness.ReadinessTimings.allocate",
+        classmethod(lambda cls, *a, **kw: SimpleNamespace()),
+    )
+    monkeypatch.setattr(bootstrap_mod, "GraphBufferPool", _FakeGraphBufferPool)
+    monkeypatch.setattr(bootstrap_mod.PromptScoring, "allocate", lambda *a, **kw: None)
+    monkeypatch.setattr(
+        vs_mod.VisionFeatureState,
+        "allocate",
+        lambda *a, **kw: (events.append(("vision_features", fake_scratch_pool.depth)) or SimpleNamespace()),
+    )
+    monkeypatch.setattr(
+        vs_mod.VisionInputs,
+        "allocate",
+        lambda *a, **kw: (
+            events.append(("vision_inputs", fake_scratch_pool.depth))
+            or SimpleNamespace(__dataclass_fields__=())
+        ),
+    )
+    monkeypatch.setattr(
+        vs_mod,
+        "PreparedVisionHandoff",
+        lambda *a, **kw: SimpleNamespace(
+            metadata=SimpleNamespace(), prepare=lambda: None, functional=lambda: None
+        ),
+    )
+    monkeypatch.setattr(vs_mod, "PreparedVisionGeneration", lambda *a, **kw: SimpleNamespace())
+    monkeypatch.setattr(
+        vs_mod,
+        "PreparedEmbeddingInjection",
+        lambda *a, **kw: SimpleNamespace(prepare=lambda: None, functional=lambda: None),
+    )
+    monkeypatch.setattr(
+        "transformers.models.qwen4_exp.modeling_qwen4_exp.Qwen4ExpVisionModel",
+        lambda cfg: SimpleNamespace(eval=lambda: SimpleNamespace(requires_grad_=lambda _: None)),
+    )
+    monkeypatch.setattr(
+        bootstrap_mod,
+        "PreparedVision",
+        lambda *a, **kw: SimpleNamespace(functional=lambda *, session: None),
+    )
+    monkeypatch.setattr(bootstrap_mod, "PreparedDecoderState", lambda *a, **kw: SimpleNamespace())
+    monkeypatch.setattr(
+        bootstrap_mod,
+        "PreparedDecoder",
+        lambda *a, **kw: SimpleNamespace(functional=lambda *, session: None, release_outputs=lambda: None),
+    )
+    monkeypatch.setattr(
+        bootstrap_mod,
+        "PreparedResume",
+        lambda *a, **kw: SimpleNamespace(functional=lambda *, session: None),
+    )
+    monkeypatch.setattr(
+        bootstrap_mod,
+        "PreparedMaintenance",
+        lambda *a, **kw: SimpleNamespace(prepare=lambda: None),
+    )
+    monkeypatch.setattr(bootstrap_mod, "_tune_shared_expert_schedules", lambda *a, **kw: None)
+    monkeypatch.setattr(bootstrap_mod, "reset_failed_preparation_graphs", lambda *a, **kw: None)
+    monkeypatch.setattr(
+        bootstrap_mod,
+        "release_preparation_session_owners",
+        lambda sess: events.append(("release_preparation_session_owners", sess is fake_session)),
+    )
+
+    def _record_vision(patches, device, **kw):
+        recorded_allocs.append(("vision", kw.get("buffers"), fake_scratch_pool.depth))
+        assert patches == 16384
+
+        def _rows(cap):
+            vision_row_caps.append(cap)
+            return SimpleNamespace(patches=torch.empty(1), output=torch.empty(1))
+
+        return SimpleNamespace(rows=_rows)
+
+    def _record_decoder(tokens, device, **kw):
+        recorded_allocs.append(("decoder", kw.get("buffers"), fake_scratch_pool.depth))
+        return SimpleNamespace(
+            rows=lambda cap, rows: SimpleNamespace(embedding=torch.empty(1)),
+            sample_hidden=torch.empty(4),
+            logits=torch.empty(4),
+            local_logits=None,
+        )
+
+    monkeypatch.setattr(bootstrap_mod.VisionScratch, "allocate", _record_vision)
+    monkeypatch.setattr(bootstrap_mod.DecoderScratch, "allocate", _record_decoder)
+
+    base_params = bootstrap_mod._default_parameters()
+    cfg = bootstrap_mod.PreparationConfig(
+        parameters=replace(base_params, max_concurrency=1, prefill_chunk=64, compiled_forwards=False),
+        devices=(0,),
+    )
+    with pytest.raises(RuntimeError, match="stop after scratch_pool.retire"):
+        bootstrap_mod._prepare_model(
+            Path("/unused"), cfg, compile_decoder=False, core_storage=_FakeCoreStorage()
+        )
+
+    # Permanent vision feature state and inputs stay outside scratch_pool().
+    assert ("vision_features", 0) in events
+    assert ("vision_inputs", 0) in events
+
+    # VisionScratch(16384) allocates once, first inside scratch_pool(), followed by DecoderScratch
+    # on a second cursor of the same GraphBufferPool.
+    assert [kind for kind, _, _ in recorded_allocs] == ["vision", "decoder"]
+    assert all(depth == 1 for _, _, depth in recorded_allocs)
+    v_buf, d_buf = recorded_allocs[0][1], recorded_allocs[1][1]
+    assert v_buf is not None and d_buf is not None
+    assert v_buf.pool is d_buf.pool
+    assert v_buf is not d_buf
+    assert vision_row_caps == [16384, 4096, 1024, 256]
+    assert fake_scratch_pool.depth == 0
+
+    # Session tuning owners release strictly after workspaces.release_preparation() and before scratch_pool.retire().
+    assert fake_scratch_pool.retired is True
+    tune_i = events.index(("session_tune",))
+    arena_i = events.index(("workspaces_release_preparation",))
+    owners_i = events.index(("release_preparation_session_owners", True))
+    retire_i = events.index(("retire_scratch_pool",))
+    assert tune_i < arena_i < owners_i < retire_i
+
+
+def test_qwen38_speculative_round_functional_clears_decoder_local_logits():
+    """PreparedSpeculativeRound.functional() clears decoder.local_logits and auxiliary so pooled chunks expire."""
+    from types import SimpleNamespace
+    from torch.multiprocessing.reductions import StorageWeakRef
+    from ignition.preparation.scratch import GraphBufferPool
+    from hyperflare_recipes.recipes.qwen38.decoder import DecoderScratch
+    from hyperflare_recipes.recipes.qwen38.speculative_model import PreparedSpeculativeRound
+
+    pool = GraphBufferPool("cpu", chunk_bytes=2 << 20)
+    decoder_scratch = DecoderScratch.allocate(16, "cpu", sample_rows=4, world_size=1, buffers=pool.cursor())
+    local_logits_ref = StorageWeakRef(decoder_scratch.logits.untyped_storage())
+
+    noop = SimpleNamespace(functional=lambda **kw: None, release_outputs=lambda: None)
+    fake_decoder = SimpleNamespace(
+        functional=lambda **kw: None,
+        scratch=decoder_scratch,
+        residual_output=decoder_scratch.residual,
+        auxiliary=decoder_scratch.hidden,
+        local_logits=decoder_scratch.logits,
+        _runtime=object(),
+        _barrier_runtime=object(),
+        _coordinator=object(),
+    )
+    round_op = object.__new__(PreparedSpeculativeRound)
+    round_op.operations = (noop, (noop,), noop, noop, ())
+    round_op.decoder = fake_decoder
+    round_op.draft = None
+    round_op.absorb = noop
+    round_op.draft_metadata = noop
+    round_op.absorb_metadata = noop
+    round_op.state = SimpleNamespace(functional=lambda **kw: None, _commit=())
+
+    round_op.functional(session=object())
+    assert fake_decoder.scratch is None
+    assert fake_decoder.residual_output is None
+    assert fake_decoder.auxiliary is None
+    assert fake_decoder.local_logits is None
+    assert fake_decoder._runtime is None
+    assert fake_decoder._barrier_runtime is None
+    assert fake_decoder._coordinator is None
+
+    del decoder_scratch, pool
+    gc.collect()
+    assert local_logits_ref.expired()

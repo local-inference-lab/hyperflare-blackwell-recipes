@@ -315,8 +315,8 @@ def prepare(
     batches = batch_capacities(config.max_active)
 
     # Persistent zero-initialized per-batch workspace for B <= MEGAKERNEL_SERVE_MAX_BATCH (1).
-    # Holds the 3-slot cooperative ring barrier counter/slot and split-K FP32 accumulators that
-    # must start zeroed across launches (never placed in export_zero_ranges).
+    # Holds the 3-slot cooperative ring barrier counter/slot that must start zeroed across
+    # launches (never placed in export_zero_ranges), plus per-split FP32 partial-sum buffers.
     megakernel_scratches: dict[int, torch.Tensor] = {}
     if weights.stacked_llm is not None:
         mg_batches = [b for b in batches if 1 <= b <= MEGAKERNEL_SERVE_MAX_BATCH]

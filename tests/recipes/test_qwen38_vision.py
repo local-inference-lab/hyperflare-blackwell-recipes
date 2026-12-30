@@ -865,3 +865,250 @@ def test_vision_native_replay_matches_reference_after_poisoning(manifest, capaci
                 torch.testing.assert_close(scratch[1].output, scratch[0].output, rtol=0, atol=0)
         finally:
             worker.close()
+
+
+@CUDA
+@torch.no_grad()
+def test_qwen38_vision_scratch_graph_buffer_pool_cuda_aliasing_parity_and_retire():
+    """Aliased VisionScratch + DecoderScratch saves GPU VRAM, matches unaliased CUDAGraph vision output, and retires completely."""
+    if not torch.cuda.is_available():
+        pytest.skip("requires CUDA device")
+    import gc
+    from torch.multiprocessing.reductions import StorageWeakRef
+    from transformers.models.qwen4_exp.configuration_qwen4_exp import Qwen4ExpVisionConfig
+    from transformers.models.qwen4_exp.modeling_qwen4_exp import Qwen4ExpVisionModel
+    from hyperflare_recipes.components.collectives import release_preparation_session_owners
+    from hyperflare_recipes.recipes.qwen38.decoder import DecoderScratch
+    from hyperflare_recipes.recipes.qwen38.geometry import QWEN38_GEOMETRY
+    from ignition.preparation.core_storage import CoreStorage
+    from ignition.preparation.scratch import GraphBufferPool, ScratchArena
+    from ignition.preparation.tuning import RecordedPreparationSession
+
+    device = torch.device("cuda:0")
+    torch.cuda.set_device(device)
+    torch.backends.cuda.matmul.allow_tf32 = False
+    g = QWEN38_GEOMETRY
+
+    # 1. Verify real GPU VRAM savings of aliased single VisionScratch + DecoderScratch vs separate 4x VisionScratch + DecoderScratch.
+    patches, tokens, sample_rows = 4096, 1024, 8
+    torch.cuda.synchronize(device)
+    torch.cuda.empty_cache()
+    base_sep = torch.cuda.memory_allocated(device)
+    sep_v = [VisionScratch.allocate(cap, device, out_hidden_size=g.vision_out_hidden_size) for cap in (4096, 1024, 256, 64)]
+    sep_d = DecoderScratch.allocate(
+        tokens, device, sample_rows=sample_rows, world_size=4, hyperconnection_lowrank=g.hc_lowrank, geometry=g
+    )
+    separate_bytes = torch.cuda.memory_allocated(device) - base_sep
+    del sep_v, sep_d
+    torch.cuda.empty_cache()
+
+    base_pooled = torch.cuda.memory_allocated(device)
+    pool = GraphBufferPool(device, chunk_bytes=2 << 20)
+    dec_buf = pool.cursor()
+    pooled_v = VisionScratch.allocate(
+        patches, device, out_hidden_size=g.vision_out_hidden_size, buffers=pool.cursor()
+    )
+    pooled_d = DecoderScratch.allocate(
+        tokens,
+        device,
+        sample_rows=sample_rows,
+        world_size=4,
+        hyperconnection_lowrank=g.hc_lowrank,
+        geometry=g,
+        buffers=dec_buf,
+    )
+    pooled_bytes = torch.cuda.memory_allocated(device) - base_pooled
+    assert pooled_bytes < separate_bytes, (
+        f"expected aliased GPU scratch ({pooled_bytes}) < separate GPU scratch ({separate_bytes})"
+    )
+    assert (
+        {getattr(pooled_v, f).untyped_storage().data_ptr() for f in pooled_v.__dataclass_fields__}
+        & {pooled_d.residual.untyped_storage().data_ptr(), pooled_d.ple.embedding.untyped_storage().data_ptr()}
+    )
+
+    # 2. Verify functional PreparedVision captured into a CUDAGraph produces bit-exact output
+    # whether declared from aliased GraphBufferPool VisionScratch or standalone VisionScratch.
+    capacity = 64
+    vcfg = Qwen4ExpVisionConfig(
+        depth=27,
+        hidden_size=1152,
+        num_heads=16,
+        intermediate_size=4304,
+        out_hidden_size=g.vision_out_hidden_size,
+        patch_size=16,
+        temporal_patch_size=2,
+        spatial_merge_size=2,
+        in_channels=3,
+        num_position_embeddings=2304,
+    )
+    gen = torch.Generator(device=device).manual_seed(2028)
+    with torch.device("meta"):
+        ref_mod = Qwen4ExpVisionModel(vcfg).eval().requires_grad_(False)
+    parameters: dict[str, torch.Tensor] = {}
+    projections: dict[str, torch.Tensor] = {}
+    for path, param in ref_mod.named_parameters():
+        is_proj = (
+            path.endswith(".weight")
+            and not path.startswith("patch_embed.")
+            and path.split(".")[-2] in ("qkv", "proj", "linear_fc1", "linear_fc2")
+        )
+        tensor = (
+            torch.ones(param.shape, dtype=torch.bfloat16, device=device)
+            if "norm" in path and path.endswith(".weight")
+            else (
+                torch.zeros(param.shape, dtype=torch.bfloat16, device=device)
+                if path.endswith(".bias")
+                else torch.randn(param.shape, dtype=torch.bfloat16, device=device, generator=gen) * 0.02
+            )
+        )
+        if is_proj:
+            projections[path.removesuffix(".weight")] = tensor
+        else:
+            parameters[path] = tensor
+    weights = VisionWeights(parameters=parameters, projections=projections)
+
+    pixels = torch.randn((capacity, 1536), dtype=torch.float32, device=device, generator=gen) * 0.1
+    pos_ids = torch.zeros((capacity, 2), dtype=torch.int64, device=device)
+    pos_ids[:, 0] = torch.arange(capacity, device=device) // 8
+    pos_ids[:, 1] = torch.arange(capacity, device=device) % 8
+    interp_idx = torch.zeros((capacity, 4), dtype=torch.int64, device=device)
+    interp_w = torch.full((capacity, 4), 0.25, dtype=torch.float32, device=device)
+    cu = torch.tensor([0, capacity], dtype=torch.int32, device=device)
+    num_patches = torch.tensor([capacity], dtype=torch.int32, device=device)
+
+    def run_graph(
+        aliased: bool,
+        *,
+        shared_vision: VisionScratch | None = None,
+        shared_decoder: DecoderScratch | None = None,
+    ) -> torch.Tensor:
+        arena = ScratchArena(device)
+        meta = VisionMetadata.allocate(capacity, 1, device)
+        with torch.device("meta"):
+            mod = Qwen4ExpVisionModel(vcfg).eval().requires_grad_(False)
+        if aliased:
+            assert shared_vision is not None
+            decl_scratch = shared_vision.rows(capacity)
+        else:
+            decl_scratch = VisionScratch.allocate(capacity, device, out_hidden_size=g.vision_out_hidden_size)
+        with RecordedPreparationSession(
+            device=device,
+            checkpoint=f"qwen38-vision-alias-{int(aliased)}",
+            workload_schema="qwen38-vision-alias-v1",
+            numerical_policy="default",
+            autotune_effort="off",
+        ) as session:
+            session.register_scratch(arena)
+            encoder = PreparedVision(
+                mod,
+                decl_scratch,
+                meta,
+                weights,
+                session=session,
+                name="vision64",
+                projection_workspace=arena,
+                attention_workspace=arena,
+            )
+            encoder.functional(session=session)
+            if aliased:
+                assert shared_decoder is not None
+                shared_decoder.residual.fill_(123.0)
+                shared_decoder.ple.embedding.fill_(-456.0)
+            session.tune()
+            arena.release_preparation()
+            release_preparation_session_owners(session)
+            session.freeze()
+
+            out = torch.full((capacity // 4, g.vision_out_hidden_size), float("nan"), dtype=torch.bfloat16, device=device)
+            stream = torch.cuda.Stream(device=device)
+            stream.wait_stream(torch.cuda.current_stream(device))
+            with torch.cuda.stream(stream):
+                out.copy_(encoder(pixels, meta))
+            stream.synchronize()
+            graph = torch.cuda.CUDAGraph()
+            with torch.cuda.graph(graph, stream=stream):
+                out.copy_(encoder(pixels, meta))
+            stream.synchronize()
+            meta.interpolation_indices.copy_(interp_idx)
+            meta.interpolation_weights.copy_(interp_w)
+            meta.position_ids.copy_(pos_ids)
+            meta.cu_seqlens.copy_(cu)
+            meta.num_patches.copy_(num_patches)
+            with torch.cuda.stream(stream):
+                graph.replay()
+            stream.synchronize()
+            return out.clone()
+
+    out_unaliased = run_graph(aliased=False)
+    out_aliased = run_graph(aliased=True, shared_vision=pooled_v, shared_decoder=pooled_d)
+    assert torch.isfinite(out_aliased).all()
+    torch.testing.assert_close(out_aliased, out_unaliased, rtol=0.0, atol=0.0)
+    del pooled_v, pooled_d, dec_buf, pool
+    gc.collect()
+    torch.cuda.empty_cache()
+
+    # 3. Verify 100% of pooled GraphBufferPool chunks inside CoreStorage.scratch_pool() expire
+    # BEFORE scratch_pool.retire() while PreparedVision and unfrozen session remain live.
+    with CoreStorage(rank=0, world=1, device=0) as core_storage:
+        arena = ScratchArena(device)
+        meta = VisionMetadata.allocate(capacity, 1, device)
+        scratch_pool = core_storage.scratch_pool()
+        graph_buffers = GraphBufferPool(device, chunk_bytes=2 << 20)
+        decoder_buffers = graph_buffers.cursor()
+        with scratch_pool:
+            vision_storage = VisionScratch.allocate(
+                512, device, out_hidden_size=g.vision_out_hidden_size, buffers=graph_buffers.cursor()
+            )
+            decoder_storage = DecoderScratch.allocate(
+                128,
+                device,
+                sample_rows=4,
+                world_size=1,
+                hyperconnection_lowrank=g.hc_lowrank,
+                geometry=g,
+                buffers=decoder_buffers,
+            )
+        chunk_refs = [
+            StorageWeakRef(chunk.untyped_storage())
+            for chunks in graph_buffers.chunks.values()
+            for chunk in chunks
+        ]
+        assert chunk_refs, "expected GraphBufferPool backing chunks inside CoreStorage.scratch_pool()"
+
+        with RecordedPreparationSession(
+            device=device,
+            checkpoint="qwen38-retire-check",
+            workload_schema="qwen38-retire-v1",
+            numerical_policy="default",
+            autotune_effort="off",
+        ) as session:
+            session.register_scratch(arena)
+            with torch.device("meta"):
+                mod = Qwen4ExpVisionModel(vcfg).eval().requires_grad_(False)
+            encoder = PreparedVision(
+                mod,
+                vision_storage.rows(capacity),
+                meta,
+                weights,
+                session=session,
+                name="vision64",
+                projection_workspace=arena,
+                attention_workspace=arena,
+            )
+            encoder.functional(session=session)
+            session.tune()
+            arena.release_preparation()
+            del vision_storage, decoder_storage, decoder_buffers, graph_buffers
+            release_preparation_session_owners(session)
+            gc.collect()
+            torch.cuda.empty_cache()
+
+            alive_chunks = sum(not ref.expired() for ref in chunk_refs)
+            assert alive_chunks == 0, f"{alive_chunks}/{len(chunk_refs)} pooled scratch chunks stayed pinned"
+
+            scratch_pool.retire()
+            torch.cuda.synchronize(device)
+            stats = scratch_pool.stats() if hasattr(scratch_pool, "stats") else None
+            if isinstance(stats, dict) and "reserved_bytes.all.current" in stats:
+                assert stats["reserved_bytes.all.current"] == 0
+            assert encoder is not None

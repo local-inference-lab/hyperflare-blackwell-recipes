@@ -89,7 +89,7 @@ def test_no_norm_combine_down_and_from_combined_gate_match_reference(
         eps=eps, has_next_injection=True, fuse_mlp=fuse_mlp,
     )
     assert len(nn_spec) == 6 and not callable(nn_spec[0])
-    from b12x._lib.utils.device import get_active_sm_count
+    from b12x.preparation import get_active_sm_count
 
     min_pc_sms = 4 if rank == 320 else 3
     if rows < 1024 or get_active_sm_count(device) < min_pc_sms:
@@ -271,7 +271,7 @@ def test_no_norm_combine_down_preserves_cancellation_boundaries(hidden: int, ran
     nn_spec = warmup_tiled_combine_down_no_norm(
         state1, block, inj, gain1, down_w1, comb_d, bot_d, eps=eps, has_next_injection=True
     )
-    from b12x._lib.utils.device import get_active_sm_count
+    from b12x.preparation import get_active_sm_count
 
     min_pc_sms = 4 if rank == 320 else 3
     if get_active_sm_count(device) < min_pc_sms:
@@ -843,7 +843,7 @@ def test_decoder_sm121_r320_single_gpu_and_mixed_gdn_hc_mxfp8_wiring(monkeypatch
             self.following = following
 
         def prepare_embed_init(self):
-            return False
+            return bool(self.gate.outputs_mxfp8)
 
         def prepare_combine_only_mlp(self):
             return False
@@ -892,8 +892,8 @@ def test_decoder_sm121_r320_single_gpu_and_mixed_gdn_hc_mxfp8_wiring(monkeypatch
         def __init__(self, *_a, **_kw):
             pass
 
-        def prepare_residual_down_mix(self, *_a, **_kw):
-            return False
+        def prepare_residual_down_mix(self, layer1_hc, *_a, **_kw):
+            return bool(layer1_hc.gate.outputs_mxfp8)
 
         def prepare_residual_norm(self, *_a, **_kw):
             return False
@@ -903,6 +903,7 @@ def test_decoder_sm121_r320_single_gpu_and_mixed_gdn_hc_mxfp8_wiring(monkeypatch
     monkeypatch.setattr(gdn_mod, "PreparedGDN", _FakeAttn)
     monkeypatch.setattr(moe_mod, "PreparedQwenMoe", _FakeMoe)
     monkeypatch.setattr(ple_mod, "PreparedPLE", _FakePLE)
+    monkeypatch.setattr(ple_mod, "_supports_fused_ple_triton", lambda *_a, **_kw: True)
     monkeypatch.setattr(emb_mod, "PreparedEmbedding", lambda *_a, **_kw: SimpleNamespace())
     monkeypatch.setattr(sampling_mod, "PreparedCompletion", lambda *_a, **_kw: SimpleNamespace(prepare=lambda: None))
     monkeypatch.setattr(coll_mod, "PreparedAllReduce", lambda *_a, **_kw: SimpleNamespace())
@@ -929,7 +930,7 @@ def test_decoder_sm121_r320_single_gpu_and_mixed_gdn_hc_mxfp8_wiring(monkeypatch
             dflash_capture_mixed_input=False,
         )
         # PreparedDecoder sets is_qsa = (index % 4 == 3), so layer 3 is QSA and layer 4 is GDN.
-        # Layers 0/1 skip HC-MXFP8 for rank=320 (supports_sm121_hc_mxfp8_layer01 is False);
+        # Layers 0/1 enable HC-MXFP8 for (H=2560, R=320) via supports_sm121_hc_mxfp8_layer01;
         # Layer 2: mixed GDN (MXFP8 in_proj_qkvz + BF16 in_proj_ba) -> bf16_and_mxfp8 on TP=1
         # Layer 3: full QSA (all MXFP8) -> mxfp8_only on TP=1
         # Layer 4: reversed partial GDN (BF16 in_proj_qkvz + MXFP8 in_proj_ba) -> None (must not crash)
@@ -1024,6 +1025,8 @@ def test_decoder_sm121_r320_single_gpu_and_mixed_gdn_hc_mxfp8_wiring(monkeypatch
         return dict(records["hc"])
 
     hc_tp1 = _build_decoder(runtime=None)
+    assert hc_tp1["dec_r320.layer0.attn_hc"] == "mxfp8_only"
+    assert hc_tp1["dec_r320.layer1.attn_hc"] == "mxfp8_only"
     assert hc_tp1["dec_r320.layer2.attn_hc"] == "bf16_and_mxfp8"
     assert hc_tp1["dec_r320.layer3.attn_hc"] == "mxfp8_only"
     assert hc_tp1["dec_r320.layer4.attn_hc"] is None
@@ -1238,7 +1241,7 @@ def test_sm121_pc_combine_down_tail_padded_no_inj_and_cudagraph_replay(
     fuse_mlp: bool,
     monkeypatch: pytest.MonkeyPatch,
 ):
-    from b12x._lib.utils.device import get_active_sm_count
+    from b12x.preparation import get_active_sm_count
     from cuda.bindings import driver as cuda_drv
     from ignition.preparation.compilation import compile_forward
 
@@ -1456,7 +1459,8 @@ def test_sm121_pc_combine_down_late_residency_drop_cudagraph_fallback_no_compile
     gate_col: int,
     monkeypatch: pytest.MonkeyPatch,
 ):
-    from b12x._lib.utils.device import get_active_sm_count, track_capture_min_compute_sms
+    from b12x._lib.utils.device import track_capture_min_compute_sms
+    from b12x.preparation import get_active_sm_count
     from cuda.bindings import driver as cuda_drv
     from ignition.preparation.compilation import compile_forward
     import triton.compiler.compiler as triton_compiler
@@ -1936,7 +1940,7 @@ def test_sm121_pc_combine_down_runtime_clamped_grids_match_reference(
 ):
     """Launching the same compiled SM121 PC cubin across clamped grid sizes down to 1 + n_split
     preserves 2-block/SM occupancy and bit-exact parity without deadlock or recompilation."""
-    from b12x._lib.utils.device import get_active_sm_count
+    from b12x.preparation import get_active_sm_count
     from hyperflare_recipes.components import hyperconnection_combine as hc
     from hyperflare_recipes.components.hyperconnection_combine import (
         launch_tiled_combine_down,

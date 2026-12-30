@@ -293,10 +293,16 @@ def test_ovis_ocr3_megakernel_cooperative_sm_contract(monkeypatch):
     assert ovis_mg.MEGAKERNEL_MIN_COMPUTE_SMS == 1
     assert ovis_mg.COOPERATIVE_GRID_POLICY == "clamp_largest_axis"
 
-    # Scratch layout and split count are independent of GPU SM count.
+    # Scratch layout and split count are independent of GPU SM count, and reserve
+    # per-split partial buffers for deterministic o_proj and down_proj reduction.
     for batch_size in (1, 2, 4, 8):
+        layout = ovis_mg.megakernel_scratch_layout(batch_size)
         assert ovis_mg.megakernel_scratch_layout(batch_size, 376) == ovis_mg.megakernel_scratch_layout(batch_size, 2)
-        assert ovis_mg.megakernel_scratch_layout(batch_size) == ovis_mg.megakernel_scratch_layout(batch_size, 80)
+        assert layout == ovis_mg.megakernel_scratch_layout(batch_size, 80)
+        assert layout["o_fp32"] % 256 == 0
+        assert layout["down_fp32"] % 256 == 0
+        assert layout["down_fp32"] - layout["o_fp32"] >= batch_size * ovis_mg.O_SPLIT_K * ovis_mg.HIDDEN * 4
+        assert layout["split_o"] - layout["down_fp32"] >= batch_size * ovis_mg.DOWN_SPLIT_K * ovis_mg.HIDDEN * 4
 
     # optimal_num_ctas sizes to active SMs * min(2, blocks_per_sm) across SKUs and Green Context partitions.
     for active_sms, bps, expected_ctas in (
@@ -378,16 +384,21 @@ def test_ovis_ocr3_cute_kernels_validation_and_precompile_contracts(monkeypatch)
     with pytest.raises(ValueError, match="contiguous torch.float8_e4m3fn q_out"):
         ovis_ck.cute_vision_qkv_rope_split_fp8(qkv, cos, sin, q_bf16, k_fp8, v_fp8)
 
-    # validate_fp8_vision_attn_support rejects non-SM120 GPUs and missing FlashInfer symbols.
-    for cap in ((12, 1), (10, 3), (9, 0)):
+    # validate_fp8_vision_attn_support admits SM120/SM121 and rejects unsupported GPUs or missing symbols.
+    for cap in ((10, 3), (9, 0), (12, 2)):
         monkeypatch.setattr(torch.cuda, "get_device_capability", lambda _dev, c=cap: c)
-        with pytest.raises(ValueError, match="requires SM120"):
+        with pytest.raises(ValueError, match="requires SM120 or SM121"):
             ovis_ck.validate_fp8_vision_attn_support(torch.device("cpu"))
 
-    monkeypatch.setattr(torch.cuda, "get_device_capability", lambda _dev: (12, 0))
-    monkeypatch.setitem(sys.modules, "flashinfer.cute_dsl.attention.fmha.sm120", SimpleNamespace())
-    with pytest.raises(RuntimeError, match="compile_sm120_fmha_fp8_ragged_kernel"):
+    fake_fmha = SimpleNamespace(compile_sm120_fmha_fp8_ragged_kernel=lambda *a, **k: None)
+    for cap in ((12, 0), (12, 1)):
+        monkeypatch.setattr(torch.cuda, "get_device_capability", lambda _dev, c=cap: c)
+        monkeypatch.setitem(sys.modules, "flashinfer.cute_dsl.attention.fmha.sm120", fake_fmha)
         ovis_ck.validate_fp8_vision_attn_support(torch.device("cpu"))
+
+        monkeypatch.setitem(sys.modules, "flashinfer.cute_dsl.attention.fmha.sm120", SimpleNamespace())
+        with pytest.raises(RuntimeError, match="compile_sm120_fmha_fp8_ragged_kernel"):
+            ovis_ck.validate_fp8_vision_attn_support(torch.device("cpu"))
 
     # precompile_all compiles both pos_cols=1 and pos_cols=3 for FP8 Q + FP8 KV and threads eps.
     qk_calls: list[tuple] = []
@@ -429,3 +440,230 @@ def test_ovis_ocr3_cute_kernels_validation_and_precompile_contracts(monkeypatch)
         (False, True, 1e-5),
         (True, True, 1e-5),
     ]
+
+
+@pytest.mark.parametrize("quantized", [False, True])
+def test_ovis_ocr3_model_weights_batches_flushes_and_matches_fields(monkeypatch, quantized):
+    dims = {
+        "NUM_LAYERS": 2,
+        "NUM_GDN_LAYERS": 1,
+        "NUM_FULL_LAYERS": 1,
+        "LAYER_TYPES": ("linear_attention", "full_attention"),
+        "HIDDEN": 32,
+        "INTERMEDIATE": 64,
+        "VOCABULARY": 48,
+        "Q_HEADS": 2,
+        "HEAD_DIM": 16,
+        "Q_DIM": 32,
+        "KV_DIM": 16,
+        "QGKV_DIM": 96,
+        "GDN_V_HEADS": 4,
+        "GDN_HEAD_DIM": 8,
+        "GDN_V_DIM": 32,
+        "GDN_CONV_DIM": 96,
+        "GDN_CONV_KERNEL": 4,
+        "GDN_QKVZ_DIM": 128,
+        "GDN_BA_DIM": 8,
+        "VISION_DEPTH": 2,
+        "VISION_HIDDEN": 32,
+        "VISION_INTERMEDIATE": 64,
+        "VISION_MERGER_DIM": 128,
+        "VISION_POS_EMBEDS": 8,
+        "VISION_IN_CHANNELS": 3,
+        "VISION_TEMPORAL_PATCH_SIZE": 2,
+        "VISION_PATCH_SIZE": 2,
+    }
+    for name, val in dims.items():
+        monkeypatch.setattr(ovis_weights, name, val)
+
+    shapes = ovis_weights.expected_checkpoint_shapes(vision=True)
+    gen = torch.Generator().manual_seed(3026 if not quantized else 3027)
+    sources = {k: torch.randn(shape, generator=gen, dtype=torch.bfloat16) for k, shape in shapes.items()}
+    manifest = SimpleNamespace(tensors={k: SimpleNamespace(shape=shape) for k, shape in shapes.items()})
+
+    flushes_by_label: list[tuple[str, int]] = []
+    temp_flags: dict[str, bool] = {}
+
+    class _RecordingLoader:
+        def __init__(self, _manifest, _device, *, prefixes=(), progress=None, progress_label=""):
+            self._prefixes = prefixes
+            self._label = progress_label
+            self._pending: list[tuple[torch.Tensor, torch.Tensor]] = []
+            self._flushes = 0
+            self._session = SimpleNamespace(flush=self._flush)
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *exc):
+            flushes_by_label.append((self._label, self._flushes))
+            return False
+
+        def _require_open(self):
+            pass
+
+        def _flush(self):
+            self._flushes += 1
+            for dst, src in self._pending:
+                dst.copy_(src)
+            self._pending.clear()
+
+        def _queue_tensor(self, name, *, dtype=None, extent=None, temporary=False):
+            assert any(name.startswith(pref) for pref in self._prefixes), name
+            src = sources[name]
+            dst = torch.empty_like(src, dtype=src.dtype if dtype is None else dtype)
+            temp_flags[name] = bool(temporary)
+            self._pending.append((dst, src))
+            return dst
+
+        def load_tensors(self, names, *, extents=None, temporary=False):
+            del extents
+            out = tuple(self._queue_tensor(name, temporary=temporary) for name in names)
+            self._flush()
+            return out
+
+        def load_tensor(self, name, **_kw):
+            raise AssertionError(f"unbatched load_tensor({name!r}) should not be called")
+
+    monkeypatch.setattr(ovis_weights, "DirectWeightLoader", _RecordingLoader)
+    monkeypatch.setattr(ovis_weights, "persistent_empty", lambda shape, **kw: torch.empty(shape, **kw))
+    monkeypatch.setattr(torch.cuda, "memory_allocated", lambda _dev=None: 0)
+
+    def _fake_quantize_linear(tensor: torch.Tensor):
+        return ("mxfp8", tensor.clone())
+
+    def _fake_quantize_rows(mat: torch.Tensor, *, retain_scale_rows: bool = True):
+        del retain_scale_rows
+        rows, cols = mat.shape
+        return SimpleNamespace(
+            values=mat.to(torch.float8_e4m3fn),
+            scale_rows=torch.full((rows, cols // 32), 5, dtype=torch.uint8),
+            scale_mma=torch.full((rows, cols // 32), 6, dtype=torch.uint8),
+        )
+
+    monkeypatch.setattr(ovis_weights, "quantize_bf16_linear_as_mxfp8", _fake_quantize_linear)
+    monkeypatch.setattr(ovis_weights, "quantize_mxfp8_rows_torch", _fake_quantize_rows)
+    monkeypatch.setattr(ovis_weights.mxfp8, "dense_rows_storage_shapes", lambda m, k: ((m, k), (m, k // 32), (m, k // 32)))
+    monkeypatch.setattr(ovis_weights.mxfp8, "dense_scale_storage", lambda t: t)
+    monkeypatch.setattr(ovis_weights.mxfp8, "dense_rows_from_bases", lambda v, sr, sm: (v, sr, sm))
+    monkeypatch.setattr(ovis_weights, "MXFP8LinearWeight", lambda view, k, kp, m: ("mx_slice", view, k, kp, m))
+
+    cfg = ovis_config.OvisOCR3Config(
+        text={},
+        vision={"depth": dims["VISION_DEPTH"]},
+        online_mxfp8=quantized,
+        mxfp8_vision=quantized,
+        mxfp8_head=quantized,
+    )
+    loaded = ovis_weights.ModelWeights.load(manifest, cfg, torch.device("cpu"), vision=True)
+
+    assert flushes_by_label == [
+        ("Load OvisOCR3 LLM weights", 1 + dims["NUM_LAYERS"]),
+        ("Load OvisOCR3 vision weights", 1 + dims["VISION_DEPTH"] if quantized else 1),
+    ]
+    assert set(temp_flags) == set(sources)
+    assert temp_flags[f"{ovis_config.TEXT_PREFIX}.embed_tokens.weight"] is False
+    assert temp_flags[f"{ovis_config.TEXT_PREFIX}.norm.weight"] is False
+    assert torch.equal(loaded.embedding, sources[f"{ovis_config.TEXT_PREFIX}.embed_tokens.weight"])
+    assert torch.equal(loaded.norm, sources[f"{ovis_config.TEXT_PREFIX}.norm.weight"])
+    if quantized:
+        assert loaded.head[0] == "mxfp8" and torch.equal(loaded.head[1], loaded.embedding)
+    else:
+        assert loaded.head is loaded.embedding
+
+    gdn_layer, full_layer = loaded.layers
+    p0 = f"{ovis_config.TEXT_PREFIX}.layers.0"
+    assert torch.equal(gdn_layer.input_norm, sources[f"{p0}.input_layernorm.weight"])
+    assert torch.equal(gdn_layer.post_attention_norm, sources[f"{p0}.post_attention_layernorm.weight"])
+    assert torch.equal(
+        gdn_layer.in_proj_ba,
+        torch.cat((sources[f"{p0}.linear_attn.in_proj_b.weight"], sources[f"{p0}.linear_attn.in_proj_a.weight"]), dim=0),
+    )
+    assert torch.equal(gdn_layer.conv1d_weight, sources[f"{p0}.linear_attn.conv1d.weight"].squeeze(1))
+    assert torch.equal(gdn_layer.a_log, sources[f"{p0}.linear_attn.A_log"].float())
+    assert torch.equal(gdn_layer.dt_bias, sources[f"{p0}.linear_attn.dt_bias"].float())
+    assert torch.equal(gdn_layer.gdn_norm, sources[f"{p0}.linear_attn.norm.weight"])
+    exp_qkvz = torch.cat(
+        (sources[f"{p0}.linear_attn.in_proj_qkv.weight"], sources[f"{p0}.linear_attn.in_proj_z.weight"]),
+        dim=0,
+    )
+    exp_gu0 = torch.cat((sources[f"{p0}.mlp.gate_proj.weight"], sources[f"{p0}.mlp.up_proj.weight"]), dim=0)
+    if quantized:
+        assert torch.equal(gdn_layer.in_proj_qkvz[1][0], exp_qkvz.to(torch.float8_e4m3fn))
+        assert torch.equal(gdn_layer.out_proj[1][0], sources[f"{p0}.linear_attn.out_proj.weight"].to(torch.float8_e4m3fn))
+        assert torch.equal(gdn_layer.mlp.gate_up[1][0], exp_gu0.to(torch.float8_e4m3fn))
+        assert torch.equal(gdn_layer.mlp.down[1][0], sources[f"{p0}.mlp.down_proj.weight"].to(torch.float8_e4m3fn))
+    else:
+        assert torch.equal(gdn_layer.in_proj_qkvz, exp_qkvz)
+        assert torch.equal(gdn_layer.out_proj, sources[f"{p0}.linear_attn.out_proj.weight"])
+        assert torch.equal(gdn_layer.mlp.gate_up, exp_gu0)
+        assert torch.equal(gdn_layer.mlp.down, sources[f"{p0}.mlp.down_proj.weight"])
+
+    p1 = f"{ovis_config.TEXT_PREFIX}.layers.1"
+    q_part, gate_part = (
+        sources[f"{p1}.self_attn.q_proj.weight"]
+        .view(dims["Q_HEADS"], 2, dims["HEAD_DIM"], dims["HIDDEN"])
+        .unbind(1)
+    )
+    exp_qgkv = torch.cat(
+        (
+            q_part.reshape(dims["Q_DIM"], dims["HIDDEN"]),
+            gate_part.reshape(dims["Q_DIM"], dims["HIDDEN"]),
+            sources[f"{p1}.self_attn.k_proj.weight"],
+            sources[f"{p1}.self_attn.v_proj.weight"],
+        ),
+        dim=0,
+    )
+    exp_gu1 = torch.cat((sources[f"{p1}.mlp.gate_proj.weight"], sources[f"{p1}.mlp.up_proj.weight"]), dim=0)
+    assert torch.equal(full_layer.input_norm, sources[f"{p1}.input_layernorm.weight"])
+    assert torch.equal(full_layer.post_attention_norm, sources[f"{p1}.post_attention_layernorm.weight"])
+    assert torch.equal(full_layer.q_norm, sources[f"{p1}.self_attn.q_norm.weight"])
+    assert torch.equal(full_layer.k_norm, sources[f"{p1}.self_attn.k_norm.weight"])
+    if quantized:
+        assert torch.equal(full_layer.qgkv_proj[1][0], exp_qgkv.to(torch.float8_e4m3fn))
+        assert torch.equal(full_layer.o_proj[1][0], sources[f"{p1}.self_attn.o_proj.weight"].to(torch.float8_e4m3fn))
+        assert torch.equal(full_layer.mlp.gate_up[1][0], exp_gu1.to(torch.float8_e4m3fn))
+        assert torch.equal(full_layer.mlp.down[1][0], sources[f"{p1}.mlp.down_proj.weight"].to(torch.float8_e4m3fn))
+    else:
+        assert torch.equal(full_layer.qgkv_proj, exp_qgkv)
+        assert torch.equal(full_layer.o_proj, sources[f"{p1}.self_attn.o_proj.weight"])
+        assert torch.equal(full_layer.mlp.gate_up, exp_gu1)
+        assert torch.equal(full_layer.mlp.down, sources[f"{p1}.mlp.down_proj.weight"])
+
+    vp = ovis_config.VISION_PREFIX
+    vw = loaded.vision
+    assert vw is not None
+    assert vw.patch_weight.is_contiguous()
+    assert torch.equal(vw.patch_weight, sources[f"{vp}.patch_embed.proj.weight"].flatten(1).contiguous())
+    assert torch.equal(vw.patch_bias, sources[f"{vp}.patch_embed.proj.bias"])
+    assert torch.equal(vw.pos_embed, sources[f"{vp}.pos_embed.weight"])
+    assert torch.equal(vw.merger_norm_weight, sources[f"{vp}.merger.norm.weight"])
+    assert torch.equal(vw.merger_norm_bias, sources[f"{vp}.merger.norm.bias"])
+    assert torch.equal(vw.merger_fc1_weight, sources[f"{vp}.merger.linear_fc1.weight"])
+    assert torch.equal(vw.merger_fc1_bias, sources[f"{vp}.merger.linear_fc1.bias"])
+    assert torch.equal(vw.merger_fc2_weight, sources[f"{vp}.merger.linear_fc2.weight"])
+    assert torch.equal(vw.merger_fc2_bias, sources[f"{vp}.merger.linear_fc2.bias"])
+    for b, blk in enumerate(vw.blocks):
+        bp = f"{vp}.blocks.{b}"
+        assert temp_flags[f"{bp}.norm1.weight"] is False
+        assert temp_flags[f"{bp}.attn.qkv.weight"] is quantized
+        assert temp_flags[f"{bp}.attn.qkv.bias"] is False
+        assert temp_flags[f"{bp}.mlp.linear_fc2.weight"] is quantized
+        assert torch.equal(blk.norm1_weight, sources[f"{bp}.norm1.weight"])
+        assert torch.equal(blk.norm1_bias, sources[f"{bp}.norm1.bias"])
+        assert torch.equal(blk.qkv_bias, sources[f"{bp}.attn.qkv.bias"])
+        assert torch.equal(blk.proj_bias, sources[f"{bp}.attn.proj.bias"])
+        assert torch.equal(blk.norm2_weight, sources[f"{bp}.norm2.weight"])
+        assert torch.equal(blk.norm2_bias, sources[f"{bp}.norm2.bias"])
+        assert torch.equal(blk.fc1_bias, sources[f"{bp}.mlp.linear_fc1.bias"])
+        assert torch.equal(blk.fc2_bias, sources[f"{bp}.mlp.linear_fc2.bias"])
+        if quantized:
+            assert blk.qkv_weight[0] == "mxfp8" and torch.equal(blk.qkv_weight[1], sources[f"{bp}.attn.qkv.weight"])
+            assert blk.proj_weight[0] == "mxfp8" and torch.equal(blk.proj_weight[1], sources[f"{bp}.attn.proj.weight"])
+            assert blk.fc1_weight[0] == "mxfp8" and torch.equal(blk.fc1_weight[1], sources[f"{bp}.mlp.linear_fc1.weight"])
+            assert blk.fc2_weight[0] == "mxfp8" and torch.equal(blk.fc2_weight[1], sources[f"{bp}.mlp.linear_fc2.weight"])
+        else:
+            assert torch.equal(blk.qkv_weight, sources[f"{bp}.attn.qkv.weight"])
+            assert torch.equal(blk.proj_weight, sources[f"{bp}.attn.proj.weight"])
+            assert torch.equal(blk.fc1_weight, sources[f"{bp}.mlp.linear_fc1.weight"])
+            assert torch.equal(blk.fc2_weight, sources[f"{bp}.mlp.linear_fc2.weight"])

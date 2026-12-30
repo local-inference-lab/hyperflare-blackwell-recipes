@@ -736,10 +736,14 @@ class PLETable:
                     torch.full((tokens, heads), -1, dtype=torch.int64, device=device), mailbox, ready, tuple(sources),
                     float(scale.float().item()), prefetch_mailbox=prefetch_mailbox,
                     allow_bf16_norms=allow_bf16_norms)
-            except BaseException:
-                if prefetch_mailbox is not None:
-                    prefetch_mailbox.close()
-                mailbox.close()
+            except BaseException as exc:
+                for resource in (prefetch_mailbox, mailbox):
+                    if resource is None:
+                        continue
+                    try:
+                        resource.close()
+                    except Exception as close_exc:
+                        exc.add_note(f"rollback close failure: {close_exc!r}")
                 raise
             stage.update(f"{table_bytes / (1 << 30):.1f} GiB table")
         return table
@@ -787,9 +791,26 @@ class PLETable:
                     compressed_vocabulary=self.config["vocab_size"], tables=[table])
 
     def close(self):
-        if self.prefetch_mailbox is not None:
-            self.prefetch_mailbox.close()
-        self.mailbox.close()
+        primary = None
+        if self.prefetch_mailbox is not None and not getattr(self, "_prefetch_closed", False):
+            try:
+                self.prefetch_mailbox.close()
+            except BaseException as exc:
+                primary = exc
+            else:
+                self._prefetch_closed = True
+        if not getattr(self, "_mailbox_closed", False):
+            try:
+                self.mailbox.close()
+            except BaseException as exc:
+                if primary is None:
+                    primary = exc
+                else:
+                    primary.add_note(f"secondary close failure: {exc!r}")
+            else:
+                self._mailbox_closed = True
+        if primary is not None:
+            raise primary
 
 
 @dataclass(frozen=True)
@@ -840,13 +861,17 @@ class PLEScratch:
     output: torch.Tensor
 
     @classmethod
-    def allocate(cls, tokens: int, device, *, hidden_size: int = 2560) -> PLEScratch:
+    def allocate(cls, tokens: int, device, *, hidden_size: int = 2560, buffers=None) -> PLEScratch:
         if type(tokens) is not int or tokens <= 0:
             raise ValueError("PLE token capacity must be positive")
         residual = 4 * hidden_size
+        def zeros(width: int) -> torch.Tensor:
+            if buffers is not None:
+                return buffers.zeros((tokens, width), torch.bfloat16)
+            return torch.zeros((tokens, width), dtype=torch.bfloat16, device=device)
         return cls(
             *(
-                torch.zeros((tokens, width), dtype=torch.bfloat16, device=device)
+                zeros(width)
                 for width in (hidden_size, residual, hidden_size, residual, residual, residual, residual)
             )
         )
@@ -1144,7 +1169,7 @@ class PreparedPLE:
             or not isinstance(layer1_hc.gate, PreparedHyperconnectionGate)
             or not layer1_hc.gate.outputs_mxfp8
             or layer1_hc.down.weight.ndim != 2
-            or layer1_hc.down.weight.shape[0] < 260
+            or layer1_hc.down.weight.shape[0] < layer1_hc.lowrank + 4
             or layer1_hc.down.weight.shape[1] != 4 * self.hidden_size
             or layer1_hc.down.weight.dtype != torch.bfloat16
             or not layer1_hc.down.weight.is_contiguous()
@@ -1158,6 +1183,7 @@ class PreparedPLE:
             layer1_hc.down.weight,
             eps=layer1_hc.eps,
             device=self.device,
+            lowrank=layer1_hc.lowrank,
         )
         return True
 

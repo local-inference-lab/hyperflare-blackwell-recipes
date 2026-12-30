@@ -46,34 +46,78 @@ class DraftWeights:
         intermediate = shard.partition(c["intermediate_size"], alignment=128)
         manifest = inspect_indexed_checkpoint(snapshot)
         layers, context = [], []
+        fc_rows = shard.partition(c["hidden_size"], alignment=64)
+        o_cols = shard.partition(a.heads * a.value_dim, alignment=a.value_dim)
+        sink_slice = slice(*shard.partition(a.heads)) if a.sinks else None
         with DirectWeightLoader(manifest, device, progress=progress, progress_label="Load draft weights") as loader:
-            def matrix(name, rows=None, columns=None, *, temporary=False):
-                value = loader.load_tensor(name + ".weight", extent=(slice(*(rows or (None, None))),
-                                                                     slice(*(columns or (None, None)))),
-                                           temporary=temporary)
+            def matrix_extent(rows=None, columns=None):
+                return slice(*(rows or (None, None))), slice(*(columns or (None, None)))
+
+            def check_matrix(name, value):
                 if value.dtype != torch.bfloat16 or value.ndim != 2:
                     raise ValueError(f"DFlash requires BF16 matrices: {name}")
                 return value
 
-            projection = matrix("fc", rows=shard.partition(c["hidden_size"], alignment=64))
-            hidden_norm, norm = loader.load_tensors(("hidden_norm.weight", "norm.weight"))
+            # Load all retained persistent tensors across every draft layer in one flush.
+            persistent_specs = [
+                ("fc.weight", None, matrix_extent(rows=fc_rows)),
+                ("hidden_norm.weight", None, None),
+                ("norm.weight", None, None),
+            ]
             for i in range(config.layers):
                 prefix = f"layers.{i}"
-                qkv = persistent_cat([matrix(prefix + ".self_attn." + name, rows=rows, temporary=True)
-                                      for name, rows in (("q_proj", q_range), ("k_proj", k_range), ("v_proj", v_range))])
-                q_rows = q_range[1] - q_range[0]
+                persistent_specs.extend((
+                    (prefix + ".self_attn.o_proj.weight", None, matrix_extent(columns=o_cols)),
+                    (prefix + ".self_attn.q_norm.weight", None, None),
+                    (prefix + ".self_attn.k_norm.weight", None, None),
+                    (prefix + ".input_layernorm.weight", None, None),
+                    (prefix + ".post_attention_layernorm.weight", None, None),
+                    (prefix + ".mlp.down_proj.weight", None, matrix_extent(columns=intermediate)),
+                ))
+                if a.sinks:
+                    persistent_specs.append((prefix + ".self_attn.attention_sink_bias", torch.float32, sink_slice))
+
+            loader._require_open()
+            pers_values = tuple(
+                loader._queue_tensor(name, dtype=dtype, extent=ext)
+                for name, dtype, ext in persistent_specs
+            )
+            loader._session.flush()
+
+            pers_iter = iter(pers_values)
+            projection = check_matrix("fc", next(pers_iter))
+            hidden_norm = next(pers_iter)
+            norm = next(pers_iter)
+            q_rows = q_range[1] - q_range[0]
+            for i in range(config.layers):
+                prefix = f"layers.{i}"
+                output = check_matrix(prefix + ".self_attn.o_proj", next(pers_iter))
+                query_norm = next(pers_iter)
+                key_norm = next(pers_iter)
+                input_norm = next(pers_iter)
+                post_norm = next(pers_iter)
+                down_proj = check_matrix(prefix + ".mlp.down_proj", next(pers_iter))
+                sink = next(pers_iter) if a.sinks else None
+
+                temp_specs = (
+                    (prefix + ".self_attn.q_proj", matrix_extent(rows=q_range)),
+                    (prefix + ".self_attn.k_proj", matrix_extent(rows=k_range)),
+                    (prefix + ".self_attn.v_proj", matrix_extent(rows=v_range)),
+                    (prefix + ".mlp.gate_proj", matrix_extent(rows=intermediate)),
+                    (prefix + ".mlp.up_proj", matrix_extent(rows=intermediate)),
+                )
+                temp_vals = loader.load_tensors(
+                    tuple(name + ".weight" for name, _ in temp_specs),
+                    extents=tuple(ext for _, ext in temp_specs),
+                    temporary=True,
+                )
+                checked = [check_matrix(name, val) for (name, _), val in zip(temp_specs, temp_vals, strict=True)]
+                qkv = persistent_cat(checked[:3])
                 context.append(qkv[q_rows:])
-                output = matrix(prefix + ".self_attn.o_proj",
-                                columns=shard.partition(a.heads * a.value_dim, alignment=a.value_dim))
-                query_norm, key_norm, input_norm, post_norm = loader.load_tensors(tuple(prefix + name for name in
-                    (".self_attn.q_norm.weight", ".self_attn.k_norm.weight", ".input_layernorm.weight",
-                     ".post_attention_layernorm.weight")))
-                sink = loader.load_tensor(prefix + ".self_attn.attention_sink_bias", dtype=torch.float32,
-                    extent=slice(*shard.partition(a.heads))) if a.sinks else None
-                mlp = MLPWeights(persistent_cat([matrix(prefix + ".mlp." + name, rows=intermediate, temporary=True)
-                                                 for name in ("gate_proj", "up_proj")]),
-                                 matrix(prefix + ".mlp.down_proj", columns=intermediate))
+                mlp = MLPWeights(persistent_cat(checked[3:]), down_proj)
                 layers.append(DraftLayerWeights(qkv, output, query_norm, key_norm, sink, input_norm, post_norm, mlp))
+                del temp_vals, checked
+            del pers_iter, pers_values
         mask = torch.load(snapshot / "mask_embedding.pt", map_location="cpu", weights_only=True)
         if (not isinstance(mask, dict) or mask.get("mask_token_id") != config.noise_token
                 or not isinstance(mask.get("embedding"), torch.Tensor)

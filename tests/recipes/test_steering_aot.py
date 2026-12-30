@@ -17,6 +17,8 @@ from hyperflare_recipes.recipes.deepseek41.steering import (
     SteeringSidecar,
     steer_attention,
     steer_shared_expert,
+    steer_shared_expert_,
+    steering_scale_views,
 )
 from hyperflare_recipes.recipes.glm53.steering import (
     LayerSteering as GlmLayerSteering,
@@ -139,6 +141,94 @@ def test_compiled_stage_rebinds_layer_alpha(tmp_path):
 
     wrong_shape = replace(layers[1], alpha_tensor=layers[1].alpha_tensor.squeeze(0))
     assert not compiled.guard_check(_SteeringStage(wrong_shape), args)
+
+
+class _ShardSteeringStage(_SteeringStage):
+    def __call__(self, x, scale, rows):
+        views = steering_scale_views(scale, dma_rows=None, roce_rows=rows)
+        attention = steer_attention(x.clone(), self.layer.steering, views.scale, inplace=True)
+        shared = steer_shared_expert_(x.neg(), self.layer.steering, views.scale)
+        return attention, shared
+
+
+@torch.no_grad()
+def test_combined_pool_rebinds_inplace_shard_steering(tmp_path):
+    layers = SteeringSidecar.load(_write_sidecar(tmp_path, hidden=16), torch.device("cpu"), hidden_size=16).layers
+    first, second = (_ShardSteeringStage(layers[i]) for i in (0, 1))
+    x = torch.arange(1, 33, dtype=torch.bfloat16).reshape(2, 16)
+    scale = torch.tensor([[-0.0], [1.0], [0.0], [0.5]])
+    rows = torch.tensor([3, 0])
+    args = (x, scale, rows)
+    compiled = aot_forward(first, example_args=args, options={
+        "compile_threads": 1, "max_autotune": False, "memory_planning": True, "memory_pool": "combined",
+    })
+    for stage in (first, second, first):
+        assert compiled.guard_check(stage, args)
+        attention, shared = compiled(stage, args)
+        expected_scale = scale[rows]
+        expected_attention = steer_attention(x, stage.layer.steering, expected_scale)
+        expected_shared = steer_shared_expert(-x, stage.layer.steering, expected_scale)
+        assert torch.equal(attention.view(torch.uint16), expected_attention.view(torch.uint16))
+        assert torch.equal(shared.view(torch.uint16), expected_shared.view(torch.uint16))
+        rows.copy_(rows.flip(0))
+
+
+@pytest.mark.skipif(
+    os.environ.get("FLARE_RUN_CUDA_TESTS") != "1" or not torch.cuda.is_available(),
+    reason="requires FLARE_RUN_CUDA_TESTS=1 and CUDA",
+)
+@torch.no_grad()
+def test_combined_pool_rebinds_inplace_shard_steering_cuda(tmp_path, monkeypatch):
+    device = torch.device("cuda")
+    hidden = 5120
+    layers = SteeringSidecar.load(_write_sidecar(tmp_path, hidden=hidden), device, hidden_size=hidden).layers
+    first, second = (_ShardSteeringStage(layers[i]) for i in (0, 1))
+    stages = (first, second, first)
+    gen = torch.Generator(device=device).manual_seed(2027)
+    x = torch.randn((3, hidden), generator=gen, device=device, dtype=torch.bfloat16)
+    x[2, :2] = torch.tensor([0x8000, 0x8001], device=device, dtype=torch.uint16).view(torch.bfloat16)
+    x_before = x.clone()
+    scale = torch.tensor([[-0.0], [1.0], [0.0], [0.5]], device=device, dtype=torch.float32)
+    rows = torch.tensor([3, 1, 0], device=device, dtype=torch.int64)
+    args = (x, scale, rows)
+
+    def forbid_torch_fallback(*_args, **_kwargs):
+        raise AssertionError("compiled CUDA combined-pool steering must lower through wrap_triton")
+
+    monkeypatch.setattr("hyperflare_recipes.components.steering._project_subspace_steering_torch", forbid_torch_fallback)
+    compiled = aot_forward(first, example_args=args, options={
+        "compile_threads": 1, "max_autotune": False, "memory_planning": True, "memory_pool": "combined",
+    })
+    for stage in stages:
+        assert compiled.guard_check(stage, args)
+        compiled(stage, args)
+    torch.cuda.synchronize(device)
+
+    graph = torch.cuda.CUDAGraph()
+    with torch.cuda.graph(graph):
+        outputs = [compiled(stage, args) for stage in stages]
+    torch.cuda.synchronize(device)
+
+    cases = (
+        ((-0.0, 1.0, 0.0, 0.5), (3, 1, 0)),
+        ((0.25, -0.0, 0.75, 0.0), (0, 1, 3)),
+        ((0.0, 0.0, 0.0, 0.0), (2, 0, 3)),
+    )
+    for scale_vals, row_vals in cases:
+        scale.copy_(torch.tensor(scale_vals, device=device, dtype=torch.float32).unsqueeze(1))
+        rows.copy_(torch.tensor(row_vals, device=device, dtype=torch.int64))
+        alloc_before = torch.cuda.memory_stats(device)["allocation.all.allocated"]
+        graph.replay()
+        torch.cuda.synchronize(device)
+        assert torch.cuda.memory_stats(device)["allocation.all.allocated"] == alloc_before
+        assert torch.equal(x.view(torch.uint16), x_before.view(torch.uint16))
+        expected_scale = scale[rows]
+        for (attention, shared), stage in zip(outputs, stages, strict=True):
+            ref_attention = steer_attention(x, stage.layer.steering, expected_scale)
+            ref_shared = steer_shared_expert(-x, stage.layer.steering, expected_scale)
+            assert torch.equal(attention.view(torch.uint16), ref_attention.view(torch.uint16))
+            assert torch.equal(shared.view(torch.uint16), ref_shared.view(torch.uint16))
+    graph.reset()
 
 
 class _CudaSteeringStage(_SteeringStage):

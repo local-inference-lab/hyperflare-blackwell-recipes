@@ -68,11 +68,11 @@ def supports_sm12x_fused_mxfp8(device: torch.device) -> bool:
 
 
 def supports_sm120_fp8_vit_attn(device: torch.device) -> bool:
-    """Return True on SM120 GPUs supported by FlashInfer SM120 FP8 ragged FMHA."""
+    """Return True on SM120/SM121 GPUs supported by FlashInfer FP8 ragged FMHA."""
     resolved = torch.device(device)
     if resolved.type != "cuda":
         return False
-    return torch.cuda.get_device_capability(resolved) == (12, 0)
+    return torch.cuda.get_device_capability(resolved) in ((12, 0), (12, 1))
 
 
 def _ptr(t: torch.Tensor, ctype, align: int = 16):

@@ -163,8 +163,59 @@ class DraftWeights:
             projection = loader.load_linear(PREFIX + ".fc", rows=shard.partition(hidden, alignment=64))
             if not isinstance(projection, torch.Tensor) or projection.shape[1] != hidden * len(d.auxiliary_layers):
                 raise ValueError("DSpark context combination must preserve its BF16 concatenated feature matrix")
-            hidden_norm = loader.norm(PREFIX + ".hidden_norm.weight", hidden)
-            norm = loader.norm(PREFIX + ".final_norm.weight", hidden)
+            def check_norm(name, width):
+                value = loader._sources[name]
+                if value.shape != (width,) or value.dtype != torch.bfloat16:
+                    raise ValueError(f"{name}: expected a {width}-element BF16 normalization parameter")
+
+            norm_specs = [
+                (PREFIX + ".hidden_norm.weight", hidden),
+                (PREFIX + ".final_norm.weight", hidden),
+            ]
+            for index in range(d.layers):
+                p = f"{PREFIX}.layers.{index}.decoder_layer"
+                a = p + ".self_attn"
+                norm_specs.extend((
+                    (a + ".q_norm.weight", dim),
+                    (a + ".k_norm.weight", dim),
+                    (p + ".input_layernorm.weight", hidden),
+                    (p + ".post_attention_layernorm.weight", hidden),
+                ))
+            for name, width in norm_specs:
+                check_norm(name, width)
+
+            markov_w1_name = PREFIX + ".markov_head.markov_w1.weight"
+            markov_w2_name = PREFIX + ".markov_head.markov_w2.weight"
+            conf_w_name = PREFIX + ".confidence_head.proj.weight"
+            conf_b_name = PREFIX + ".confidence_head.proj.bias"
+            markov_emb_src = loader._sources[markov_w1_name]
+            source = loader._sources[markov_w2_name]
+            conf_src = loader._sources[conf_w_name]
+            bias_source = loader._sources[conf_b_name]
+            if (markov_emb_src.shape != (d.text["vocab_size"], d.markov_rank)
+                    or markov_emb_src.dtype != torch.bfloat16 or source.dtype != torch.bfloat16
+                    or conf_src.shape != (1, hidden + d.markov_rank)
+                    or conf_src.dtype not in (torch.bfloat16, torch.float32)
+                    or bias_source.shape != (1,) or bias_source.dtype not in (torch.bfloat16, torch.float32)):
+                raise ValueError("DSpark requires BF16 Markov weights and a biased confidence projection")
+
+            loader._require_open()
+            loaded_norms = iter(loader._queue_tensor(name) for name, _ in norm_specs)
+            hidden_norm = next(loaded_norms)
+            norm = next(loaded_norms)
+            layer_norms = tuple(
+                (next(loaded_norms), next(loaded_norms), next(loaded_norms), next(loaded_norms))
+                for _ in range(d.layers)
+            )
+            markov_embedding = loader._queue_tensor(markov_w1_name)
+            width = target_head.shape[0]
+            first, last = shard.rank * width, min((shard.rank + 1) * width, d.text["vocab_size"])
+            markov_head = persistent_zeros((width, d.markov_rank), dtype=torch.bfloat16, device=device)
+            loader._copy(markov_head[:last - first], source[first:last])
+            confidence = loader._queue_tensor(conf_w_name)
+            bias = loader._queue_tensor(conf_b_name, dtype=torch.float32)
+            loader._session.flush()
+
             layers, context_prefixes, context_ranges = [], [], []
             for index in range(d.layers):
                 p = f"{PREFIX}.layers.{index}.decoder_layer"
@@ -177,25 +228,9 @@ class DraftWeights:
                 mlp = MLPWeights(loader.load_linear_group((p + ".mlp.gate_proj", p + ".mlp.up_proj"),
                                                         row_ranges=(intermediate, intermediate)),
                                  loader.load_linear(p + ".mlp.down_proj", columns=intermediate))
-                layers.append(DraftLayerWeights(qkv, output, loader.norm(a + ".q_norm.weight", dim),
-                    loader.norm(a + ".k_norm.weight", dim), loader.norm(p + ".input_layernorm.weight", hidden),
-                    loader.norm(p + ".post_attention_layernorm.weight", hidden), mlp))
+                q_norm, k_norm, input_norm, post_norm = layer_norms[index]
+                layers.append(DraftLayerWeights(qkv, output, q_norm, k_norm, input_norm, post_norm, mlp))
             context = loader.load_linear_group(tuple(context_prefixes), row_ranges=tuple(context_ranges))
-            markov_embedding = loader.load_tensor(PREFIX + ".markov_head.markov_w1.weight")
-            source = loader._sources[PREFIX + ".markov_head.markov_w2.weight"]
-            width = target_head.shape[0]
-            first, last = shard.rank * width, min((shard.rank + 1) * width, d.text["vocab_size"])
-            markov_head = persistent_zeros((width, d.markov_rank), dtype=torch.bfloat16, device=device)
-            loader._copy(markov_head[:last - first], source[first:last])
-            confidence = loader.load_tensor(PREFIX + ".confidence_head.proj.weight")
-            bias_source = loader._sources[PREFIX + ".confidence_head.proj.bias"]
-            bias = loader.load_tensor(PREFIX + ".confidence_head.proj.bias", dtype=torch.float32)
-            loader._session.flush()
-            if (markov_embedding.shape != (d.text["vocab_size"], d.markov_rank)
-                    or markov_embedding.dtype != torch.bfloat16 or source.dtype != torch.bfloat16
-                    or confidence.shape != (1, hidden + d.markov_rank) or confidence.dtype not in (torch.bfloat16, torch.float32)
-                    or bias.shape != (1,) or bias_source.dtype not in (torch.bfloat16, torch.float32)):
-                raise ValueError("DSpark requires BF16 Markov weights and a biased confidence projection")
         return cls(projection, hidden_norm, context, norm, target_embedding, target_head,
                    markov_embedding, markov_head, confidence, bias, tuple(layers))
 

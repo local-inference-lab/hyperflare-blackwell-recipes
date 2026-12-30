@@ -782,15 +782,25 @@ def test_global_kv_tap_placement_manifest_coercion_and_prefix_inference():
     class _FakeLoader:
         def __init__(self, sources):
             self._sources = sources
+            self.flushes = 0
+            self._session = SimpleNamespace(flush=self._flush)
 
-        def load_tensor(self, name, dtype=None):
+        def _flush(self):
+            self.flushes += 1
+
+        def _require_open(self):
+            return None
+
+        def _queue_tensor(self, name, dtype=None):
             return self._sources[name].to(dtype=dtype)
 
     # Default prefix=None discovers mtp.1.global_kv_tap; explicit absent prefix returns None.
+    fake_loader = _FakeLoader(mtp1_tensors)
     w_loaded = GlobalKVTapWeights.load_from_loader(
-        _FakeLoader(mtp1_tensors), head_dim=head_dim, kv_source_layer=20, index_source_layer=36
+        fake_loader, head_dim=head_dim, kv_source_layer=20, index_source_layer=36
     )
     assert w_loaded is not None and w_loaded.placement == "pre_mtp1_ffn"
+    assert fake_loader.flushes == 1
     assert (
         GlobalKVTapWeights.load_from_loader(
             _FakeLoader(mtp1_tensors),

@@ -5,7 +5,7 @@
 
 import torch
 
-from .linear import UnquantizedProjection
+from .linear import prepare_projection
 
 
 class PreparedCandidateSelector:
@@ -13,15 +13,18 @@ class PreparedCandidateSelector:
     post_softcap = None
     valid_vocabulary = None
 
-    def __init__(self, hidden, weights, *, top_k, session, name, post_softcap=None, valid_vocabulary=None):
+    def __init__(self, hidden, weights, *, top_k, session, name, workspace=None,
+                 post_softcap=None, valid_vocabulary=None):
         self.weights, self.top_k, self.post_softcap = weights, top_k, post_softcap
         self.valid_vocabulary = valid_vocabulary
-        self.projected = torch.zeros((*hidden.shape[:-1], weights["projection"].shape[0]),
+        projection = weights["projection"]
+        self.rank_dim = projection.shape[0] if isinstance(projection, torch.Tensor) else projection.out_features
+        self.projected = torch.zeros((*hidden.shape[:-1], self.rank_dim),
                                      dtype=hidden.dtype, device=hidden.device)
         self.unary = torch.empty((*hidden.shape[:-1], top_k), dtype=torch.float32, device=hidden.device)
         self.ids = torch.empty(self.unary.shape, dtype=torch.int64, device=hidden.device)
-        self.projection = UnquantizedProjection(hidden.flatten(0, -2), weights["projection"],
-            self.projected.flatten(0, -2), session=session, name=name + ".hidden")
+        self.projection = prepare_projection(hidden.flatten(0, -2), projection,
+            self.projected.flatten(0, -2), session=session, name=name + ".hidden", workspace=workspace)
 
     def functional(self, *, session):
         """Project selector features and shortlist candidates into forward-local tensors."""
@@ -34,8 +37,11 @@ class PreparedCandidateSelector:
         if not self.functional_mode:
             self.prepare(hidden)
             return self.projected
-        return self.projection(hidden.flatten(0, -2)).view(
-            *hidden.shape[:-1], self.weights["projection"].shape[0])
+        rank_dim = getattr(self, "rank_dim", None)
+        if rank_dim is None:
+            projection = self.weights["projection"]
+            rank_dim = projection.shape[0] if isinstance(projection, torch.Tensor) else projection.out_features
+        return self.projection(hidden.flatten(0, -2)).view(*hidden.shape[:-1], rank_dim)
 
     def prepare(self, hidden):
         self.projection(hidden.flatten(0, -2))

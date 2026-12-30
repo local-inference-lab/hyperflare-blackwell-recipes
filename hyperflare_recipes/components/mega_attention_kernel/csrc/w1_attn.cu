@@ -270,32 +270,60 @@ __global__ void __launch_bounds__(w1::AttnCX::kThreads, 1) attn_cx_kernel(const 
     }
 }
 
-std::atomic<int> g_num_sms_override{0};
+constexpr int kMaxCachedDevices = 64;
+std::atomic<int> g_num_sms_override[kMaxCachedDevices]{};
+std::atomic<int> g_num_sms_override_overflow{0};
+
+int current_device_index() {
+    int dev = 0;
+    if (cudaGetDevice(&dev) != cudaSuccess) return -1;
+    return dev;
+}
 
 int device_num_sms() {
-    static int n = 0;
-    if (n == 0) {
-        int dev = 0;
-        cudaGetDevice(&dev);
-        cudaDeviceGetAttribute(&n, cudaDevAttrMultiProcessorCount, dev);
+    const int dev = current_device_index();
+    if (dev < 0) return 0;
+    static std::atomic<int> cached[kMaxCachedDevices]{};
+    if (dev < kMaxCachedDevices) {
+        int n = cached[dev].load(std::memory_order_relaxed);
+        if (n > 0) return n;
+        if (cudaDeviceGetAttribute(&n, cudaDevAttrMultiProcessorCount, dev) == cudaSuccess && n > 0) {
+            cached[dev].store(n, std::memory_order_relaxed);
+            return n;
+        }
+        return 0;
     }
-    return n;
+    int n = 0;
+    if (cudaDeviceGetAttribute(&n, cudaDevAttrMultiProcessorCount, dev) == cudaSuccess && n > 0) {
+        return n;
+    }
+    return 0;
 }
 
 int num_sms() {
+    const int dev = current_device_index();
+    if (dev < 0) return 0;
     const int dev_sms = device_num_sms();
-    const int override_sms = g_num_sms_override.load(std::memory_order_relaxed);
+    const int override_sms = (dev < kMaxCachedDevices)
+                                 ? g_num_sms_override[dev].load(std::memory_order_relaxed)
+                                 : g_num_sms_override_overflow.load(std::memory_order_relaxed);
     return override_sms > 0 ? std::min(override_sms, dev_sms) : dev_sms;
 }
 
 int cap_sms(int64_t max_ctas) {
-    if (max_ctas > 0) return std::min<int>((int)max_ctas, device_num_sms());
-    return num_sms();
+    const int active_sms = num_sms();
+    if (max_ctas > 0) return std::min<int>((int)max_ctas, active_sms);
+    return active_sms;
 }
 
 void set_num_sms(int n) {
     TORCH_CHECK(n >= 0, "w1_attn num_sms override must be non-negative");
-    g_num_sms_override.store(n, std::memory_order_relaxed);
+    const int dev = current_device_index();
+    if (dev >= 0 && dev < kMaxCachedDevices) {
+        g_num_sms_override[dev].store(n, std::memory_order_relaxed);
+    } else if (dev >= kMaxCachedDevices) {
+        g_num_sms_override_overflow.store(n, std::memory_order_relaxed);
+    }
 }
 
 int get_num_sms() {
@@ -305,37 +333,40 @@ int get_num_sms() {
 constexpr uint32_t kSmemPar =
     (w1::ParScore::kSmemBytes > w1::ParPV::kSmemBytes ? w1::ParScore::kSmemBytes : w1::ParPV::kSmemBytes) + 1024;
 
-// one-time host setup of the bitwise kernels (smem opt-in); idempotent
-uint32_t configure_par() {
-    static bool done = false;
-    if (!done) {
-        TORCH_CHECK(cudaFuncSetAttribute(attn_par_kernel, cudaFuncAttributeMaxDynamicSharedMemorySize, kSmemPar) ==
-                    cudaSuccess);
-        num_sms();
-        done = true;
+template <typename KernelFn>
+uint32_t configure_smem_for_current_device(
+    std::atomic<bool> (&done)[kMaxCachedDevices], KernelFn kernel, uint32_t smem) {
+    const int dev = current_device_index();
+    if (dev >= 0 && dev < kMaxCachedDevices) {
+        if (!done[dev].load(std::memory_order_acquire)) {
+            TORCH_CHECK(
+                cudaFuncSetAttribute(kernel, cudaFuncAttributeMaxDynamicSharedMemorySize, smem) == cudaSuccess);
+            done[dev].store(true, std::memory_order_release);
+        }
+    } else {
+        TORCH_CHECK(
+            cudaFuncSetAttribute(kernel, cudaFuncAttributeMaxDynamicSharedMemorySize, smem) == cudaSuccess);
     }
+    return smem;
+}
+
+// Per-device host setup of the dynamic SMEM opt-in; idempotent per CUDA device.
+uint32_t configure_par() {
+    static std::atomic<bool> done[kMaxCachedDevices]{};
+    configure_smem_for_current_device(done, attn_par_kernel, kSmemPar);
+    num_sms();
     return kSmemPar;
 }
 template <int T, int HS = 1>
 uint32_t configure_ss() {
-    static bool done = false;
+    static std::atomic<bool> done[kMaxCachedDevices]{};
     constexpr uint32_t smem = w1::AttnSS<T, HS>::kSmemBytes + 1024;
-    if (!done) {
-        TORCH_CHECK((cudaFuncSetAttribute(attn_ss_kernel<T, HS>, cudaFuncAttributeMaxDynamicSharedMemorySize, smem)) ==
-                    cudaSuccess);
-        done = true;
-    }
-    return smem;
+    return configure_smem_for_current_device(done, attn_ss_kernel<T, HS>, smem);
 }
 uint32_t configure_cx() {
-    static bool done = false;
+    static std::atomic<bool> done[kMaxCachedDevices]{};
     constexpr uint32_t smem = w1::AttnCX::kSmemBytes + 1024;
-    if (!done) {
-        TORCH_CHECK(cudaFuncSetAttribute(attn_cx_kernel, cudaFuncAttributeMaxDynamicSharedMemorySize, smem) ==
-                    cudaSuccess);
-        done = true;
-    }
-    return smem;
+    return configure_smem_for_current_device(done, attn_cx_kernel, smem);
 }
 void launch_cx(const w1::AttnParams& p, int S, bool pdl, int64_t max_ctas) {
     const int grid = 2 * S;
@@ -524,13 +555,9 @@ void w1_attn_decode(torch::Tensor q, torch::Tensor positions, torch::Tensor cos_
         return;
     }
     if (bitwise) {
-        static bool cfg_seq = false;
+        static std::atomic<bool> cfg_seq[kMaxCachedDevices]{};
         constexpr uint32_t smem_seq = w1::AttnSeq::kSmemBytes + 1024;
-        if (!cfg_seq) {
-            TORCH_CHECK(cudaFuncSetAttribute(attn_seq_kernel, cudaFuncAttributeMaxDynamicSharedMemorySize, smem_seq) ==
-                        cudaSuccess);
-            cfg_seq = true;
-        }
+        configure_smem_for_current_device(cfg_seq, attn_seq_kernel, smem_seq);
         const int grid = std::min(w1::AttnSeq::num_tasks(p, S), cap_sms(max_ctas));
         cudaLaunchConfig_t cfg = {};
         cfg.gridDim = dim3(grid);
@@ -546,12 +573,8 @@ void w1_attn_decode(torch::Tensor q, torch::Tensor positions, torch::Tensor cos_
         TORCH_CHECK(e == cudaSuccess, "w1 seq launch failed: ", cudaGetErrorString(e));
         return;
     }
-    static bool configured = false;
-    if (!configured) {
-        TORCH_CHECK(cudaFuncSetAttribute(attn_kernel, cudaFuncAttributeMaxDynamicSharedMemorySize, kSmem + 1024) ==
-                    cudaSuccess);
-        configured = true;
-    }
+    static std::atomic<bool> configured[kMaxCachedDevices]{};
+    configure_smem_for_current_device(configured, attn_kernel, kSmem + 1024);
     const int tasks = std::max(Split::num_tasks(p, S), Combine::num_tasks(p, S));
     const int grid = std::min(tasks, cap_sms(max_ctas));
     cudaLaunchConfig_t cfg = {};

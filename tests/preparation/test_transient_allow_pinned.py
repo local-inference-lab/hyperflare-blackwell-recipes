@@ -371,6 +371,14 @@ def test_step5_and_muse_spark_immutable_weights_use_persistent_storage_while_sca
     assert len(s_loaded.scale_scratch) == 1 and int(s_loaded.scale_scratch[0].sum()) == 16
 
     # 2. Step-5 VisionWeights QKV weight and bias use persistent_empty
+    class _VisionSources(dict):
+        def __missing__(self, key):
+            return torch.ones((4, 4) if "weight" in key else (4,), dtype=torch.bfloat16)
+
+    def _queue_vision_tensor(name, *, dtype=None, extent=None, temporary=False):
+        del dtype, extent, temporary
+        return torch.ones((4, 4) if "weight" in name else (4,), dtype=torch.bfloat16)
+
     v_loader = SimpleNamespace(
         device=torch.device("cpu"),
         shard=SimpleNamespace(partition=lambda width, alignment=1: (0, width)),
@@ -378,13 +386,14 @@ def test_step5_and_muse_spark_immutable_weights_use_persistent_storage_while_sca
             hidden=4,
             vision={"layers": 1, "width": 4, "heads": 1, "intermediate_size": 4, "output_hidden_size": 4},
         ),
-        _sources={
+        _sources=_VisionSources({
             "vision_model.transformer.resblocks.0.attn.in_proj_weight": torch.ones((12, 4), dtype=torch.bfloat16),
             "vision_model.transformer.resblocks.0.attn.in_proj_bias": torch.ones((12,), dtype=torch.bfloat16),
-        },
+        }),
         _session=SimpleNamespace(flush=lambda: None),
         _copy=lambda dst, src: dst.copy_(src),
-        load_tensor=lambda name, extent=None: torch.ones((4, 4) if "weight" in name else (4,), dtype=torch.bfloat16),
+        _queue_tensor=_queue_vision_tensor,
+        load_tensor=lambda name, extent=None: _queue_vision_tensor(name, extent=extent),
     )
     # Restore real VisionWeights.load for direct persistent_empty test
     monkeypatch.undo()
@@ -615,6 +624,7 @@ def test_step5_decoder_layer_packs_qkvg_and_sparse_norms_while_keeping_mxfp8_gat
         return torch.ones(src.shape, dtype=src.dtype if dtype is None else dtype)
 
     loader.load_tensor = stub_load_tensor
+    loader._queue_tensor = stub_load_tensor
 
     layer = loader.load_layer(0)
     # qkvg (8+8+8+2+8+4+4+2 = 44 rows) allocated persistently; gate_up (16 rows) kept temporary for MXFP8 conversion.
@@ -767,6 +777,7 @@ def test_muse_spark_bf16_residual_gates_load_directly_as_fp32(monkeypatch):
         return torch.ones((8,), dtype=dtype)
 
     loader.load_tensor = stub_load_tensor
+    loader._queue_tensor = stub_load_tensor
     loader.load_linear_group = lambda prefixes, row_ranges=None: torch.zeros((4, 8), dtype=torch.bfloat16)
     loader.load_linear = lambda prefix, rows=None, columns=None: torch.zeros((4, 8), dtype=torch.bfloat16)
     loader.load_experts = lambda layer: "experts"
@@ -799,6 +810,14 @@ def test_mimo_v2_vision_and_draft_weights_route_retained_tensors_persistently(mo
 
         def __exit__(self, *exc):
             return False
+
+        def load_tensors(self, names, *, extents=None, temporary=False):
+            if extents is None:
+                extents = (None,) * len(names)
+            return tuple(
+                self.load_tensor(name, extent=extent, temporary=temporary)
+                for name, extent in zip(names, extents, strict=True)
+            )
 
         def load_tensor(self, name, *, extent=None, temporary=False):
             vision_loads.append((name, temporary))
@@ -888,12 +907,22 @@ def test_mimo_v2_vision_and_draft_weights_route_retained_tensors_persistently(mo
     class _StubDraftLoader:
         def __init__(self, manifest, device, *, progress=None, progress_label=None):
             self.device = device
+            self._session = SimpleNamespace(flush=lambda: None)
 
         def __enter__(self):
             return self
 
         def __exit__(self, *exc):
             return False
+
+        def _require_open(self):
+            return None
+
+        def _queue_tensor(self, name, *, dtype=None, extent=None, temporary=False):
+            if extent is None and not name.endswith(".attention_sink_bias") and not temporary:
+                draft_loads.append((name, False))
+                return torch.ones((64,), dtype=dtype or torch.bfloat16)
+            return self.load_tensor(name, dtype=dtype, extent=extent, temporary=temporary)
 
         def load_tensor(self, name, *, dtype=None, extent=None, temporary=False):
             draft_loads.append((name, temporary))
@@ -903,10 +932,15 @@ def test_mimo_v2_vision_and_draft_weights_route_retained_tensors_persistently(mo
             cols = extent[1].stop - extent[1].start if extent[1].start is not None else 64
             return torch.ones((rows, cols), dtype=torch.bfloat16)
 
-        def load_tensors(self, names):
-            for name in names:
-                draft_loads.append((name, False))
-            return tuple(torch.ones((64,), dtype=torch.bfloat16) for _ in names)
+        def load_tensors(self, names, *, extents=None, temporary=False):
+            if extents is None:
+                extents = (None,) * len(names)
+            return tuple(
+                self.load_tensor(name, extent=extent, temporary=temporary)
+                if extent is not None or temporary
+                else (draft_loads.append((name, False)) or torch.ones((64,), dtype=torch.bfloat16))
+                for name, extent in zip(names, extents, strict=True)
+            )
 
     def track_draft_cat(tensors, dim=0):
         out = torch.cat(tensors, dim=dim)

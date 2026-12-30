@@ -172,6 +172,17 @@ def verify_checkpoint_manifest(manifest, *, vision: bool = True) -> dict[str, in
     return {"total_keys": len(expected), "missing": 0, "unexpected": 0, "shape_mismatches": 0}
 
 
+def _load_mixed(
+    loader: DirectWeightLoader,
+    requests: tuple[tuple[str, bool], ...],
+) -> tuple[torch.Tensor, ...]:
+    """Queue persistent and temporary tensors together and commit in one session flush."""
+    loader._require_open()
+    tensors = tuple(loader._queue_tensor(name, temporary=temporary) for name, temporary in requests)
+    loader._session.flush()
+    return tensors
+
+
 @dataclass(frozen=True)
 class StackedLLMWeights:
     """Zero-copy stacked persistent tensors consumed by the Persistent 24L SM120 Decode Megakernel.
@@ -357,8 +368,9 @@ class ModelWeights:
             progress=progress,
             progress_label="Load OvisOCR3 LLM weights",
         ) as loader:
-            embedding = loader.load_tensor(f"{TEXT_PREFIX}.embed_tokens.weight")
-            norm = loader.load_tensor(f"{TEXT_PREFIX}.norm.weight")
+            embedding, norm = loader.load_tensors(
+                (f"{TEXT_PREFIX}.embed_tokens.weight", f"{TEXT_PREFIX}.norm.weight")
+            )
             if config.mxfp8_head:
                 head = quantize_bf16_linear_as_mxfp8(embedding)
             else:
@@ -437,26 +449,52 @@ class ModelWeights:
             full_idx = 0
             for i, kind in enumerate(LAYER_TYPES):
                 p = f"{TEXT_PREFIX}.layers.{i}"
-                n1 = loader.load_tensor(f"{p}.input_layernorm.weight", temporary=True)
-                norm1_all[i].copy_(n1)
-                del n1
-                n2 = loader.load_tensor(f"{p}.post_attention_layernorm.weight", temporary=True)
-                norm2_all[i].copy_(n2)
-                del n2
+                common_names = (
+                    f"{p}.input_layernorm.weight",
+                    f"{p}.post_attention_layernorm.weight",
+                    f"{p}.mlp.gate_proj.weight",
+                    f"{p}.mlp.up_proj.weight",
+                    f"{p}.mlp.down_proj.weight",
+                )
+                if kind == "linear_attention":
+                    attn_names = (
+                        f"{p}.linear_attn.in_proj_qkv.weight",
+                        f"{p}.linear_attn.in_proj_z.weight",
+                        f"{p}.linear_attn.in_proj_b.weight",
+                        f"{p}.linear_attn.in_proj_a.weight",
+                        f"{p}.linear_attn.conv1d.weight",
+                        f"{p}.linear_attn.A_log",
+                        f"{p}.linear_attn.dt_bias",
+                        f"{p}.linear_attn.norm.weight",
+                        f"{p}.linear_attn.out_proj.weight",
+                    )
+                else:
+                    attn_names = (
+                        f"{p}.self_attn.q_proj.weight",
+                        f"{p}.self_attn.k_proj.weight",
+                        f"{p}.self_attn.v_proj.weight",
+                        f"{p}.self_attn.q_norm.weight",
+                        f"{p}.self_attn.k_norm.weight",
+                        f"{p}.self_attn.o_proj.weight",
+                    )
+                loaded = loader.load_tensors(common_names + attn_names, temporary=True)
+                n1, n2, g_w, u_w, d_raw = loaded[:5]
+                attn_tensors = loaded[5:]
+                del loaded
 
-                g_w = loader.load_tensor(f"{p}.mlp.gate_proj.weight", temporary=True)
-                u_w = loader.load_tensor(f"{p}.mlp.up_proj.weight", temporary=True)
+                norm1_all[i].copy_(n1)
+                norm2_all[i].copy_(n2)
+                del n1, n2
                 gu_w = store_proj(torch.cat((g_w, u_w), dim=0), w_gu_all, sr_gu_all, sm_gu_all, i)
                 del g_w, u_w
-
-                d_raw = loader.load_tensor(f"{p}.mlp.down_proj.weight", temporary=True)
                 d_w = store_proj(d_raw, w_down_all, sr_down_all, sm_down_all, i)
                 del d_raw
                 mlp = MLPWeights(gu_w, d_w)
 
                 if kind == "linear_attention":
-                    qkv_w = loader.load_tensor(f"{p}.linear_attn.in_proj_qkv.weight", temporary=True)
-                    z_w = loader.load_tensor(f"{p}.linear_attn.in_proj_z.weight", temporary=True)
+                    qkv_w, z_w, b_w, a_w, conv_raw, a_log_raw, dt_raw, gn_raw, o_raw = attn_tensors
+                    del attn_tensors
+
                     qkvz_w = store_proj(
                         torch.cat((qkv_w, z_w), dim=0),
                         w_gdn_qkvz_all,
@@ -466,28 +504,21 @@ class ModelWeights:
                     )
                     del qkv_w, z_w
 
-                    b_w = loader.load_tensor(f"{p}.linear_attn.in_proj_b.weight", temporary=True)
-                    a_w = loader.load_tensor(f"{p}.linear_attn.in_proj_a.weight", temporary=True)
                     w_gdn_ba_all[gdn_idx].copy_(torch.cat((b_w, a_w), dim=0))
                     del b_w, a_w
 
-                    conv_raw = loader.load_tensor(f"{p}.linear_attn.conv1d.weight", temporary=True)
                     gdn_conv_w_all[gdn_idx].copy_(conv_raw.squeeze(1))
                     del conv_raw
 
-                    a_log_raw = loader.load_tensor(f"{p}.linear_attn.A_log", temporary=True)
                     gdn_a_log_all[gdn_idx].copy_(a_log_raw.float())
                     del a_log_raw
 
-                    dt_raw = loader.load_tensor(f"{p}.linear_attn.dt_bias", temporary=True)
                     gdn_dt_bias_all[gdn_idx].copy_(dt_raw.float())
                     del dt_raw
 
-                    gn_raw = loader.load_tensor(f"{p}.linear_attn.norm.weight", temporary=True)
                     gdn_norm_w_all[gdn_idx].copy_(gn_raw)
                     del gn_raw
 
-                    o_raw = loader.load_tensor(f"{p}.linear_attn.out_proj.weight", temporary=True)
                     out_w = store_proj(o_raw, w_gdn_out_all, sr_gdn_out_all, sm_gdn_out_all, gdn_idx)
                     del o_raw
 
@@ -510,10 +541,10 @@ class ModelWeights:
                     gdn_idx += 1
                 else:
                     # De-interleave Q + output gate from q_proj [8 * 2 * 256, 1024] -> [Q (2048), G (2048), K (512), V (512)]
-                    qg_raw = loader.load_tensor(f"{p}.self_attn.q_proj.weight", temporary=True)
+                    qg_raw, k_raw, v_raw, qn_raw, kn_raw, o_raw = attn_tensors
+                    del attn_tensors
+
                     q_part, gate_part = qg_raw.view(Q_HEADS, 2, HEAD_DIM, HIDDEN).unbind(1)
-                    k_raw = loader.load_tensor(f"{p}.self_attn.k_proj.weight", temporary=True)
-                    v_raw = loader.load_tensor(f"{p}.self_attn.v_proj.weight", temporary=True)
                     qgkv_cat = torch.cat(
                         (q_part.reshape(Q_DIM, HIDDEN), gate_part.reshape(Q_DIM, HIDDEN), k_raw, v_raw),
                         dim=0,
@@ -524,14 +555,10 @@ class ModelWeights:
                     )
                     del qgkv_cat
 
-                    qn_raw = loader.load_tensor(f"{p}.self_attn.q_norm.weight", temporary=True)
                     full_q_norm_all[full_idx].copy_(qn_raw)
-                    del qn_raw
-                    kn_raw = loader.load_tensor(f"{p}.self_attn.k_norm.weight", temporary=True)
                     full_k_norm_all[full_idx].copy_(kn_raw)
-                    del kn_raw
+                    del qn_raw, kn_raw
 
-                    o_raw = loader.load_tensor(f"{p}.self_attn.o_proj.weight", temporary=True)
                     o_w = store_proj(o_raw, w_full_o_all, sr_full_o_all, sm_full_o_all, full_idx)
                     del o_raw
 
@@ -585,61 +612,123 @@ class ModelWeights:
                 progress=progress,
                 progress_label="Load OvisOCR3 vision weights",
             ) as loader:
-                patch_w = loader.load_tensor(f"{vp}.patch_embed.proj.weight").flatten(1).contiguous()
-                patch_b = loader.load_tensor(f"{vp}.patch_embed.proj.bias")
-                pos_embed = loader.load_tensor(f"{vp}.pos_embed.weight")
+                # Keep small patch_embed & 2x2 merger projections (~25 MB total) in lossless BF16.
+                stem_merger_names = (
+                    f"{vp}.patch_embed.proj.weight",
+                    f"{vp}.patch_embed.proj.bias",
+                    f"{vp}.pos_embed.weight",
+                    f"{vp}.merger.norm.weight",
+                    f"{vp}.merger.norm.bias",
+                    f"{vp}.merger.linear_fc1.weight",
+                    f"{vp}.merger.linear_fc1.bias",
+                    f"{vp}.merger.linear_fc2.weight",
+                    f"{vp}.merger.linear_fc2.bias",
+                )
+                block_suffixes = (
+                    ("norm1.weight", False),
+                    ("norm1.bias", False),
+                    ("attn.qkv.weight", True),
+                    ("attn.qkv.bias", False),
+                    ("attn.proj.weight", True),
+                    ("attn.proj.bias", False),
+                    ("norm2.weight", False),
+                    ("norm2.bias", False),
+                    ("mlp.linear_fc1.weight", True),
+                    ("mlp.linear_fc1.bias", False),
+                    ("mlp.linear_fc2.weight", True),
+                    ("mlp.linear_fc2.bias", False),
+                )
 
                 v_blocks: list[VisionBlockWeights] = []
-                for b in range(VISION_DEPTH):
-                    bp = f"{vp}.blocks.{b}"
-                    n1_w = loader.load_tensor(f"{bp}.norm1.weight")
-                    n1_b = loader.load_tensor(f"{bp}.norm1.bias")
-                    qkv_w = maybe_quantize_vit(
-                        loader.load_tensor(f"{bp}.attn.qkv.weight", temporary=config.mxfp8_vision),
-                        config.mxfp8_vision,
+                if not config.mxfp8_vision:
+                    all_names = stem_merger_names + tuple(
+                        f"{vp}.blocks.{b}.{suffix}"
+                        for b in range(VISION_DEPTH)
+                        for suffix, _ in block_suffixes
                     )
-                    qkv_b = loader.load_tensor(f"{bp}.attn.qkv.bias")
-                    proj_w = maybe_quantize_vit(
-                        loader.load_tensor(f"{bp}.attn.proj.weight", temporary=config.mxfp8_vision),
-                        config.mxfp8_vision,
-                    )
-                    proj_b = loader.load_tensor(f"{bp}.attn.proj.bias")
-                    n2_w = loader.load_tensor(f"{bp}.norm2.weight")
-                    n2_b = loader.load_tensor(f"{bp}.norm2.bias")
-                    fc1_w = maybe_quantize_vit(
-                        loader.load_tensor(f"{bp}.mlp.linear_fc1.weight", temporary=config.mxfp8_vision),
-                        config.mxfp8_vision,
-                    )
-                    fc1_b = loader.load_tensor(f"{bp}.mlp.linear_fc1.bias")
-                    fc2_w = maybe_quantize_vit(
-                        loader.load_tensor(f"{bp}.mlp.linear_fc2.weight", temporary=config.mxfp8_vision),
-                        config.mxfp8_vision,
-                    )
-                    fc2_b = loader.load_tensor(f"{bp}.mlp.linear_fc2.bias")
-                    v_blocks.append(
-                        VisionBlockWeights(
-                            norm1_weight=n1_w,
-                            norm1_bias=n1_b,
-                            qkv_weight=qkv_w,
-                            qkv_bias=qkv_b,
-                            proj_weight=proj_w,
-                            proj_bias=proj_b,
-                            norm2_weight=n2_w,
-                            norm2_bias=n2_b,
-                            fc1_weight=fc1_w,
-                            fc1_bias=fc1_b,
-                            fc2_weight=fc2_w,
-                            fc2_bias=fc2_b,
+                    loaded = loader.load_tensors(all_names)
+                    patch_raw, patch_b, pos_embed, m_nw, m_nb, m_fc1_w, m_fc1_b, m_fc2_w, m_fc2_b = loaded[:9]
+                    patch_w = patch_raw.flatten(1).contiguous()
+                    stride = len(block_suffixes)
+                    for b in range(VISION_DEPTH):
+                        (
+                            n1_w,
+                            n1_b,
+                            qkv_w,
+                            qkv_b,
+                            proj_w,
+                            proj_b,
+                            n2_w,
+                            n2_b,
+                            fc1_w,
+                            fc1_b,
+                            fc2_w,
+                            fc2_b,
+                        ) = loaded[9 + b * stride : 9 + (b + 1) * stride]
+                        v_blocks.append(
+                            VisionBlockWeights(
+                                norm1_weight=n1_w,
+                                norm1_bias=n1_b,
+                                qkv_weight=qkv_w,
+                                qkv_bias=qkv_b,
+                                proj_weight=proj_w,
+                                proj_bias=proj_b,
+                                norm2_weight=n2_w,
+                                norm2_bias=n2_b,
+                                fc1_weight=fc1_w,
+                                fc1_bias=fc1_b,
+                                fc2_weight=fc2_w,
+                                fc2_bias=fc2_b,
+                            )
                         )
+                else:
+                    patch_raw, patch_b, pos_embed, m_nw, m_nb, m_fc1_w, m_fc1_b, m_fc2_w, m_fc2_b = (
+                        loader.load_tensors(stem_merger_names)
                     )
-
-                # Keep small patch_embed & 2x2 merger projections (~25 MB total) in lossless BF16.
-                m_nw = loader.load_tensor(f"{vp}.merger.norm.weight")
-                m_nb = loader.load_tensor(f"{vp}.merger.norm.bias")
-                m_fc1_w = loader.load_tensor(f"{vp}.merger.linear_fc1.weight")
-                m_fc1_b = loader.load_tensor(f"{vp}.merger.linear_fc1.bias")
-                m_fc2_w = loader.load_tensor(f"{vp}.merger.linear_fc2.weight")
-                m_fc2_b = loader.load_tensor(f"{vp}.merger.linear_fc2.bias")
+                    patch_w = patch_raw.flatten(1).contiguous()
+                    for b in range(VISION_DEPTH):
+                        bp = f"{vp}.blocks.{b}"
+                        (
+                            n1_w,
+                            n1_b,
+                            qkv_raw,
+                            qkv_b,
+                            proj_raw,
+                            proj_b,
+                            n2_w,
+                            n2_b,
+                            fc1_raw,
+                            fc1_b,
+                            fc2_raw,
+                            fc2_b,
+                        ) = _load_mixed(
+                            loader,
+                            tuple((f"{bp}.{suffix}", is_weight) for suffix, is_weight in block_suffixes),
+                        )
+                        qkv_w = maybe_quantize_vit(qkv_raw, True)
+                        del qkv_raw
+                        proj_w = maybe_quantize_vit(proj_raw, True)
+                        del proj_raw
+                        fc1_w = maybe_quantize_vit(fc1_raw, True)
+                        del fc1_raw
+                        fc2_w = maybe_quantize_vit(fc2_raw, True)
+                        del fc2_raw
+                        v_blocks.append(
+                            VisionBlockWeights(
+                                norm1_weight=n1_w,
+                                norm1_bias=n1_b,
+                                qkv_weight=qkv_w,
+                                qkv_bias=qkv_b,
+                                proj_weight=proj_w,
+                                proj_bias=proj_b,
+                                norm2_weight=n2_w,
+                                norm2_bias=n2_b,
+                                fc1_weight=fc1_w,
+                                fc1_bias=fc1_b,
+                                fc2_weight=fc2_w,
+                                fc2_bias=fc2_b,
+                            )
+                        )
 
                 vision_weights = VisionWeights(
                     config=config.vision,

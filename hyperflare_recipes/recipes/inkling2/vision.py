@@ -92,24 +92,36 @@ class VisionWeights:
     @classmethod
     def load(cls, module, loader):
         parameters = {}
+        direct_specs = []
         for path, parameter in module.named_parameters():
-            parent, _, attribute = path.rpartition(".")
+            parent, _, _ = path.rpartition(".")
             if parent.endswith((".self_attn.q_proj", ".self_attn.k_proj", ".self_attn.v_proj")):
                 continue
             checkpoint_path = path.removesuffix(".weight") if path == "embeddings.position_embedding.weight" else path
-            tensor = loader.load_tensor("model.vision_tower." + checkpoint_path)
-            if tensor.dtype != torch.bfloat16 or tensor.shape != parameter.shape:
-                raise ValueError(f"Inkling2 vision parameter {checkpoint_path} must retain its BF16 checkpoint geometry")
-            parameters[path] = tensor
+            direct_specs.append((path, checkpoint_path, parameter.shape))
+        if direct_specs:
+            loaded_direct = loader.load_tensors(
+                tuple("model.vision_tower." + cp for _, cp, _ in direct_specs)
+            )
+            for (path, checkpoint_path, expected_shape), tensor in zip(direct_specs, loaded_direct, strict=True):
+                if tensor.dtype != torch.bfloat16 or tensor.shape != expected_shape:
+                    raise ValueError(f"Inkling2 vision parameter {checkpoint_path} must retain its BF16 checkpoint geometry")
+                parameters[path] = tensor
         for index, layer in enumerate(module.layers):
             prefix = f"layers.{index}.self_attn"
-            for attribute in ("weight", "bias"):
-                sources = [loader.load_tensor(f"model.vision_tower.{prefix}.{role}_proj.{attribute}", temporary=True)
-                           for role in ("q", "k", "v")]
+            qkv_names = tuple(
+                f"model.vision_tower.{prefix}.{role}_proj.{attribute}"
+                for attribute in ("weight", "bias")
+                for role in ("q", "k", "v")
+            )
+            loaded_qkv = loader.load_tensors(qkv_names, temporary=True)
+            for offset, attribute in ((0, "weight"), (3, "bias")):
+                sources = loaded_qkv[offset : offset + 3]
                 expected = getattr(layer.self_attn.q_proj, attribute)
                 if any(t.dtype != torch.bfloat16 or t.shape != expected.shape for t in sources):
                     raise ValueError(f"Inkling2 {prefix} Q/K/V {attribute} must retain its BF16 checkpoint geometry")
                 parameters[f"{prefix}.qkv.{attribute}"] = persistent_cat(sources)
+            del loaded_qkv
         return cls(parameters)
 
     def bind(self, module):

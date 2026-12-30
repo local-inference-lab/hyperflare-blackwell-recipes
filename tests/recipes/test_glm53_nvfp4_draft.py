@@ -14,7 +14,6 @@ import torch
 
 from hyperflare_recipes.components.block_fp8 import BlockFP8Weight
 from hyperflare_recipes.components.parallel import TensorParallelShard
-from hyperflare_recipes.components.tensor_fp8 import TensorFP8Weight
 from hyperflare_recipes.components.vocabulary import nvfp4_draft_head, nvfp4_draft_projection
 from hyperflare_recipes.recipes.glm53 import weights as glm_weights
 from hyperflare_recipes.recipes.glm53.recipe import RECIPE as GLM53_RECIPE
@@ -50,7 +49,7 @@ def _make_block_fp8_weight(rows: int, cols: int, device, seed: int):
 def test_glm53_parameters_draft_quantization_defaults_and_validation():
     params = GLM53_RECIPE.parameters
     assert params.draft_quantization.draft_head_quantization is None
-    assert params.draft_quantization.draft_head_choices == ("nvfp4",)
+    assert params.draft_quantization.draft_head_choices == ("nvfp4", "mxfp8")
     assert params.draft_projection_quantization is None
 
     enabled = replace(
@@ -68,10 +67,8 @@ def test_glm53_parameters_draft_quantization_defaults_and_validation():
 def test_nvfp4_draft_projection_rejects_invalid_inputs():
     with pytest.raises(ValueError, match="positive chunk size"):
         nvfp4_draft_projection(torch.zeros((64, 128), dtype=torch.bfloat16), rows_per_chunk=0)
-    with pytest.raises(ValueError, match="BF16, MXFP8LinearWeight, or BlockFP8Weight"):
-        nvfp4_draft_projection(
-            TensorFP8Weight(torch.zeros((128, 128), dtype=torch.float8_e4m3fn), torch.ones((1,), dtype=torch.float32))
-        )
+    with pytest.raises(ValueError, match="BF16, MXFP8LinearWeight, BlockFP8Weight, or TensorFP8Weight"):
+        nvfp4_draft_projection(SimpleNamespace(out_features=128, in_features=128))
     with pytest.raises(ValueError, match="contiguous BF16"):
         nvfp4_draft_projection(torch.zeros((64, 128), dtype=torch.float32))
 
@@ -450,6 +447,9 @@ def test_model_weights_load_quantizes_only_draft_weights_and_fails_closed(monkey
         def load_tensor(self, name):
             return torch.zeros((4,), dtype=torch.bfloat16, device=device)
 
+        def load_tensors(self, names):
+            return tuple(self.load_tensor(name) for name in names)
+
         def load_linear(self, name, rows=None):
             assert name == "lm_head"
             return current_head
@@ -531,18 +531,15 @@ def test_model_weights_load_quantizes_only_draft_weights_and_fails_closed(monkey
     assert temporary_calls[-1] is True
 
     # Fail closed on unsupported weight formats rather than silently skipping conversion.
-    unsupported = TensorFP8Weight(
-        SimpleNamespace(out_features=256, in_features=512),
-        torch.ones((1,), dtype=torch.float32, device=device),
-    )
+    unsupported = SimpleNamespace(out_features=256, in_features=512)
     current_head = unsupported
-    with pytest.raises(ValueError, match="BF16, MXFP8LinearWeight, or BlockFP8Weight"):
+    with pytest.raises(ValueError, match="BF16, MXFP8LinearWeight, BlockFP8Weight, or TensorFP8Weight"):
         glm_weights.ModelWeights.load(
             manifest, device, shard=shard, mtp=True, draft_head_quantization="nvfp4", language_model_only=True
         )
     current_head = mxfp8_head
     current_o_proj = unsupported
-    with pytest.raises(ValueError, match="BF16, MXFP8LinearWeight, or BlockFP8Weight"):
+    with pytest.raises(ValueError, match="BF16, MXFP8LinearWeight, BlockFP8Weight, or TensorFP8Weight"):
         glm_weights.ModelWeights.load(
             manifest, device, shard=shard, mtp=True, draft_projection_quantization="nvfp4", language_model_only=True
         )

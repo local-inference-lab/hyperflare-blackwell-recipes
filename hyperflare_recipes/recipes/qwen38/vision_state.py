@@ -182,16 +182,27 @@ def _vision_sanitize(
     CAPACITY: tl.constexpr,
     BLOCK: tl.constexpr,
 ):
-    index = tl.program_id(0) * BLOCK + tl.arange(0, BLOCK)
+    base = tl.program_id(0) * BLOCK
+    index = base + tl.arange(0, BLOCK)
     count = tl.where(tl.load(Errors) == 0, tl.load(Num), 0)
-    pixel = tl.load(Pixels + index, index < count * 1536, other=0.0)
+    pixel = tl.load(
+        Pixels + index, index < count * 1536, other=0.0, eviction_policy="evict_first"
+    )
     tl.store(SafePixels + index, pixel, index < CAPACITY * 1536)
-    value = tl.load(Indices + index, index < count * 4, other=0)
-    tl.store(SafeIndices + index, value, index < CAPACITY * 4)
-    weight = tl.load(Weights + index, index < count * 4, other=0.0)
-    tl.store(SafeWeights + index, weight, index < CAPACITY * 4)
-    position = tl.load(Positions + index, index < count * 2, other=0)
-    tl.store(SafePositions + index, position, index < CAPACITY * 2)
+    if base < CAPACITY * 4:
+        value = tl.load(
+            Indices + index, index < count * 4, other=0, eviction_policy="evict_first"
+        )
+        tl.store(SafeIndices + index, value, index < CAPACITY * 4)
+        weight = tl.load(
+            Weights + index, index < count * 4, other=0.0, eviction_policy="evict_first"
+        )
+        tl.store(SafeWeights + index, weight, index < CAPACITY * 4)
+    if base < CAPACITY * 2:
+        position = tl.load(
+            Positions + index, index < count * 2, other=0, eviction_policy="evict_first"
+        )
+        tl.store(SafePositions + index, position, index < CAPACITY * 2)
     if tl.program_id(0) == 0:
         tl.store(SafeNum, count)
         tl.store(SafeCu, 0)
@@ -235,8 +246,13 @@ def _feature_copy(
         & (slot < SLOTS)
         & (index < count // 4 * FEATURE_WIDTH)
     )
-    value = tl.load(Output + index, valid, other=0)
-    tl.store(Arena + (slot * _JIT_FEATURES + offset) * FEATURE_WIDTH + index, value, valid)
+    value = tl.load(Output + index, valid, other=0, eviction_policy="evict_first")
+    tl.store(
+        Arena + (slot * _JIT_FEATURES + offset) * FEATURE_WIDTH + index,
+        value,
+        valid,
+        eviction_policy="evict_first",
+    )
 
 
 @triton.jit
@@ -622,6 +638,7 @@ def _inject(
         + channel,
         valid & (channel < FEATURE_WIDTH),
         other=0,
+        eviction_policy="evict_first",
     )
     tl.store(
         Embedding + row * FEATURE_WIDTH + channel, value, valid & (channel < FEATURE_WIDTH)

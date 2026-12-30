@@ -674,3 +674,192 @@ def test_mixed_nvfp4_group_preserves_unequal_calibration(tmp_path, difference):
         assert torch.equal(part.values.cpu(), tensors[name + ".weight"])
         assert torch.equal(part.global_scale.cpu(), tensors[name + ".weight_scale_2"])
         assert torch.equal(part.activation_global_scale.cpu(), tensors[name + ".input_scale"].reciprocal())
+
+
+@pytest.mark.parametrize("local", [256, 208])
+@torch.no_grad()
+def test_bf16_experts_batched_matches_single_expert_and_counts_flushes(tmp_path, monkeypatch, local):
+    from b12x.moe import fused_moe
+    from hyperflare_recipes.components import weights as weights_mod
+
+    gen = torch.Generator().manual_seed(911 + local)
+    count, hidden, intermediate = 20, 256, 512
+    tensors = {}
+    for name, scale in (("up", .125), ("gate", .5), ("down", .0625)):
+        shape = (count, hidden, intermediate) if name == "down" else (count, intermediate, hidden)
+        value = (torch.randn(shape, generator=gen) * scale).bfloat16()
+        value[0].zero_()
+        tensors[f"moe.{name}_proj.weight"] = value
+    manifest = checkpoint(tmp_path, tensors, {})
+
+    captured = []
+    real_prepare = fused_moe.prepare_weights
+
+    def record_prepare(*, plan, weights, scale_scratch=None, allocate=None, **kwargs):
+        captured.append((
+            weights.w13.cpu().clone(),
+            weights.w13_block_scales.view(torch.uint8).cpu().clone(),
+            weights.w13_global_scales.cpu().clone(),
+            weights.w2.cpu().clone(),
+            weights.w2_block_scales.view(torch.uint8).cpu().clone(),
+            weights.w2_global_scales.cpu().clone(),
+        ))
+        return real_prepare(plan=plan, weights=weights, scale_scratch=scale_scratch, allocate=allocate, **kwargs)
+
+    monkeypatch.setattr(fused_moe, "prepare_weights", record_prepare)
+
+    with DirectWeightLoader(manifest, "cuda:0") as loader:
+        flushes = 0
+        real_flush = loader._session.flush
+
+        def counted_flush():
+            nonlocal flushes
+            flushes += 1
+            return real_flush()
+
+        monkeypatch.setattr(loader._session, "flush", counted_flush)
+        loader.load_bf16_experts_as_nvfp4(
+            "moe",
+            num_experts=count,
+            hidden_size=hidden,
+            intermediate_size=intermediate,
+            intermediate_range=(0, local),
+        )
+        assert flushes == 2
+        assert loader._session.torch_copy_bytes == 0
+
+    monkeypatch.setattr(weights_mod, "_bf16_nvfp4_stage_batch_size", lambda *a, **kw: 1)
+    with DirectWeightLoader(manifest, "cuda:0") as loader:
+        loader.load_bf16_experts_as_nvfp4(
+            "moe",
+            num_experts=count,
+            hidden_size=hidden,
+            intermediate_size=intermediate,
+            intermediate_range=(0, local),
+        )
+
+    assert len(captured) == 2
+    for batched, single in zip(captured[0], captured[1], strict=True):
+        assert torch.equal(batched, single)
+
+
+@pytest.mark.parametrize("bad_proj", ["up", "down"])
+@pytest.mark.parametrize("bad_value", [float("nan"), float("inf"), float("-inf")])
+@torch.no_grad()
+def test_bf16_experts_batched_rejects_nonfinite_weights(tmp_path, bad_proj, bad_value):
+    gen = torch.Generator().manual_seed(912)
+    count, hidden, intermediate = 20, 256, 256
+    tensors = {}
+    for name in ("up", "gate", "down"):
+        shape = (count, hidden, intermediate) if name == "down" else (count, intermediate, hidden)
+        tensors[f"moe.{name}_proj.weight"] = (torch.randn(shape, generator=gen) * .125).bfloat16()
+    tensors[f"moe.{bad_proj}_proj.weight"][17, 0, 0] = bad_value
+    manifest = checkpoint(tmp_path, tensors, {})
+    with DirectWeightLoader(manifest, "cuda:0") as loader:
+        with pytest.raises(ValueError, match="moe: expert 17 contains nonfinite BF16 weights"):
+            loader.load_bf16_experts_as_nvfp4(
+                "moe",
+                num_experts=count,
+                hidden_size=hidden,
+                intermediate_size=intermediate,
+            )
+
+
+@torch.no_grad()
+def test_glm54_per_expert_bf16_as_nvfp4_batched_parity_and_nonfinite(tmp_path, monkeypatch):
+    from types import SimpleNamespace
+    from b12x.moe import fused_moe
+    from hyperflare_recipes.components import weights as weights_mod
+    from hyperflare_recipes.recipes.glm54.weights import Glm54WeightLoader
+
+    gen = torch.Generator().manual_seed(913)
+    count, hidden, intermediate, local = 20, 256, 256, 208
+    tensors = {}
+    for e in range(count):
+        for name, scale in (("up_proj", .125), ("gate_proj", .5), ("down_proj", .0625)):
+            shape = (hidden, intermediate) if name == "down_proj" else (intermediate, hidden)
+            value = (torch.randn(shape, generator=gen) * scale).bfloat16()
+            if e == 0:
+                value.zero_()
+            tensors[f"moe.{e}.{name}.weight"] = value
+    clean_dir = tmp_path / "clean"
+    clean_dir.mkdir()
+    manifest = checkpoint(clean_dir, tensors, {})
+
+    captured = []
+    real_prepare = fused_moe.prepare_weights
+
+    def record_prepare(*, plan, weights, scale_scratch=None, allocate=None, **kwargs):
+        captured.append((
+            weights.w13.cpu().clone(),
+            weights.w13_block_scales.view(torch.uint8).cpu().clone(),
+            weights.w13_global_scales.cpu().clone(),
+            weights.w2.cpu().clone(),
+            weights.w2_block_scales.view(torch.uint8).cpu().clone(),
+            weights.w2_global_scales.cpu().clone(),
+        ))
+        return real_prepare(plan=plan, weights=weights, scale_scratch=scale_scratch, allocate=allocate, **kwargs)
+
+    monkeypatch.setattr(fused_moe, "prepare_weights", record_prepare)
+    fake_cfg = SimpleNamespace(
+        text_config=SimpleNamespace(
+            hidden_size=hidden,
+            moe_intermediate_size=intermediate,
+            n_routed_experts=count,
+        )
+    )
+
+    with DirectWeightLoader(manifest, "cuda:0") as loader:
+        loader.config = fake_cfg
+        loader.compress_expert_scales = False
+        flushes = 0
+        real_flush = loader._session.flush
+
+        def counted_flush():
+            nonlocal flushes
+            flushes += 1
+            return real_flush()
+
+        monkeypatch.setattr(loader._session, "flush", counted_flush)
+        Glm54WeightLoader._load_per_expert_bf16_as_nvfp4(
+            loader,
+            "moe",
+            ids=tuple(range(count)),
+            intermediate_range=(0, local),
+            scale_scratch=None,
+        )
+        assert flushes == 2
+        assert loader._session.torch_copy_bytes == 0
+
+    monkeypatch.setattr(weights_mod, "_bf16_nvfp4_stage_batch_size", lambda *a, **kw: 1)
+    with DirectWeightLoader(manifest, "cuda:0") as loader:
+        loader.config = fake_cfg
+        loader.compress_expert_scales = False
+        Glm54WeightLoader._load_per_expert_bf16_as_nvfp4(
+            loader,
+            "moe",
+            ids=tuple(range(count)),
+            intermediate_range=(0, local),
+            scale_scratch=None,
+        )
+
+    assert len(captured) == 2
+    for batched, single in zip(captured[0], captured[1], strict=True):
+        assert torch.equal(batched, single)
+
+    bad_tensors = {k: v.clone() for k, v in tensors.items()}
+    bad_tensors["moe.17.gate_proj.weight"][0, 0] = float("nan")
+    bad_dir = tmp_path / "bad"
+    bad_dir.mkdir()
+    bad_manifest = checkpoint(bad_dir, bad_tensors, {})
+    with DirectWeightLoader(bad_manifest, "cuda:0") as loader:
+        loader.config = fake_cfg
+        loader.compress_expert_scales = False
+        with pytest.raises(ValueError, match="moe.17: contains nonfinite BF16 weights"):
+            Glm54WeightLoader._load_per_expert_bf16_as_nvfp4(
+                loader,
+                "moe",
+                ids=tuple(range(count)),
+                intermediate_range=(0, local),
+                scale_scratch=None,
+            )

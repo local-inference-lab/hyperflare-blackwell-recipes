@@ -15,6 +15,7 @@ from __future__ import annotations
 
 from dataclasses import replace
 import inspect
+import os
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -144,7 +145,7 @@ def test_tp3_resident_18k_policy_defaults():
     # Decode fusion.
     d = pol.decode
     assert d.spec_graph_budget == 64
-    assert d.prune_wide_p64 is True
+    assert d.prune_wide_p64 is False
     assert d.fuse_decode_prologue is True
     assert d.rotary_once is True
     assert d.glue_pass2 is True
@@ -349,6 +350,7 @@ def test_roce_sm121_resident_tp3_and_tp4_policies():
     assert p4.prefill_strided_ffn_a is True
     assert p4.async_csf_decode is True
     assert p4.wo_micro_chunk is True
+    assert p4.roce_asym_half_attn is False
 
     assert d4.spec_graph_budget == 64
     assert d4.fuse_decode_prologue is True
@@ -1152,17 +1154,35 @@ def test_packed_prefill_1024_cap_and_packed_speculative_pruning():
     assert shapes_cap == ((4, 128, 512), (8, 128, 1024), (16, 128, 1024))
 
     pol = DeepSeek41TP3Policy.resolve(world_size=3, prefill_chunk_size=18432, row_shard_prefill=True, row_shard_attention=True)
-    pruned_shapes = packed_shapes(64, 6, 96, 64, pol)
+    assert pol.decode.prune_wide_p64 is False
+
+    shapes_96 = packed_shapes(64, 6, 96, 64, pol)
+    assert 0 < len(shapes_96) <= 64
+    assert all(tokens <= 96 for _, tokens in shapes_96)
+    tokens_96 = {tokens for _, tokens in shapes_96}
+    assert {78, 87, 96}.issubset(tokens_96)
+    assert (64, 96) in shapes_96
+
+    shapes_128 = packed_shapes(64, 6, 128, 64, pol)
+    assert 0 < len(shapes_128) <= 64
+    assert all(tokens <= 128 for _, tokens in shapes_128)
+    tokens_128 = {tokens for _, tokens in shapes_128}
+    assert {78, 96, 111, 128}.issubset(tokens_128)
+    assert (32, 128) in shapes_128
+    assert (64, 128) in shapes_128
+
+    # Explicit prune_wide_p64=True continues to clamp packed speculative shapes to <= 64 tokens.
+    pol_pruned = replace(pol, decode=replace(pol.decode, prune_wide_p64=True))
+    pruned_shapes = packed_shapes(64, 6, 128, 64, pol_pruned)
     assert 0 < len(pruned_shapes) <= 64
     assert all(tokens <= 64 for _, tokens in pruned_shapes)
     assert not any(batch > 16 and tokens > 64 for batch, tokens in pruned_shapes)
 
-    # Forward namespace & exclusion keys cleanly use steering.
-    assert FORWARD_NAMESPACE_KEYS == ("steering",)
+    assert FORWARD_NAMESPACE_KEYS == ("engram_chunk_rows", "steering", "trellismx_duo_layout")
     stub_weights = SimpleNamespace(steering=None, config=SimpleNamespace(decoder_start=20))
     ns = build_forward_namespace(stub_weights, pol)
     assert ns == {}
-    assert forward_namespace_exclude_for("vision", weights=stub_weights) == ("steering",)
+    assert forward_namespace_exclude_for("vision", weights=stub_weights) == FORWARD_NAMESPACE_KEYS
     assert forward_namespace_exclude_for("prefill", encoder_only=True, weights=stub_weights) == (
         "steering",
     )
@@ -1663,7 +1683,7 @@ def test_configure_engram_side_l10_l13():
 
 def test_configure_engram_side_roce_forces_stage1_only_and_sequential_reduce():
     from ignition.components import roce
-    from hyperflare_recipes.recipes.deepseek41.decoder import PreparedLayer, configure_engram_side
+    from hyperflare_recipes.recipes.deepseek41.decoder import configure_engram_side
     from hyperflare_recipes.recipes.deepseek41.staged import _engram_side_maps
 
     roce_rt = object.__new__(roce.AllReduce)
@@ -1685,14 +1705,10 @@ def test_configure_engram_side_roce_forces_stage1_only_and_sequential_reduce():
             engram=engram,
             engram_side=None,
             engram_side_consumer=None,
-            engram_side_post_megakernel=None,
-            engram_side_post_megakernel_consumer=None,
             engram_side_stage1=None,
             engram_side_stage1_consumer=None,
             engram_side_stage2=None,
             engram_side_stage2_consumer=None,
-            cute_megakernel=None,
-            cute_megakernel_full_layer=False,
             fused_mhc_runtime=rt,
             attention=None,
             tokens=8,
@@ -1756,12 +1772,9 @@ def test_roce_l2_prefetch_split_down_shared_expert_ordering():
         layer = PreparedLayer.__new__(PreparedLayer)
         layer.engram = None
         layer.engram_side = None
-        layer.engram_side_post_megakernel = None
         layer.engram_side_stage1 = None
         layer.engram_side_stage2 = None
         layer.engram_low_prio_mode = "off"
-        layer.cute_megakernel = None
-        layer.cute_megakernel_full_layer = False
         layer.has_image_mask = False
         layer.has_valid_tokens = False
         layer.steering = None
@@ -2188,3 +2201,335 @@ def test_release_core_storage_preparation_caches_rotates_pool_on_tight_tp3(monke
     assert cs.pool is not old_pool
     assert cs.pool.id in cs._preparation_pools
     assert events == ["sync", "exit:old", "enter:pool:new_pool", "empty_cache"]
+
+    # Entered CoreStorage must NOT manually mutate _scope so ExitStack stays balanced.
+    events.clear()
+    legacy_pool = SimpleNamespace(id=("legacy", 1))
+    legacy_scope = _FakeScope("legacy")
+    cs_legacy = SimpleNamespace(
+        device=torch.device("cpu"),
+        _retained_storage_depth=0,
+        _retained_pool=object(),
+        _scope=legacy_scope,
+        _allocator=_FakeAllocator(),
+        _preparation_pools=set(),
+        _enter_stacks=[object()],
+        pool=legacy_pool,
+    )
+    _release_core_storage_preparation_caches(cs_legacy, torch.device("cpu"), tight_tp3_resident=True)
+    assert cs_legacy._retained_pool is None
+    assert cs_legacy.pool is legacy_pool
+    assert cs_legacy._scope is legacy_scope
+    assert events == ["sync", "empty_cache"]
+
+
+def test_resolve_fused_feedback_sm120_and_sm121_gating(monkeypatch):
+    """Verify fused three-tap residual feedback enables on SM120 and SM121 for TP2/TP3 verify."""
+    from hyperflare_recipes.recipes.deepseek41 import decoder as ds_decoder
+
+    cuda_dev = torch.device("cuda:0")
+    base = dict(
+        concatenated_feedback=True,
+        mode="verify",
+        aux_layers=(1, 14, 27),
+        world=3,
+        auxiliary_tokens=64,
+        device=cuda_dev,
+    )
+    for cap in ((12, 0), (12, 1)):
+        monkeypatch.setattr(ds_decoder.torch.cuda, "get_device_capability", lambda _dev, c=cap: c)
+        assert ds_decoder.resolve_fused_feedback(**base) is True
+        assert ds_decoder.resolve_fused_feedback(**{**base, "world": 2}) is True
+        assert ds_decoder.resolve_fused_feedback(**{**base, "world": 4}) is False
+        assert ds_decoder.resolve_fused_feedback(**{**base, "mode": "decode"}) is False
+        assert ds_decoder.resolve_fused_feedback(**{**base, "device": torch.device("cpu")}) is False
+
+    monkeypatch.setattr(ds_decoder.torch.cuda, "get_device_capability", lambda _dev: (9, 0))
+    assert ds_decoder.resolve_fused_feedback(**base) is False
+
+
+@pytest.mark.skipif(
+    not torch.cuda.is_available()
+    or os.environ.get("FLARE_RUN_CUDA_TESTS") != "1",
+    reason="requires FLARE_RUN_CUDA_TESTS=1 and a CUDA device",
+)
+@torch.no_grad()
+def test_concatenate_stream_means_cuda_bit_exact_parity():
+    """Verify Triton `_three_tap_mean` matches ATen `_mean_four_streams_bf16` bit-exactly."""
+    from hyperflare_recipes.recipes.deepseek41.draft_feedback import concatenate_stream_means
+
+    device = torch.device("cuda:0")
+    if torch.cuda.get_device_capability(device) not in ((12, 0), (12, 1)):
+        pytest.skip("fused_feedback targets SM120/SM121")
+
+    for rows in (8, 16, 32, 64, 128):
+        gen = torch.Generator(device=device).manual_seed(7000 + rows)
+        residuals = [
+            torch.randn((rows, 4, 5120), device=device, dtype=torch.bfloat16, generator=gen)
+            for _ in range(3)
+        ]
+        ref = torch.cat([_mean_four_streams_bf16(r) for r in residuals], dim=1)
+        out = concatenate_stream_means(residuals)
+        assert torch.equal(out, ref), f"bit-exact mismatch at rows={rows}"
+
+
+@pytest.mark.parametrize("layout", ["gather", "full"])
+def test_trellismx_duo_rejects_unqualified_layouts(layout):
+    from hyperflare_recipes.recipes.deepseek41.recipe import RECIPE
+
+    with pytest.raises(ValueError, match="trellismx_duo_layout.*local512"):
+        replace(RECIPE.parameters, trellismx_duo_layout=layout)
+    with pytest.raises(ValueError, match="trellismx_duo_layout.*local512"):
+        DeepSeek41TP3Policy.resolve(world_size=2, trellismx=True, trellismx_duo_layout=layout)
+
+
+def test_trellismx_duo_layout_lcm2_unified_compatibility_and_validation(tmp_path, monkeypatch):
+    from dataclasses import fields as dc_fields
+
+    from ignition.declaration import Checkpoint
+    from ignition.errors import UsageError
+    from ignition.parameters import ParameterContext, ParameterScope
+
+    from hyperflare_recipes.recipes.deepseek41.recipe import (
+        RECIPE,
+        DeepSeek41Checkpoint,
+    )
+
+    base = RECIPE.checkpoints[0]
+    base_fields = {item.name: getattr(base, item.name) for item in dc_fields(Checkpoint)}
+    sidecar_bytes = 168 << 30
+    non_moe = max(0, base.device_bytes - RECIPE.parameters.tiered_moe_offload.offloaded_expert_bytes)
+    dev_bytes = sidecar_bytes + non_moe
+    base_fields.update(device_bytes=dev_bytes, scale_compressed_device_bytes={"csf": dev_bytes})
+    ckpt = DeepSeek41Checkpoint(**base_fields, trellismx_sidecar_bytes=sidecar_bytes)
+    gpu = SimpleNamespace(capability=(12, 0), total_bytes=96 << 30, integrated=False)
+
+    # Deployment and rebuild contexts must agree on weight layout and combine parameters.
+    base_params = replace(
+        RECIPE.parameters,
+        prefill_chunk=2048,
+        max_concurrency=16,
+        packed_prefill=True,
+        vocabulary_parallel_sampling=True,
+        trellismx_duo_layout="local512",
+        tiered_moe_offload=replace(
+            RECIPE.parameters.tiered_moe_offload,
+            enabled=True,
+            extents_dir=str(tmp_path / "extents"),
+        ),
+    )
+
+    target_fps = set()
+    draft_fps = set()
+    non_deploy_manifests = set()
+    for tp in (1, 2):
+        for lcm_opt in (2, None):
+            ctx = ParameterContext(
+                recipe=RECIPE,
+                checkpoint=ckpt,
+                gpus=(gpu,) * tp,
+                world_size=tp,
+                lcm_shards=lcm_opt,
+            )
+            entries = base_params.unified_export_entries(ctx, kernel_cache=tmp_path, staging_dir=tmp_path)
+            assert entries is not None
+            for entry in entries:
+                if tp == 1 and not entry.parameters.tiered_moe_offload.enabled:
+                    continue
+                entry_ctx = replace(ctx, root=entry.parameters)
+                entry.parameters.validate(entry_ctx)
+                pol = entry.parameters.resolve_policy(entry_ctx)
+                assert pol.memory.embed_host is True
+                assert pol.memory.vision_host is True
+                assert pol.memory.vision_stage is True
+                assert pol.memory.vision_arena_host is True
+                assert pol.memory.shared_vision_slab is True
+                assert pol.memory.markov_embed_host is True
+                assert pol.memory.engram_staging_host is True
+                assert pol.memory.zero_rep_attention is False
+                assert pol.prefill.weight_prepack is False
+                assert not pol.memory.engram_full_projection
+                assert not pol.memory.engram_projection_gather
+                assert pol.prefill.engram_chunk_rows == 512
+                assert pol.memory.indexer_bench_mib == 32
+                resident = not entry.parameters.tiered_moe_offload.enabled
+                assert pol.memory.tight_vram_export is resident
+                assert pol.decode.overlap_host_embed is resident
+                assert not pol.memory.unmap_dynamic_during_compile
+                target_fps.add(pol.target_weight_layout_fingerprint())
+                draft_fps.add(pol.draft_weight_layout_fingerprint())
+                non_deploy_manifests.add(
+                    tuple(
+                        sorted(
+                            (k, scope.name, repr(v))
+                            for k, scope, v in entry.parameters.manifest_parameters(entry_ctx)
+                            if scope != ParameterScope.DEPLOYMENT
+                        )
+                    )
+                )
+
+    assert len(target_fps) == 1
+    assert len(draft_fps) == 1
+    assert len(non_deploy_manifests) == 1
+
+    local = replace(RECIPE.parameters, prefill_chunk=2048, trellismx_duo_layout="local512")
+    ctx2 = ParameterContext(recipe=RECIPE, checkpoint=ckpt, gpus=(gpu, gpu), world_size=2)
+    with pytest.raises(UsageError, match="local512 cannot accompany --row-shard-prefill"):
+        replace(local, row_shard_prefill=True).validate(ctx2)
+    with pytest.raises(UsageError, match="--prefill-chunk-size"):
+        replace(local, prefill_chunk=768).validate(ctx2)
+    for checkpoint in (None, base):
+        non_tmx = replace(ctx2, checkpoint=checkpoint)
+        with pytest.raises(UsageError, match="requires a TrellisMX checkpoint"):
+            local.validate(non_tmx)
+        with pytest.raises(UsageError, match="requires a TrellisMX checkpoint"):
+            local.resolve_policy(non_tmx)
+    for tp in (1, 3):
+        with pytest.raises(UsageError, match="TP=1 offload or TP=2"):
+            local.validate(replace(ctx2, gpus=(gpu,) * tp, world_size=tp))
+    for unsupported in (
+        SimpleNamespace(capability=(9, 0), total_bytes=80 << 30, integrated=False),
+        SimpleNamespace(capability=(12, 0), total_bytes=96 << 30, integrated=True),
+    ):
+        with pytest.raises(UsageError, match="discrete SM120"):
+            local.validate(replace(ctx2, gpus=(unsupported,) * 2))
+    with pytest.raises(UsageError, match="LCM=2"):
+        local.validate(replace(ctx2, lcm_shards=6))
+    bad_dfly2 = replace(
+        local,
+        vocabulary_parallel_sampling=True,
+        speculation=replace(local.speculation, method="dfly2", draft_tokens=5),
+    )
+    with pytest.raises(UsageError, match="dfly2"):
+        bad_dfly2.validate(ctx2)
+    with pytest.raises(ValueError, match="TP=1 offload or TP=2"):
+        DeepSeek41TP3Policy.resolve(world_size=3, trellismx=True, trellismx_duo_layout="local512")
+    with pytest.raises(ValueError, match="SM120"):
+        DeepSeek41TP3Policy.resolve(world_size=2, trellismx=True, is_sm121=True, trellismx_duo_layout="local512")
+
+    # Only the per-rank checkpoint share counts toward weight credit, not the vision arena.
+    raw_base = RECIPE.base_weights_bytes(ckpt, 2, local.speculation)
+    expected_credit = (EMBED_TOKENS_BYTES + VISION_TOWER_BYTES + MARKOV_EMBED_BYTES) // 2
+    assert raw_base - RECIPE.weights_bytes(ckpt, 2, local) == expected_credit
+
+    from hyperflare_recipes.recipes.deepseek41 import bootstrap
+    from hyperflare_recipes.recipes.deepseek41.bootstrap import PreparationConfig
+
+    monkeypatch.setattr(bootstrap, "_devices_are_discrete_sm120", lambda _devices: True)
+    monkeypatch.setattr(bootstrap, "_devices_are_sm121", lambda _devices: False)
+
+    cfg = PreparationConfig(parameters=local, devices=(0, 1), trellismx_sidecar_sha256="aa" * 32)
+    assert cfg.policy.trellismx_duo_layout == "local512"
+    assert cfg.policy.memory.embed_host
+    assert not cfg.policy.memory.engram_full_projection
+    assert cfg.policy.prefill.engram_chunk_rows == 512
+
+    # Standalone TP=1 offload accepts explicit lcm_shards=1 while rejecting lcm_shards=4.
+    offload_local = replace(local, tiered_moe_offload=replace(local.tiered_moe_offload, enabled=True))
+    offload_local.validate(replace(ctx2, gpus=(gpu,), world_size=1, lcm_shards=1))
+    with pytest.raises(UsageError, match="LCM=2"):
+        offload_local.validate(replace(ctx2, gpus=(gpu,), world_size=1, lcm_shards=4))
+    with pytest.raises(UsageError, match="discrete SM120"):
+        replace(local, roce_ring="0,1").validate(ctx2)
+
+    # Direct PreparationConfig / DeepSeek41TP3Policy.resolve enforce the same DUO constraints.
+    with pytest.raises(ValueError, match="LCM=2"):
+        PreparationConfig(
+            parameters=local,
+            devices=(0, 1),
+            trellismx_sidecar_sha256="aa" * 32,
+            lcm_shards=4,
+        )
+    with pytest.raises(ValueError, match="local512 cannot accompany --row-shard-prefill"):
+        PreparationConfig(
+            parameters=replace(local, row_shard_prefill=True),
+            devices=(0, 1),
+            trellismx_sidecar_sha256="aa" * 32,
+        )
+    with pytest.raises(ValueError, match="--prefill-chunk-size"):
+        PreparationConfig(
+            parameters=replace(local, prefill_chunk=768),
+            devices=(0, 1),
+            trellismx_sidecar_sha256="aa" * 32,
+        )
+    with pytest.raises(ValueError, match="LCM=2"):
+        DeepSeek41TP3Policy.resolve(
+            world_size=2,
+            trellismx=True,
+            trellismx_duo_layout="local512",
+            lcm_shards=4,
+        )
+    with pytest.raises(ValueError, match="local512 cannot accompany --row-shard-prefill"):
+        DeepSeek41TP3Policy.resolve(
+            world_size=2,
+            trellismx=True,
+            trellismx_duo_layout="local512",
+            row_shard_prefill=True,
+        )
+    with pytest.raises(ValueError, match="--prefill-chunk-size"):
+        DeepSeek41TP3Policy.resolve(
+            world_size=2,
+            trellismx=True,
+            trellismx_duo_layout="local512",
+            prefill_chunk_size=768,
+        )
+
+    # Direct resolve_policy enforces discrete SM120 just like validate().
+    for unsupported in (
+        SimpleNamespace(capability=(9, 0), total_bytes=80 << 30, integrated=False),
+        SimpleNamespace(capability=(12, 0), total_bytes=96 << 30, integrated=True),
+    ):
+        with pytest.raises(ValueError, match="discrete SM120"):
+            local.resolve_policy(replace(ctx2, gpus=(unsupported,) * 2))
+
+    # Supplied policy conflicting with trellismx_duo_layout, topology, or offload mode is rejected.
+    legacy_policy = DeepSeek41TP3Policy.resolve(world_size=2, trellismx=True)
+    tp1_offload_duo_policy = DeepSeek41TP3Policy.resolve(
+        world_size=1,
+        trellismx=True,
+        tiered_offload=True,
+        trellismx_duo_layout="local512",
+    )
+    for bad_params, bad_policy in (
+        (local, legacy_policy),
+        (local, tp1_offload_duo_policy),
+        (replace(local, trellismx_duo_layout=None), cfg.policy),
+    ):
+        with pytest.raises(ValueError, match="supplied policy does not match"):
+            PreparationConfig(
+                parameters=bad_params,
+                devices=(0, 1),
+                trellismx_sidecar_sha256="aa" * 32,
+                policy=bad_policy,
+            )
+
+    # Ambient core_snapshot.current_lcm_shards() != 2 is rejected before weight loading
+    # (both when config.lcm_shards is None and when it explicitly sets lcm_shards=2).
+    prev_current_lcm = bootstrap.core_snapshot.current_lcm_shards
+    try:
+        bootstrap.core_snapshot.current_lcm_shards = lambda: 4
+        for check_cfg in (
+            cfg,
+            PreparationConfig(
+                parameters=local,
+                devices=(0, 1),
+                trellismx_sidecar_sha256="aa" * 32,
+                lcm_shards=2,
+            ),
+        ):
+            with pytest.raises(ValueError, match="LCM=2"):
+                bootstrap._prepare_rank_impl(
+                    tmp_path,
+                    check_cfg,
+                    rank=0,
+                    group=None,
+                    core_storage=SimpleNamespace(),
+                    _dcp_cleanup=[],
+                )
+    finally:
+        bootstrap.core_snapshot.current_lcm_shards = prev_current_lcm
+
+    ctx4 = replace(ctx2, gpus=(gpu,) * 4, world_size=None)
+    assert local.filter_world_sizes((1, 2, 3, 4, 6), ctx4) == (2,)
+    offload = replace(local, tiered_moe_offload=replace(local.tiered_moe_offload, enabled=True))
+    assert offload.filter_world_sizes((1, 2, 3, 4, 6), ctx4) == (1, 2)

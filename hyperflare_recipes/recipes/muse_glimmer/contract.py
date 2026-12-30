@@ -10,6 +10,7 @@ import math
 
 import torch
 
+from hyperflare_recipes.components.steering import bind_steering_contract
 from ignition.preparation import contract as c
 from ignition.preparation import runtime_core_pb2 as p
 
@@ -56,10 +57,12 @@ def prepare(
     draft_lag: int | None = None,
     kv_dtype: torch.dtype | str | None = None,
     image_slots: int = 0,
+    steering: bool = False,
 ):
     resolved_kv = resolve_kv_dtype(getattr(pool, "kv_dtype", torch.float8_e4m3fn) if kv_dtype is None else kv_dtype)
     kinds = {s.kind for s in signatures.values()}
     inputs = {kind: c.text_inputs(kind) for kind in kinds if kind != "vision"}
+    core_parameters = bind_steering_contract(inputs, enabled=steering)
     if "vision" in kinds:
         inputs["vision"] = c.vision_inputs(
             {field for s in signatures.values() if s.kind == "vision" for field in s.inputs}
@@ -133,4 +136,5 @@ def prepare(
         ),
         vision=vision,
         frontend=frontend,
+        core_parameters=core_parameters,
     )

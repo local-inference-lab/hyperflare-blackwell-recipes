@@ -13,7 +13,15 @@ from types import MappingProxyType
 
 from typing import Any
 
-from ignition.declaration import Checkpoint, RankCosts, RankUsage, Recipe, SamplingDefaults, SamplingRange
+from ignition.declaration import (
+    Checkpoint,
+    RankCosts,
+    RankUsage,
+    Recipe,
+    SamplingDefaults,
+    SamplingRange,
+    SpeculativeMethod,
+)
 from ignition.errors import UsageError
 from ignition.parameters import (
     ParameterContext,
@@ -26,13 +34,28 @@ from ignition.parameters import (
 )
 from ignition.preparation.bootstrap import common_preparation_kwargs
 
+from hyperflare_recipes.components.trellismx_release import (
+    expected_per_expert_sidecars,
+    require_trellismx_mtp_support,
+    trellismx_files_present,
+    validate_manifest_files_inventory,
+    validate_per_expert_trellismx_manifest,
+)
+from .trellismx import (
+    MTP_LAYER,
+    ROUTED_LAYERS,
+    TRELLISMX_OVERLAY,
+    TRELLISMX_PER_EXPERT_OVERLAY,
+)
 from hyperflare_recipes.parameters import (
     ContextParallelParameters,
     DraftQuantizationParameters,
     NativeDenseActivationsParameters,
+    OnlineMXFP8Parameters,
     StreamOverlapParameters,
     TieredMoeOffloadParameters,
 )
+from .draft_config import WEIGHT_BYTES as DFLASH2_WEIGHT_BYTES
 
 # Each sparse-attention layer stores four latent blocks and one index block per
 # 256-token page on every rank. The target has eleven such layers; learned drafts
@@ -62,6 +85,22 @@ def _costs(state_row_bytes, graph_bytes, *, ranks, speculating):
                      page_tokens=256 * ranks)
 
 
+# Plain dicts so Checkpoint.ranks / plain_ranks pickle cleanly for multi-host peer ranks;
+# RECIPE wraps these tables in MappingProxyType below.
+_RANKS = {
+    # DGX Station can hold GLM on one GPU; TP1 must remain a supported rank count.
+    # One rank holds every head: twice TP2's recurrent rows less the replicated part.
+    1: _costs(161_267_200, _GRAPH_BYTES, ranks=1, speculating=True),
+    2: _costs(81_608_192, _GRAPH_BYTES, ranks=2, speculating=True),
+    4: _costs(41_778_688, _GRAPH_BYTES, ranks=4, speculating=True),
+}
+_PLAIN_RANKS = {
+    1: _costs(149_230_592, _GRAPH_BYTES, ranks=1, speculating=False),
+    2: _costs(75_420_672, _GRAPH_BYTES, ranks=2, speculating=False),
+    4: _costs(38_515_712, _GRAPH_BYTES, ranks=4, speculating=False),
+}
+
+
 @dataclass(frozen=True)
 class Glm53Parameters(RecipeParameters):
     """Preparation parameters for GLM-5.3 Flash."""
@@ -70,13 +109,14 @@ class Glm53Parameters(RecipeParameters):
     stream_overlap: StreamOverlapParameters = StreamOverlapParameters()
     context_parallel: ContextParallelParameters = ContextParallelParameters()
     draft_quantization: DraftQuantizationParameters = DraftQuantizationParameters(
-        draft_head_choices=("nvfp4",),
+        draft_head_choices=("nvfp4", "mxfp8"),
         draft_head_help_extra="adds ~340 MiB / world_size per rank on MXFP8-head checkpoints (~170 MiB/rank at TP2)",
     )
     tiered_moe_offload: TieredMoeOffloadParameters = TieredMoeOffloadParameters(
         offloaded_expert_bytes=171_231_969_280,
         default_predictor_model="glm53",
     )
+    online_mxfp8: OnlineMXFP8Parameters = OnlineMXFP8Parameters()
     row_shard_prefill: bool = param(
         False,
         flag="--row-shard-prefill",
@@ -164,12 +204,19 @@ class Glm53Parameters(RecipeParameters):
 
     def validate(self, context: ParameterContext) -> None:
         super().validate(context)
+        if self.draft_quantization.draft_head_quantization == "mxfp8":
+            if self.speculation is None or self.speculation.method != "dflash2":
+                raise UsageError("--draft-head-quantization mxfp8 requires --speculative-method dflash2")
         if self.draft_projection_quantization is not None:
             if self.speculation is None or self.speculation.draft_tokens < 1:
                 raise UsageError("draft projection quantization requires positive learned draft depth")
+            if self.speculation.method not in (None, "mtp"):
+                raise UsageError("--draft-projection-quantization requires MTP speculation")
         if self.vocabulary_parallel_sampling:
             if self.speculation is None or self.speculation.draft_tokens < 1:
                 raise UsageError("vocabulary-parallel sampling requires positive learned draft depth")
+            if self.speculation.method not in (None, "mtp"):
+                raise UsageError("--vocabulary-parallel-sampling requires MTP speculation")
             if context.world_size is not None and context.world_size not in self.vocabulary_parallel_world_sizes:
                 supported = " or ".join(map(str, self.vocabulary_parallel_world_sizes))
                 raise UsageError(
@@ -290,6 +337,13 @@ def prepare(snapshot, plan, *, compile_forwards, kernel_cache, progress, retain_
             world_size=plan.world_size,
         )
         prep_kwargs["parameters"] = replace(prep_kwargs["parameters"], tiered_moe_offload=resolved_offload)
+    speculation = plan.speculation
+    method = None if speculation is None else (speculation.method or "mtp")
+    draft_snapshot = None
+    if method == "dflash2":
+        from .draft_config import resolve_draft_snapshot
+
+        draft_snapshot = resolve_draft_snapshot(snapshot, cache_dir=plan.hub_cache)
     config = PreparationConfig(
         **prep_kwargs,
         devices=tuple(range(plan.world_size)) if ranks is None else (0,) * plan.world_size,
@@ -305,21 +359,118 @@ def prepare(snapshot, plan, *, compile_forwards, kernel_cache, progress, retain_
             (plan.world_size >= 4 and not any(gpu.capability == (12, 1) for gpu in plan.gpus))
             or plan.parameters.tiered_moe_offload.uses_shared_extents
         ),
+        online_mxfp8=plan.parameters.online_mxfp8.enabled,
+        draft_snapshot=draft_snapshot,
     )
     # A refusal or a failed template download is reported here, before any rank starts, so that its guidance
     # reaches the command line at every rank count; a rank that fails during preparation prints a traceback.
-    if plan.speculation is not None and any(gpu.capability == (10, 3) for gpu in plan.gpus):
+    overlay = getattr(plan.checkpoint, "overlay", None)
+    if method == "mtp":
+        require_trellismx_mtp_support(
+            overlay is not TRELLISMX_PER_EXPERT_OVERLAY,
+            plan.checkpoint.alias,
+            mtp_layer=MTP_LAYER,
+        )
+    from ignition.preparation.checkpoint import checkpoint_assets_root
+
+    resolved_snapshot = Path(snapshot).resolve()
+    assets_root = checkpoint_assets_root(resolved_snapshot, overlay)
+    if (method == "mtp" and overlay is None
+            and any(gpu.capability == (10, 3) for gpu in plan.gpus)):
         from ignition.preparation.quantization import quantized_layers
         from .weights import require_draft_experts_supported
 
         require_draft_experts_supported(
-            quantized_layers(json.loads((Path(snapshot) / "config.json").read_text())), sm103=True,
+            quantized_layers(json.loads((assets_root / "config.json").read_text())), sm103=True,
         )
-    config = replace(config, chat_template=chat_template_asset(Path(snapshot).resolve(), cache_dir=plan.hub_cache))
+    config = replace(config, chat_template=chat_template_asset(assets_root, cache_dir=plan.hub_cache))
     if plan.world_size == 1:
         return prepare_rank(snapshot, config, rank=0, group=None, progress=progress, core_storage=core_storage)
     return prepare_group(snapshot, config, prepare_rank, progress=progress, core_storage=core_storage,
                          ranks=ranks, checkpoint=plan.checkpoint)
+
+
+@dataclass(frozen=True)
+class _TrellisMxV2Bytes:
+    carrier: int = 19_339_524_984
+    sidecars: int = 91_966_908_114
+
+    @property
+    def total(self) -> int:
+        return self.carrier + self.sidecars
+
+
+_TRELLISMX_V2_BYTES = _TrellisMxV2Bytes()
+
+# Four-rate per-expert ({k2,p25,k3,k4}) CSF TrellisMX 2.375 bpw QEC release:
+# 18.01 GiB root-level BF16 carrier (19,339,524,984 payload bytes, including all
+# 347 BF16 vision tensors) plus 85.651 GiB (91,966,908,114 bytes) across 168 lossless
+# CSF TP4 sidecars for layers 3..44 (no MTP layer 45 sidecar) = 111,306,433,098 bytes.
+# TP2 merges contiguous TP4 sidecar pairs ((0,1) -> rank 0, (2,3) -> rank 1) losslessly.
+_TRELLISMX_PER_EXPERT_CHECKPOINT = Checkpoint(
+    alias="glm-5.3-flash-trellismx-2375-qec",
+    repository="brandonmusic/GLM-5.3-Flash-TrellisMX-2.375bpw-QEC",
+    revision="a3f64a5c24c76af785f260829051df1400c8d5b4",
+    architecture="Glm5NextForConditionalGeneration",
+    stored_bytes=_TRELLISMX_V2_BYTES.total,
+    device_bytes=_TRELLISMX_V2_BYTES.total,
+    expansion_bytes=17_826_328_030,
+    draft_bytes=0,
+    ranks={2: _RANKS[2], 4: _RANKS[4]},
+    plain_ranks={2: _PLAIN_RANKS[2], 4: _PLAIN_RANKS[4]},
+    overlay=TRELLISMX_PER_EXPERT_OVERLAY,
+)
+
+
+def inspect_replacement(metadata: Path, replacement: Checkpoint) -> Checkpoint | None:
+    """Account for v2 per-expert TrellisMX sidecar bytes and local-directory completeness."""
+    if getattr(replacement, "overlay", None) is not TRELLISMX_PER_EXPERT_OVERLAY:
+        return None
+    from ignition.preparation.checkpoint import read_overlay_manifest
+
+    manifest = read_overlay_manifest(metadata, TRELLISMX_PER_EXPERT_OVERLAY)
+    if manifest is None:
+        return None
+    try:
+        validate_per_expert_trellismx_manifest(manifest)
+    except ValueError as error:
+        raise UsageError(f"{metadata}: {error}") from error
+    sidecar_bytes = int(manifest["total_sidecar_bytes"])
+    if Path(replacement.repository).is_absolute() and not trellismx_files_present(
+        metadata, expected_total_bytes=sidecar_bytes, layers=ROUTED_LAYERS
+    ):
+        raise UsageError(
+            f"{metadata} lacks the complete 168-file per-expert TrellisMX sidecar set matching manifest total_sidecar_bytes"
+        )
+    if "files" in manifest:
+        try:
+            listed_bytes = validate_manifest_files_inventory(
+                manifest, expected_per_expert_sidecars(ROUTED_LAYERS)
+            )
+        except ValueError as error:
+            raise UsageError(f"{metadata}: {error}") from error
+        if listed_bytes != sidecar_bytes:
+            raise UsageError(
+                f"{metadata} manifest files sum to {listed_bytes} bytes, disagreeing with total_sidecar_bytes {sidecar_bytes}"
+            )
+        # Core overlay resolution already summed carrier shards plus manifest["files"] into replacement.stored_bytes.
+        total_stored = replacement.stored_bytes
+    else:
+        total_stored = replacement.stored_bytes + sidecar_bytes
+    qualified = _TRELLISMX_PER_EXPERT_CHECKPOINT
+    scale = total_stored / _TRELLISMX_V2_BYTES.total
+    sidecar_scale = sidecar_bytes / _TRELLISMX_V2_BYTES.sidecars
+    return replace(
+        replacement,
+        stored_bytes=total_stored,
+        device_bytes=round(qualified.device_bytes * scale),
+        scale_compressed_device_bytes={
+            encoding: round(size * scale)
+            for encoding, size in qualified.scale_compressed_device_bytes.items()
+        },
+        mapped_host_bytes=round(qualified.mapped_host_bytes * scale),
+        expansion_bytes=round(qualified.expansion_bytes * sidecar_scale),
+    )
 
 
 def usage(prepared):
@@ -327,11 +478,30 @@ def usage(prepared):
     return tuple(RankUsage(rank["pages"], rank["free_device_bytes"]) for rank in report.get("ranks", (report,)))
 
 
+_OVERLAY_CHECKPOINTS = (
+    # The TrellisMX release overlays its routed experts on the pinned carrier: the
+    # carrier's 19_339_670_136 payload bytes plus 165_721_576_928 bytes of sidecars,
+    # one per layer and rank of a TP4 partition, so only TP4 can load it.
+    Checkpoint(
+        alias="glm-5.3-flash-trellismx", repository="brandonmusic/glm-5.3-flash-tr3-fp8",
+        revision="80cbe535eabbeddfbd567e376a09ac559bcbac75", architecture="Glm5NextForConditionalGeneration",
+        stored_bytes=185_061_247_064, device_bytes=185_061_247_064, expansion_bytes=10_046_638_288,
+        # Layer 45's four sidecars, as prepared, plus its 25 non-expert tensors.
+        draft_bytes=4_457_303_696,
+        ranks={4: _RANKS[4]},
+        plain_ranks={4: _PLAIN_RANKS[4]},
+        overlay=TRELLISMX_OVERLAY,
+    ),
+    _TRELLISMX_PER_EXPERT_CHECKPOINT,
+)
+
+
 RECIPE = Recipe(
     name="glm53",
     served_model_name="GLM-5.3-Flash",
     prepare=prepare,
     usage=usage,
+    inspect_replacement=inspect_replacement,
     # Bounds span HLE, BabyVision, and coding presets: https://huggingface.co/zai-org/GLM-5.3-Flash#footnotes.
     sampling_defaults=SamplingDefaults(
         temperature=1., top_p=.95, top_k=-1,
@@ -358,6 +528,7 @@ RECIPE = Recipe(
             # it without speculation too, which overstates them by 89 MB per rank at TP4 with --no-mtp.
             expansion_bytes=356_909_072,
         ),
+        *_OVERLAY_CHECKPOINTS,
     ),
     context=1048576,
     page_tokens=256,
@@ -365,7 +536,13 @@ RECIPE = Recipe(
         max_concurrency=32,
         max_concurrency_limit=64,
         prefill_chunk=4096,
-        speculation=SpeculationParameters(draft_tokens=5, max_draft_tokens=7, token_capacity=128),
+        speculation=SpeculationParameters(
+            draft_tokens=5,
+            max_draft_tokens=7,
+            token_capacity=128,
+            method="mtp",
+            supported_methods=("mtp", "dflash2"),
+        ),
         vision=VisionParameters(separable_encoder=True),
         prompt_logprobs=PromptLogprobsParameters(),
     ),
@@ -374,16 +551,15 @@ RECIPE = Recipe(
     image_bytes=32 << 20,
     # b12x retains activation scales for A4 prefill launches in W4A16 expert paths when set.
     b12x_environment=MappingProxyType({"B12X_W4A16_A4_PREFILL": "1"}),
-    ranks=MappingProxyType({
-        # DGX Station can hold GLM on one GPU; TP1 must remain a supported rank count.
-        # One rank holds every head: twice TP2's recurrent rows less the replicated part.
-        1: _costs(161_267_200, _GRAPH_BYTES, ranks=1, speculating=True),
-        2: _costs(81_608_192, _GRAPH_BYTES, ranks=2, speculating=True),
-        4: _costs(41_778_688, _GRAPH_BYTES, ranks=4, speculating=True),
-    }),
-    plain_ranks=MappingProxyType({
-        1: _costs(149_230_592, _GRAPH_BYTES, ranks=1, speculating=False),
-        2: _costs(75_420_672, _GRAPH_BYTES, ranks=2, speculating=False),
-        4: _costs(38_515_712, _GRAPH_BYTES, ranks=4, speculating=False),
+    ranks=MappingProxyType(_RANKS),
+    plain_ranks=MappingProxyType(_PLAIN_RANKS),
+    speculative_methods=MappingProxyType({
+        "dflash2": SpeculativeMethod(MappingProxyType({
+            # DFlash2 keeps the 11 target MLA KV layers (no layer-45 draft KV pool) and adds
+            # five 2048-token BF16 draft KV rings plus speculative KDA/index history per state row.
+            1: _costs(202_916_864, _GRAPH_BYTES + (512 << 20), ranks=1, speculating=False),
+            2: _costs(102_286_336, _GRAPH_BYTES + (512 << 20), ranks=2, speculating=False),
+            4: _costs(51_971_072, _GRAPH_BYTES + (512 << 20), ranks=4, speculating=False),
+        }), draft_bytes=DFLASH2_WEIGHT_BYTES, label="DFlash2", mixed_prefill=False),
     }),
 )

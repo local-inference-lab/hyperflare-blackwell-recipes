@@ -5,7 +5,7 @@
 """Native FP8/MXFP4 checkpoint transfers and tensor-parallel partitions."""
 
 from collections.abc import Mapping
-from dataclasses import dataclass, fields, is_dataclass, replace
+from dataclasses import dataclass, replace
 from functools import partial
 import sys
 
@@ -22,19 +22,33 @@ from hyperflare_recipes.components.dense_epilogues import should_pack_unpadded_k
 from hyperflare_recipes.components.embedding_partition import EmbeddingHeadPartition
 from hyperflare_recipes.components.vocabulary import mxfp8_draft_head, nvfp4_draft_head
 from hyperflare_recipes.components.markov_sampling import fp8_markov_head
-from ignition.preparation.persistent import active_core_storage, persistent_copy, allocated_tensor_bytes
+from ignition.preparation.persistent import (
+    active_core_storage,
+    allocated_tensor_bytes,
+    persistent_copy,
+    persistent_empty,
+    tensor_from_pointer,
+)
 
-from .config import ModelConfig, row_shard_attention_encoder_layers
+from .config import (
+    ModelConfig,
+    row_shard_attention_encoder_layers,
+    supports_direct_view_attention,
+    token_embedding_rows,
+)
 from .steering import GlpSidecar, SteeringSidecar
+from hyperflare_recipes.components.lcm_partitions import (
+    annotate_mxfp8_dim0 as _annotate_mxfp8_dim0,
+    annotate_mxfp8_dim1 as _annotate_mxfp8_dim1,
+    annotate_tree as _annotate_tree,
+    partition_2d as _partition_2d,
+    partition_contiguous_bytes as _partition_contiguous_bytes,
+)
 from ignition.preparation.rebuild_manifest import (
-    CONTAINER_FIELDS,
     Opaque,
-    PartitionPart,
-    Partitioned,
     Replicated,
     annotate_partition,
     partition_dim0,
-    partition_dim1,
     weight_container,
 )
 
@@ -142,6 +156,203 @@ def _retain_wo_scale_rows() -> bool:
     return not hasattr(wo_projection, "run_inv_rope_out")
 
 
+def _is_aligned_view(view: torch.Tensor, parent: torch.Tensor, alignment: int = 256) -> bool:
+    if (view.data_ptr() - parent.data_ptr()) % alignment != 0:
+        return False
+    if (view.numel() * view.element_size()) % alignment != 0:
+        return False
+    return view.device.type != "cuda" or view.data_ptr() % alignment == 0
+
+
+def _shares_storage(a: torch.Tensor | None, b: torch.Tensor | None) -> bool:
+    if not (isinstance(a, torch.Tensor) and isinstance(b, torch.Tensor) and a.device == b.device):
+        return False
+    a_storage = a.untyped_storage()
+    b_storage = b.untyped_storage()
+    a_nbytes = a_storage.nbytes()
+    b_nbytes = b_storage.nbytes()
+    if a_nbytes == 0 or b_nbytes == 0:
+        return False
+    a_base = a_storage.data_ptr()
+    b_base = b_storage.data_ptr()
+    return a_base < b_base + b_nbytes and b_base < a_base + a_nbytes
+
+
+def _rebase_zero_offset_view(view: torch.Tensor) -> torch.Tensor:
+    """Wrap a contiguous slice as a zero-offset non-owning view over the same address.
+
+    Multi-rank AOT Inductor artifact sharing compares ``(shape, stride, storage_offset,
+    dtype, device, storage_alias)``. Rebasing every rank's slice keeps ``storage_offset``
+    at zero and storage-alias structure identical across ranks without copying bytes;
+    callers must keep the backing replicated tensor (or owning ``CoreStorage`` arena)
+    alive for the view's lifetime.
+    """
+    if not view.is_contiguous():
+        raise ValueError("rebased zero-copy attention view must be contiguous")
+    nbytes = view.numel() * view.element_size()
+    if nbytes == 0:
+        return view
+    return tensor_from_pointer(
+        view.data_ptr(),
+        shape=tuple(view.shape),
+        dtype=view.dtype,
+        device=view.device,
+        nbytes=nbytes,
+    )
+
+
+def _slice_replicated_attention_views(
+    rep: Mapping,
+    *,
+    first: int,
+    last: int,
+    text: Mapping,
+):
+    """Slice a rank's decode ``q_b`` and ``wo_a`` as 256B-aligned zero-offset views of ``rep``.
+
+    Returns ``(q_b_view, wo_a_view)`` when ``rep`` holds compatible contiguous full MXFP8
+    layouts for an unpadded group partition ``[first, last)``; otherwise returns ``None``.
+    Returned tensors are non-owning views backed by ``rep``'s storage.
+    """
+    o_groups = int(text["o_groups"])
+    num_heads = int(text["num_attention_heads"])
+    head_dim = int(text["head_dim"])
+    rank = int(text["o_lora_rank"])
+    if not (0 <= first < last <= o_groups):
+        return None
+    num_groups = last - first
+    if o_groups % num_groups != 0 or not supports_direct_view_attention(o_groups // num_groups, text):
+        return None
+    group_width = num_heads * head_dim // o_groups
+    heads_per_group = num_heads // o_groups
+    full_h = num_heads * head_dim
+    h0, h1 = first * heads_per_group * head_dim, last * heads_per_group * head_dim
+    if h0 % 128 != 0 or h1 % 128 != 0:
+        return None
+
+    q_b_full = rep.get("q_b_full")
+    output_full = rep.get("output_full")
+    if q_b_full is None or output_full is None:
+        return None
+
+    qb_rows = getattr(q_b_full, "weight", None)
+    qb_vals_full = getattr(qb_rows, "values", None)
+    qb_sc_full = getattr(qb_rows, "scale_mma", None)
+    if (
+        qb_vals_full is None
+        or qb_sc_full is None
+        or qb_vals_full.dtype != torch.float8_e4m3fn
+        or qb_vals_full.ndim != 2
+        or not qb_vals_full.is_contiguous()
+        or int(qb_vals_full.shape[0]) != full_h
+        or qb_sc_full.ndim != 6
+        or int(qb_sc_full.shape[5]) != 1
+        or int(qb_sc_full.shape[2]) != full_h // 128
+    ):
+        return None
+    qb_sc_phys_full = qb_sc_full.permute(5, 2, 4, 0, 1, 3)
+    if not qb_sc_phys_full.is_contiguous():
+        return None
+    qb_vals_raw = qb_vals_full[h0:h1]
+    qb_sc_raw = qb_sc_phys_full[0, h0 // 128 : h1 // 128]
+    qb_sr_full = getattr(qb_rows, "scale_rows", None)
+    if qb_sr_full is None:
+        qb_sr_raw = None
+    else:
+        if (
+            qb_sr_full.ndim != 3
+            or int(qb_sr_full.shape[0]) != 1
+            or int(qb_sr_full.shape[1]) != full_h
+            or not qb_sr_full.is_contiguous()
+        ):
+            return None
+        qb_sr_raw = qb_sr_full[0, h0:h1, :]
+
+    wo_a_full = getattr(output_full, "wo_a", None)
+    wo_a_vals_full = getattr(wo_a_full, "values", None)
+    wo_a_sc_full = getattr(wo_a_full, "scale_mma", None)
+    if (
+        getattr(output_full, "groups", None) != o_groups
+        or wo_a_vals_full is None
+        or wo_a_sc_full is None
+        or wo_a_vals_full.dtype != torch.float8_e4m3fn
+        or wo_a_vals_full.ndim != 3
+        or tuple(wo_a_vals_full.shape) != (rank, group_width, o_groups)
+        or wo_a_sc_full.ndim != 6
+        or int(wo_a_sc_full.shape[5]) != o_groups
+    ):
+        return None
+    wo_a_vals_phys_full = wo_a_vals_full.permute(2, 0, 1)
+    wo_a_sc_phys_full = wo_a_sc_full.permute(5, 2, 4, 0, 1, 3)
+    if not wo_a_vals_phys_full.is_contiguous() or not wo_a_sc_phys_full.is_contiguous():
+        return None
+    wo_a_vals_raw = wo_a_vals_phys_full[first:last]
+    wo_a_sc_raw = wo_a_sc_phys_full[first:last]
+    wo_a_sr_full = getattr(wo_a_full, "scale_rows", None)
+    if wo_a_sr_full is None:
+        wo_a_sr_raw = None
+    else:
+        if (
+            wo_a_sr_full.ndim != 3
+            or int(wo_a_sr_full.shape[0]) != o_groups
+            or not wo_a_sr_full.is_contiguous()
+        ):
+            return None
+        wo_a_sr_raw = wo_a_sr_full[first:last]
+
+    aligned_pairs = [
+        (qb_vals_raw, qb_vals_full),
+        (qb_sc_raw, qb_sc_full),
+        (wo_a_vals_raw, wo_a_vals_full),
+        (wo_a_sc_raw, wo_a_sc_full),
+    ]
+    if qb_sr_raw is not None:
+        aligned_pairs.append((qb_sr_raw, qb_sr_full))
+    if wo_a_sr_raw is not None:
+        aligned_pairs.append((wo_a_sr_raw, wo_a_sr_full))
+    if not all(_is_aligned_view(view, parent) for view, parent in aligned_pairs):
+        return None
+
+    qb_vals = _rebase_zero_offset_view(qb_vals_raw)
+    # Rebuild canonical size-1 group stride so b12x dense-GEMM validators accept the view.
+    qb_scale_mma = _rebase_zero_offset_view(qb_sc_raw).unsqueeze(0).permute(3, 4, 1, 5, 2, 0)
+    qb_scale_rows = None if qb_sr_raw is None else _rebase_zero_offset_view(qb_sr_raw).unsqueeze(0)
+    wo_a_vals_phys = _rebase_zero_offset_view(wo_a_vals_raw)
+    wo_a_vals = wo_a_vals_phys[0] if num_groups == 1 else wo_a_vals_phys.permute(1, 2, 0)
+    wo_a_scale_mma = _rebase_zero_offset_view(wo_a_sc_raw).permute(3, 4, 1, 5, 2, 0)
+    wo_a_scale_rows = None if wo_a_sr_raw is None else _rebase_zero_offset_view(wo_a_sr_raw)
+
+    wo_a_values_tiled = None
+    if (num_groups, rank, group_width) == (4, 1024, 4096):
+        tiled_src = wo_a_vals_phys.reshape(
+            num_groups, rank // 64, 64, group_width // 128, 128
+        ).permute(0, 1, 3, 2, 4)
+        wo_a_values_tiled = persistent_empty(
+            tuple(tiled_src.shape), dtype=wo_a_vals.dtype, device=wo_a_vals.device
+        )
+        wo_a_values_tiled.copy_(tiled_src)
+
+    q_b_view = replace(
+        q_b_full,
+        weight=replace(
+            qb_rows,
+            values=qb_vals,
+            scale_rows=qb_scale_rows,
+            scale_mma=qb_scale_mma,
+            values_tiled=None,
+        ),
+        out_features=h1 - h0,
+    )
+    wo_a_view = replace(
+        wo_a_full,
+        values=wo_a_vals,
+        scale_rows=wo_a_scale_rows,
+        scale_mma=wo_a_scale_mma,
+        values_tiled=wo_a_values_tiled,
+    )
+    return q_b_view, wo_a_view
+
+
 @weight_container(('layers', 'main_projection', 'context_kv', 'main_norm', 'norm', 'markov_embedding', 'markov_head', 'confidence_head', 'draft_head'))
 @dataclass(frozen=True)
 class DSparkWeights:
@@ -200,12 +411,19 @@ class ModelWeights:
     replicated_attention: dict | None = None
     steering: SteeringSidecar | None = None
     glp: GlpSidecar | None = None
+    shard_embed_tokens: bool = False
+
+    @property
+    def replicated_embedding(self) -> bool:
+        """Whether every rank holds the complete global token embedding table."""
+        return not self.shard_embed_tokens
 
     @classmethod
     def load(cls, manifest, device, *, shard, progress=None, dspark=False, confidence=False,
              expert_scale_compression=None, draft_head_quantization=None, markov_head_quantization=None,
              vocabulary_parallel_sampling=False, engram_full_projection=None,
-             row_shard_attention=False, tiered_packer=None, share_expert_slabs=False,
+             row_shard_attention=False, zero_rep_attention=False, shard_embed_tokens=False,
+             tiered_packer=None, share_expert_slabs=False,
              steering_sidecar=None, glp=None, lcm_shards=None, trellismx_source=_UNSET,
              host_allocator=None, policy=None, peers=None):
         if steering_sidecar is not None and glp is not None:
@@ -214,10 +432,9 @@ class ModelWeights:
         if row_shard_attention and shard.world_size > 1:
             config.require_planned_attention_schedule()
         mem = None if policy is None else policy.memory
-        park_embedding = bool(mem is not None and mem.embed_host and host_allocator is not None)
+        park_embedding = bool(not shard_embed_tokens and mem is not None and mem.embed_host and host_allocator is not None)
         park_vision = bool(mem is not None and mem.vision_host and host_allocator is not None)
         park_markov = host_allocator if (mem is not None and mem.markov_embed_host and host_allocator is not None) else None
-        zero_rep_attention = bool(mem is not None and mem.zero_rep_attention)
         before = allocated_tensor_bytes(device)
         with DeepSeekWeightLoader(manifest, device, shard=shard, progress=progress, dspark=dspark,
                                  expert_scale_compression=expert_scale_compression,
@@ -230,7 +447,11 @@ class ModelWeights:
                                  policy=policy,
                                  row_shard_attention=row_shard_attention,
                                  peers=peers) as loader:
-            if park_embedding:
+            if shard_embed_tokens:
+                rows = token_embedding_rows(config.text["vocab_size"], shard.world_size, lcm_shards)
+                embedding = loader.load_padded_tensor("embed.weight", rows=(shard.rank * rows, (shard.rank + 1) * rows))
+                norm = loader.load_tensor("norm.weight")
+            elif park_embedding:
                 with _parking_pool():
                     embedding = _park_on_host(
                         host_allocator, "embed.weight", loader.load_tensor("embed.weight", temporary=True),
@@ -255,7 +476,24 @@ class ModelWeights:
             if (park_embedding or park_vision) and torch.device(device).type == "cuda":
                 torch.cuda.empty_cache()
             head = loader.load_padded_tensor("head.weight", rows=shard.padded_partition(129280, alignment=64))
-            layers = tuple(loader.load_layer(i) for i in range(config.layers))
+            auto_zero_rep_attention = bool(mem is not None and mem.zero_rep_attention)
+            replicated_attention = None
+            if (
+                row_shard_attention
+                and shard.world_size > 1
+                and not zero_rep_attention
+                and not auto_zero_rep_attention
+            ):
+                encoder_layers = frozenset(row_shard_attention_encoder_layers(config))
+                replicated_attention = {}
+                loaded_layers = []
+                for i in range(config.layers):
+                    if i in encoder_layers:
+                        replicated_attention[i] = loader.load_replicated_attention(i)
+                    loaded_layers.append(loader.load_layer(i))
+                layers = tuple(loaded_layers)
+            else:
+                layers = tuple(loader.load_layer(i) for i in range(config.layers))
             draft = DSparkWeights.load(loader, confidence=confidence,
                 vocabulary_parallel_sampling=vocabulary_parallel_sampling,
                 markov_head_quantization=markov_head_quantization,
@@ -272,18 +510,16 @@ class ModelWeights:
             if config.vision is not None and not park_vision:
                 vision = {name: loader.load_tensor(name) for name in loader._sources
                           if name.startswith(("vision.", "aligner.", "image_"))}
-            replicated_attention = None
-            if row_shard_attention and shard.world_size > 1:
-                if zero_rep_attention:
-                    replicated_attention = {
-                        i: loader.load_replicated_attention_sinks(i)
-                        for i in row_shard_attention_encoder_layers(config)
-                    }
-                else:
-                    replicated_attention = {
-                        i: loader.load_replicated_attention(i)
-                        for i in row_shard_attention_encoder_layers(config)
-                    }
+            if (
+                row_shard_attention
+                and shard.world_size > 1
+                and not zero_rep_attention
+                and auto_zero_rep_attention
+            ):
+                replicated_attention = {
+                    i: loader.load_replicated_attention_sinks(i)
+                    for i in row_shard_attention_encoder_layers(config)
+                }
         steering = (
             None
             if steering_sidecar is None
@@ -305,7 +541,8 @@ class ModelWeights:
             )
         )
         result = cls(config, shard, embedding, norm, head, layers, draft,
-                     allocated_tensor_bytes(device) - before, vision, replicated_attention, steering, glp_sidecar)
+                     allocated_tensor_bytes(device) - before, vision, replicated_attention, steering,
+                     glp_sidecar, shard_embed_tokens)
         annotate_deepseek41_weights(
             result, lcm_shards=lcm_shards, vocabulary_parallel_sampling=vocabulary_parallel_sampling,
         )
@@ -353,6 +590,7 @@ class DeepSeekWeightLoader(BlockFP8WeightLoader):
         self.shard = shard
         self._expert_scale_scratch = {}
         self._exl3_cache = Exl3DequantCache()
+        self._replicated_attention: dict[int, dict] = {}
         super().__init__(
             manifest,
             device,
@@ -386,6 +624,7 @@ class DeepSeekWeightLoader(BlockFP8WeightLoader):
         """Release loader-scoped transient GPU helper caches."""
         self._exl3_cache.clear()
         self._expert_scale_scratch.clear()
+        self._replicated_attention.clear()
 
     def __exit__(self, *exc):
         shared, self.shared_columns = self.shared_columns, None
@@ -414,11 +653,19 @@ class DeepSeekWeightLoader(BlockFP8WeightLoader):
         if self.shared_columns is None:
             group, peer_storage = self.peers
             c = self.config.text
-            expert_cap = -(-c["n_routed_experts"] // self.shard.world_size) * fp4_down_staging_bytes(
-                c["hidden_size"], c["moe_intermediate_size"], 32
+            tight_tmx = (
+                self.trellismx_source is not None
+                and self.policy is not None
+                and self.policy.memory.tight_vram_export
             )
-            min_dense = -(-max(c["o_groups"] * c["o_lora_rank"], 6144) // 4096) * 4096
-            capacity = max(expert_cap, min_dense)
+            if tight_tmx:
+                capacity = 32 << 20
+            else:
+                expert_cap = -(-c["n_routed_experts"] // self.shard.world_size) * fp4_down_staging_bytes(
+                    c["hidden_size"], c["moe_intermediate_size"], 32
+                )
+                min_dense = -(-max(c["o_groups"] * c["o_lora_rank"], 6144) // 4096) * 4096
+                capacity = max(expert_cap, min_dense)
             self.shared_columns = SharedColumnReads(group, peer_storage, self.device, capacity)
         return self.shared_columns
 
@@ -609,7 +856,7 @@ class DeepSeekWeightLoader(BlockFP8WeightLoader):
         return super()._queue_tensor(name, dtype=dtype, extent=extent, temporary=temporary)
 
     def _validate_padded_source_shape(self, name: str, source) -> None:
-        if name == "head.weight":
+        if name in ("embed.weight", "head.weight"):
             expected = (
                 int(self.config.text["vocab_size"]),
                 int(self.config.text["hidden_size"]),
@@ -706,11 +953,20 @@ class DeepSeekWeightLoader(BlockFP8WeightLoader):
                 device=self.device,
             )
         compression = self.expert_scale_compression if scale_compression is ... else scale_compression
+        # Tight-VRAM TrellisMX exports cap SharedColumnReads at 32 MiB for dense projections;
+        # bypass peer staging for the single DSpark draft layer (~382.5 MiB for 64 local MXFP4
+        # experts at TP=2) so load_fp4_experts does not exceed the 32 MiB staging cap.
+        bypass_shared = bool(
+            draft
+            and self.trellismx_source is not None
+            and self.policy is not None
+            and self.policy.memory.tight_vram_export
+        )
         return self.load_mxfp4_experts(prefixes, hidden_size=text["hidden_size"],
             intermediate_size=text["moe_intermediate_size"], intermediate_range=interval,
             swiglu_limit=text["swiglu_limit"], scale_name="scale", projection_names=("w3", "w1", "w2"),
             scale_compression=compression, scale_scratch=self._expert_scale_scratch,
-            shared_columns=self._shared_reads())
+            shared_columns=None if bypass_shared else self._shared_reads())
 
     def load_logical_experts(self, prefixes, interval):
         """Load raw packed logical MXFP4 expert slices ``(w3_u8, w1_u8, w2_u8)`` for canonical atom packing."""
@@ -758,11 +1014,15 @@ class DeepSeekWeightLoader(BlockFP8WeightLoader):
         wo_kw = {"pad": True}
         if isinstance(self, BlockFP8WeightLoader):
             wo_kw["retain_scale_rows"] = _retain_wo_scale_rows()
-        return {
+        rep = {
             "q_b_full": self.load_linear_group((attn + ".wq_b",), row_ranges=(all_heads,), pad=True),
             "output_full": self.load_attention_output(attn, all_groups, **wo_kw),
             "sink_full": self.load_padded_tensor(attn + ".attn_sink", rows=all_sink),
         }
+        cache = getattr(self, "_replicated_attention", None)
+        if cache is not None:
+            cache[layer] = rep
+        return rep
 
     def load_layer(self, layer, *, draft=False):
         prefix = f"mtp.{layer}" if draft else f"layers.{layer}"
@@ -774,15 +1034,46 @@ class DeepSeekWeightLoader(BlockFP8WeightLoader):
         prepack_attn = not draft and layer in getattr(self, "_contiguous_attn_layers", ())
         qb_kw = {"row_ranges": (heads,), "pad": True}
         wo_kw = {"pad": True}
-        if isinstance(self, BlockFP8WeightLoader):
-            wo_kw["retain_scale_rows"] = _retain_wo_scale_rows()
+        is_block_fp8 = isinstance(self, BlockFP8WeightLoader)
+        retain_wo_scale_rows = False
+        if is_block_fp8:
+            retain_wo_scale_rows = _retain_wo_scale_rows()
+            wo_kw["retain_scale_rows"] = retain_wo_scale_rows
             if prepack_attn:
                 qb_kw["contiguous_pair"] = True
                 wo_kw["contiguous_pair"] = True
+        qkv_a = self.load_linear_group((attn + ".wq_a", attn + ".wkv"))
+        rep_cache = getattr(self, "_replicated_attention", None)
+        rep = (
+            rep_cache.get(layer)
+            if (
+                rep_cache
+                and not draft
+                and not prepack_attn
+                and is_block_fp8
+                and not getattr(self.config, "is_exl3", False)
+                and supports_direct_view_attention(shard.world_size, text)
+            )
+            else None
+        )
+        shared_views = (
+            _slice_replicated_attention_views(rep, first=first, last=last, text=text)
+            if rep is not None
+            else None
+        )
+        if shared_views is not None:
+            q_b, wo_a_view = shared_views
+            wo_b = self.load_attention_wo_b(
+                attn, groups, pad=True, retain_scale_rows=retain_wo_scale_rows,
+            )
+            output = replace(rep["output_full"], wo_a=wo_a_view, wo_b=wo_b, groups=last - first)
+        else:
+            q_b = self.load_linear_group((attn + ".wq_b",), **qb_kw)
+            output = self.load_attention_output(attn, groups, **wo_kw)
         result = {
-            "qkv_a": self.load_linear_group((attn + ".wq_a", attn + ".wkv")),
-            "q_b": self.load_linear_group((attn + ".wq_b",), **qb_kw),
-            "output": self.load_attention_output(attn, groups, **wo_kw),
+            "qkv_a": qkv_a,
+            "q_b": q_b,
+            "output": output,
             "q_norm": self.load_tensor(attn + ".q_norm.weight"),
             "kv_norm": self.load_tensor(attn + ".kv_norm.weight"),
             "sink": self.load_padded_tensor(attn + ".attn_sink", rows=(first * 8, last * 8)),
@@ -818,9 +1109,9 @@ class DeepSeekWeightLoader(BlockFP8WeightLoader):
                     swiglu_limit=text["swiglu_limit"],
                     device=self.device,
                     manifest_sha256=self.trellismx_source.manifest_sha256,
-                    options=ds41_inline_csf_options(),
+                    options=ds41_inline_csf_options(local_intermediate=interval[1] - interval[0]),
                 )
-                # Unmap any safe_open mmap VMAs retained by consumed payload tensors before POSIX_FADV_DONTNEED.
+                # Reclaim cyclic references to anonymous CPU buffers and drop pages cached by buffered fallback or manifest hashing.
                 release_trellismx_layer_page_cache(
                     self.trellismx_source,
                     layer=layer,
@@ -927,128 +1218,8 @@ class DeepSeekWeightLoader(BlockFP8WeightLoader):
         return LayerWeights(result, routed, residual, engram)
 
 
-def _annotate_tree(value, spec, *, seen=None) -> None:
-    """Attach ``spec`` to every ``torch.Tensor`` reachable through declared weight containers."""
-    if isinstance(value, torch.Tensor):
-        annotate_partition(value, spec)
-        return
-    if value is None:
-        return
-    if seen is None:
-        seen = set()
-    obj_id = id(value)
-    if obj_id in seen:
-        return
-    seen.add(obj_id)
-    type_key = f"{type(value).__module__}.{type(value).__qualname__}"
-    if type_key in CONTAINER_FIELDS:
-        children = (getattr(value, name) for name in CONTAINER_FIELDS[type_key])
-    elif isinstance(value, Mapping):
-        children = (child for key, child in value.items() if isinstance(key, (str, int)))
-    elif isinstance(value, (tuple, list)):
-        children = iter(value)
-    elif isinstance(value, torch.nn.Module):
-        children = (
-            *(value._parameters.values()),
-            *(value._buffers.values()),
-            *(value._modules.values()),
-        )
-    elif is_dataclass(value) and not isinstance(value, type):
-        children = (getattr(value, f.name) for f in fields(value))
-    else:
-        return
-    for child in children:
-        _annotate_tree(child, spec, seen=seen)
-
-
-def _partition_contiguous_bytes(
-    tensor: torch.Tensor, lcm_shards: int, shard_indices: tuple[int, ...],
-) -> Partitioned:
-    """Build a contiguous physical-byte partition across ``shard_indices``."""
-    count = len(shard_indices)
-    total_bytes = tensor.numel() * tensor.element_size()
-    if count <= 0 or total_bytes % count != 0:
-        raise ValueError(f"tensor byte size {total_bytes} is not divisible by {count} shard indices")
-    part_bytes = total_bytes // count
-    return Partitioned(
-        lcm_shards=lcm_shards,
-        parts=tuple(
-            PartitionPart(
-                shard_index=shard_index,
-                byte_offset=pos * part_bytes,
-                outer_rows=1,
-                outer_stride_bytes=part_bytes,
-                atom_row_bytes=part_bytes,
-            )
-            for pos, shard_index in enumerate(shard_indices)
-        ),
-    )
-
-
-def _partition_2d(
-    tensor: torch.Tensor, lcm_shards: int, shard_indices: tuple[int, ...], *, outer_rows: int,
-) -> Partitioned:
-    """Build a 2D physical-byte partition splitting each of ``outer_rows`` across ``shard_indices``."""
-    count = len(shard_indices)
-    total_bytes = tensor.numel() * tensor.element_size()
-    if outer_rows <= 0 or total_bytes % outer_rows != 0:
-        raise ValueError(f"tensor byte size {total_bytes} is not divisible by outer_rows={outer_rows}")
-    outer_stride_bytes = total_bytes // outer_rows
-    if count <= 0 or outer_stride_bytes % count != 0:
-        raise ValueError(
-            f"outer_stride_bytes {outer_stride_bytes} is not divisible by {count} shard indices"
-        )
-    atom_row_bytes = outer_stride_bytes // count
-    return Partitioned(
-        lcm_shards=lcm_shards,
-        parts=tuple(
-            PartitionPart(
-                shard_index=shard_index,
-                byte_offset=pos * atom_row_bytes,
-                outer_rows=outer_rows,
-                outer_stride_bytes=outer_stride_bytes,
-                atom_row_bytes=atom_row_bytes,
-            )
-            for pos, shard_index in enumerate(shard_indices)
-        ),
-    )
-
-
 def _mxfp8_rows(linear):
     return getattr(linear, "weight", linear)
-
-
-def _annotate_mxfp8_dim0(
-    linear, lcm_shards: int, shard_indices: tuple[int, ...], *, unpadded: bool,
-) -> None:
-    rows = _mxfp8_rows(linear)
-    count = len(shard_indices)
-    values = rows.values
-    scale_rows = rows.scale_rows
-    scale_mma = rows.scale_mma
-    values_tiled = getattr(rows, "values_tiled", None)
-    if unpadded and values.is_contiguous() and values.shape[0] % count == 0:
-        annotate_partition(values, partition_dim0(values, lcm_shards, shard_indices))
-    else:
-        annotate_partition(values, Opaque())
-    if scale_rows is not None:
-        if (
-            unpadded
-            and scale_rows.is_contiguous()
-            and (scale_rows.numel() * scale_rows.element_size()) % count == 0
-        ):
-            annotate_partition(scale_rows, _partition_contiguous_bytes(scale_rows, lcm_shards, shard_indices))
-        else:
-            annotate_partition(scale_rows, Opaque())
-    # Physical scale_mma storage is [1, m_tiles, k_tiles, 32, 4, 4] viewed as [32, 4, m_tiles, 4, k_tiles, 1].
-    m_local = int(values.shape[0])
-    m_tiles = int(scale_mma.shape[2])
-    if unpadded and m_local % 128 == 0 and m_tiles % count == 0:
-        annotate_partition(scale_mma, _partition_contiguous_bytes(scale_mma, lcm_shards, shard_indices))
-    else:
-        annotate_partition(scale_mma, Opaque())
-    if values_tiled is not None:
-        annotate_partition(values_tiled, Opaque())
 
 
 def _annotate_wo_a(
@@ -1066,64 +1237,6 @@ def _annotate_wo_a(
             annotate_partition(tensor, Opaque())
     if getattr(wo_a, "values_tiled", None) is not None:
         annotate_partition(wo_a.values_tiled, Opaque())
-
-
-def _annotate_mxfp8_dim1(
-    linear,
-    lcm_shards: int,
-    shard_indices: tuple[int, ...],
-    *,
-    unpadded: bool,
-    expected_k: int | None = None,
-) -> None:
-    rows = _mxfp8_rows(linear)
-    count = len(shard_indices)
-    values = rows.values
-    scale_rows = rows.scale_rows
-    scale_mma = rows.scale_mma
-    values_tiled = getattr(rows, "values_tiled", None)
-    m_rows, k_local = int(values.shape[0]), int(values.shape[1])
-    in_features = int(getattr(linear, "in_features", k_local))
-    padded_in_features = int(getattr(linear, "padded_in_features", k_local))
-    is_unpadded = (
-        unpadded
-        and padded_in_features == in_features
-        and k_local == in_features
-        and (expected_k is None or k_local == expected_k)
-    )
-    if is_unpadded and values.is_contiguous() and k_local % count == 0:
-        annotate_partition(values, partition_dim1(values, lcm_shards, shard_indices))
-    else:
-        annotate_partition(values, Opaque())
-    if scale_rows is not None:
-        # scale_rows has shape [1, m_rows, k_local // 32], row-major across m_rows rows.
-        if (
-            is_unpadded
-            and scale_rows.is_contiguous()
-            and (scale_rows.numel() * scale_rows.element_size()) % (m_rows * count) == 0
-        ):
-            annotate_partition(
-                scale_rows, _partition_2d(scale_rows, lcm_shards, shard_indices, outer_rows=m_rows),
-            )
-        else:
-            annotate_partition(scale_rows, Opaque())
-    # Physical scale_mma storage is [1, m_tiles, k_tiles, 32, 4, 4] viewed as [32, 4, m_tiles, 4, k_tiles, 1].
-    # Splitting across `count` LCM shards along K must land on whole 128-element MMA k_tiles
-    # (k_local % (128 * count) == 0), otherwise shards bisect swizzled [32, 4, 4] scale tiles
-    # and diverge from TP ranks whose k_local is not a multiple of 128 (e.g. TP=4 on N=2304).
-    m_tiles = int(scale_mma.shape[2])
-    if (
-        is_unpadded
-        and k_local % (128 * count) == 0
-        and (scale_mma.numel() * scale_mma.element_size()) % (m_tiles * count) == 0
-    ):
-        annotate_partition(
-            scale_mma, _partition_2d(scale_mma, lcm_shards, shard_indices, outer_rows=m_tiles),
-        )
-    else:
-        annotate_partition(scale_mma, Opaque())
-    if values_tiled is not None:
-        annotate_partition(values_tiled, Opaque())
 
 
 def _annotate_mxfp8_dual_half(
@@ -1319,7 +1432,13 @@ def annotate_deepseek41_weights(
     unpadded_intermediate = intermediate_size % (lcm_shards * 32) == 0
     local_intermediate = intermediate_size // shard.world_size
 
-    annotate_partition(weights.embedding, replicated)
+    if weights.shard_embed_tokens:
+        rows = token_embedding_rows(vocab_size, shard.world_size, lcm_shards)
+        if tuple(weights.embedding.shape) != (rows, text["hidden_size"]):
+            raise ValueError("embedding does not match the canonical LCM row partition")
+        annotate_partition(weights.embedding, partition_dim0(weights.embedding, lcm_shards, my_shards))
+    else:
+        annotate_partition(weights.embedding, replicated)
     annotate_partition(weights.norm, replicated)
     if unpadded_vocab and weights.head.is_contiguous() and weights.head.shape[0] % len(my_shards) == 0:
         annotate_partition(weights.head, partition_dim0(weights.head, lcm_shards, my_shards))
@@ -1505,6 +1624,36 @@ def annotate_deepseek41_weights(
         _annotate_tree(weights.vision, replicated)
     if weights.replicated_attention is not None:
         _annotate_tree(weights.replicated_attention, replicated)
+        # Replicated views whose decode slice shares underlying storage on this deployment or
+        # any sibling LCM deployment lose rank-local spans to lexicographically earlier layer-*
+        # views during LCM atom extraction, leaving rank-dependent residual spans that must stay
+        # Opaque across every deployment so LCM schema assembly stays identical.
+        sibling_shares_attn = not weights.config.is_exl3 and any(
+            supports_direct_view_attention(w, text)
+            for w in range(2, lcm_shards + 1)
+            if lcm_shards % w == 0
+        )
+        for layer_idx, rep in weights.replicated_attention.items():
+            if not isinstance(rep, Mapping) or not (0 <= layer_idx < len(weights.layers)):
+                continue
+            layer_attn = weights.layers[layer_idx].attention
+            for rep_obj, layer_obj in (
+                (rep.get("q_b_full"), layer_attn.get("q_b")),
+                (getattr(rep.get("output_full"), "wo_a", None), getattr(layer_attn.get("output"), "wo_a", None)),
+            ):
+                if rep_obj is None:
+                    continue
+                rep_rows = _mxfp8_rows(rep_obj)
+                layer_rows = None if layer_obj is None else _mxfp8_rows(layer_obj)
+                for attr in ("values", "scale_rows", "scale_mma"):
+                    rep_tensor = getattr(rep_rows, attr, None)
+                    if not isinstance(rep_tensor, torch.Tensor):
+                        continue
+                    if sibling_shares_attn or (
+                        layer_rows is not None
+                        and _shares_storage(rep_tensor, getattr(layer_rows, attr, None))
+                    ):
+                        annotate_partition(rep_tensor, opaque)
     if weights.steering is not None:
         _annotate_tree(weights.steering, replicated)
     if weights.glp is not None:

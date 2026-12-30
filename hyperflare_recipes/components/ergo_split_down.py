@@ -11,6 +11,7 @@ import hashlib
 from pathlib import Path
 
 import torch
+from b12x.preparation import get_active_sm_count
 
 _LOADED_MODULE = None
 DECODE_MAX_BLOCK_M = 16
@@ -57,7 +58,7 @@ def prepare(kernel_cache: Path | str | None = None, *, device: torch.device | in
     """Compile and cache the SM103 split-tier down_proj CUDA extension.
 
     When ``device`` is given, also runs per-device persistent-prefill shared-memory
-    opt-in and SM-count initialization on that CUDA ordinal before graph capture.
+    opt-in on that CUDA ordinal before graph capture.
     """
     global _LOADED_MODULE
     if kernel_cache is None:
@@ -342,7 +343,11 @@ def _ergo_prefill_down_op(
     block_m: int,
     eps: float,
     v_buf: torch.Tensor | None = None,
+    active_sms: int = 0,
 ) -> None:
+    if active_sms < 0:
+        raise ValueError(f"ergo_prefill_down active_sms must be nonnegative, got {active_sms!r}")
+    resolved_sms = int(active_sms) if active_sms > 0 else int(get_active_sm_count(y_out.device))
     _require_module().run_prefill_down(
         w_hbm,
         w_host,
@@ -362,6 +367,7 @@ def _ergo_prefill_down_op(
         block_m,
         eps,
         v_buf,
+        resolved_sms,
     )
 
 
@@ -457,8 +463,11 @@ def run_prefill_down(
     block_m: int,
     eps: float = 1e-12,
     v_buf: torch.Tensor | None = None,
+    active_sms: int | None = None,
 ) -> torch.Tensor:
     """Execute Tensor Core down_proj + post-expert RMSNorm + weighted combine for prefill (T > 32)."""
+    if active_sms is not None and (type(active_sms) is not int or active_sms <= 0):
+        raise ValueError(f"run_prefill_down active_sms must be a positive integer or None, got {active_sms!r}")
     _ergo_prefill_down_op(
         w_hbm,
         w_host,
@@ -478,5 +487,6 @@ def run_prefill_down(
         int(block_m),
         float(eps),
         v_buf,
+        0 if active_sms is None else int(active_sms),
     )
     return y_out

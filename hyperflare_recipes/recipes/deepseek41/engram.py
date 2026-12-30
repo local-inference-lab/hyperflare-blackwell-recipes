@@ -13,10 +13,19 @@ request publication, and decode side-stream overlap — all driven by ``DeepSeek
 
 from __future__ import annotations
 
+from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass, field, replace
 from functools import cached_property
+import errno
+import hashlib
 import inspect
+import re
 import itertools
+import json
+from pathlib import Path
+import math
+import shutil
+import tempfile
 import weakref
 
 import torch
@@ -50,6 +59,20 @@ from ignition.preparation.persistent import persistent_copy, persistent_empty, p
 from ignition.preparation.runtime_core import FileSource
 from ignition.preparation.tuning import declare, register_finalizer
 from ignition.progress import phase
+from .engram_nvfp4 import (
+    ENGRAM_NVFP4_ENCODING,
+    ENGRAM_NVFP4_GLOBAL_SCALE,
+    ENGRAM_NVFP4_ROW_BYTES,
+    ENGRAM_NVFP4_SCALE_BLOCK,
+    ENGRAM_NVFP4_SCALE_BYTES,
+    ENGRAM_NVFP4_WEIGHT_BYTES,
+    PreparedNvfp4EngramLookup,
+    _lookup_nvfp4,
+    engram_lookup_a2a_chunk_nvfp4,
+    engram_lookup_a2a_chunk_nvfp4_wait,
+    engram_lookup_a2a_chunk_nvfp4_wait_on_stream,
+    quantize_fp8_engram_spans_to_nvfp4,
+)
 
 
 def _supports_compact_heads() -> bool:
@@ -61,6 +84,38 @@ def _supports_compact_heads() -> bool:
 
 def _supports_advisory_prefetch() -> bool:
     return hasattr(PreparedEngramRequests, "publish_lookahead")
+
+
+def _supports_nvfp4_engram_inputs() -> bool:
+    params = inspect.signature(EngramInputs.allocate).parameters
+    return "heads" in params and "packed_fp4" in params and "scale_bytes" in params
+
+
+def _is_ram_backed_filesystem(path: Path) -> bool:
+    """Return True when ``path`` resides on a Linux RAM-backed filesystem (tmpfs/ramfs)."""
+    mounts_file = Path("/proc/mounts")
+    if not mounts_file.is_file():
+        return False
+    try:
+        resolved = str(path.resolve())
+        lines = mounts_file.read_text(encoding="utf-8", errors="replace").splitlines()
+    except OSError:
+        return False
+    best_mount = ""
+    best_fstype = ""
+    for line in lines:
+        parts = line.split()
+        if len(parts) < 3:
+            continue
+        mount_point = re.sub(r"\\([0-7]{3})", lambda m: chr(int(m.group(1), 8)), parts[1])
+        fstype = parts[2]
+        if resolved == mount_point or (
+            mount_point == "/" or resolved.startswith(mount_point.rstrip("/") + "/")
+        ):
+            if len(mount_point) >= len(best_mount):
+                best_mount = mount_point
+                best_fstype = fstype
+    return best_fstype in {"tmpfs", "ramfs"}
 
 
 def _b12x_engram_mix_blocks4_fn():
@@ -78,6 +133,130 @@ def _b12x_engram_mix_blocks4_fn():
             return None
     fn = getattr(_hc, "engram_mix_blocks4", None)
     return fn if callable(fn) else None
+
+
+def _call_b12x_support_predicate(
+    predicate, *, streams: int, hidden_size: int | None, dtype: torch.dtype | None
+) -> bool:
+    """Invoke a b12x ``supports_*`` predicate, forwarding optional shape/dtype kwargs when accepted."""
+    try:
+        params = inspect.signature(predicate).parameters
+    except (TypeError, ValueError):
+        params = {}
+    kwargs = {}
+    if "streams" in params:
+        kwargs["streams"] = int(streams)
+    if "hidden_size" in params and hidden_size is not None:
+        kwargs["hidden_size"] = int(hidden_size)
+    if "dtype" in params and dtype is not None:
+        kwargs["dtype"] = dtype
+    try:
+        return bool(predicate(**kwargs))
+    except Exception:
+        return False
+
+
+def _b12x_cute_engram_fn(
+    name: str,
+    *,
+    streams: int = 4,
+    hidden_size: int | None = None,
+    dtype: torch.dtype | None = None,
+    device: torch.device | str | None = None,
+):
+    """Return a capability-checked native b12x CuTe Engram kernel that caches ``state`` in registers, or None."""
+    if int(streams) != 4:
+        return None
+    if dtype is not None and dtype != torch.bfloat16:
+        return None
+    if hidden_size is not None and int(hidden_size) <= 0:
+        return None
+    support_attr = {
+        "engram_mix": "supports_engram_mix",
+        "engram_mix_blocks4": "supports_engram_mix_blocks4",
+        "fused_post_engram_mix_blocks4": "supports_fused_post_engram_mix_blocks4",
+    }.get(name)
+    if support_attr is None:
+        return None
+    try:
+        from b12x.norm import hyperconnection as _hc
+        from b12x.norm.hyperconnection import _cute as _hc_cute
+    except Exception:
+        return None
+    is_supported = getattr(_hc, "is_supported", None)
+    if callable(is_supported):
+        try:
+            sig = inspect.signature(is_supported)
+            supported = is_supported(device) if sig.parameters else is_supported()
+        except Exception:
+            supported = False
+        if not supported:
+            return None
+    predicate = getattr(_hc, support_attr, None) or getattr(_hc_cute, support_attr, None)
+    if name in ("engram_mix_blocks4", "fused_post_engram_mix_blocks4"):
+        if not callable(predicate):
+            return None
+        if not _call_b12x_support_predicate(
+            predicate, streams=streams, hidden_size=hidden_size, dtype=dtype
+        ):
+            return None
+    elif callable(predicate):
+        if not _call_b12x_support_predicate(
+            predicate, streams=streams, hidden_size=hidden_size, dtype=dtype
+        ):
+            return None
+    fn = getattr(_hc_cute, name, None)
+    return fn if callable(fn) else None
+
+
+def _resolve_hyperconnection_plan(
+    plan_handle: int,
+    *,
+    operation: str,
+    device: torch.device,
+    tokens: int,
+    hidden: int,
+    has_mask: bool,
+    eps: float,
+):
+    """Resolve a prepared ``b12x`` HyperConnection plan state when compatible with the call contract."""
+    if plan_handle == 0:
+        return None
+    try:
+        from b12x.preparation.types import plan_from_handle, require_prepared
+
+        prepared = require_prepared(
+            plan_from_handle(plan_handle), "norm.hyperconnection", device
+        )
+    except Exception:
+        return None
+    if (
+        prepared.query.operation != operation
+        or float(prepared.query.eps) != float(eps)
+        or bool(prepared.query.token_mask) != bool(has_mask)
+        or int(prepared.caps.streams) != 4
+        or int(prepared.caps.hidden_size) != int(hidden)
+        or int(tokens) > int(prepared.caps.max_tokens)
+    ):
+        return None
+    return prepared
+
+
+def _can_flat_engram_mix_inplace(
+    source: torch.Tensor,
+    projected: torch.Tensor,
+    norm_weight: torch.Tensor,
+    mask: torch.Tensor | None,
+) -> bool:
+    return bool(
+        source.is_contiguous()
+        and source.dtype == torch.bfloat16
+        and projected.is_contiguous()
+        and projected.dtype == torch.bfloat16
+        and norm_weight.dtype == torch.float32
+        and norm_weight.is_contiguous()
+        and (mask is None or (mask.dtype == torch.bool and mask.is_contiguous()))
+    )
 
 
 def _runtime_supports_scratch_views(runtime) -> bool:
@@ -162,6 +341,135 @@ class LookaheadInputs:
         }
 
 
+def infer_source_lcm_shards(
+    engram_manifest: dict | None,
+    world_size: int,
+    explicit_lcm_shards: int | None = None,
+) -> int | None:
+    """Resolve effective ``lcm_shards`` for a core-backed rebuild from the source Engram manifest.
+
+    Single-deployment rebuilds from unified multi-TP cores (for example TP4 or TP3 rebuilt
+    from a 12-bucket TP3+TP4 core) omit ``--_lcm-shards``, leaving ``explicit_lcm_shards`` as
+    ``None``. When the source Engram manifest stores a valid canonical bucket multiple of
+    ``world_size`` dividing the 24 Engram heads, preserve that bucket count so GPU row
+    mappings, local head columns, and weight annotations match the reused shard spans.
+    """
+    if explicit_lcm_shards is not None:
+        return explicit_lcm_shards
+    if not engram_manifest:
+        return None
+    tables = engram_manifest.get("tables") or ()
+    if not tables:
+        return None
+    shard_counts = {len(entry.get("shards") or ()) for entry in tables}
+    if len(shard_counts) != 1:
+        raise ValueError(
+            f"source core Engram tables disagree on shard counts: {sorted(shard_counts)}"
+        )
+    count = next(iter(shard_counts))
+    if count <= 1 or count == world_size:
+        return None
+    if world_size > 0 and count % world_size == 0 and 24 % count == 0:
+        return count
+    return None
+
+
+@dataclass(frozen=True)
+class _PreshardedSpan:
+    """Validated file span for a remote rank's pre-sharded Engram bucket."""
+
+    path: Path
+    offset: int
+    nbytes: int
+
+    def __post_init__(self):
+        if type(self.offset) is not int or self.offset < 0:
+            raise ValueError(f"presharded Engram offset must be a nonnegative int, got {self.offset!r}")
+        if type(self.nbytes) is not int or self.nbytes <= 0:
+            raise ValueError(f"presharded Engram nbytes must be a positive int, got {self.nbytes!r}")
+
+
+def _parse_presharded_plane(spec, *, base_dir: Path, expected_bytes: int, label: str, local_check: bool):
+    if not isinstance(spec, Mapping):
+        raise ValueError(f"{label}: expected a mapping with path, offset, and nbytes")
+    raw_path = spec.get("path")
+    offset = spec.get("offset")
+    nbytes = spec.get("nbytes")
+    if not isinstance(raw_path, str) or not raw_path.strip():
+        raise ValueError(f"{label}: path must be a non-empty string")
+    if type(offset) is not int or offset < 0:
+        raise ValueError(f"{label}: offset must be a nonnegative int, got {offset!r}")
+    if type(nbytes) is not int or nbytes <= 0:
+        raise ValueError(f"{label}: nbytes must be a positive int, got {nbytes!r}")
+    if nbytes != expected_bytes:
+        raise ValueError(f"{label}: byte length {nbytes} != expected {expected_bytes}")
+    resolved = Path(raw_path).expanduser()
+    if not resolved.is_absolute():
+        resolved = base_dir / resolved
+    if local_check:
+        if not resolved.is_file():
+            raise FileNotFoundError(f"{label}: missing presharded Engram blob: {resolved}")
+        return FileSource(resolved, offset, nbytes)
+    return _PreshardedSpan(resolved, offset, nbytes)
+
+
+def _load_presharded_engram_sources(manifest_path: str | Path, geometry, shard, *, lcm_shards: int | None = None):
+    """Load and validate an explicit ``--engram-presharded`` JSON manifest and its SHA-256 digest."""
+    resolved_manifest = Path(manifest_path).expanduser()
+    if not resolved_manifest.is_file():
+        raise FileNotFoundError(f"Missing --engram-presharded manifest: {resolved_manifest}")
+    manifest_bytes = resolved_manifest.read_bytes()
+    manifest_sha256 = hashlib.sha256(manifest_bytes).hexdigest()
+    raw = json.loads(manifest_bytes.decode("utf-8"))
+    if not isinstance(raw, Mapping) or not isinstance(raw.get("layers"), Mapping):
+        raise ValueError(f"{resolved_manifest}: expected JSON object with a 'layers' mapping")
+    layers = raw["layers"]
+    base_dir = resolved_manifest.parent
+    buckets = EmbeddingHeadPartition.resolve_lcm_shards(24, shard.world_size, lcm_shards)
+    buckets_per_rank = buckets // shard.world_size
+    presharded_sources = {}
+    for index, layer in enumerate(geometry.layer_ids):
+        layer_key = str(layer)
+        if layer_key not in layers:
+            raise ValueError(f"{resolved_manifest}: missing layer {layer}")
+        entries = layers[layer_key]
+        if not isinstance(entries, list) or len(entries) != buckets:
+            raise ValueError(
+                f"{resolved_manifest}: layer {layer} must list {buckets} bucket entries, got {len(entries) if isinstance(entries, list) else type(entries).__name__}"
+            )
+        partitions = tuple(
+            EmbeddingHeadPartition.lcm_buckets(
+                geometry.offsets[index],
+                geometry.num_embeddings[index],
+                buckets,
+            )
+        )
+        per_bucket = []
+        for bucket, (entry, partition) in enumerate(zip(entries, partitions, strict=True)):
+            if not isinstance(entry, Mapping):
+                raise ValueError(f"{resolved_manifest}: layer {layer} bucket {bucket} must be a mapping")
+            bucket_rank = bucket // buckets_per_rank
+            # Rank 0 reads every bucket during core export; non-zero ranks only open their own buckets.
+            local_check = shard.rank == 0 or bucket_rank == shard.rank
+            weights_src = _parse_presharded_plane(
+                entry.get("weights"),
+                base_dir=base_dir,
+                expected_bytes=partition.rows * 256,
+                label=f"{resolved_manifest.name} layer {layer} bucket {bucket} weights",
+                local_check=local_check,
+            )
+            scales_src = _parse_presharded_plane(
+                entry.get("scales"),
+                base_dir=base_dir,
+                expected_bytes=partition.rows * 8,
+                label=f"{resolved_manifest.name} layer {layer} bucket {bucket} scales",
+                local_check=local_check,
+            )
+            per_bucket.append((weights_src, scales_src))
+        presharded_sources[layer] = tuple(per_bucket)
+    return presharded_sources, manifest_sha256
+
+
 @dataclass(frozen=True)
 class Tables:
     geometry: object
@@ -179,6 +487,28 @@ class Tables:
     staging_hosts: dict = field(default_factory=dict)
     share_token_map: bool = False
     no_readiness_barrier: bool = False
+    prepared_manifest: dict | None = None
+    presharded_sources: dict | None = None
+    presharded_manifest_sha256: str | None = None
+    encoding: str = "FP8_E4M3_E8M0"
+    global_scale: float = 0.0
+    _resident_sources: dict = field(default_factory=dict)
+    _resident_spans: dict = field(default_factory=dict)
+    _tempdir: tempfile.TemporaryDirectory | None = None
+
+    @property
+    def row_bytes(self) -> int:
+        return ENGRAM_NVFP4_ROW_BYTES if self.encoding == ENGRAM_NVFP4_ENCODING else 264
+
+    @property
+    def is_nvfp4(self) -> bool:
+        return self.encoding == ENGRAM_NVFP4_ENCODING
+
+    def close(self) -> None:
+        tempdir = self._tempdir
+        if tempdir is not None:
+            object.__setattr__(self, "_tempdir", None)
+            tempdir.cleanup()
 
     @property
     def staged_heads(self) -> int:
@@ -192,6 +522,83 @@ class Tables:
         """Canonical LCM-bucket ordered head indices owned by ``rank``."""
         rank = self.shard.rank if rank is None else rank
         return EmbeddingHeadPartition.rank_heads(24, rank, self.shard.world_size, lcm_shards=self.lcm_shards)
+
+    @classmethod
+    def _allocate_layer_tables(
+        cls,
+        geometry,
+        token_map: tuple[int, ...],
+        sources: dict,
+        *,
+        tokens,
+        device,
+        sequence,
+        frame,
+        host_allocator,
+        shard,
+        lcm_shards,
+        extra_readiness_intervals,
+        engram_staging_host: bool,
+        share_token_map: bool,
+        no_readiness_barrier: bool,
+        prepared_manifest: dict | None = None,
+    ):
+        compact_heads = _supports_compact_heads() and shard.world_size > 1 and 24 % shard.world_size == 0
+        staged_heads = 24 // shard.world_size if compact_heads else 24
+        advisory_prefetch = _supports_advisory_prefetch()
+        inputs, mailboxes, prefetch_mailboxes, row_mapping, staging_hosts = {}, {}, {}, {}, {}
+        timings = ReadinessTimings.allocate(frame, len(geometry.layer_ids) + extra_readiness_intervals)
+        for index, layer in enumerate(geometry.layer_ids):
+            rows = geometry.num_embeddings[index]
+            partition = EmbeddingHeadPartition.for_rank(
+                geometry.offsets[index], rows, shard.rank, shard.world_size, lcm_shards=lcm_shards
+            )
+            row_mapping[layer] = torch.tensor(partition.row_mapping, dtype=torch.int64, device=device)
+            if engram_staging_host and host_allocator is not None:
+                w_host = host_allocator(f"engram_{layer}_weights", (tokens * staged_heads, 256), torch.uint8)
+                w_host.host_view.zero_()
+                s_host = host_allocator(f"engram_{layer}_scales", (tokens * staged_heads, 8), torch.uint8)
+                s_host.host_view.zero_()
+                staging_hosts[layer] = (w_host, s_host)
+                hashes = persistent_zeros((tokens, staged_heads), torch.int64, device).fill_(-1)
+                ready = torch.cuda.Event(external=True)
+                if torch.device(device).type == "cuda":
+                    ready.record(torch.cuda.current_stream(device))
+                inputs[layer] = EngramInputs(w_host.device_view, s_host.device_view, hashes, ready, timings, index)
+            elif compact_heads:
+                inputs[layer] = EngramInputs.allocate(
+                    tokens, device, timings=timings, interval=index, heads=staged_heads
+                )
+            else:
+                inputs[layer] = EngramInputs.allocate(tokens, device, timings=timings, interval=index)
+            mailboxes[layer] = host_allocator(f"engram_{layer}_requests", (tokens * staged_heads + 1,), torch.int64)
+            mailboxes[layer].host_view.zero_()
+            if advisory_prefetch:
+                prefetch_mailboxes[layer] = host_allocator(
+                    f"engram_{layer}_prefetch", (tokens * staged_heads + 2,), torch.int64
+                )
+                prefetch_mailboxes[layer].host_view.zero_()
+        rank_heads = EmbeddingHeadPartition.rank_heads(24, shard.rank, shard.world_size, lcm_shards=lcm_shards)
+        columns = persistent_copy(
+            torch.tensor([head * 256 + column for head in rank_heads for column in range(256)], dtype=torch.int64, device=device)
+        )
+        return cls(
+            geometry,
+            token_map,
+            sources,
+            inputs,
+            mailboxes,
+            sequence,
+            shard,
+            row_mapping,
+            columns,
+            prefetch_mailboxes=prefetch_mailboxes,
+            lcm_shards=lcm_shards,
+            staging_hosts=staging_hosts,
+            share_token_map=bool(share_token_map),
+            no_readiness_barrier=bool(no_readiness_barrier),
+            prepared_manifest=prepared_manifest,
+        )
 
     @classmethod
     def prepare(
@@ -212,6 +619,11 @@ class Tables:
         engram_staging_host: bool | None = None,
         share_token_map: bool | None = None,
         no_readiness_barrier: bool | None = None,
+        engram_presharded: str | Path | None = None,
+        engram_quantization: str = "fp8",
+        staging_dir: Path | None = None,
+        same_host_rank_ids: Sequence[int] | None = None,
+        staging_barrier: Callable[[], None] | None = None,
     ):
         from transformers import PreTrainedTokenizerFast
         from hyperflare_recipes.components.parallel import TensorParallelShard
@@ -239,50 +651,212 @@ class Tables:
         compact_heads = _supports_compact_heads() and shard.world_size > 1 and 24 % shard.world_size == 0
         staged_heads = 24 // shard.world_size if compact_heads else 24
         advisory_prefetch = _supports_advisory_prefetch()
-        sources, inputs, mailboxes, prefetch_mailboxes, row_mapping, staging_hosts = {}, {}, {}, {}, {}, {}
-        timings = ReadinessTimings.allocate(frame, len(geometry.layer_ids) + extra_readiness_intervals)
-        with phase(progress, "Prepare embedding tables") as stage:
-            for index, layer in enumerate(geometry.layer_ids):
-                rows = geometry.num_embeddings[index]
-                pair = []
-                for suffix, columns, dtype in (("weight", 256, "F8_E4M3"), ("scale", 8, "F8_E8M0")):
-                    name = f"layers.{layer}.engram.embed.{suffix}"
-                    metadata = manifest.tensors[name]
-                    if metadata.shape != (rows, columns) or metadata.dtype != dtype:
-                        raise ValueError(f"{name}: invalid Engram table geometry or dtype")
-                    pair.append(FileSource(manifest.snapshot / metadata.shard, metadata.offset, rows * columns))
-                sources[layer] = tuple(pair)
-                partition = EmbeddingHeadPartition.for_rank(
-                    geometry.offsets[index], rows, shard.rank, shard.world_size, lcm_shards=lcm_shards
-                )
-                row_mapping[layer] = torch.tensor(partition.row_mapping, dtype=torch.int64, device=device)
-                if engram_staging_host and host_allocator is not None:
-                    w_host = host_allocator(f"engram_{layer}_weights", (tokens * staged_heads, 256), torch.uint8)
-                    w_host.host_view.zero_()
-                    s_host = host_allocator(f"engram_{layer}_scales", (tokens * staged_heads, 8), torch.uint8)
-                    s_host.host_view.zero_()
-                    staging_hosts[layer] = (w_host, s_host)
-                    hashes = persistent_zeros((tokens, staged_heads), torch.int64, device).fill_(-1)
-                    ready = torch.cuda.Event(external=True)
-                    if torch.device(device).type == "cuda":
-                        ready.record(torch.cuda.current_stream(device))
-                    inputs[layer] = EngramInputs(w_host.device_view, s_host.device_view, hashes, ready, timings, index)
-                elif compact_heads:
-                    inputs[layer] = EngramInputs.allocate(
-                        tokens, device, timings=timings, interval=index, heads=staged_heads
-                    )
-                else:
-                    inputs[layer] = EngramInputs.allocate(tokens, device, timings=timings, interval=index)
-                mailboxes[layer] = host_allocator(f"engram_{layer}_requests", (tokens * staged_heads + 1,), torch.int64)
-                mailboxes[layer].host_view.zero_()
-                if advisory_prefetch:
-                    prefetch_mailboxes[layer] = host_allocator(
-                        f"engram_{layer}_prefetch", (tokens * staged_heads + 2,), torch.int64
-                    )
-                    prefetch_mailboxes[layer].host_view.zero_()
-            stage.update(
-                f"{sum(source.nbytes for pair in sources.values() for source in pair) / (1 << 30):.1f} GiB in checkpoint spans"
+        if engram_quantization not in ("fp8", "nvfp4"):
+            raise ValueError(f"unsupported engram_quantization {engram_quantization!r}; expected 'fp8' or 'nvfp4'")
+        if engram_presharded is not None and engram_quantization == "nvfp4":
+            raise ValueError(
+                "cannot combine --engram-presharded with --engram-quantization nvfp4; "
+                "pre-sharded Engram manifests store FP8 spans"
             )
+        use_nvfp4 = engram_quantization == "nvfp4"
+        if use_nvfp4 and not _supports_nvfp4_engram_inputs():
+            raise RuntimeError(
+                "engram_quantization='nvfp4' requires ignition EngramInputs.allocate("
+                "..., heads=, packed_fp4=, scale_bytes=)"
+            )
+        encoding = ENGRAM_NVFP4_ENCODING if use_nvfp4 else "FP8_E4M3_E8M0"
+        global_scale = ENGRAM_NVFP4_GLOBAL_SCALE if use_nvfp4 else 0.0
+        w_cols = ENGRAM_NVFP4_WEIGHT_BYTES if use_nvfp4 else 256
+        s_cols = ENGRAM_NVFP4_SCALE_BYTES if use_nvfp4 else 8
+
+        sources, resident_sources, resident_spans = {}, {}, {}
+        inputs, mailboxes, prefetch_mailboxes, row_mapping, staging_hosts = {}, {}, {}, {}, {}
+        presharded_sources = None
+        presharded_manifest_sha256 = None
+        if engram_presharded is not None:
+            presharded_sources, presharded_manifest_sha256 = _load_presharded_engram_sources(
+                engram_presharded, geometry, shard, lcm_shards=lcm_shards
+            )
+        buckets = EmbeddingHeadPartition.resolve_lcm_shards(24, shard.world_size, lcm_shards)
+        buckets_per_rank = buckets // shard.world_size
+        timings = ReadinessTimings.allocate(frame, len(geometry.layer_ids) + extra_readiness_intervals)
+        tempdir = None
+        if use_nvfp4:
+            target_parent = Path(staging_dir) if staging_dir is not None else Path(tempfile.gettempdir())
+            full_rows = sum(int(rows) for rows in geometry.num_embeddings)
+
+            def _rows_for_rank(rank_id: int) -> int:
+                if rank_id == 0:
+                    return full_rows
+                total = 0
+                for index, _layer in enumerate(geometry.layer_ids):
+                    rows = geometry.num_embeddings[index]
+                    part = EmbeddingHeadPartition.for_rank(
+                        geometry.offsets[index], rows, rank_id, shard.world_size, lcm_shards=lcm_shards
+                    )
+                    total += sum(end - start for start, end in part.source_rows)
+                return total
+
+            host_rank_ids = (
+                (shard.rank,)
+                if same_host_rank_ids is None
+                else tuple(sorted({int(r) for r in same_host_rank_ids}))
+            )
+            if shard.rank not in host_rank_ids:
+                host_rank_ids = tuple(sorted((*host_rank_ids, shard.rank)))
+            margin_bytes = 64 << 20
+            local_error: Exception | None = None
+            if _is_ram_backed_filesystem(target_parent):
+                local_error = RuntimeError(
+                    f"Engram NVFP4 staging directory {target_parent} is on a RAM-backed filesystem "
+                    f"(tmpfs/ramfs); set TMPDIR to a disk-backed volume"
+                )
+            if staging_barrier is not None:
+                # Compute required bytes before barrier #1 and defer all local precondition
+                # errors until after barrier #2 so a single failing host/TMPDIR can never
+                # skip a barrier and stall healthy peers until collective timeout.
+                required_bytes = sum(_rows_for_rank(r) for r in host_rank_ids) * ENGRAM_NVFP4_ROW_BYTES
+                staging_barrier()
+                if local_error is None:
+                    try:
+                        free_bytes = shutil.disk_usage(target_parent).free
+                    except OSError as exc:
+                        local_error = exc
+                    else:
+                        if free_bytes < required_bytes + margin_bytes:
+                            local_error = RuntimeError(
+                                f"insufficient free space in Engram NVFP4 staging directory {target_parent} "
+                                f"(need {(required_bytes + margin_bytes) / (1 << 30):.2f} GiB for same-host "
+                                f"ranks {host_rank_ids}, available {free_bytes / (1 << 30):.2f} GiB); set TMPDIR "
+                                f"to a disk-backed volume with enough free space"
+                            )
+                staging_barrier()
+                if local_error is not None:
+                    raise local_error
+            else:
+                if local_error is not None:
+                    raise local_error
+                # Without a pre-write barrier (single rank or staggered callers), check and
+                # reserve this rank's own exact output extents so earlier writers cannot cause
+                # false rejections by reducing remaining free space below a whole-group sum.
+                own_bytes = _rows_for_rank(shard.rank) * ENGRAM_NVFP4_ROW_BYTES
+                free_bytes = shutil.disk_usage(target_parent).free
+                if free_bytes < own_bytes + margin_bytes:
+                    raise RuntimeError(
+                        f"insufficient free space in Engram NVFP4 staging directory {target_parent} "
+                        f"(need {(own_bytes + margin_bytes) / (1 << 30):.2f} GiB for rank {shard.rank}, "
+                        f"available {free_bytes / (1 << 30):.2f} GiB); set TMPDIR to a disk-backed "
+                        f"volume with enough free space"
+                    )
+            tempdir = tempfile.TemporaryDirectory(prefix="flare-engram-nvfp4-", dir=str(target_parent))
+        try:
+            with phase(progress, "Prepare embedding tables") as stage:
+                for index, layer in enumerate(geometry.layer_ids):
+                    rows = geometry.num_embeddings[index]
+                    partition = EmbeddingHeadPartition.for_rank(
+                        geometry.offsets[index], rows, shard.rank, shard.world_size, lcm_shards=lcm_shards
+                    )
+                    if presharded_sources is not None:
+                        first_bucket = shard.rank * buckets_per_rank
+                        sources[layer] = tuple(
+                            src
+                            for bucket in range(first_bucket, first_bucket + buckets_per_rank)
+                            for src in presharded_sources[layer][bucket]
+                        )
+                    else:
+                        pair = []
+                        for suffix, columns, dtype in (("weight", 256, "F8_E4M3"), ("scale", 8, "F8_E8M0")):
+                            name = f"layers.{layer}.engram.embed.{suffix}"
+                            metadata = manifest.tensors[name]
+                            if metadata.shape != (rows, columns) or metadata.dtype != dtype:
+                                raise ValueError(f"{name}: invalid Engram table geometry or dtype")
+                            pair.append(FileSource(manifest.snapshot / metadata.shard, metadata.offset, rows * columns))
+                        if use_nvfp4:
+                            assert tempdir is not None
+                            out_dir = Path(tempdir.name)
+                            if shard.rank == 0:
+                                q_w, q_s, _ = quantize_fp8_engram_spans_to_nvfp4(
+                                    pair[0],
+                                    pair[1],
+                                    spans=((0, rows),),
+                                    out_weight_path=out_dir / f"engram_{layer}_nvfp4.weight.bin",
+                                    out_scale_path=out_dir / f"engram_{layer}_nvfp4.scale.bin",
+                                    device=device,
+                                    global_scale=global_scale,
+                                )
+                                sources[layer] = (q_w, q_s)
+                                resident_sources[layer] = (q_w, q_s)
+                                resident_spans[layer] = tuple(partition.source_rows)
+                            else:
+                                q_w, q_s, packed_spans = quantize_fp8_engram_spans_to_nvfp4(
+                                    pair[0],
+                                    pair[1],
+                                    spans=partition.source_rows,
+                                    out_weight_path=out_dir / f"engram_{layer}_rank{shard.rank}_nvfp4.weight.bin",
+                                    out_scale_path=out_dir / f"engram_{layer}_rank{shard.rank}_nvfp4.scale.bin",
+                                    device=device,
+                                    global_scale=global_scale,
+                                )
+                                sources[layer] = (q_w, q_s)
+                                resident_sources[layer] = (q_w, q_s)
+                                resident_spans[layer] = packed_spans
+                        else:
+                            sources[layer] = tuple(pair)
+                    row_mapping[layer] = torch.tensor(partition.row_mapping, dtype=torch.int64, device=device)
+                    if engram_staging_host and host_allocator is not None:
+                        w_host = host_allocator(f"engram_{layer}_weights", (tokens * staged_heads, w_cols), torch.uint8)
+                        w_host.host_view.zero_()
+                        s_host = host_allocator(f"engram_{layer}_scales", (tokens * staged_heads, s_cols), torch.uint8)
+                        s_host.host_view.zero_()
+                        staging_hosts[layer] = (w_host, s_host)
+                        hashes = persistent_zeros((tokens, staged_heads), torch.int64, device).fill_(-1)
+                        ready = torch.cuda.Event(external=True)
+                        if torch.device(device).type == "cuda":
+                            ready.record(torch.cuda.current_stream(device))
+                        inputs[layer] = EngramInputs(w_host.device_view, s_host.device_view, hashes, ready, timings, index)
+                    elif use_nvfp4:
+                        inputs[layer] = EngramInputs.allocate(
+                            tokens,
+                            device,
+                            timings=timings,
+                            interval=index,
+                            heads=staged_heads,
+                            packed_fp4=True,
+                            scale_bytes=ENGRAM_NVFP4_SCALE_BYTES,
+                        )
+                    elif compact_heads:
+                        inputs[layer] = EngramInputs.allocate(
+                            tokens, device, timings=timings, interval=index, heads=staged_heads
+                        )
+                    else:
+                        inputs[layer] = EngramInputs.allocate(tokens, device, timings=timings, interval=index)
+                    mailboxes[layer] = host_allocator(f"engram_{layer}_requests", (tokens * staged_heads + 1,), torch.int64)
+                    mailboxes[layer].host_view.zero_()
+                    if advisory_prefetch:
+                        prefetch_mailboxes[layer] = host_allocator(
+                            f"engram_{layer}_prefetch", (tokens * staged_heads + 2,), torch.int64
+                        )
+                        prefetch_mailboxes[layer].host_view.zero_()
+                label = (
+                    "presharded spans"
+                    if presharded_sources is not None
+                    else ("NVFP4 quantized spans" if use_nvfp4 else "checkpoint spans")
+                )
+                stage.update(
+                    f"{sum(source.nbytes for pair in sources.values() for source in pair) / (1 << 30):.1f} GiB in {label}"
+                )
+        except OSError as exc:
+            if tempdir is not None:
+                tempdir.cleanup()
+            if exc.errno == errno.ENOSPC and use_nvfp4:
+                raise RuntimeError(
+                    f"insufficient free space in Engram NVFP4 staging directory {target_parent}: {exc}"
+                ) from exc
+            raise
+        except BaseException:
+            if tempdir is not None:
+                tempdir.cleanup()
+            raise
         rank_heads = EmbeddingHeadPartition.rank_heads(24, shard.rank, shard.world_size, lcm_shards=lcm_shards)
         columns = persistent_copy(
             torch.tensor([head * 256 + column for head in rank_heads for column in range(256)], dtype=torch.int64, device=device)
@@ -302,7 +876,138 @@ class Tables:
             staging_hosts=staging_hosts,
             share_token_map=bool(share_token_map),
             no_readiness_barrier=bool(no_readiness_barrier),
+            presharded_sources=presharded_sources,
+            presharded_manifest_sha256=presharded_manifest_sha256,
+            encoding=encoding,
+            global_scale=global_scale,
+            _resident_sources=resident_sources,
+            _resident_spans=resident_spans,
+            _tempdir=tempdir,
         )
+
+    @classmethod
+    def prepare_from_core(
+        cls,
+        importer,
+        config,
+        *,
+        tokens,
+        device,
+        sequence,
+        frame,
+        host_allocator,
+        progress=None,
+        shard=None,
+        lcm_shards=None,
+        extra_readiness_intervals=0,
+        policy=None,
+        engram_staging_host: bool | None = None,
+        share_token_map: bool | None = None,
+        no_readiness_barrier: bool | None = None,
+    ):
+        """Reconstruct `Tables` directly from a verified signed core's Engram manifest."""
+        from types import SimpleNamespace
+        from hyperflare_recipes.components.parallel import TensorParallelShard
+
+        shard = shard or TensorParallelShard(0, 1)
+        if engram_staging_host is None:
+            engram_staging_host = bool(policy.memory.engram_staging_host) if policy is not None else False
+        if share_token_map is None:
+            share_token_map = bool(policy.memory.share_engram_token_map) if policy is not None else False
+        if no_readiness_barrier is None:
+            no_readiness_barrier = bool(policy.prefill.engram_no_readiness_barrier) if policy is not None else False
+
+        engram_manifest = importer.engram_manifest()
+        if engram_manifest is None:
+            raise ValueError("source core carries no Engram manifest for DeepSeek V4.1 rebuild")
+        token_map = tuple(int(v) for v in engram_manifest["token_map"])
+        size = int(engram_manifest["compressed_vocabulary"])
+        text = config.text
+        if size != int(text["engram_compressed_vocab_size"]):
+            raise ValueError(f"Engram compressed vocabulary differs: {size}")
+        geometry = engram.build_geometry(
+            layer_ids=tuple(text["engram_layer_ids"]),
+            base_table_size=text["engram_vocab_size"],
+            compressed_vocab_size=size,
+        )
+        if geometry.num_embeddings != tuple(text["engram_num_embeddings"]):
+            raise ValueError("Engram hash geometry differs from source core tables")
+        tables_by_layer = {int(t["layer"]): t for t in engram_manifest.get("tables", ())}
+        if set(tables_by_layer) != set(geometry.layer_ids):
+            raise ValueError(
+                f"source core Engram layers {sorted(tables_by_layer)} disagree with {geometry.layer_ids}"
+            )
+        for layer, table_desc in sorted(tables_by_layer.items()):
+            table_encoding = str(table_desc.get("encoding", "FP8_E4M3_E8M0"))
+            if table_encoding != "FP8_E4M3_E8M0":
+                raise ValueError(
+                    "DeepSeek V4.1 prepared-weight rebuild only supports FP8_E4M3_E8M0 Engram tables "
+                    f"(source core layer {layer} uses {table_encoding!r})"
+                )
+        lcm_shards = infer_source_lcm_shards(engram_manifest, shard.world_size, lcm_shards)
+        buckets = EmbeddingHeadPartition.resolve_lcm_shards(24, shard.world_size, lcm_shards)
+        buckets_per_rank = buckets // shard.world_size
+        sources = {}
+        with phase(progress, "Prepare embedding tables from core") as stage:
+            total_bytes = 0
+            for index, layer in enumerate(geometry.layer_ids):
+                rows = geometry.num_embeddings[index]
+                table_desc = tables_by_layer[layer]
+                if int(table_desc["rows"]) != rows:
+                    raise ValueError(f"Engram layer {layer} rows {table_desc['rows']} != {rows}")
+                # Validate source manifest offsets and shards against target (world_size, lcm_shards)
+                # so GPU row_mapping and head ordering match the reused Engram shard spans verbatim.
+                expected_offsets = [0] * 24
+                expected_shards = []
+                first = 0
+                for bucket, partition in enumerate(
+                    EmbeddingHeadPartition.lcm_buckets(geometry.offsets[index], rows, buckets)
+                ):
+                    for head in partition.heads:
+                        expected_offsets[head] = first + partition.row_mapping[head][2]
+                    if buckets > 1:
+                        expected_shards.append((bucket // buckets_per_rank, first, partition.rows))
+                    first += partition.rows
+                actual_offsets = [int(v) for v in table_desc.get("hash", {}).get("offsets", ())]
+                if actual_offsets != expected_offsets:
+                    raise ValueError(
+                        f"Engram layer {layer} hash offsets in source core do not match target "
+                        f"sharding (world_size={shard.world_size}, lcm_shards={lcm_shards}, buckets={buckets})"
+                    )
+                actual_shards = [
+                    (int(sh["rank"]), int(sh["first_row"]), int(sh["rows"]))
+                    for sh in (table_desc.get("shards") or ())
+                ]
+                if actual_shards != expected_shards:
+                    raise ValueError(
+                        f"Engram layer {layer} shard layout in source core ({len(actual_shards)} shards) "
+                        f"does not match target sharding (world_size={shard.world_size}, "
+                        f"lcm_shards={lcm_shards}, expected {len(expected_shards)} shards)"
+                    )
+                sources[layer] = (
+                    SimpleNamespace(nbytes=rows * 256),
+                    SimpleNamespace(nbytes=rows * 8),
+                )
+                total_bytes += rows * 264
+            tables = cls._allocate_layer_tables(
+                geometry,
+                token_map,
+                sources,
+                tokens=tokens,
+                device=device,
+                sequence=sequence,
+                frame=frame,
+                host_allocator=host_allocator,
+                shard=shard,
+                lcm_shards=lcm_shards,
+                extra_readiness_intervals=extra_readiness_intervals,
+                engram_staging_host=bool(engram_staging_host),
+                share_token_map=bool(share_token_map),
+                no_readiness_barrier=bool(no_readiness_barrier),
+                prepared_manifest=dict(engram_manifest),
+            )
+            stage.update(f"{total_bytes / (1 << 30):.1f} GiB verified in source core")
+        return tables
 
     @cached_property
     def device_token_map(self):
@@ -334,24 +1039,51 @@ class Tables:
 
     def resident_catalog(self):
         """Source spans and native bindings for shared RAM delivery without core export."""
+        if self.prepared_manifest is not None:
+            return None
         staged_heads = self.staged_heads
+        widths = (ENGRAM_NVFP4_WEIGHT_BYTES, ENGRAM_NVFP4_SCALE_BYTES) if self.is_nvfp4 else (256, 8)
+        buckets = EmbeddingHeadPartition.resolve_lcm_shards(24, self.shard.world_size, self.lcm_shards)
+        buckets_per_rank = buckets // self.shard.world_size
+        first_bucket = self.shard.rank * buckets_per_rank
+        rank_buckets = range(first_bucket, first_bucket + buckets_per_rank)
+
+        def _plane_segments(ordinal: int, layer: int, plane_idx: int, row_bytes: int):
+            if self.presharded_sources is not None:
+                bucket_sources = self.presharded_sources[layer]
+                if len(bucket_sources) != buckets:
+                    raise ValueError(
+                        f"Pre-sharded Engram layer {layer} has {len(bucket_sources)} buckets, expected {buckets}"
+                    )
+                return [
+                    {
+                        "path": str(bucket_sources[bucket][plane_idx].path),
+                        "offset": bucket_sources[bucket][plane_idx].offset,
+                        "nbytes": bucket_sources[bucket][plane_idx].nbytes,
+                    }
+                    for bucket in rank_buckets
+                ]
+            partition = self.partition(ordinal, self.shard.rank)
+            source = self._resident_sources.get(layer, self.sources[layer])[plane_idx]
+            return [
+                {
+                    "path": str(source.path),
+                    "offset": source.offset + first * row_bytes,
+                    "nbytes": (last - first) * row_bytes,
+                }
+                for first, last in self._resident_spans.get(layer, partition.source_rows)
+            ]
+
         return {
             "vocabulary": len(self.token_map),
             "tables": [
                 {
                     "planes": [
                         {
-                            "segments": [
-                                {
-                                    "path": str(source.path),
-                                    "offset": source.offset + first * row_bytes,
-                                    "nbytes": (last - first) * row_bytes,
-                                }
-                                for first, last in partition.source_rows
-                            ],
+                            "segments": _plane_segments(ordinal, layer, plane_idx, row_bytes),
                             "row_bytes": row_bytes,
                         }
-                        for source, row_bytes in zip(self.sources[layer], (256, 8), strict=True)
+                        for plane_idx, row_bytes in enumerate(widths)
                     ],
                     "heads": staged_heads,
                     "weights": f"engram_{layer}_weights",
@@ -361,7 +1093,6 @@ class Tables:
                     "request": f"engram_{layer}_requests",
                 }
                 for ordinal, layer in enumerate(self.geometry.layer_ids)
-                for partition in (self.partition(ordinal, self.shard.rank),)
             ],
         }
 
@@ -376,21 +1107,69 @@ class Tables:
 
     def export_metadata(self):
         """Describe table geometry and checkpoint spans for native publication (preserving LCM buckets)."""
+        if self.prepared_manifest is not None:
+            tables = []
+            for entry in self.prepared_manifest["tables"]:
+                layer = int(entry["layer"])
+                table = dict(
+                    layer=layer,
+                    rows=int(entry["rows"]),
+                    embedding_width=int(entry["embedding_width"]),
+                    scale_block=int(entry["scale_block"]),
+                    encoding=str(entry["encoding"]),
+                    weight_buffer=f"engram_{layer}_weights",
+                    scale_buffer=f"engram_{layer}_scales",
+                    hash_buffer=f"engram_{layer}_hashes",
+                    ready_event=f"engram_{layer}_ready",
+                    request_buffer=f"engram_{layer}_requests",
+                    hash=dict(entry["hash"]),
+                    **({"prefetch_buffer": f"engram_{layer}_prefetch"} if layer in self.prefetch_mailboxes else {}),
+                )
+                if "shards" in entry and entry["shards"]:
+                    table["shards"] = [
+                        {
+                            "rank": int(sh["rank"]),
+                            "first_row": int(sh["first_row"]),
+                            "rows": int(sh["rows"]),
+                            "weights": [dict(seg) for seg in sh["weights"]],
+                            **({"scales": [dict(seg) for seg in sh["scales"]]} if "scales" in sh else {}),
+                        }
+                        for sh in entry["shards"]
+                    ]
+                else:
+                    table["weights"] = [dict(seg) for seg in entry["weights"]]
+                    if "scales" in entry:
+                        table["scales"] = [dict(seg) for seg in entry["scales"]]
+                tables.append(table)
+            return dict(
+                token_map=list(self.token_map),
+                pad_token_id=int(self.prepared_manifest["pad_token_id"]),
+                compressed_vocabulary=int(self.prepared_manifest["compressed_vocabulary"]),
+                tables=tables,
+            )
+        if self.is_nvfp4 and self.shard.rank != 0:
+            raise RuntimeError(
+                "NVFP4 Engram full-table export_metadata() is only populated on rank 0 "
+                "(peer ranks quantize only their local resident spans)"
+            )
         buckets = EmbeddingHeadPartition.resolve_lcm_shards(24, self.shard.world_size, self.lcm_shards)
         buckets_per_rank = buckets // self.shard.world_size
         tables = []
+        widths = (ENGRAM_NVFP4_WEIGHT_BYTES, ENGRAM_NVFP4_SCALE_BYTES) if self.is_nvfp4 else (256, 8)
+        scale_block = ENGRAM_NVFP4_SCALE_BLOCK if self.is_nvfp4 else 32
         for ordinal, layer in enumerate(self.geometry.layer_ids):
             table = dict(
                 layer=layer,
                 rows=self.geometry.num_embeddings[ordinal],
                 embedding_width=256,
-                scale_block=32,
-                encoding="FP8_E4M3_E8M0",
+                scale_block=scale_block,
+                encoding=self.encoding,
                 weight_buffer=f"engram_{layer}_weights",
                 scale_buffer=f"engram_{layer}_scales",
                 hash_buffer=f"engram_{layer}_hashes",
                 ready_event=f"engram_{layer}_ready",
                 request_buffer=f"engram_{layer}_requests",
+                **({"global_scale": float(self.global_scale)} if self.is_nvfp4 else {}),
                 **({"prefetch_buffer": f"engram_{layer}_prefetch"} if layer in self.prefetch_mailboxes else {}),
             )
             offsets = [0] * 24
@@ -406,11 +1185,25 @@ class Tables:
                 for head in partition.heads:
                     offsets[head] = first + partition.row_mapping[head][2]
                 planes = dict(rank=bucket // buckets_per_rank, first_row=first, rows=partition.rows)
-                for name, source, width in zip(("weights", "scales"), self.sources[layer], (256, 8), strict=True):
-                    planes[name] = [
-                        dict(path=str(source.path), offset=source.offset + start * width, nbytes=(end - start) * width)
-                        for start, end in partition.source_rows
-                    ]
+                if self.presharded_sources is not None:
+                    bucket_sources = self.presharded_sources[layer]
+                    if len(bucket_sources) != buckets:
+                        raise ValueError(
+                            f"Pre-sharded Engram layer {layer} has {len(bucket_sources)} buckets, expected {buckets}"
+                        )
+                    for name, source, width in zip(("weights", "scales"), bucket_sources[bucket], widths, strict=True):
+                        expected = partition.rows * width
+                        if source.nbytes != expected:
+                            raise ValueError(
+                                f"Pre-sharded Engram layer {layer} bucket {bucket} {name} bytes {source.nbytes} != {expected}"
+                            )
+                        planes[name] = [dict(path=str(source.path), offset=source.offset, nbytes=source.nbytes)]
+                else:
+                    for name, source, width in zip(("weights", "scales"), self.sources[layer], widths, strict=True):
+                        planes[name] = [
+                            dict(path=str(source.path), offset=source.offset + start * width, nbytes=(end - start) * width)
+                            for start, end in partition.source_rows
+                        ]
                 if buckets == 1:
                     table.update(weights=planes["weights"], scales=planes["scales"])
                 else:
@@ -2312,9 +3105,9 @@ def _engram_mix_blocks4_kernel(
 def _engram_mix_blocks4_cpu(state, b0, b1, b2, b3, norm_weight, mask, out, eps: float) -> None:
     tokens = state.shape[0]
     hidden = state.shape[1] // 4
-    projected = torch.cat((b0, b1, b2, b3), dim=1).view(tokens, 5, hidden).to(torch.float32)
-    h = state.view(tokens, 4, hidden).to(torch.float32)
-    w = norm_weight.view(4, hidden).to(torch.float32)
+    projected = torch.cat((b0, b1, b2, b3), dim=1).reshape(tokens, 5, hidden).to(torch.float32)
+    h = state.reshape(tokens, 4, hidden).to(torch.float32)
+    w = norm_weight.reshape(4, hidden).to(torch.float32)
     k = projected[:, :4, :]
     v = projected[:, 4:5, :]
     h_mean = (h * h).mean(dim=-1)
@@ -2328,7 +3121,7 @@ def _engram_mix_blocks4_cpu(state, b0, b1, b2, b3, norm_weight, mask, out, eps: 
     if mask is not None:
         gate = torch.where(mask[:, None], gate, torch.zeros_like(gate))
     mixed = (h + gate.unsqueeze(-1) * v).to(state.dtype)
-    out.copy_(mixed.view(tokens, 4 * hidden))
+    out.copy_(mixed.reshape(tokens, 4 * hidden))
 
 
 @torch.library.custom_op("flare::engram_mix_blocks4", mutates_args=("out",))
@@ -2355,10 +3148,362 @@ def _fake_engram_mix_blocks4_op(state, b0, b1, b2, b3, norm_weight, mask, out, e
     pass
 
 
+@triton.jit
+def _engram_mix_flat_inplace_kernel(
+    STATE, PROJ, NORM_W, MASK, EPS,
+    HIDDEN: tl.constexpr, STREAMS: tl.constexpr, TILE: tl.constexpr, HAS_MASK: tl.constexpr,
+):
+    row = tl.program_id(0).to(tl.int64)
+    token = row // STREAMS
+    stream_id = row % STREAMS
+    state_base = row * HIDDEN
+    weight_base = stream_id * HIDDEN
+    proj_k_base = token * ((STREAMS + 1) * HIDDEN) + stream_id * HIDDEN
+    proj_v_base = token * ((STREAMS + 1) * HIDDEN) + STREAMS * HIDDEN
+    tiles_per_hidden: tl.constexpr = HIDDEN // TILE
+    idx = tl.arange(0, TILE)
+
+    h_sq = tl.zeros((TILE,), dtype=tl.float32)
+    k_sq = tl.zeros((TILE,), dtype=tl.float32)
+    dot_acc = tl.zeros((TILE,), dtype=tl.float32)
+    for t in tl.static_range(tiles_per_hidden):
+        col = t * TILE + idx
+        h = tl.load(STATE + state_base + col).to(tl.float32)
+        w = tl.load(NORM_W + weight_base + col).to(tl.float32)
+        k = tl.load(PROJ + proj_k_base + col).to(tl.float32)
+        h_sq += h * h
+        k_sq += k * k
+        dot_acc += (h * w) * k
+
+    inv_hidden = 1.0 / float(HIDDEN)
+    rstd = tl.rsqrt(tl.sum(h_sq, axis=0) * inv_hidden + EPS) * tl.rsqrt(tl.sum(k_sq, axis=0) * inv_hidden + EPS)
+    dot = tl.sum(dot_acc, axis=0) * rstd * (float(HIDDEN) ** -0.5)
+    magnitude = tl.sqrt(tl.maximum(tl.abs(dot), 1.0e-6))
+    mag_bits = magnitude.to(tl.uint32, bitcast=True)
+    dot_bits = dot.to(tl.uint32, bitcast=True)
+    signed = ((mag_bits & 0x7FFFFFFF) | (dot_bits & 0x80000000)).to(tl.float32, bitcast=True)
+    gate = tl.sigmoid(signed)
+    if HAS_MASK:
+        tok_ok = tl.load(MASK + token).to(tl.int1)
+        gate = tl.where(tok_ok, gate, 0.0)
+
+    for t in tl.static_range(tiles_per_hidden):
+        col = t * TILE + idx
+        h = tl.load(STATE + state_base + col).to(tl.float32)
+        v = tl.load(PROJ + proj_v_base + col).to(tl.float32)
+        tl.store(STATE + state_base + col, (h + gate * v).to(tl.bfloat16))
+
+
+def _engram_mix_flat_cpu(state, projected, norm_weight, mask, out, eps: float) -> None:
+    tokens = state.shape[0]
+    hidden = state.shape[1] // 4
+    proj = projected.reshape(tokens, 5, hidden).to(torch.float32)
+    h = state.reshape(tokens, 4, hidden).to(torch.float32)
+    w = norm_weight.reshape(4, hidden).to(torch.float32)
+    k = proj[:, :4, :]
+    v = proj[:, 4:5, :]
+    rstd = torch.rsqrt((h * h).mean(dim=-1) + eps) * torch.rsqrt((k * k).mean(dim=-1) + eps)
+    dot = ((h * w.unsqueeze(0)) * k).sum(dim=-1) * rstd * (hidden**-0.5)
+    magnitude = torch.sqrt(dot.abs().clamp_min(1.0e-6))
+    signed = torch.copysign(magnitude, dot)
+    gate = torch.sigmoid(signed)
+    if mask is not None:
+        gate = torch.where(mask[:, None], gate, torch.zeros_like(gate))
+    mixed = (h + gate.unsqueeze(-1) * v).to(state.dtype)
+    out.copy_(mixed.reshape(tokens, 4 * hidden))
+
+
+@torch.library.custom_op("flare::engram_mix_inplace", mutates_args=("state",))
+def _engram_mix_inplace_op(
+    state: torch.Tensor,
+    projected: torch.Tensor,
+    norm_weight: torch.Tensor,
+    mask: torch.Tensor | None,
+    eps: float,
+    use_cute: bool = True,
+    plan_handle: int = 0,
+) -> None:
+    if state.ndim != 2 or state.shape[1] <= 0 or state.shape[1] % 4 != 0:
+        raise ValueError(f"state must be 2D [tokens, 4 * hidden], got {tuple(state.shape)}")
+    tokens = state.shape[0]
+    if tokens == 0:
+        return
+    hidden = state.shape[1] // 4
+    if projected.ndim != 2 or projected.shape != (tokens, 5 * hidden):
+        raise ValueError(f"projected must have shape {(tokens, 5 * hidden)}, got {tuple(projected.shape)}")
+    if norm_weight.numel() != 4 * hidden:
+        raise ValueError(f"norm_weight must have {4 * hidden} elements, got {tuple(norm_weight.shape)}")
+    if mask is not None and (mask.ndim != 1 or mask.shape != (tokens,) or mask.dtype != torch.bool):
+        raise ValueError(f"mask must be 1D bool [{tokens}], got {tuple(mask.shape)} {mask.dtype}")
+    cuda_fast_ok = (
+        state.is_cuda
+        and projected.device == state.device
+        and norm_weight.device == state.device
+        and (mask is None or mask.device == state.device)
+        and _can_flat_engram_mix_inplace(state, projected, norm_weight, mask)
+    )
+    if cuda_fast_ok:
+        if use_cute:
+            prepared = _resolve_hyperconnection_plan(
+                int(plan_handle),
+                operation="engram_mix",
+                device=state.device,
+                tokens=tokens,
+                hidden=hidden,
+                has_mask=mask is not None,
+                eps=float(eps),
+            )
+            if prepared is not None:
+                prepared.launch(
+                    state,
+                    projected,
+                    norm_weight,
+                    state if mask is None else mask,
+                    state,
+                    eps=float(eps),
+                )
+                return
+            cute_fn = _b12x_cute_engram_fn(
+                "engram_mix",
+                streams=4,
+                hidden_size=hidden,
+                dtype=state.dtype,
+                device=state.device,
+            )
+            if cute_fn is not None:
+                cute_fn(
+                    state, projected, norm_weight, mask, state,
+                    eps=float(eps), streams=4, hidden_size=hidden,
+                )
+                return
+        if hidden % 256 == 0:
+            _engram_mix_flat_inplace_kernel[(tokens * 4,)](
+                state, projected, norm_weight, state if mask is None else mask, float(eps),
+                HIDDEN=hidden, STREAMS=4, TILE=256, HAS_MASK=mask is not None, num_warps=8,
+            )
+            return
+    _engram_mix_flat_cpu(state, projected, norm_weight, mask, state, float(eps))
+
+
+@_engram_mix_inplace_op.register_fake
+def _fake_engram_mix_inplace_op(state, projected, norm_weight, mask, eps, use_cute=True, plan_handle=0):
+    pass
+
+
+@torch.library.custom_op("flare::engram_mix_blocks4_inplace", mutates_args=("state",))
+def _engram_mix_blocks4_inplace_op(
+    state: torch.Tensor,
+    b0: torch.Tensor, b1: torch.Tensor, b2: torch.Tensor, b3: torch.Tensor,
+    norm_weight: torch.Tensor,
+    mask: torch.Tensor | None,
+    eps: float,
+    use_cute: bool = True,
+    plan_handle: int = 0,
+) -> None:
+    if state.ndim != 2 or state.shape[1] <= 0 or state.shape[1] % 4 != 0:
+        raise ValueError(f"state must be 2D [tokens, 4 * hidden], got {tuple(state.shape)}")
+    tokens = state.shape[0]
+    if tokens == 0:
+        return
+    hidden = state.shape[1] // 4
+    if (5 * hidden) % 4 != 0:
+        raise ValueError(f"5 * hidden ({5 * hidden}) must be divisible by 4")
+    block_out = (5 * hidden) // 4
+    blocks = (b0, b1, b2, b3)
+    for blk in blocks:
+        if blk.ndim != 2 or blk.shape != (tokens, block_out):
+            raise ValueError(f"engram block must have shape {(tokens, block_out)}, got {tuple(blk.shape)}")
+    if norm_weight.numel() != 4 * hidden:
+        raise ValueError(f"norm_weight must have {4 * hidden} elements, got {tuple(norm_weight.shape)}")
+    if mask is not None and (mask.ndim != 1 or mask.shape != (tokens,) or mask.dtype != torch.bool):
+        raise ValueError(f"mask must be 1D bool [{tokens}], got {tuple(mask.shape)} {mask.dtype}")
+    cuda_fast_ok = (
+        state.is_cuda
+        and all(b.device == state.device for b in blocks)
+        and norm_weight.device == state.device
+        and (mask is None or mask.device == state.device)
+        and state.dtype == torch.bfloat16
+        and all(b.dtype == torch.bfloat16 for b in blocks)
+        and norm_weight.dtype == torch.float32
+        and state.is_contiguous()
+        and all(b.is_contiguous() for b in blocks)
+        and norm_weight.is_contiguous()
+        and (mask is None or mask.is_contiguous())
+    )
+    if cuda_fast_ok:
+        if use_cute:
+            if int(plan_handle) != 0 and all(
+                (t.data_ptr() & 15) == 0 for t in (state, b0, b1, b2, b3, norm_weight)
+            ):
+                prepared = _resolve_hyperconnection_plan(
+                    int(plan_handle),
+                    operation="engram_mix_blocks4",
+                    device=state.device,
+                    tokens=tokens,
+                    hidden=hidden,
+                    has_mask=mask is not None,
+                    eps=float(eps),
+                )
+                if prepared is not None:
+                    prepared.launch(
+                        state, b0, b1, b2, b3, norm_weight,
+                        state if mask is None else mask, state,
+                        eps=float(eps),
+                    )
+                    return
+            cute_fn = _b12x_cute_engram_fn(
+                "engram_mix_blocks4",
+                streams=4,
+                hidden_size=hidden,
+                dtype=state.dtype,
+                device=state.device,
+            )
+            if cute_fn is not None:
+                cute_fn(
+                    state, b0, b1, b2, b3, norm_weight, mask, state,
+                    eps=float(eps), streams=4, hidden_size=hidden,
+                )
+                return
+        if hidden % 256 == 0 and block_out % 256 == 0:
+            _engram_mix_blocks4_kernel[(tokens * 4,)](
+                state, b0, b1, b2, b3, norm_weight, state if mask is None else mask, state, float(eps),
+                HIDDEN=hidden, BLOCK_OUT=block_out, STREAMS=4, TILE=256, HAS_MASK=mask is not None, num_warps=8,
+            )
+            return
+    _engram_mix_blocks4_cpu(state, b0, b1, b2, b3, norm_weight, mask, state, float(eps))
+
+
+@_engram_mix_blocks4_inplace_op.register_fake
+def _fake_engram_mix_blocks4_inplace_op(
+    state, b0, b1, b2, b3, norm_weight, mask, eps, use_cute=True, plan_handle=0
+):
+    pass
+
+
+@torch.library.custom_op("flare::fused_post_engram_mix_blocks4_inplace", mutates_args=("prev_res",))
+def _fused_post_engram_mix_blocks4_inplace_op(
+    x: torch.Tensor,
+    prev_res: torch.Tensor,
+    prev_post: torch.Tensor,
+    prev_comb: torch.Tensor,
+    b0: torch.Tensor, b1: torch.Tensor, b2: torch.Tensor, b3: torch.Tensor,
+    norm_weight: torch.Tensor,
+    mask: torch.Tensor | None,
+    eps: float,
+) -> None:
+    if not x.is_cuda or x.ndim != 2 or x.dtype != torch.bfloat16 or not x.is_contiguous():
+        raise ValueError(
+            f"x must be contiguous CUDA BF16 [rows, hidden], got {tuple(x.shape)} {x.dtype} on {x.device}"
+        )
+    rows, hidden = x.shape
+    if rows == 0:
+        return
+    if (5 * hidden) % 4 != 0:
+        raise ValueError(f"5 * hidden ({5 * hidden}) must be divisible by 4")
+    block_out = (5 * hidden) // 4
+    if (
+        prev_res.device != x.device
+        or prev_res.dtype != torch.bfloat16
+        or not prev_res.is_contiguous()
+        or prev_res.numel() != rows * 4 * hidden
+    ):
+        raise ValueError(
+            f"prev_res must be contiguous BF16 with {rows * 4 * hidden} elements on {x.device}, "
+            f"got {tuple(prev_res.shape)} {prev_res.dtype} on {prev_res.device}"
+        )
+    if (
+        prev_post.device != x.device
+        or prev_post.dtype != torch.float32
+        or not prev_post.is_contiguous()
+        or prev_post.shape != (rows, 4)
+    ):
+        raise ValueError(
+            f"prev_post must be contiguous FP32 [{rows}, 4] on {x.device}, "
+            f"got {tuple(prev_post.shape)} {prev_post.dtype} on {prev_post.device}"
+        )
+    if (
+        prev_comb.device != x.device
+        or prev_comb.dtype != torch.float32
+        or not prev_comb.is_contiguous()
+        or prev_comb.shape != (rows, 4, 4)
+    ):
+        raise ValueError(
+            f"prev_comb must be contiguous FP32 [{rows}, 4, 4] on {x.device}, "
+            f"got {tuple(prev_comb.shape)} {prev_comb.dtype} on {prev_comb.device}"
+        )
+    if (
+        norm_weight.device != x.device
+        or norm_weight.dtype != torch.float32
+        or not norm_weight.is_contiguous()
+        or norm_weight.numel() != 4 * hidden
+    ):
+        raise ValueError(
+            f"norm_weight must be contiguous FP32 with {4 * hidden} elements on {x.device}, "
+            f"got {tuple(norm_weight.shape)} {norm_weight.dtype} on {norm_weight.device}"
+        )
+    for blk in (b0, b1, b2, b3):
+        if (
+            blk.device != x.device
+            or blk.dtype != torch.bfloat16
+            or not blk.is_contiguous()
+            or blk.shape != (rows, block_out)
+        ):
+            raise ValueError(
+                f"engram block must be contiguous BF16 [{rows}, {block_out}] on {x.device}, "
+                f"got {tuple(blk.shape)} {blk.dtype} on {blk.device}"
+            )
+    if mask is not None and (
+        mask.device != x.device
+        or mask.dtype != torch.bool
+        or not mask.is_contiguous()
+        or mask.shape != (rows,)
+    ):
+        raise ValueError(
+            f"mask must be contiguous bool [{rows}] on {x.device}, "
+            f"got {tuple(mask.shape)} {mask.dtype} on {mask.device}"
+        )
+    cute_fn = _b12x_cute_engram_fn(
+        "fused_post_engram_mix_blocks4",
+        streams=4,
+        hidden_size=hidden,
+        dtype=prev_res.dtype,
+        device=prev_res.device,
+    )
+    if cute_fn is None:
+        raise RuntimeError("b12x CuTe fused_post_engram_mix_blocks4 kernel is unavailable")
+    cute_fn(
+        x, prev_res, prev_post, prev_comb, b0, b1, b2, b3, norm_weight, mask, prev_res,
+        eps=float(eps),
+    )
+
+
+@_fused_post_engram_mix_blocks4_inplace_op.register_fake
+def _fake_fused_post_engram_mix_blocks4_inplace_op(
+    x, prev_res, prev_post, prev_comb, b0, b1, b2, b3, norm_weight, mask, eps
+):
+    pass
+
+
 def _engram_mix_blocks4(
     state: torch.Tensor, blocks: tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor],
     norm_weight: torch.Tensor, mask: torch.Tensor | None, *, eps: float, plan=None, use_cute: bool = True,
+    inplace: bool = False,
 ) -> torch.Tensor:
+    if (
+        inplace
+        and state.is_contiguous()
+        and state.dtype == torch.bfloat16
+        and all(b.is_contiguous() and b.dtype == torch.bfloat16 for b in blocks)
+        and norm_weight.dtype == torch.float32
+        and norm_weight.is_contiguous()
+        and (mask is None or (mask.dtype == torch.bool and mask.is_contiguous()))
+    ):
+        plan_handle = 0 if plan is None else int(getattr(plan, "handle", 0))
+        _engram_mix_blocks4_inplace_op(
+            state, blocks[0], blocks[1], blocks[2], blocks[3],
+            norm_weight, mask, float(eps), bool(use_cute), plan_handle,
+        )
+        return state
     out = torch.empty_like(state)
     if use_cute and state.is_cuda:
         cute_fn = _b12x_engram_mix_blocks4_fn()
@@ -2570,6 +3715,32 @@ def _engram_lookup_a2a_chunk_wait_fake(
     pass
 
 
+def _run_a2a_wait_on_stream(
+    source: torch.Tensor,
+    stream_handle: int,
+    ready_ev: int,
+    wait_fn,
+    lookup_fn,
+) -> None:
+    if not source.is_cuda or stream_handle == 0:
+        wait_fn()
+        lookup_fn()
+        return
+    main = torch.cuda.current_stream(source.device)
+    aux = torch.cuda.ExternalStream(stream_handle, device=source.device)
+    aux.wait_stream(main)
+    with torch.cuda.stream(aux):
+        wait_fn()
+        if ready_ev >= 0:
+            _ENGRAM_EVENTS[ready_ev].get().record(aux)
+        lookup_fn()
+
+
+def _wait_engram_event(source: torch.Tensor, wait_ev: int) -> None:
+    if wait_ev >= 0 and source.is_cuda:
+        torch.cuda.current_stream(source.device).wait_event(_ENGRAM_EVENTS[wait_ev].get())
+
+
 @torch.library.custom_op(
     "flare::engram_lookup_a2a_chunk_wait_stream", mutates_args=("out", "timings", "frame", "barrier_output")
 )
@@ -2581,26 +3752,17 @@ def _engram_lookup_a2a_chunk_wait_on_stream(
     half_tokens: int, world: int, local_heads: int, staged_heads: int, table_rows: int,
     strided_rank: bool, stream_handle: int, r0: int = 0, r1: int = 0, r2: int = 0, ready_ev: int = -1,
 ) -> None:
-    if not source.is_cuda or stream_handle == 0:
-        wait_for_readiness(source, event, timings, frame, interval, barrier_input, barrier_output, barrier)
-        _run_lookup_a2a_chunk(
+    _run_a2a_wait_on_stream(
+        source,
+        stream_handle,
+        ready_ev,
+        lambda: wait_for_readiness(source, event, timings, frame, interval, barrier_input, barrier_output, barrier),
+        lambda: _run_lookup_a2a_chunk(
             weight, scales, hashes, count, rank_tensor, out,
             begin, chunk_rows, shard_rows, half_tokens, world, local_heads, staged_heads, table_rows, strided_rank,
             r0, r1, r2,
-        )
-        return
-    main = torch.cuda.current_stream(source.device)
-    aux = torch.cuda.ExternalStream(stream_handle, device=source.device)
-    aux.wait_stream(main)
-    with torch.cuda.stream(aux):
-        wait_for_readiness(source, event, timings, frame, interval, barrier_input, barrier_output, barrier)
-        if ready_ev >= 0:
-            _ENGRAM_EVENTS[ready_ev].get().record(aux)
-        _run_lookup_a2a_chunk(
-            weight, scales, hashes, count, rank_tensor, out,
-            begin, chunk_rows, shard_rows, half_tokens, world, local_heads, staged_heads, table_rows, strided_rank,
-            r0, r1, r2,
-        )
+        ),
+    )
 
 
 @_engram_lookup_a2a_chunk_wait_on_stream.register_fake
@@ -2622,8 +3784,7 @@ def _engram_lookup_a2a_chunk(
     r0: int = 0, r1: int = 0, r2: int = 0, wait_ev: int = -1, extra_dep: torch.Tensor | None = None,
 ) -> None:
     del extra_dep
-    if wait_ev >= 0 and source.is_cuda:
-        torch.cuda.current_stream(source.device).wait_event(_ENGRAM_EVENTS[wait_ev].get())
+    _wait_engram_event(source, wait_ev)
     _run_lookup_a2a_chunk(
         weight, scales, hashes, count, rank_tensor, out,
         begin, chunk_rows, shard_rows, half_tokens, world, local_heads, staged_heads, table_rows, strided_rank,
@@ -2775,6 +3936,7 @@ class _GatheredRankBlockProjection:
 
 class PreparedEngram:
     SIDE_PURPOSE = "ds41-engram"
+    supports_inplace_mix = True
 
     def __init__(
         self,
@@ -2890,12 +4052,19 @@ class PreparedEngram:
                 lookup_output = torch.empty((tokens, local_cols), dtype=torch.bfloat16, device=device)
         else:
             lookup_output = gathered
-        self.lookup = PreparedEngramLookup(
-            tables.inputs[layer], lookup_output, metadata.live_counts[:1],
-            layer=layer, token_map=tables.token_map, geometry=tables.geometry,
-            session=session, name=name + ".lookup", barrier=barrier,
-            world_size=tables.shard.world_size,
-        ).functional(session=session)
+        if getattr(tables, "is_nvfp4", False):
+            self.lookup = PreparedNvfp4EngramLookup(
+                tables.inputs[layer], lookup_output, metadata.live_counts[:1],
+                layer=layer, geometry=tables.geometry, barrier=barrier,
+                global_scale=float(tables.global_scale),
+            ).functional(session=session)
+        else:
+            self.lookup = PreparedEngramLookup(
+                tables.inputs[layer], lookup_output, metadata.live_counts[:1],
+                layer=layer, token_map=tables.token_map, geometry=tables.geometry,
+                session=session, name=name + ".lookup", barrier=barrier,
+                world_size=tables.shard.world_size,
+            ).functional(session=session)
 
         self.world_size = tables.shard.world_size
         self.local_cols = local_cols
@@ -3503,6 +4672,12 @@ class PreparedEngram:
                     session=session, name=name + ".projection", workspace=workspace, activation_mode="auto",
                     examples=examples, example_role="engram.projection",
                 ).functional(session=session)
+                if self.row_shard_indices is not None and self.shard_rows >= 256 and 2 * self.shard_rows == mix_tokens:
+                    self.projection_half = QuantizedProjection(
+                        gathered[: self.shard_rows], weights["projection_full"], projected[: self.shard_rows],
+                        session=session, name=name + ".projection_half", workspace=workspace, activation_mode="auto",
+                        examples=examples, example_role="engram.projection_half",
+                    ).functional(session=session)
             self.reduce = None
         else:
             self.projection = QuantizedProjection(
@@ -3569,16 +4744,76 @@ class PreparedEngram:
             )
             if want_fused_post and self.row_shard is not None and device.type == "cuda":
                 try:
-                    from b12x.norm.hyperconnection import _cute as _hc_cute
                     from b12x.norm.hyperconnection import _preparation as _hc_prep
 
-                    if getattr(_hc_cute, "supports_fused_post_engram_mix_blocks4", lambda: False)():
-                        _hc_prep.prepare_fused_post_engram_mix_blocks4(
-                            hidden_size=5120, has_mask=True, device=device, eps=float(self.eps)
+                    if (
+                        _b12x_cute_engram_fn(
+                            "fused_post_engram_mix_blocks4",
+                            streams=4,
+                            hidden_size=5120,
+                            dtype=torch.bfloat16,
+                            device=device,
                         )
+                        is not None
+                    ):
+                        prep_fn = _hc_prep.prepare_fused_post_engram_mix_blocks4
+                        prep_kwargs = {
+                            "hidden_size": 5120,
+                            "has_mask": True,
+                            "device": device,
+                            "eps": float(self.eps),
+                        }
+                        if "max_tokens" in inspect.signature(prep_fn).parameters:
+                            prep_kwargs["max_tokens"] = b4_rows
+                        prep_fn(**prep_kwargs)
                         self.supports_fused_post_mix_half = True
                 except Exception:
                     self.supports_fused_post_mix_half = False
+
+        self.use_cute_engram_mix = bool(
+            device.type == "cuda"
+            and _b12x_cute_engram_fn(
+                "engram_mix",
+                streams=4,
+                hidden_size=5120,
+                dtype=torch.bfloat16,
+                device=device,
+            )
+            is not None
+        )
+        if device.type == "cuda" and (
+            not self.use_cute_engram_mix
+            or (self.has_stream_dual_blocks4_mix and not self.use_cute_blocks4_mix)
+        ):
+            warm_flat = not self.use_cute_engram_mix
+            warm_blocks4 = bool(self.has_stream_dual_blocks4_mix and not self.use_cute_blocks4_mix)
+            eps_val = float(self.eps)
+
+            def _warm_triton_mix_fallbacks():
+                with torch.cuda.device(device):
+                    st = torch.empty((1, 4 * 5120), dtype=torch.bfloat16, device=device)
+                    nw = torch.empty((4 * 5120,), dtype=torch.float32, device=device)
+                    mk = torch.empty((1,), dtype=torch.bool, device=device)
+                    if warm_flat:
+                        pr = torch.empty((1, 5 * 5120), dtype=torch.bfloat16, device=device)
+                        for has_mask in (True, False):
+                            compiled = _engram_mix_flat_inplace_kernel.warmup(
+                                st, pr, nw, mk if has_mask else st, eps_val,
+                                HIDDEN=5120, STREAMS=4, TILE=256, HAS_MASK=has_mask,
+                                grid=(4,), num_warps=8,
+                            )
+                            compiled._init_handles()
+                    if warm_blocks4:
+                        blk = torch.empty((1, 6400), dtype=torch.bfloat16, device=device)
+                        for has_mask in (True, False):
+                            compiled = _engram_mix_blocks4_kernel.warmup(
+                                st, blk, blk, blk, blk, nw, mk if has_mask else st, st, eps_val,
+                                HIDDEN=5120, BLOCK_OUT=6400, STREAMS=4, TILE=256, HAS_MASK=has_mask,
+                                grid=(4,), num_warps=8,
+                            )
+                            compiled._init_handles()
+
+            register_finalizer(session, _warm_triton_mix_fallbacks)
 
     def enable_side(self, *, split: bool = False, stage1_only: bool = False, low_priority: bool = True):
         from hyperflare_recipes.components.side_streams import register
@@ -3607,6 +4842,16 @@ class PreparedEngram:
 
     def _run_lookup_only(self, anchor, count, gathered, barrier_input, barrier_output, local):
         lookup, wait = self.lookup, self.lookup.wait
+        if isinstance(lookup, PreparedNvfp4EngramLookup):
+            dst = local if self.compact_lookup else gathered
+            _lookup_nvfp4(
+                anchor, lookup.weights, lookup.scales, lookup.hashes, count, dst,
+                wait.timings.timestamps, wait.timings.frame, barrier_input, barrier_output,
+                wait.interval, wait.handle, lookup.table_rows, lookup.handle, lookup.global_scale,
+            )
+            if not self.compact_lookup:
+                torch.index_select(gathered, 1, self.columns, out=local)
+            return
         if self.compact_lookup:
             from ignition.components.engram import _lookup_compact
 
@@ -3733,7 +4978,18 @@ class PreparedEngram:
         ):
             return False
         lookup = self.lookup
-        if lookup is None or lookup.scales.dtype != torch.uint8 or lookup.scales.shape[-1] != 8:
+        if lookup is None or lookup.scales.dtype != torch.uint8:
+            return False
+        if isinstance(lookup, PreparedNvfp4EngramLookup):
+            return (
+                lookup.weights.dtype == torch.uint8
+                and lookup.weights.shape[-1] == ENGRAM_NVFP4_WEIGHT_BYTES
+                and lookup.scales.shape[-1] == ENGRAM_NVFP4_SCALE_BYTES
+                and math.isfinite(float(lookup.global_scale))
+                and float(lookup.global_scale) > 0.0
+                and int(lookup.hashes.shape[1]) == 24 // self.world_size
+            )
+        if lookup.scales.shape[-1] != 8:
             return False
         if isinstance(lookup, PreparedEngramLookup) and getattr(lookup, "plan", None) is None:
             return int(lookup.hashes.shape[1]) == 24 // self.world_size
@@ -3759,17 +5015,38 @@ class PreparedEngram:
             else (0, 0, 0)
         )
         ev_slot = self._lookup_ready_ev
+        is_nvfp4 = isinstance(lookup, PreparedNvfp4EngramLookup)
         if wait_ready:
             barrier_input, barrier_output = lookup.wait.operands(source)
             if stream_handle is not None:
                 ready_ev_h = ev_slot.handle if (record_ready_ev and ev_slot is not None) else -1
-                _engram_lookup_a2a_chunk_wait_on_stream(
+                if is_nvfp4:
+                    engram_lookup_a2a_chunk_nvfp4_wait_on_stream(
+                        source, lookup.weights, lookup.scales, lookup.hashes, count, rank_tensor,
+                        out, lookup.wait.timings.timestamps, lookup.wait.timings.frame,
+                        barrier_input, barrier_output, lookup.wait.interval, lookup.wait.handle, lookup.handle,
+                        int(begin), chunk_rows, a2a_st, int(self.half_tokens),
+                        int(self.world_size), local_heads, staged_heads, int(lookup.table_rows),
+                        strided_rank, stream_handle, float(lookup.global_scale),
+                        asym_r[0], asym_r[1], asym_r[2], ready_ev_h,
+                    )
+                else:
+                    _engram_lookup_a2a_chunk_wait_on_stream(
+                        source, lookup.weights, lookup.scales, lookup.hashes, count, rank_tensor,
+                        out, lookup.wait.timings.timestamps, lookup.wait.timings.frame,
+                        barrier_input, barrier_output, lookup.wait.interval, lookup.wait.handle, lookup.handle,
+                        int(begin), chunk_rows, a2a_st, int(self.half_tokens),
+                        int(self.world_size), local_heads, staged_heads, int(lookup.table_rows),
+                        strided_rank, stream_handle, asym_r[0], asym_r[1], asym_r[2], ready_ev_h,
+                    )
+            elif is_nvfp4:
+                engram_lookup_a2a_chunk_nvfp4_wait(
                     source, lookup.weights, lookup.scales, lookup.hashes, count, rank_tensor,
                     out, lookup.wait.timings.timestamps, lookup.wait.timings.frame,
                     barrier_input, barrier_output, lookup.wait.interval, lookup.wait.handle, lookup.handle,
                     int(begin), chunk_rows, a2a_st, int(self.half_tokens),
                     int(self.world_size), local_heads, staged_heads, int(lookup.table_rows),
-                    strided_rank, stream_handle, asym_r[0], asym_r[1], asym_r[2], ready_ev_h,
+                    strided_rank, float(lookup.global_scale), asym_r[0], asym_r[1], asym_r[2],
                 )
             else:
                 _engram_lookup_a2a_chunk_wait(
@@ -3782,12 +5059,21 @@ class PreparedEngram:
                 )
         else:
             wait_ev_h = ev_slot.handle if (wait_ready_ev and ev_slot is not None) else -1
-            _engram_lookup_a2a_chunk(
-                source, lookup.weights, lookup.scales, lookup.hashes, count, rank_tensor,
-                out, int(begin), chunk_rows, a2a_st, int(self.half_tokens),
-                int(self.world_size), local_heads, staged_heads, int(lookup.table_rows),
-                strided_rank, asym_r[0], asym_r[1], asym_r[2], wait_ev_h, extra_dep,
-            )
+            if is_nvfp4:
+                engram_lookup_a2a_chunk_nvfp4(
+                    source, lookup.weights, lookup.scales, lookup.hashes, count, rank_tensor,
+                    out, int(begin), chunk_rows, a2a_st, int(self.half_tokens),
+                    int(self.world_size), local_heads, staged_heads, int(lookup.table_rows),
+                    strided_rank, float(lookup.global_scale),
+                    asym_r[0], asym_r[1], asym_r[2], wait_ev_h, extra_dep,
+                )
+            else:
+                _engram_lookup_a2a_chunk(
+                    source, lookup.weights, lookup.scales, lookup.hashes, count, rank_tensor,
+                    out, int(begin), chunk_rows, a2a_st, int(self.half_tokens),
+                    int(self.world_size), local_heads, staged_heads, int(lookup.table_rows),
+                    strided_rank, asym_r[0], asym_r[1], asym_r[2], wait_ev_h, extra_dep,
+                )
         return out
 
     def prepare_all_to_all_chunk(self, local, begin, end):
@@ -4372,6 +5658,15 @@ class PreparedEngram:
             return tuple(blocks_out)
         return proj_out
 
+    def _run_gathered_projection(self, proj, tensor, *, proj_weight_chunks=None, rank_bufs=None):
+        if self.use_projection_gather:
+            if rank_bufs is not None:
+                return proj(tensor, rank_bufs=rank_bufs)
+            if proj_weight_chunks:
+                return proj(tensor, weight_chunks=proj_weight_chunks)
+            return proj(tensor, rank_bufs=self.gather_projection_rank_blocks())
+        return proj(tensor)
+
     def project_gathered(self, gathered_chunks, *, proj_weight_chunks=None, rank_bufs=None, prefetched_blk0=None):
         full = self.assemble_gathered(gathered_chunks)
         if self.has_packed_stream_block_projection and rank_bufs is None and not proj_weight_chunks:
@@ -4383,48 +5678,66 @@ class PreparedEngram:
             if isinstance(proj_b, tuple):
                 proj_b = torch.cat(proj_b, dim=1)
             return torch.cat((proj_a, proj_b), dim=0)
-        if self.use_projection_gather:
-            if rank_bufs is not None:
-                return self.projection(full, rank_bufs=rank_bufs)
-            if proj_weight_chunks:
-                return self.projection(full, weight_chunks=proj_weight_chunks)
-            return self.projection(full, rank_bufs=self.gather_projection_rank_blocks())
-        return self.projection(full)
+        return self._run_gathered_projection(
+            self.projection, full, proj_weight_chunks=proj_weight_chunks, rank_bufs=rank_bufs
+        )
+
+    def project_gathered_half(self, half_gathered, *, proj_weight_chunks=None, rank_bufs=None):
+        if self.projection_half is None:
+            raise RuntimeError("project_gathered_half requires a half-chunk Engram projection")
+        return self._run_gathered_projection(
+            self.projection_half, half_gathered, proj_weight_chunks=proj_weight_chunks, rank_bufs=rank_bufs
+        )
 
     def project(self, source, metadata):
         local = self.lookup_local(source, metadata)
         return self.projection(local)
 
-    def mix(self, source, projected, metadata):
+    def _run_flat_mix_inplace(self, source_2d, projected, mask):
+        plan_handle = 0 if self.mix_plan is None else int(getattr(self.mix_plan, "handle", 0))
+        use_cute = bool(getattr(self, "use_cute_engram_mix", True))
+        _engram_mix_inplace_op(
+            source_2d, projected, self.norm_weight, mask, float(self.eps), use_cute, plan_handle
+        )
+
+    def mix(self, source, projected, metadata, *, inplace: bool = False):
         mask = (metadata.positions >= 0) & (metadata.token_ids < 129280)
         if self.row_shard_indices is not None:
             mask = torch.index_select(mask, 0, self.row_shard_indices)
+        rows = source.shape[0]
         if isinstance(projected, tuple):
-            rows = source.shape[0]
             if (
                 len(projected) == 4
                 and projected[0].shape == (rows, 6400)
                 and source.numel() == rows * 4 * 5120
             ):
+                src_2d = source.view(rows, -1) if source.is_contiguous() else source.contiguous().view(rows, -1)
                 mixed = _engram_mix_blocks4(
-                    source.view(rows, -1),
+                    src_2d,
                     projected,
                     self.norm_weight,
                     mask,
                     eps=self.eps,
                     plan=self.mix_blocks4_plan,
                     use_cute=self.use_cute_blocks4_mix,
+                    inplace=inplace and source.is_contiguous(),
                 )
-                return mixed.view_as(source)
+                if inplace and source.is_contiguous() and mixed is src_2d:
+                    return source
+                return mixed.view_as(source) if source.is_contiguous() else mixed.reshape(source.shape)
             projected = torch.cat(projected, dim=1)
-        output = torch.empty_like(source)
+        if inplace and _can_flat_engram_mix_inplace(source, projected, self.norm_weight, mask):
+            self._run_flat_mix_inplace(source.view(rows, -1), projected, mask)
+            return source
+        src_2d = source.view(rows, -1) if source.is_contiguous() else source.contiguous().view(rows, -1)
+        output = torch.empty_like(source, memory_format=torch.contiguous_format)
         hyperconnection.run_engram_mix(
-            source.view(source.shape[0], -1), projected, self.norm_weight,
-            eps=self.eps, plan=self.mix_plan, out=output.view(source.shape[0], -1), token_mask=mask,
+            src_2d, projected, self.norm_weight,
+            eps=self.eps, plan=self.mix_plan, out=output.view(rows, -1), token_mask=mask,
         )
         return output
 
-    def mix_half(self, source, projected, metadata, half_idx):
+    def mix_half(self, source, projected, metadata, half_idx, *, inplace: bool = False):
         if self.row_shard_indices is None:
             raise ValueError("half-chunk Engram mixing requires row-sharded Engram")
         shard_rows = source.shape[0]
@@ -4433,21 +5746,30 @@ class PreparedEngram:
         mask = torch.index_select(mask, 0, self.row_shard_indices[sl])
         if isinstance(projected, tuple):
             if len(projected) == 4 and projected[0].shape == (shard_rows, 6400) and source.numel() == shard_rows * 4 * 5120:
+                src_2d = source.view(shard_rows, -1) if source.is_contiguous() else source.contiguous().view(shard_rows, -1)
                 mixed = _engram_mix_blocks4(
-                    source.view(shard_rows, -1), projected, self.norm_weight, mask,
+                    src_2d, projected, self.norm_weight, mask,
                     eps=self.eps, plan=self.mix_blocks4_plan, use_cute=self.use_cute_blocks4_mix,
+                    inplace=inplace and source.is_contiguous(),
                 )
-                return mixed.view_as(source)
+                if inplace and source.is_contiguous() and mixed is src_2d:
+                    return source
+                return mixed.view_as(source) if source.is_contiguous() else mixed.reshape(source.shape)
             projected = torch.cat(projected, dim=1)
-        output = torch.empty_like(source)
+        if inplace and _can_flat_engram_mix_inplace(source, projected, self.norm_weight, mask):
+            self._run_flat_mix_inplace(source.view(shard_rows, -1), projected, mask)
+            return source
+        src_2d = source.view(shard_rows, -1) if source.is_contiguous() else source.contiguous().view(shard_rows, -1)
+        output = torch.empty_like(source, memory_format=torch.contiguous_format)
         hyperconnection.run_engram_mix(
-            source.view(shard_rows, -1), projected, self.norm_weight,
+            src_2d, projected, self.norm_weight,
             eps=self.eps, plan=self.mix_plan, out=output.view(shard_rows, -1), token_mask=mask,
         )
         return output
 
     def mix_half_from_post(
-        self, mlp_out, prev_res, prev_post, prev_comb, projected, metadata, half_idx, *, fallback_post
+        self, mlp_out, prev_res, prev_post, prev_comb, projected, metadata, half_idx, *, fallback_post,
+        inplace: bool = False,
     ):
         """Fused ``incoming_post + mix_half`` via native b12x CuTe kernel when supported, else clean fallback."""
         if (
@@ -4468,6 +5790,32 @@ class PreparedEngram:
             sl = slice(0, shard_rows) if half_idx == 0 else slice(shard_rows, 2 * shard_rows)
             mask = (metadata.positions >= 0) & (metadata.token_ids < 129280)
             mask = torch.index_select(mask, 0, self.row_shard_indices[sl])
+            if (
+                inplace
+                and prev_res.is_contiguous()
+                and prev_res.dtype == torch.bfloat16
+                and mlp_out.is_contiguous()
+                and mlp_out.dtype == torch.bfloat16
+                and prev_post.is_contiguous()
+                and prev_comb.is_contiguous()
+                and self.norm_weight.is_contiguous()
+                and mask.is_contiguous()
+                and all(b.is_contiguous() and b.dtype == torch.bfloat16 for b in projected)
+                and _b12x_cute_engram_fn(
+                    "fused_post_engram_mix_blocks4",
+                    streams=4,
+                    hidden_size=5120,
+                    dtype=prev_res.dtype,
+                    device=prev_res.device,
+                )
+                is not None
+            ):
+                _fused_post_engram_mix_blocks4_inplace_op(
+                    mlp_out, prev_res, prev_post, prev_comb,
+                    projected[0], projected[1], projected[2], projected[3],
+                    self.norm_weight, mask, float(self.eps),
+                )
+                return prev_res
             output = torch.empty_like(prev_res)
             torch.ops.b12x.hyperconnection_fused_post_engram_mix_blocks4(
                 mlp_out, prev_res, prev_post, prev_comb,
@@ -4476,13 +5824,13 @@ class PreparedEngram:
             )
             return output
         out_half = fallback_post(mlp_out, prev_res, prev_post, prev_comb)
-        return self.mix_half(out_half, projected, metadata, half_idx)
+        return self.mix_half(out_half, projected, metadata, half_idx, inplace=inplace)
 
-    def __call__(self, source, metadata, *, projected=None, prefetched_blk0=None):
+    def __call__(self, source, metadata, *, projected=None, prefetched_blk0=None, inplace: bool = False):
         if projected is not None:
             if len(self.bounds) != 1:
                 raise ValueError("a precomputed Engram projection needs a single-chunk Engram layer")
-            return self.mix(source, projected, metadata)
+            return self.mix(source, projected, metadata, inplace=inplace)
         if self.use_all_gather:
             local = self.lookup_local(source, metadata)
             chunks = [
@@ -4490,24 +5838,39 @@ class PreparedEngram:
                 for (begin, end), part in zip(self.gather_bounds, self.gather_parts, strict=True)
             ]
             projected = self.project_gathered(chunks, prefetched_blk0=prefetched_blk0)
-            return self.mix(source, projected, metadata)
+            return self.mix(source, projected, metadata, inplace=inplace)
         if self.chunked:
             local_full = self.lookup_local(source, metadata)
-            parts = []
+            can_inplace = (
+                inplace
+                and source.is_contiguous()
+                and source.dtype == torch.bfloat16
+                and self.norm_weight.dtype == torch.float32
+                and self.norm_weight.is_contiguous()
+            )
+            parts = None if can_inplace else []
             for begin, end in self.bounds:
                 sub = local_full[begin:end]
                 p = self.projection(sub)
                 if self.sharded:
                     p = self.reduce(p.view(-1, 5120)).view(end - begin, 25600)
                 mask = (metadata.positions[begin:end] >= 0) & (metadata.token_ids[begin:end] < 129280)
-                out_c = torch.empty_like(source[begin:end])
-                hyperconnection.run_engram_mix(
-                    source[begin:end].view(end - begin, -1), p, self.norm_weight,
-                    eps=self.eps, plan=self.mix_plan, out=out_c.view(end - begin, -1), token_mask=mask,
-                )
-                parts.append(out_c)
-            return torch.cat(parts, dim=0)
+                if can_inplace and _can_flat_engram_mix_inplace(source[begin:end], p, self.norm_weight, mask):
+                    self._run_flat_mix_inplace(source[begin:end].view(end - begin, -1), p, mask)
+                else:
+                    src_c = source[begin:end]
+                    src_c_2d = src_c.view(end - begin, -1) if src_c.is_contiguous() else src_c.contiguous().view(end - begin, -1)
+                    out_c = torch.empty_like(src_c, memory_format=torch.contiguous_format)
+                    hyperconnection.run_engram_mix(
+                        src_c_2d, p, self.norm_weight,
+                        eps=self.eps, plan=self.mix_plan, out=out_c.view(end - begin, -1), token_mask=mask,
+                    )
+                    if parts is None:
+                        src_c.copy_(out_c)
+                    else:
+                        parts.append(out_c)
+            return source if parts is None else torch.cat(parts, dim=0)
         projected = self.project(source, metadata)
         if self.sharded:
             projected = self.reduce(projected.view(-1, 5120)).view(source.shape[0], 25600)
-        return self.mix(source, projected, metadata)
+        return self.mix(source, projected, metadata, inplace=inplace)

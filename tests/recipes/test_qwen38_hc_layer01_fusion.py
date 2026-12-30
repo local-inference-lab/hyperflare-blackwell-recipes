@@ -130,19 +130,20 @@ def test_call_from_embed_mxfp8_requires_broadcast_warmup():
         )
 
 
-def test_embed_down_weff_caches_once_on_immutable_module(monkeypatch):
+@pytest.mark.parametrize("hidden,lowrank", [(2048, 256), (2560, 320)])
+def test_embed_down_weff_caches_once_on_immutable_module(monkeypatch, hidden, lowrank):
     import hyperflare_recipes.recipes.qwen38.hyperconnection as hc_mod
 
     monkeypatch.setattr(hc_mod, "persistent_copy", lambda t: t.clone())
     monkeypatch.setattr(hc_mod, "persistent_zeros", lambda shape, dtype, device: torch.zeros(shape, dtype=dtype, device=device))
 
-    hidden = 2048
+    down_rows = lowrank + 4
     mod = torch.nn.Module()
     mod.hidden_size = hidden
     mod.hc_norm = SimpleNamespace(weight=torch.full((4 * hidden,), 0.25, dtype=torch.float32))
     mod.input_mix_weight_down = torch.nn.Module()
     mod.input_mix_weight_down.weight = torch.nn.Parameter(
-        torch.randn((256, 4 * hidden), dtype=torch.bfloat16), requires_grad=False
+        torch.randn((lowrank, 4 * hidden), dtype=torch.bfloat16), requires_grad=False
     )
     mod.block_inject_weight = torch.nn.Module()
     mod.block_inject_weight.weight = torch.nn.Parameter(
@@ -152,17 +153,18 @@ def test_embed_down_weff_caches_once_on_immutable_module(monkeypatch):
     w1 = hc_mod.embed_down_weff(mod)
     w2 = hc_mod.embed_down_weff(mod)
     assert w1 is w2
-    assert tuple(w1.shape) == (260, hidden)
+    assert tuple(w1.shape) == (down_rows, hidden)
     assert w1.dtype == torch.bfloat16
 
     expected = (
-        hc_mod.packed_down_projection(mod)[:260].float().view(260, 4, hidden)
+        hc_mod.packed_down_projection(mod)[:down_rows].float().view(down_rows, 4, hidden)
         * hc_mod.normalization_gain(mod).view(1, 4, hidden)
     ).sum(dim=1).to(torch.bfloat16).contiguous()
     assert torch.equal(w1, expected)
 
 
-def test_component_layer01_prepare_and_runtime_wiring(monkeypatch):
+@pytest.mark.parametrize("hidden,lowrank", [(2048, 256), (2560, 320)])
+def test_component_layer01_prepare_and_runtime_wiring(monkeypatch, hidden, lowrank):
     import hyperflare_recipes.components.hyperconnection_combine as combine_mod
     import hyperflare_recipes.components.hyperconnection_gate as gate_mod
     import hyperflare_recipes.recipes.qwen38.hyperconnection as hc_mod
@@ -172,17 +174,21 @@ def test_component_layer01_prepare_and_runtime_wiring(monkeypatch):
     monkeypatch.setattr(hc_mod, "persistent_copy", lambda t: t.clone())
     monkeypatch.setattr(hc_mod, "persistent_zeros", lambda shape, dtype, device: torch.zeros(shape, dtype=dtype, device=device))
 
-    tokens, hidden = 512, 2048
-    assert supports_sm121_hc_mxfp8_layer01(tokens, hidden, 256, torch.device("cpu"))
+    tokens = 512 if (hidden, lowrank) == (2048, 256) else 2048
+    assert supports_sm121_hc_mxfp8_layer01(512, 2048, 256, torch.device("cpu"))
+    assert supports_sm121_hc_mxfp8_layer01(2048, 2560, 320, torch.device("cpu"))
+    assert supports_sm121_hc_mxfp8_layer01(4096, 2560, 320, torch.device("cpu"))
+    assert not supports_sm121_hc_mxfp8_layer01(512, 2560, 320, torch.device("cpu"))
+    assert not supports_sm121_hc_mxfp8_layer01(1024, 2560, 320, torch.device("cpu"))
     assert not supports_sm121_hc_mxfp8_layer01(tokens, 2560, 256, torch.device("cpu"))
-    assert not supports_sm121_hc_mxfp8_layer01(tokens, hidden, 320, torch.device("cpu"))
-    assert not supports_sm121_hc_mxfp8_layer01(256, hidden, 256, torch.device("cpu"))
+    assert not supports_sm121_hc_mxfp8_layer01(tokens, 2048, 320, torch.device("cpu"))
+    assert not supports_sm121_hc_mxfp8_layer01(256, hidden, lowrank, torch.device("cpu"))
 
     mod = torch.nn.Module()
     mod.hidden_size = hidden
     mod.hc_norm = SimpleNamespace(weight=torch.zeros((4 * hidden,), dtype=torch.float32))
     mod.input_mix_weight_down = torch.nn.Module()
-    mod.input_mix_weight_down.weight = torch.nn.Parameter(torch.zeros((256, 4 * hidden), dtype=torch.bfloat16), requires_grad=False)
+    mod.input_mix_weight_down.weight = torch.nn.Parameter(torch.zeros((lowrank, 4 * hidden), dtype=torch.bfloat16), requires_grad=False)
     mod.block_inject_weight = torch.nn.Module()
     mod.block_inject_weight.weight = torch.nn.Parameter(torch.zeros((4, 4 * hidden), dtype=torch.bfloat16), requires_grad=False)
 
@@ -198,7 +204,7 @@ def test_component_layer01_prepare_and_runtime_wiring(monkeypatch):
     hc_obj._module = mod
     hc_obj.tokens = tokens
     hc_obj.hidden_size = hidden
-    hc_obj.lowrank = 256
+    hc_obj.lowrank = lowrank
     hc_obj.eps = 1e-6
     hc_obj.norm_gain = hc_mod.normalization_gain(mod)
     hc_obj.injection = torch.zeros((tokens, 4), dtype=torch.bfloat16)
@@ -234,11 +240,17 @@ def test_component_layer01_prepare_and_runtime_wiring(monkeypatch):
     ple_obj._gate_options = {}
     ple_obj._run_convolve = lambda norm, meta, parts: "conv"
 
-    monkeypatch.setattr(combine_mod, "warmup_ple_combine_down_no_norm", lambda *_a, **_kw: ("ple_spec",))
+    ple_warmup_kwargs: list[dict] = []
+    monkeypatch.setattr(
+        combine_mod,
+        "warmup_ple_combine_down_no_norm",
+        lambda *_a, **kw: (ple_warmup_kwargs.append(kw), ("ple_spec",))[1],
+    )
     monkeypatch.setattr(combine_mod, "launch_ple_combine_down_no_norm", lambda *a, spec: ("out1", "ir1", "bn1", "inj1"))
     monkeypatch.setattr(torch.library, "wrap_triton", lambda _fn: { (1, 1, 1): lambda *_a, **_kw: None })
 
     assert ple_obj.prepare_residual_down_mix(hc_obj) is True
+    assert ple_warmup_kwargs == [{"eps": 1e-6, "device": torch.device("cpu"), "lowrank": lowrank}]
     assert ple_obj.has_residual_down_mix is True
     meta = ple_mod.PLEMetadata(
         token_ids=torch.zeros((tokens,), dtype=torch.int32),
@@ -500,3 +512,220 @@ def test_prepared_decoder_layer01_wiring_with_real_ple_metadata_and_fail_closed(
     flags["ple_down_ok"] = False
     with pytest.raises(RuntimeError, match="layer1: gate.outputs_mxfp8 requires ple.prepare_residual_down_mix"):
         _build()
+
+
+def test_ple_combine_down_stage_selection_respects_smem_limits(monkeypatch):
+    import hyperflare_recipes.components.hyperconnection_combine as combine_mod
+
+    # R=320 selects BM=16 so num_stages=3 fits inside 99 KiB (SM120/SM121) without register spills;
+    # both R=256 and R=320 try (3, 2) with automatic shared-memory fallback.
+    assert combine_mod._ple_combine_down_block_m(320) == 16
+    assert combine_mod._ple_combine_down_block_m(256) == 32
+    assert combine_mod._ple_combine_down_stage_candidates(320, 101376) == (3, 2)
+    assert combine_mod._ple_combine_down_stage_candidates(256, 101376) == (3, 2)
+    # 228 KiB (SM103): both R=256 and R=320 keep num_stages=3 first.
+    assert combine_mod._ple_combine_down_stage_candidates(320, 232448) == (3, 2)
+    assert combine_mod._ple_combine_down_stage_candidates(256, None) == (3, 2)
+
+    tokens, hidden = 64, 2560
+    gain = torch.ones((4 * hidden,), dtype=torch.float32)
+    dw_320 = torch.zeros((336, 4 * hidden), dtype=torch.bfloat16)
+    dw_256 = torch.zeros((272, 4 * hidden), dtype=torch.bfloat16)
+    dev = torch.device("cpu")
+
+    def _run_warmup(*, lowrank: int, dw: torch.Tensor, hw_smem: int, shared_by_stage: dict[int, int], init_fail_stages=()):
+        attempts: list[int] = []
+
+        def fake_warmup(kernel_fn, _args, _grid, *, num_warps, num_stages, **opts):
+            if kernel_fn is combine_mod._ple_combine_down_factored_split4_kernel:
+                attempts.append(int(num_stages))
+                shared = shared_by_stage[int(num_stages)]
+
+                def _init_handles():
+                    if int(num_stages) in init_fail_stages:
+                        raise combine_mod._TritonOutOfResources(shared, hw_smem, "shared memory")
+
+                return SimpleNamespace(
+                    metadata=SimpleNamespace(shared=shared, num_warps=num_warps, num_stages=num_stages),
+                    _init_handles=_init_handles,
+                )
+            return SimpleNamespace(metadata=SimpleNamespace(shared=0))
+
+        monkeypatch.setattr(combine_mod, "_device_max_shared_memory_optin", lambda _d: hw_smem)
+        monkeypatch.setattr(combine_mod, "warmup_triton", fake_warmup)
+        spec = combine_mod.warmup_ple_combine_down_no_norm(
+            tokens, hidden, gain, dw, eps=1e-6, device=dev, lowrank=lowrank
+        )
+        return spec, attempts
+
+    # Case 1: SM120/SM121 (101,376 B) + R=320 uses BM=16 and fits num_stages=3 (96,768 B <= 101,376 B).
+    spec, attempts = _run_warmup(lowrank=320, dw=dw_320, hw_smem=101376, shared_by_stage={3: 96768, 2: 49408})
+    assert attempts == [3]
+    assert spec[1]["BM"] == 16
+    assert spec[5] == 3
+
+    # Case 1b: SM120/SM121 + R=320 falls back 3 -> 2 if a compiler build exceeds hw_smem at stages=3.
+    spec, attempts = _run_warmup(lowrank=320, dw=dw_320, hw_smem=101376, shared_by_stage={3: 105472, 2: 49408})
+    assert attempts == [3, 2]
+    assert spec[1]["BM"] == 16
+    assert spec[5] == 2
+
+    # Case 2: SM120/SM121 (101,376 B) + R=256 keeps num_stages=3 when it fits (90,624 B).
+    spec, attempts = _run_warmup(lowrank=256, dw=dw_256, hw_smem=101376, shared_by_stage={3: 90624, 2: 45312})
+    assert attempts == [3]
+    assert spec[5] == 3
+
+    # Case 3: SM120/SM121 + R=256 falls back 3 -> 2 when metadata.shared exceeds hw_smem.
+    spec, attempts = _run_warmup(lowrank=256, dw=dw_256, hw_smem=101376, shared_by_stage={3: 111104, 2: 45312})
+    assert attempts == [3, 2]
+    assert spec[5] == 2
+
+    # Case 4: Fallback 3 -> 2 when _init_handles() raises OutOfResources.
+    spec, attempts = _run_warmup(
+        lowrank=256, dw=dw_256, hw_smem=101376, shared_by_stage={3: 90624, 2: 45312}, init_fail_stages=(3,)
+    )
+    assert attempts == [3, 2]
+    assert spec[5] == 2
+
+    # Case 5: SM103 (232,448 B) + R=320 (BM=16) keeps num_stages=3 (96,768 B <= 232,448 B).
+    spec, attempts = _run_warmup(lowrank=320, dw=dw_320, hw_smem=232448, shared_by_stage={3: 96768, 2: 49408})
+    assert attempts == [3]
+    assert spec[5] == 3
+
+    # Case 6: Fail closed with OutOfResources if every candidate stage exceeds hw_smem.
+    with pytest.raises(combine_mod._TritonOutOfResources):
+        _run_warmup(lowrank=320, dw=dw_320, hw_smem=49152, shared_by_stage={3: 111104, 2: 57600})
+
+
+def test_ple_combine_down_launcher_dispatches_stage_wrapper_and_validates_spec(monkeypatch):
+    import hyperflare_recipes.components.hyperconnection_combine as combine_mod
+
+    hidden, tokens = 2560, 64
+    res = torch.zeros((tokens, 4 * hidden), dtype=torch.bfloat16)
+    cnv = torch.zeros_like(res)
+    val = torch.zeros((tokens, hidden), dtype=torch.bfloat16)
+    sg = torch.zeros((tokens, 4), dtype=torch.bfloat16)
+    gain = torch.ones((4 * hidden,), dtype=torch.float32)
+    dw = torch.zeros((336, 4 * hidden), dtype=torch.bfloat16)
+
+    dispatched: list[object] = []
+
+    def fake_wrap(kernel):
+        dispatched.append(kernel)
+        return { (8, 1, 1): lambda *_a, **_kw: None, (2, 1, 1): lambda *_a, **_kw: None }
+
+    monkeypatch.setattr(torch.library, "wrap_triton", fake_wrap)
+
+    cn_opts = {"EPS": 1e-6, "H": hidden, "S": 4, "DOWN_ROWS": 336, "OUT_ROWS": 324, "R": 320, "BM": 32, "BK": 64, "CHECK_M": False}
+    red_opts = {"OUT_ROWS": 324, "R": 320, "S": 4, "HAS_NEXT_INJ": True, "BM": 32}
+
+    # 6-tuple with stages=2 dispatches _ple_combine_down_factored_split4_s2
+    dispatched.clear()
+    launch_ple_combine_down_no_norm(res, cnv, val, sg, gain, dw, spec=((8, 1, 1), cn_opts, (2, 1, 1), red_opts, tokens, 2))
+    assert dispatched[0] is combine_mod._ple_combine_down_factored_split4_s2
+
+    # 6-tuple with stages=3 dispatches _ple_combine_down_factored_split4
+    dispatched.clear()
+    launch_ple_combine_down_no_norm(res, cnv, val, sg, gain, dw, spec=((8, 1, 1), cn_opts, (2, 1, 1), red_opts, tokens, 3))
+    assert dispatched[0] is combine_mod._ple_combine_down_factored_split4
+
+    # Legacy 5-tuple with R=320, BM=32 defaults safely to stages=2 wrapper
+    dispatched.clear()
+    launch_ple_combine_down_no_norm(res, cnv, val, sg, gain, dw, spec=((8, 1, 1), cn_opts, (2, 1, 1), red_opts, tokens))
+    assert dispatched[0] is combine_mod._ple_combine_down_factored_split4_s2
+
+    # Legacy 5-tuple with R=320, BM=16 defaults to stages=3 wrapper
+    cn_opts_bm16 = {**cn_opts, "BM": 16}
+    dispatched.clear()
+    launch_ple_combine_down_no_norm(res, cnv, val, sg, gain, dw, spec=((8, 1, 1), cn_opts_bm16, (2, 1, 1), red_opts, tokens))
+    assert dispatched[0] is combine_mod._ple_combine_down_factored_split4
+
+    # Invalid stages or spec length fail closed
+    with pytest.raises(ValueError, match="num_stages"):
+        launch_ple_combine_down_no_norm(res, cnv, val, sg, gain, dw, spec=((8, 1, 1), cn_opts, (2, 1, 1), red_opts, tokens, 4))
+    with pytest.raises(ValueError, match="5- or 6-element spec"):
+        launch_ple_combine_down_no_norm(res, cnv, val, sg, gain, dw, spec=((8, 1, 1), cn_opts, (2, 1, 1), red_opts))  # type: ignore[arg-type]
+
+
+def test_ple_combine_down_r320_bm16_sm120_ptx_zero_spills():
+    import os
+    import pathlib
+    import re
+    import shutil
+    import subprocess
+    import tempfile
+    import triton
+    from triton.backends.compiler import GPUTarget
+    from triton.compiler import ASTSource, compile as triton_compile
+    import hyperflare_recipes.components.hyperconnection_combine as combine_mod
+
+    if os.environ.get("TRITON_INTERPRET") == "1":
+        pytest.skip("SM120 PTX compilation check requires Triton JIT compiler")
+
+    bm = combine_mod._ple_combine_down_block_m(320)
+    assert bm == 16
+    ptxas = shutil.which("ptxas-blackwell")
+    if ptxas is None:
+        candidate = (
+            pathlib.Path(triton.__file__).resolve().parent
+            / "backends"
+            / "nvidia"
+            / "bin"
+            / "ptxas-blackwell"
+        )
+        if candidate.is_file():
+            ptxas = str(candidate)
+    assert ptxas is not None, "ptxas-blackwell binary not found"
+    sig = {
+        "RESIDUAL": "*bf16",
+        "CONVOLVED": "*bf16",
+        "VALUE": "*bf16",
+        "SIG_GATE": "*bf16",
+        "GAIN": "*fp32",
+        "DOWN_W": "*bf16",
+        "OUT": "*bf16",
+        "INV_RMS": "*fp32",
+        "PARTIAL": "*fp32",
+        "ROWS": "i32",
+    }
+    attrs = {(i,): [["tt.divisibility", 16]] for i in range(9)}
+    for num_stages in (3, 2):
+        compiled = triton_compile(
+            ASTSource(
+                fn=combine_mod._ple_combine_down_factored_split4_kernel,
+                signature=sig,
+                constexprs={
+                    "EPS": 1e-6,
+                    "H": 2560,
+                    "S": 4,
+                    "DOWN_ROWS": 336,
+                    "OUT_ROWS": 324,
+                    "BM": bm,
+                    "BK": 64,
+                    "CHECK_M": False,
+                    "R": 320,
+                },
+                attrs=attrs,
+            ),
+            target=GPUTarget("cuda", 120, 32),
+            options={"num_warps": 4, "num_stages": num_stages},
+        )
+        assert int(compiled.metadata.shared) <= 101376, compiled.metadata.shared
+        ptx = compiled.asm["ptx"]
+        assert "ld.local" not in ptx and "st.local" not in ptx
+        with tempfile.NamedTemporaryFile(suffix=".ptx", mode="w") as tf:
+            tf.write(ptx)
+            tf.flush()
+            res = subprocess.run(
+                [ptxas, "-v", "-arch=sm_120a", tf.name, "-o", "/dev/null"],
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+        assert res.returncode == 0, res.stderr
+        match = re.search(
+            r"(\d+) bytes stack frame, (\d+) bytes spill stores, (\d+) bytes spill loads",
+            res.stderr,
+        )
+        assert match is not None, res.stderr
+        assert tuple(int(g) for g in match.groups()) == (0, 0, 0), res.stderr

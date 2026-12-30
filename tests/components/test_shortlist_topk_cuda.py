@@ -369,7 +369,7 @@ class _ShortlistTopKRunner:
 @torch.no_grad()
 def test_shortlist_topk_sm_relative_stage1_parity_aot_and_cuda_graph(monkeypatch):
     """Verify SM-relative Stage 1 schedules match FP32 reference, 170-SM baseline, AOT compile, and CUDAGraph replay."""
-    from b12x._lib.utils.device import get_active_sm_count, limit_active_sm_count
+    from b12x.preparation import get_active_sm_count, limit_active_sm_count
     from hyperflare_recipes.components import shortlist_topk as stk
     from hyperflare_recipes.components.shortlist_topk import (
         _plan_stage1,

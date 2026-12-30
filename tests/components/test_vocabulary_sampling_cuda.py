@@ -1464,3 +1464,149 @@ def test_greedy_draft_functional_run_step_penalties_grammar_and_invalid_cudagrap
         graph.reset()
 
 
+@pytest.mark.parametrize("vocab", [512, 8192])
+@pytest.mark.parametrize("deferred", [False, True])
+def test_fused_summary_raw_lse_parity_and_logprob_gate(vocab: int, deferred: bool):
+    from hyperflare_recipes.components.vocabulary_sampling import NORM_STATS_WORDS
+
+    device = torch.device("cuda")
+    batch, width = 3, 2
+    gen = torch.Generator(device="cpu").manual_seed(777 + vocab + int(deferred))
+    logits = (torch.randn((batch, width, vocab), generator=gen, dtype=torch.float32) * 1.5).to(device)
+    state = DeviceRequestState.allocate(device, vocab_size=vocab, capacity=4)
+    state.status.fill_(RUNNING)
+    state.generation.fill_(1)
+    state.parameters.copy_(torch.tensor([0.8, 1.0, 0.0, 1.0, 0.0, 0.0], device=device))
+    state.top_k.fill_(-1)
+    slots = torch.tensor([0, 1, 2], dtype=torch.int32, device=device)
+    gens = torch.tensor([1, 1, 1], dtype=torch.int64, device=device)
+    # Row 2 is inactive (live=2 < batch=3); row 0 is truncated by token_limits to width=1.
+    live = torch.tensor([2], dtype=torch.int32, device=device)
+    token_limits = torch.tensor([1, 2, 2], dtype=torch.int32, device=device)
+    logprob_req = torch.tensor([1, 0, 1, 0], dtype=torch.int32, device=device)
+
+    results = {}
+    for fused in (False, True):
+        probs = torch.empty_like(logits)
+        valid = torch.empty((batch, width), dtype=torch.bool, device=device)
+        raw_lse = torch.full((batch, width), -123.0, dtype=torch.float32, device=device)
+        norm_stats = (
+            torch.full((batch, width, NORM_STATS_WORDS), -77.0, dtype=torch.float32, device=device)
+            if deferred
+            else None
+        )
+        op = PreparedVocabularySoftmax(
+            logits, probs, valid, state, slots, gens, live, None,
+            start=0, runtime=None, session=None, coordinator=None,
+            name=f"raw_lse_v{vocab}_d{int(deferred)}_f{int(fused)}",
+            norm_stats=norm_stats, token_limits=token_limits,
+            raw_lse=raw_lse, logprob_requested=logprob_req, fused_summary=fused,
+        )
+        assert op.fused_summary is fused
+        assert op.block == 512
+        if vocab == 512:
+            assert op.blocks == 1
+        else:
+            assert op.blocks > 1
+        op.prepare()
+        op()
+        torch.cuda.synchronize()
+        results[fused] = (
+            probs.clone(),
+            valid.clone(),
+            raw_lse.clone(),
+            None if norm_stats is None else norm_stats.clone(),
+        )
+        if fused:
+            g = torch.cuda.CUDAGraph()
+            with torch.cuda.graph(g):
+                op()
+            try:
+                for _ in range(3):
+                    probs.zero_()
+                    raw_lse.fill_(-99.0)
+                    if norm_stats is not None:
+                        norm_stats.fill_(-55.0)
+                    g.replay()
+                torch.cuda.synchronize()
+                if not deferred:
+                    torch.testing.assert_close(probs, results[True][0], rtol=0.0, atol=0.0)
+                else:
+                    torch.testing.assert_close(norm_stats, results[True][3], rtol=0.0, atol=0.0)
+                torch.testing.assert_close(raw_lse, results[True][2], rtol=0.0, atol=0.0)
+            finally:
+                g.reset()
+
+    if not deferred:
+        torch.testing.assert_close(results[True][0], results[False][0], rtol=1e-5, atol=1e-5)
+    else:
+        torch.testing.assert_close(results[True][3], results[False][3], rtol=1e-5, atol=1e-5)
+    assert torch.equal(results[True][1], results[False][1])
+    torch.testing.assert_close(results[True][2], results[False][2], rtol=1e-5, atol=1e-5)
+    # Row 0 col 0 requested logprobs -> exact logsumexp; Row 0 col 1 limit-truncated -> 0.0.
+    expected_lse0 = torch.logsumexp(logits[0, 0].float(), dim=-1)
+    torch.testing.assert_close(results[True][2][0, 0], expected_lse0, rtol=1e-5, atol=1e-5)
+    assert results[True][2][0, 1].item() == 0.0
+    # Row 1 not requested -> 0.0; Row 2 inactive -> 0.0.
+    assert torch.equal(results[True][2][1], torch.zeros((width,), dtype=torch.float32, device=device))
+    assert torch.equal(results[True][2][2], torch.zeros((width,), dtype=torch.float32, device=device))
+
+
+@pytest.mark.parametrize("deferred", [False, True])
+def test_fused_summary_raw_lse_blocks_gt_512_parity(deferred: bool):
+    """Exercise multi-chunk BLOCKS > 512 RawPartials reduction in fused _score_tiles."""
+    from hyperflare_recipes.components.vocabulary_sampling import NORM_STATS_WORDS
+
+    device = torch.device("cuda")
+    batch, width, vocab = 1, 1, 135168
+    gen = torch.Generator(device="cpu").manual_seed(999 + int(deferred))
+    logits = (torch.randn((batch, width, vocab), generator=gen, dtype=torch.float32) * 1.25).to(device)
+    state = DeviceRequestState.allocate(device, vocab_size=vocab, capacity=2)
+    state.status.fill_(RUNNING)
+    state.generation.fill_(1)
+    state.parameters.copy_(torch.tensor([0.9, 1.0, 0.0, 1.0, 0.0, 0.0], device=device))
+    state.top_k.fill_(-1)
+    slots = torch.tensor([0], dtype=torch.int32, device=device)
+    gens = torch.tensor([1], dtype=torch.int64, device=device)
+    live = torch.tensor([1], dtype=torch.int32, device=device)
+    logprob_req = torch.tensor([1, 0], dtype=torch.int32, device=device)
+
+    results = {}
+    for fused in (False, True):
+        probs = torch.empty_like(logits)
+        valid = torch.empty((batch, width), dtype=torch.bool, device=device)
+        raw_lse = torch.full((batch, width), -123.0, dtype=torch.float32, device=device)
+        norm_stats = (
+            torch.full((batch, width, NORM_STATS_WORDS), -77.0, dtype=torch.float32, device=device)
+            if deferred
+            else None
+        )
+        op = PreparedVocabularySoftmax(
+            logits, probs, valid, state, slots, gens, live, None,
+            start=0, runtime=None, session=None, coordinator=None,
+            name=f"raw_lse_gt512_d{int(deferred)}_f{int(fused)}",
+            norm_stats=norm_stats, raw_lse=raw_lse, logprob_requested=logprob_req,
+            fused_summary=fused,
+        )
+        assert op.fused_summary is fused
+        assert op.blocks == 528 and op.blocks > 512
+        op.prepare()
+        op()
+        torch.cuda.synchronize()
+        results[fused] = (
+            probs.clone(),
+            valid.clone(),
+            raw_lse.clone(),
+            None if norm_stats is None else norm_stats.clone(),
+        )
+
+    if not deferred:
+        torch.testing.assert_close(results[True][0], results[False][0], rtol=1e-5, atol=1e-5)
+    else:
+        torch.testing.assert_close(results[True][3], results[False][3], rtol=1e-5, atol=1e-5)
+    assert torch.equal(results[True][1], results[False][1])
+    torch.testing.assert_close(results[True][2], results[False][2], rtol=1e-5, atol=1e-5)
+    expected_lse = torch.logsumexp(logits[0, 0].float(), dim=-1)
+    torch.testing.assert_close(results[True][2][0, 0], expected_lse, rtol=1e-5, atol=1e-5)
+
+

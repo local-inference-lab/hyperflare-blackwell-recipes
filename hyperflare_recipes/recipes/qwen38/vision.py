@@ -62,6 +62,7 @@ class VisionScratch:
         hidden_size: int = 1152,
         num_heads: int = 16,
         intermediate_size: int = 4304,
+        buffers=None,
     ) -> VisionScratch:
         if patches <= 0 or patches % 4:
             raise ValueError("vision patch capacity must be positive and divisible by four")
@@ -70,6 +71,8 @@ class VisionScratch:
             raise ValueError("vision scratch requires positive widths and head count dividing hidden_size")
         head_dim = hidden_size // num_heads
         def zeros(*shape):
+            if buffers is not None:
+                return buffers.zeros(shape, torch.bfloat16)
             return torch.zeros(shape, device=device, dtype=torch.bfloat16)
         hidden, projected = (zeros(patches, hidden_size) for _ in range(2))
         query, key, value = (zeros(patches, num_heads, head_dim) for _ in range(3))

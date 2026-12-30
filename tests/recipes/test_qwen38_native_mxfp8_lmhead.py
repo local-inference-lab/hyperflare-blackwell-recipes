@@ -687,12 +687,14 @@ def test_inspect_replacement_tracks_mxfp8_lm_head_and_device_bytes(tmp_path):
     assert csf_inspected.scale_compressed_device_bytes["csf"] == expected_device - csf_inspected.expansion_bytes
 
     # Verify Recipe.weights_bytes does not double-count expansion_bytes and reflects VRAM savings across TP1/2/4.
+    embedding = QWEN38_GEOMETRY.vocab_size * QWEN38_GEOMETRY.hidden_size * 2
+    sharded = expected_device - embedding
+    router_pad_q38 = QWEN38_GEOMETRY.num_hidden_layers * 15 * QWEN38_GEOMETRY.hidden_size * 2
     for world_size in (1, 2, 4):
         default_q38 = RECIPE.weights_bytes(csf_inspected, world_size)
         base_q38 = RECIPE.weights_bytes(csf_base, world_size)
         assert default_q38 < base_q38
-        router_pad_q38 = QWEN38_GEOMETRY.num_hidden_layers * 15 * QWEN38_GEOMETRY.hidden_size * 2
-        expected_q38_default = -(-(expected_device + csf_inspected.expansion_bytes) // world_size) + router_pad_q38
+        expected_q38_default = -(-(sharded + csf_inspected.expansion_bytes) // world_size) + embedding + router_pad_q38
         assert default_q38 == expected_q38_default
 
         csf_params = replace(
@@ -702,7 +704,7 @@ def test_inspect_replacement_tracks_mxfp8_lm_head_and_device_bytes(tmp_path):
         csf_q38 = RECIPE.weights_bytes(csf_inspected, world_size, csf_params)
         base_csf_q38 = RECIPE.weights_bytes(csf_base, world_size, csf_params)
         assert csf_q38 < base_csf_q38
-        assert csf_q38 == -(-(expected_device) // world_size) + router_pad_q38
+        assert csf_q38 == -(-sharded // world_size) + embedding + router_pad_q38
 
         # --online-mxfp8 --online-mxfp8-scope all must not double-subtract lm_head savings
         # when checkpoint.mxfp8_lm_head is already True.

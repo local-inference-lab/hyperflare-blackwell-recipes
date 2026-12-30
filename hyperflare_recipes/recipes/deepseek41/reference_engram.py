@@ -51,7 +51,7 @@ def _publish_engram_split4(
 ) -> None:
     from hyperflare_recipes.components.sm103_swizzle_kernel import prepare as prepare_swizzle
 
-    prepare_swizzle().launch_publish_engram_split4(
+    prepare_swizzle(device=hashes.device).launch_publish_engram_split4(
         hashes, req0, req1, req2, req3, mb0, mb1, mb2, mb3,
         valid0, valid1, sequence, row_start_l0_p1, row_start_l1_p1,
     )
@@ -341,7 +341,7 @@ class ReferenceEngramDelivery:
                     and p_l1[1].head_start == 12 and p_l1[1].head_end == 24):
                 from hyperflare_recipes.components.sm103_swizzle_kernel import prepare as prepare_swizzle
 
-                prepare_swizzle()
+                prepare_swizzle(device=device)
                 self._fast_split4 = True
 
     @property

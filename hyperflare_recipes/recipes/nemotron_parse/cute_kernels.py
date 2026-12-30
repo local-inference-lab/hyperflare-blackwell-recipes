@@ -27,6 +27,7 @@ from b12x._lib.intrinsics.conversion import (
 )
 from b12x._lib.intrinsics.math import fabs_f32, fmax_f32
 from b12x._lib.intrinsics.memory import (
+    ld_global_cs_v4_u32,
     ld_global_nc_v4_u32,
     ld_global_v4_u32,
     st_global_f32,
@@ -43,6 +44,8 @@ from b12x.quantization.mxfp8._fused_act_mxfp8 import (
     _unpack_bf16x2_to_f32x2,
 )
 
+from hyperflare_recipes.components._cuda_device import resolve_cuda_target
+
 _UE8M0_ONE = 0x7F
 _UE8M0_ONE_X4 = 0x7F7F7F7F
 _INV_SQRT_2 = 0.7071067811865475
@@ -57,6 +60,10 @@ RADIO_FP8_V_SCALE = 4.0
 
 _LOCK = threading.RLock()
 _CACHE: dict[tuple[Any, ...], object] = {}
+
+
+def _resolve_cuda_target(device: torch.device, *operands: torch.Tensor | None) -> tuple[int, torch.device]:
+    return resolve_cuda_target(device, *operands, op_name="Nemotron-3.5-Parse CuTe kernels")
 
 
 def _ptr(t: torch.Tensor, ctype, align: int = 16):
@@ -296,29 +303,33 @@ class _RadioAddPosAndCls:
 
 
 def _get_radio_pos_filters(device: torch.device):
-    key = ("nemo_radio_pos_filters", torch.cuda.get_device_capability(device))
+    ordinal, target = _resolve_cuda_target(device)
+    spec_key = ("nemo_radio_pos_filters", torch.cuda.get_device_capability(target))
+    key = (ordinal, *spec_key)
     with _LOCK:
         compiled = _CACHE.get(key)
         if compiled is None:
-            with torch.cuda.device(device):
+            with torch.cuda.device(target):
                 compiled = b12x_compile(
                     _RadioPosFilters1D(),
                     _dummy_ptr(Int64, 8),
                     _dummy_ptr(Float32, 16),
                     _dummy_ptr(Float32, 16),
-                    current_cuda_stream(),
-                    compile_spec=KernelCompileSpec.from_key("nemo.radio_pos_filters", 1, key),
+                    current_cuda_stream(target),
+                    compile_spec=KernelCompileSpec.from_key("nemo.radio_pos_filters", 1, spec_key),
                 )
             _CACHE[key] = compiled
         return compiled
 
 
 def _get_radio_add_pos_and_cls(device: torch.device):
-    key = ("nemo_radio_add_pos_cls", torch.cuda.get_device_capability(device))
+    ordinal, target = _resolve_cuda_target(device)
+    spec_key = ("nemo_radio_add_pos_cls", torch.cuda.get_device_capability(target))
+    key = (ordinal, *spec_key)
     with _LOCK:
         compiled = _CACHE.get(key)
         if compiled is None:
-            with torch.cuda.device(device):
+            with torch.cuda.device(target):
                 compiled = b12x_compile(
                     _RadioAddPosAndCls(),
                     _dummy_ptr(BFloat16, 16),
@@ -328,8 +339,8 @@ def _get_radio_add_pos_and_cls(device: torch.device):
                     _dummy_ptr(Int32, 4),
                     _dummy_ptr(BFloat16, 16),
                     Int32(16),
-                    current_cuda_stream(),
-                    compile_spec=KernelCompileSpec.from_key("nemo.radio_add_pos_cls", 1, key),
+                    current_cuda_stream(target),
+                    compile_spec=KernelCompileSpec.from_key("nemo.radio_add_pos_cls", 1, spec_key),
                 )
             _CACHE[key] = compiled
         return compiled
@@ -351,10 +362,12 @@ def _validate_pos_meta(pos_meta: torch.Tensor) -> torch.Tensor:
 @torch.library.custom_op("flare_nemo::radio_pos_filters", mutates_args=("fy", "fx"))
 def _op_radio_pos_filters(pos_meta: torch.Tensor, fy: torch.Tensor, fx: torch.Tensor) -> None:
     meta = _validate_pos_meta(pos_meta)
-    run_compiled(
-        _get_radio_pos_filters(meta.device),
-        (_ptr(meta, Int64, 8), _ptr(fy, Float32, 16), _ptr(fx, Float32, 16), current_cuda_stream()),
-    )
+    _, target = _resolve_cuda_target(meta.device, fy, fx)
+    with torch.cuda.device(target):
+        run_compiled(
+            _get_radio_pos_filters(target),
+            (_ptr(meta, Int64, 8), _ptr(fy, Float32, 16), _ptr(fx, Float32, 16), current_cuda_stream(target)),
+        )
 
 
 @_op_radio_pos_filters.register_fake
@@ -372,19 +385,21 @@ def _op_radio_add_pos_cls(
     hidden_out: torch.Tensor,
 ) -> None:
     meta = _validate_pos_meta(pos_meta)
-    run_compiled(
-        _get_radio_add_pos_and_cls(patches_emb.device),
-        (
-            _ptr(patches_emb, BFloat16),
-            _ptr(pos_2d, BFloat16),
-            _ptr(cls_token, BFloat16),
-            _ptr(meta, Int64, 8),
-            _ptr(num_patches, Int32, 4),
-            _ptr(hidden_out, BFloat16),
-            Int32(hidden_out.shape[0]),
-            current_cuda_stream(),
-        ),
-    )
+    _, target = _resolve_cuda_target(patches_emb.device, pos_2d, cls_token, meta, num_patches, hidden_out)
+    with torch.cuda.device(target):
+        run_compiled(
+            _get_radio_add_pos_and_cls(target),
+            (
+                _ptr(patches_emb, BFloat16),
+                _ptr(pos_2d, BFloat16),
+                _ptr(cls_token, BFloat16),
+                _ptr(meta, Int64, 8),
+                _ptr(num_patches, Int32, 4),
+                _ptr(hidden_out, BFloat16),
+                Int32(hidden_out.shape[0]),
+                current_cuda_stream(target),
+            ),
+        )
 
 
 @_op_radio_add_pos_cls.register_fake
@@ -494,7 +509,7 @@ class _ResLayerNorm:
                 r0, r1, r2, r3 = ld_global_v4_u32(Int64(residual.toint()) + row_bf16)
                 r_pairs = (r0, r1, r2, r3)
                 if cutlass.const_expr(self.add_residual):
-                    u0, u1, u2, u3 = ld_global_v4_u32(Int64(update.toint()) + row_bf16)
+                    u0, u1, u2, u3 = ld_global_cs_v4_u32(Int64(update.toint()) + row_bf16)
                     u_pairs = (u0, u1, u2, u3)
                     h_out = cute.make_rmem_tensor((4,), Uint32)
                     for i in cutlass.range_constexpr(4):
@@ -629,12 +644,21 @@ class _ResLayerNorm:
 
 
 def _get_res_ln(device: torch.device, hidden_dim: int, add_residual: bool, emit_mxfp8: bool, eps: float):
-    key = ("nemo_res_ln", torch.cuda.get_device_capability(device), int(hidden_dim), bool(add_residual), bool(emit_mxfp8), float(eps))
+    ordinal, target = _resolve_cuda_target(device)
+    spec_key = (
+        "nemo_res_ln",
+        torch.cuda.get_device_capability(target),
+        int(hidden_dim),
+        bool(add_residual),
+        bool(emit_mxfp8),
+        float(eps),
+    )
+    key = (ordinal, *spec_key)
     with _LOCK:
         compiled = _CACHE.get(key)
         if compiled is None:
             out_ct = Uint8 if emit_mxfp8 else BFloat16
-            with torch.cuda.device(device):
+            with torch.cuda.device(target):
                 compiled = b12x_compile(
                     _ResLayerNorm(hidden_dim, add_residual, emit_mxfp8, eps),
                     _dummy_ptr(BFloat16, 16),
@@ -646,8 +670,8 @@ def _get_res_ln(device: torch.device, hidden_dim: int, add_residual: bool, emit_
                     _dummy_ptr(Uint8, 4),
                     Int32(16),
                     Int32(128),
-                    current_cuda_stream(),
-                    compile_spec=KernelCompileSpec.from_key("nemo.res_ln", 1, key),
+                    current_cuda_stream(target),
+                    compile_spec=KernelCompileSpec.from_key("nemo.res_ln", 2, spec_key),
                 )
             _CACHE[key] = compiled
         return compiled
@@ -666,21 +690,23 @@ def _op_res_layernorm(
     add_res = update is not None
     upd = residual if update is None else update
     n = int(residual.shape[0])
-    run_compiled(
-        _get_res_ln(residual.device, d, add_res, False, eps),
-        (
-            _ptr(residual, BFloat16),
-            _ptr(upd, BFloat16),
-            _ptr(weight, BFloat16),
-            _ptr(bias, BFloat16),
-            _ptr(out, BFloat16),
-            _dummy_ptr(Uint8, 4),
-            _dummy_ptr(Uint8, 4),
-            Int32(n),
-            Int32(n),
-            current_cuda_stream(),
-        ),
-    )
+    _, target = _resolve_cuda_target(residual.device, update, weight, bias, out)
+    with torch.cuda.device(target):
+        run_compiled(
+            _get_res_ln(target, d, add_res, False, eps),
+            (
+                _ptr(residual, BFloat16),
+                _ptr(upd, BFloat16),
+                _ptr(weight, BFloat16),
+                _ptr(bias, BFloat16),
+                _ptr(out, BFloat16),
+                _dummy_ptr(Uint8, 4),
+                _dummy_ptr(Uint8, 4),
+                Int32(n),
+                Int32(n),
+                current_cuda_stream(target),
+            ),
+        )
 
 
 @_op_res_layernorm.register_fake
@@ -706,21 +732,23 @@ def _op_res_layernorm_mxfp8(
     upd = residual if update is None else update
     n = int(residual.shape[0])
     padded = ((n + 127) // 128) * 128
-    run_compiled(
-        _get_res_ln(residual.device, d, add_res, True, eps),
-        (
-            _ptr(residual, BFloat16),
-            _ptr(upd, BFloat16),
-            _ptr(weight, BFloat16),
-            _ptr(bias, BFloat16),
-            _ptr(out_fp8, Uint8),
-            _ptr(scale_rows, Uint8, 4),
-            _ptr(scale_mma, Uint8, 4),
-            Int32(n),
-            Int32(padded),
-            current_cuda_stream(),
-        ),
-    )
+    _, target = _resolve_cuda_target(residual.device, update, weight, bias, out_fp8, scale_rows, scale_mma)
+    with torch.cuda.device(target):
+        run_compiled(
+            _get_res_ln(target, d, add_res, True, eps),
+            (
+                _ptr(residual, BFloat16),
+                _ptr(upd, BFloat16),
+                _ptr(weight, BFloat16),
+                _ptr(bias, BFloat16),
+                _ptr(out_fp8, Uint8),
+                _ptr(scale_rows, Uint8, 4),
+                _ptr(scale_mma, Uint8, 4),
+                Int32(n),
+                Int32(padded),
+                current_cuda_stream(target),
+            ),
+        )
 
 
 @_op_res_layernorm_mxfp8.register_fake
@@ -801,7 +829,7 @@ class _RadioQkvSplit:
             if sub < Int32(9):
                 src_in_part = Int64(head * Int32(72) + sub * Int32(8)) * Int64(2)
                 # Q
-                a0, a1, a2, a3 = ld_global_v4_u32(qkv_base + src_in_part)
+                a0, a1, a2, a3 = ld_global_cs_v4_u32(qkv_base + src_in_part)
                 x0, x1 = _unpack_bf16x2_to_f32x2(a0)
                 x2, x3 = _unpack_bf16x2_to_f32x2(a1)
                 x4, x5 = _unpack_bf16x2_to_f32x2(a2)
@@ -811,7 +839,7 @@ class _RadioQkvSplit:
                 hi = cvt_f32x4_to_e4m3x4(x4 * s_qk, x5 * s_qk, x6 * s_qk, x7 * s_qk)
                 st_global_u64(Int64(q_out.toint()) + dst_off, (Uint64(hi) << Uint64(32)) | Uint64(lo))
                 # K
-                a0, a1, a2, a3 = ld_global_v4_u32(qkv_base + Int64(1152 * 2) + src_in_part)
+                a0, a1, a2, a3 = ld_global_cs_v4_u32(qkv_base + Int64(1152 * 2) + src_in_part)
                 x0, x1 = _unpack_bf16x2_to_f32x2(a0)
                 x2, x3 = _unpack_bf16x2_to_f32x2(a1)
                 x4, x5 = _unpack_bf16x2_to_f32x2(a2)
@@ -820,7 +848,7 @@ class _RadioQkvSplit:
                 hi = cvt_f32x4_to_e4m3x4(x4 * s_qk, x5 * s_qk, x6 * s_qk, x7 * s_qk)
                 st_global_u64(Int64(k_out.toint()) + dst_off, (Uint64(hi) << Uint64(32)) | Uint64(lo))
                 # V
-                a0, a1, a2, a3 = ld_global_v4_u32(qkv_base + Int64(2304 * 2) + src_in_part)
+                a0, a1, a2, a3 = ld_global_cs_v4_u32(qkv_base + Int64(2304 * 2) + src_in_part)
                 x0, x1 = _unpack_bf16x2_to_f32x2(a0)
                 x2, x3 = _unpack_bf16x2_to_f32x2(a1)
                 x4, x5 = _unpack_bf16x2_to_f32x2(a2)
@@ -837,9 +865,9 @@ class _RadioQkvSplit:
             if tid < Int32(144):
                 off = Int64(tid * 16)
                 dst_row = Int64(row) * Int64(1152 * 2) + off
-                q0, q1, q2, q3 = ld_global_v4_u32(qkv_base + off)
-                k0, k1, k2, k3 = ld_global_v4_u32(qkv_base + Int64(1152 * 2) + off)
-                v0, v1, v2, v3 = ld_global_v4_u32(qkv_base + Int64(2304 * 2) + off)
+                q0, q1, q2, q3 = ld_global_cs_v4_u32(qkv_base + off)
+                k0, k1, k2, k3 = ld_global_cs_v4_u32(qkv_base + Int64(1152 * 2) + off)
+                v0, v1, v2, v3 = ld_global_cs_v4_u32(qkv_base + Int64(2304 * 2) + off)
                 st_global_v4_u32(Int64(q_out.toint()) + dst_row, q0, q1, q2, q3)
                 st_global_v4_u32(Int64(k_out.toint()) + dst_row, k0, k1, k2, k3)
                 st_global_v4_u32(Int64(v_out.toint()) + dst_row, v0, v1, v2, v3)
@@ -884,7 +912,7 @@ class _RadioAttnUnpad72:
                 head = tid // Int32(9)
                 sub = tid - head * Int32(9)
                 src_addr = Int64(attn_128.toint()) + (Int64(row) * Int64(16 * 128) + Int64(head * Int32(128) + sub * Int32(8))) * Int64(2)
-                a0, a1, a2, a3 = ld_global_v4_u32(src_addr)
+                a0, a1, a2, a3 = ld_global_cs_v4_u32(src_addr)
                 st_global_v4_u32(dst_addr, a0, a1, a2, a3)
             else:
                 st_global_v4_u32(dst_addr, Uint32(0), Uint32(0), Uint32(0), Uint32(0))
@@ -892,18 +920,20 @@ class _RadioAttnUnpad72:
 
 
 def _get_radio_qkv_split(device: torch.device, emit_fp8: bool):
-    key = (
+    ordinal, target = _resolve_cuda_target(device)
+    spec_key = (
         "nemo_radio_qkv_split",
-        torch.cuda.get_device_capability(device),
+        torch.cuda.get_device_capability(target),
         bool(emit_fp8),
         float(RADIO_FP8_QK_SCALE) if emit_fp8 else 0.0,
         float(RADIO_FP8_V_SCALE) if emit_fp8 else 0.0,
     )
+    key = (ordinal, *spec_key)
     with _LOCK:
         compiled = _CACHE.get(key)
         if compiled is None:
             ct = Uint8 if emit_fp8 else BFloat16
-            with torch.cuda.device(device):
+            with torch.cuda.device(target):
                 compiled = b12x_compile(
                     _RadioQkvSplit(emit_fp8),
                     _dummy_ptr(BFloat16, 16),
@@ -911,27 +941,29 @@ def _get_radio_qkv_split(device: torch.device, emit_fp8: bool):
                     _dummy_ptr(ct, 16),
                     _dummy_ptr(ct, 16),
                     Int32(16),
-                    current_cuda_stream(),
-                    compile_spec=KernelCompileSpec.from_key("nemo.radio_qkv_split", 2, key),
+                    current_cuda_stream(target),
+                    compile_spec=KernelCompileSpec.from_key("nemo.radio_qkv_split", 3, spec_key),
                 )
             _CACHE[key] = compiled
         return compiled
 
 
 def _get_radio_attn_unpad72(device: torch.device):
-    key = ("nemo_radio_unpad72", torch.cuda.get_device_capability(device))
+    ordinal, target = _resolve_cuda_target(device)
+    spec_key = ("nemo_radio_unpad72", torch.cuda.get_device_capability(target))
+    key = (ordinal, *spec_key)
     with _LOCK:
         compiled = _CACHE.get(key)
         if compiled is None:
-            with torch.cuda.device(device):
+            with torch.cuda.device(target):
                 compiled = b12x_compile(
                     _RadioAttnUnpad72(),
                     _dummy_ptr(BFloat16, 16),
                     _dummy_ptr(Int32, 4),
                     _dummy_ptr(BFloat16, 16),
                     Int32(16),
-                    current_cuda_stream(),
-                    compile_spec=KernelCompileSpec.from_key("nemo.radio_unpad72", 2, key),
+                    current_cuda_stream(target),
+                    compile_spec=KernelCompileSpec.from_key("nemo.radio_unpad72", 3, spec_key),
                 )
             _CACHE[key] = compiled
         return compiled
@@ -942,10 +974,19 @@ def _op_radio_qkv_split(
     qkv: torch.Tensor, q_out: torch.Tensor, k_out: torch.Tensor, v_out: torch.Tensor, emit_fp8: bool
 ) -> None:
     ct = Uint8 if emit_fp8 else BFloat16
-    run_compiled(
-        _get_radio_qkv_split(qkv.device, emit_fp8),
-        (_ptr(qkv, BFloat16), _ptr(q_out, ct), _ptr(k_out, ct), _ptr(v_out, ct), Int32(qkv.shape[0]), current_cuda_stream()),
-    )
+    _, target = _resolve_cuda_target(qkv.device, q_out, k_out, v_out)
+    with torch.cuda.device(target):
+        run_compiled(
+            _get_radio_qkv_split(target, emit_fp8),
+            (
+                _ptr(qkv, BFloat16),
+                _ptr(q_out, ct),
+                _ptr(k_out, ct),
+                _ptr(v_out, ct),
+                Int32(qkv.shape[0]),
+                current_cuda_stream(target),
+            ),
+        )
 
 
 @_op_radio_qkv_split.register_fake
@@ -954,15 +995,17 @@ def _fake_radio_qkv_split(qkv, q_out, k_out, v_out, emit_fp8) -> None:
 
 
 def _get_radio_sm120_fp8_attn(device: torch.device):
-    """Validate SM120 capability and flashinfer ragged FMHA symbol, then compile and cache once."""
+    """Validate SM120/SM121 capability and flashinfer ragged FMHA symbol, then compile and cache once."""
     import inspect
 
-    capability = torch.cuda.get_device_capability(device)
-    if capability != (12, 0):
+    ordinal, target = _resolve_cuda_target(device)
+    capability = torch.cuda.get_device_capability(target)
+    if capability not in ((12, 0), (12, 1)):
         raise RuntimeError(
-            f"Nemotron-3.5-Parse SM120 FP8-TMA ViT attention requires SM120, got SM{capability[0]}{capability[1]}"
+            "Nemotron-3.5-Parse SM120/SM121 FP8-TMA ViT attention requires SM120 or SM121, "
+            f"got SM{capability[0]}{capability[1]}"
         )
-    key = ("nemo_radio_sm120_fp8_attn", capability)
+    key = (ordinal, "nemo_radio_sm120_fp8_attn", capability)
     with _LOCK:
         compiled = _CACHE.get(key)
         if compiled is None:
@@ -979,7 +1022,7 @@ def _get_radio_sm120_fp8_attn(device: torch.device):
                     "Nemotron-3.5-Parse SM120 FP8-TMA ViT attention requires flashinfer "
                     "compile_sm120_fmha_fp8_ragged_kernel with valid_head_dim support (flashinfer#643)"
                 )
-            with torch.cuda.device(device):
+            with torch.cuda.device(target):
                 compiled = compile_sm120_fmha_fp8_ragged_kernel(
                     in_dtype=torch.float8_e4m3fn,
                     out_dtype=torch.bfloat16,
@@ -989,7 +1032,7 @@ def _get_radio_sm120_fp8_attn(device: torch.device):
                     is_causal=False,
                     kv_tile=128,
                     q_tile=128,
-                    device=device,
+                    device=target,
                     with_lse=False,
                     balanced_scheduler=False,
                     enable_skip_softmax=False,
@@ -1010,35 +1053,37 @@ def _op_radio_sm120_fp8_attn(
 ) -> None:
     sm_scale = (1.0 / math.sqrt(72.0)) / (RADIO_FP8_QK_SCALE * RADIO_FP8_QK_SCALE)
     v_scale = 1.0 / RADIO_FP8_V_SCALE
-    cu_i32 = cu_seqlens.to(torch.int32)
-    kernel_fn = _get_radio_sm120_fp8_attn(q_fp8.device)
-    kernel_fn(
-        q_fp8,
-        k_fp8,
-        v_fp8,
-        tmp_128,
-        None,
-        Float32(sm_scale * math.log2(math.e)),
-        Float32(v_scale),
-        None,
-        None,
-        cu_i32,
-        None,
-        cu_i32,
-        Int32(max_seqlen),
-        True,
-        None,
-    )
-    run_compiled(
-        _get_radio_attn_unpad72(q_fp8.device),
-        (
-            _ptr(tmp_128, BFloat16),
-            _ptr(cu_i32, Int32, 4),
-            _ptr(out_1152, BFloat16),
-            Int32(q_fp8.shape[0]),
-            current_cuda_stream(),
-        ),
-    )
+    _, target = _resolve_cuda_target(q_fp8.device, k_fp8, v_fp8, cu_seqlens, tmp_128, out_1152)
+    with torch.cuda.device(target):
+        cu_i32 = cu_seqlens.to(torch.int32)
+        kernel_fn = _get_radio_sm120_fp8_attn(target)
+        kernel_fn(
+            q_fp8,
+            k_fp8,
+            v_fp8,
+            tmp_128,
+            None,
+            Float32(sm_scale * math.log2(math.e)),
+            Float32(v_scale),
+            None,
+            None,
+            cu_i32,
+            None,
+            cu_i32,
+            Int32(max_seqlen),
+            True,
+            None,
+        )
+        run_compiled(
+            _get_radio_attn_unpad72(target),
+            (
+                _ptr(tmp_128, BFloat16),
+                _ptr(cu_i32, Int32, 4),
+                _ptr(out_1152, BFloat16),
+                Int32(q_fp8.shape[0]),
+                current_cuda_stream(target),
+            ),
+        )
 
 
 @_op_radio_sm120_fp8_attn.register_fake
@@ -1119,7 +1164,7 @@ class _GeluExactMXFP8:
                 y = cute.make_rmem_tensor((8,), Float32)
                 if col < Int32(self.real_dim):
                     src_off = Int64(row) * Int64(self.pad_dim * 2) + Int64(col * 2)
-                    a0, a1, a2, a3 = ld_global_v4_u32(Int64(inp.toint()) + src_off)
+                    a0, a1, a2, a3 = ld_global_cs_v4_u32(Int64(inp.toint()) + src_off)
                     b0, b1, b2, b3 = ld_global_nc_v4_u32(Int64(bias.toint()) + Int64(col * 2))
                     ap = (a0, a1, a2, a3)
                     bp = (b0, b1, b2, b3)
@@ -1181,11 +1226,13 @@ class _GeluExactMXFP8:
 
 
 def _get_gelu_exact_mxfp8(device: torch.device, real_dim: int, pad_dim: int):
-    key = ("nemo_gelu_mxfp8", torch.cuda.get_device_capability(device), int(real_dim), int(pad_dim))
+    ordinal, target = _resolve_cuda_target(device)
+    spec_key = ("nemo_gelu_mxfp8", torch.cuda.get_device_capability(target), int(real_dim), int(pad_dim))
+    key = (ordinal, *spec_key)
     with _LOCK:
         compiled = _CACHE.get(key)
         if compiled is None:
-            with torch.cuda.device(device):
+            with torch.cuda.device(target):
                 compiled = b12x_compile(
                     _GeluExactMXFP8(real_dim, pad_dim),
                     _dummy_ptr(BFloat16, 16),
@@ -1195,8 +1242,8 @@ def _get_gelu_exact_mxfp8(device: torch.device, real_dim: int, pad_dim: int):
                     _dummy_ptr(Uint8, 4),
                     Int32(16),
                     Int32(128),
-                    current_cuda_stream(),
-                    compile_spec=KernelCompileSpec.from_key("nemo.gelu_mxfp8", 1, key),
+                    current_cuda_stream(target),
+                    compile_spec=KernelCompileSpec.from_key("nemo.gelu_mxfp8", 2, spec_key),
                 )
             _CACHE[key] = compiled
         return compiled
@@ -1214,19 +1261,21 @@ def _op_gelu_exact_mxfp8(
     n = int(inp.shape[0])
     pad_dim = int(inp.shape[1])
     padded = ((n + 127) // 128) * 128
-    run_compiled(
-        _get_gelu_exact_mxfp8(inp.device, int(real_dim), pad_dim),
-        (
-            _ptr(inp, BFloat16),
-            _ptr(bias, BFloat16),
-            _ptr(out_fp8, Uint8),
-            _ptr(scale_rows, Uint8, 4),
-            _ptr(scale_mma, Uint8, 4),
-            Int32(n),
-            Int32(padded),
-            current_cuda_stream(),
-        ),
-    )
+    _, target = _resolve_cuda_target(inp.device, bias, out_fp8, scale_rows, scale_mma)
+    with torch.cuda.device(target):
+        run_compiled(
+            _get_gelu_exact_mxfp8(target, int(real_dim), pad_dim),
+            (
+                _ptr(inp, BFloat16),
+                _ptr(bias, BFloat16),
+                _ptr(out_fp8, Uint8),
+                _ptr(scale_rows, Uint8, 4),
+                _ptr(scale_mma, Uint8, 4),
+                Int32(n),
+                Int32(padded),
+                current_cuda_stream(target),
+            ),
+        )
 
 
 @_op_gelu_exact_mxfp8.register_fake
@@ -1326,12 +1375,14 @@ class _DecoderNoPEKvWrite:
 
 
 def _get_decoder_kv_write(device: torch.device, kv_fp8: bool, add_bias: bool):
-    key = ("nemo_kv_write", torch.cuda.get_device_capability(device), bool(kv_fp8), bool(add_bias))
+    ordinal, target = _resolve_cuda_target(device)
+    spec_key = ("nemo_kv_write", torch.cuda.get_device_capability(target), bool(kv_fp8), bool(add_bias))
+    key = (ordinal, *spec_key)
     with _LOCK:
         compiled = _CACHE.get(key)
         if compiled is None:
             kv_ct = Uint8 if kv_fp8 else BFloat16
-            with torch.cuda.device(device):
+            with torch.cuda.device(target):
                 compiled = b12x_compile(
                     _DecoderNoPEKvWrite(kv_fp8, add_bias),
                     _dummy_ptr(BFloat16, 16),
@@ -1341,8 +1392,8 @@ def _get_decoder_kv_write(device: torch.device, kv_fp8: bool, add_bias: bool):
                     _dummy_ptr(kv_ct, 16),
                     _dummy_ptr(kv_ct, 16),
                     Int32(16),
-                    current_cuda_stream(),
-                    compile_spec=KernelCompileSpec.from_key("nemo.kv_write", 1, key),
+                    current_cuda_stream(target),
+                    compile_spec=KernelCompileSpec.from_key("nemo.kv_write", 1, spec_key),
                 )
             _CACHE[key] = compiled
         return compiled
@@ -1361,19 +1412,21 @@ def _op_decoder_kv_write(
     add_bias = qkv_bias is not None
     b = qkv if qkv_bias is None else qkv_bias
     kv_ct = Uint8 if kv_fp8 else BFloat16
-    run_compiled(
-        _get_decoder_kv_write(qkv.device, kv_fp8, add_bias),
-        (
-            _ptr(qkv, BFloat16),
-            _ptr(b, BFloat16),
-            _ptr(slots, Int64, 8),
-            _ptr(q_out, BFloat16),
-            _ptr(k_cache, kv_ct),
-            _ptr(v_cache, kv_ct),
-            Int32(qkv.shape[0]),
-            current_cuda_stream(),
-        ),
-    )
+    _, target = _resolve_cuda_target(qkv.device, qkv_bias, slots, q_out, k_cache, v_cache)
+    with torch.cuda.device(target):
+        run_compiled(
+            _get_decoder_kv_write(target, kv_fp8, add_bias),
+            (
+                _ptr(qkv, BFloat16),
+                _ptr(b, BFloat16),
+                _ptr(slots, Int64, 8),
+                _ptr(q_out, BFloat16),
+                _ptr(k_cache, kv_ct),
+                _ptr(v_cache, kv_ct),
+                Int32(qkv.shape[0]),
+                current_cuda_stream(target),
+            ),
+        )
 
 
 @_op_decoder_kv_write.register_fake
@@ -1428,7 +1481,7 @@ class _RadioNeckFinalize:
         nf = nf_t[0]
         dst_addr = Int64(out.toint()) + Int64(row) * Int64(1024 * 2) + Int64(tid * 16)
         if (nf > Int32(0)) & (row < nf - Int32(1)):
-            a0, a1, a2, a3 = ld_global_v4_u32(Int64(feats.toint()) + Int64(row) * Int64(1024 * 2) + Int64(tid * 16))
+            a0, a1, a2, a3 = ld_global_cs_v4_u32(Int64(feats.toint()) + Int64(row) * Int64(1024 * 2) + Int64(tid * 16))
             st_global_v4_u32(dst_addr, a0, a1, a2, a3)
         elif (nf > Int32(0)) & (row == nf - Int32(1)):
             a0, a1, a2, a3 = ld_global_nc_v4_u32(Int64(summary.toint()) + Int64(tid * 16))
@@ -1439,11 +1492,13 @@ class _RadioNeckFinalize:
 
 
 def _get_radio_neck_finalize(device: torch.device):
-    key = ("nemo_neck_finalize", torch.cuda.get_device_capability(device))
+    ordinal, target = _resolve_cuda_target(device)
+    spec_key = ("nemo_neck_finalize", torch.cuda.get_device_capability(target))
+    key = (ordinal, *spec_key)
     with _LOCK:
         compiled = _CACHE.get(key)
         if compiled is None:
-            with torch.cuda.device(device):
+            with torch.cuda.device(target):
                 compiled = b12x_compile(
                     _RadioNeckFinalize(),
                     _dummy_ptr(BFloat16, 16),
@@ -1451,8 +1506,8 @@ def _get_radio_neck_finalize(device: torch.device):
                     _dummy_ptr(Int32, 4),
                     _dummy_ptr(BFloat16, 16),
                     Int32(16),
-                    current_cuda_stream(),
-                    compile_spec=KernelCompileSpec.from_key("nemo.neck_finalize", 1, key),
+                    current_cuda_stream(target),
+                    compile_spec=KernelCompileSpec.from_key("nemo.neck_finalize", 2, spec_key),
                 )
             _CACHE[key] = compiled
         return compiled
@@ -1462,17 +1517,19 @@ def _get_radio_neck_finalize(device: torch.device):
 def _op_radio_neck_finalize(
     feats: torch.Tensor, summary: torch.Tensor, num_features: torch.Tensor, out: torch.Tensor
 ) -> None:
-    run_compiled(
-        _get_radio_neck_finalize(feats.device),
-        (
-            _ptr(feats, BFloat16),
-            _ptr(summary, BFloat16),
-            _ptr(num_features, Int32, 4),
-            _ptr(out, BFloat16),
-            Int32(out.shape[0]),
-            current_cuda_stream(),
-        ),
-    )
+    _, target = _resolve_cuda_target(feats.device, summary, num_features, out)
+    with torch.cuda.device(target):
+        run_compiled(
+            _get_radio_neck_finalize(target),
+            (
+                _ptr(feats, BFloat16),
+                _ptr(summary, BFloat16),
+                _ptr(num_features, Int32, 4),
+                _ptr(out, BFloat16),
+                Int32(out.shape[0]),
+                current_cuda_stream(target),
+            ),
+        )
 
 
 @_op_radio_neck_finalize.register_fake

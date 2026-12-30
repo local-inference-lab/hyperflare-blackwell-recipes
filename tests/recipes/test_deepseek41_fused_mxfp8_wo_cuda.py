@@ -227,6 +227,7 @@ def _assert_prepared_attention_fused_mxfp8_wo_parity(
     tmp_path, monkeypatch, *, world: int, tokens: int, mla_compute_mode: str,
     pipelined_mode: str | None = None, seed: int, wo_seed: int,
     expect_want_mxfp8_wo: bool | None = None, expect_mla_q_rope_on_ref: bool = False,
+    disable_prefill_mg_mxfp8_wo: bool = False,
 ) -> None:
     device = torch.device("cuda:0")
     _require_fused_mxfp8_wo(device)
@@ -280,6 +281,8 @@ def _assert_prepared_attention_fused_mxfp8_wo_parity(
         arena = ScratchArena(device, overlap=True)
         out = torch.empty((tokens, 5120), dtype=torch.bfloat16, device=device)
         with monkeypatch.context() as mp:
+            if disable_prefill_mg_mxfp8_wo:
+                mp.setattr(ds_attention, "supports_prefill_mg_mxfp8_inv_rope_out", lambda: False)
             if not enable_fused:
                 mp.setattr(ds_attention, "_supports_fused_mxfp8_wo", lambda **_kw: False)
             with RecordedPreparationSession(
@@ -304,6 +307,8 @@ def _assert_prepared_attention_fused_mxfp8_wo_parity(
                 assert attn.attention.fused_mxfp8_wo is enable_fused
                 assert attn.output_projection.prequantized is enable_fused
                 session.tune(show_progress=False)
+                if expect_want_mxfp8_wo is False:
+                    assert not attn.mla_fuses_mxfp8_wo
                 if expect_mla_q_rope_on_ref:
                     assert attn.mla_fused_q_rope is (not enable_fused)
 
@@ -366,6 +371,7 @@ def test_deepseek41_prepared_attention_fused_mxfp8_wo_prefill_parity_and_graph(
         tmp_path, monkeypatch,
         world=4, tokens=tokens, mla_compute_mode="bf16", pipelined_mode=pipelined_mode,
         seed=9100 + tokens, wo_seed=9200 + tokens,
+        expect_want_mxfp8_wo=False, disable_prefill_mg_mxfp8_wo=True,
     )
 
 

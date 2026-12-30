@@ -389,3 +389,110 @@ def test_compacted_order_attention_matches_the_existing_numerical_contract(query
             assert not failures, failures
         finally:
             graph.reset()
+
+
+def test_unpack_evict_first_ptx_parity_and_cudagraph():
+    import triton
+    from hyperflare_recipes.components import candidate_rows as cr
+
+    device = torch.device("cuda", 0)
+    torch.manual_seed(667)
+    rows, width, topk = 6, 4096, 2048
+    tiles = triton.cdiv(width, cr._BLOCK)
+    count_block = triton.next_power_of_2(tiles)
+
+    packed = torch.empty((rows, width, 2), dtype=torch.float32, device=device)
+    packed[..., 0].fill_(float("-inf"))
+    packed[..., 1].view(torch.int32).fill_(-1)
+    # Row 0: overfull ordinary row (width > topk, uncompacted path)
+    packed[0, :, 0] = torch.randn((width,), dtype=torch.float32, device=device)
+    packed[0, :, 1].view(torch.int32).copy_(torch.arange(width, dtype=torch.int32, device=device))
+    # Row 1: sparse ordinary row (total <= topk, compacted path)
+    sparse_pos = torch.arange(0, width, 4, device=device)
+    packed[1, sparse_pos, 0] = torch.randn((sparse_pos.numel(),), dtype=torch.float32, device=device)
+    packed.view(torch.int32)[1, sparse_pos, 1] = torch.arange(sparse_pos.numel(), dtype=torch.int32, device=device) + 10
+    # Row 2: underfull row with NaN score (exceptional -> uncompacted)
+    packed[2, :16, 0] = torch.randn((16,), dtype=torch.float32, device=device)
+    packed[2, 5, 0] = float("nan")
+    packed[2, :16, 1].view(torch.int32).copy_(torch.arange(16, dtype=torch.int32, device=device))
+    # Row 3: inactive row
+    # Row 4: exact boundary total == topk (compacted)
+    packed[4, :topk, 0] = torch.randn((topk,), dtype=torch.float32, device=device)
+    packed[4, :topk, 1].view(torch.int32).copy_(torch.arange(topk, dtype=torch.int32, device=device))
+    # Row 5: malformed negative-ID padding (exceptional -> uncompacted)
+    packed[5, 0, 0] = 1.5
+    packed[5, 0, 1].view(torch.int32).fill_(-2)
+
+    active = torch.tensor([True, True, True, False, True, True], dtype=torch.bool, device=device)
+    counts = torch.zeros((rows, tiles), dtype=torch.int32, device=device)
+    exceptional = torch.zeros((rows, tiles), dtype=torch.int32, device=device)
+    values = torch.full((rows, width), float("nan"), dtype=torch.float32, device=device)
+    indices = torch.full((rows, width), -7, dtype=torch.int32, device=device)
+    lengths = torch.full((rows,), -7, dtype=torch.int32, device=device)
+
+    cr._count[(rows, tiles)](
+        packed, active, counts, exceptional,
+        WIDTH=width, TILES=tiles, BLOCK=cr._BLOCK, num_warps=4,
+    )
+    compiled = cr._unpack[(rows, tiles)](
+        packed, active, counts, exceptional, values, indices, lengths,
+        WIDTH=width, TILES=tiles, TOPK=topk, BLOCK=cr._BLOCK,
+        COUNT_BLOCK=count_block, num_warps=4,
+    )
+    torch.cuda.synchronize(device)
+
+    ptx = compiled.asm["ptx"]
+    assert compiled.n_spills == 0
+    assert any("evict_first" in line and "ld.global" in line for line in ptx.splitlines())
+
+    # Verify exact CPU reference on every row mode.
+    packed_cpu = packed.cpu()
+    vals_cpu, ids_cpu, lens_cpu = values.cpu(), indices.cpu(), lengths.cpu()
+    assert lens_cpu.tolist() == [width, sparse_pos.numel(), width, 0, topk, width]
+    # Uncompacted rows (0, 2, 5): exact bit-level copy of packed input.
+    for r in (0, 2, 5):
+        assert torch.equal(vals_cpu[r].view(torch.int32), packed_cpu[r, :, 0].view(torch.int32))
+        assert torch.equal(ids_cpu[r], packed_cpu[r, :, 1].view(torch.int32))
+    # Compacted sparse row 1: valid entries compacted to prefix, tail padded with (-inf, -1).
+    n1 = sparse_pos.numel()
+    assert torch.equal(vals_cpu[1, :n1].view(torch.int32), packed_cpu[1, sparse_pos.cpu(), 0].view(torch.int32))
+    assert torch.equal(ids_cpu[1, :n1], packed_cpu[1, sparse_pos.cpu(), 1].view(torch.int32))
+    assert torch.all(vals_cpu[1, n1:] == float("-inf")) and torch.all(ids_cpu[1, n1:] == -1)
+    # Inactive row 3: all (-inf, -1).
+    assert torch.all(vals_cpu[3] == float("-inf")) and torch.all(ids_cpu[3] == -1)
+    # Boundary compacted row 4 (total == topk).
+    assert torch.equal(vals_cpu[4, :topk].view(torch.int32), packed_cpu[4, :topk, 0].view(torch.int32))
+    assert torch.equal(ids_cpu[4, :topk], packed_cpu[4, :topk, 1].view(torch.int32))
+    assert torch.all(vals_cpu[4, topk:] == float("-inf")) and torch.all(ids_cpu[4, topk:] == -1)
+
+    expected_v, expected_i, expected_l = values.clone(), indices.clone(), lengths.clone()
+
+    # Verify zero-alloc CUDAGraph replay parity from poisoned outputs.
+    values.fill_(float("nan"))
+    indices.fill_(-7)
+    lengths.fill_(-7)
+    graph = torch.cuda.CUDAGraph()
+    try:
+        with torch.cuda.graph(graph):
+            cr._count[(rows, tiles)](
+                packed, active, counts, exceptional,
+                WIDTH=width, TILES=tiles, BLOCK=cr._BLOCK, num_warps=4,
+            )
+            cr._unpack[(rows, tiles)](
+                packed, active, counts, exceptional, values, indices, lengths,
+                WIDTH=width, TILES=tiles, TOPK=topk, BLOCK=cr._BLOCK,
+                COUNT_BLOCK=count_block, num_warps=4,
+            )
+        values.fill_(float("nan"))
+        indices.fill_(-7)
+        lengths.fill_(-7)
+        alloc_before = torch.cuda.memory_stats(device)["allocation.all.allocated"]
+        graph.replay()
+        torch.cuda.synchronize(device)
+        alloc_after = torch.cuda.memory_stats(device)["allocation.all.allocated"]
+        assert alloc_after == alloc_before
+        assert torch.equal(values.view(torch.int32), expected_v.view(torch.int32))
+        assert torch.equal(indices, expected_i)
+        assert torch.equal(lengths, expected_l)
+    finally:
+        graph.reset()

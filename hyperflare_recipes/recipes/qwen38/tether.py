@@ -13,6 +13,8 @@ from types import SimpleNamespace
 import torch
 import triton
 import triton.language as tl
+
+from hyperflare_recipes.components._cuda_device import cuda_device_context, same_operand_device
 from b12x.preparation import PreparedCall
 from b12x.preparation.types import plan_from_handle, require_prepared
 from b12x.sequence import ple_embedding
@@ -126,15 +128,7 @@ def _tether_ple_publish_op(
     graph_tokens: int,
     eos_id: int,
 ) -> None:
-    b_sz = int(bonus_ids.shape[0])
-    # Helios reads graph.packed_tokens() * heads entries, including on
-    # restore. Zero is a valid ID, so write every slot in that prefix.
-    request_items = graph_tokens * 16
-    if not 0 < b_sz <= graph_tokens or hashes.numel() != b_sz * 16 or request_items >= mailbox.numel():
-        raise ValueError("Tether PLE request capacity does not fit its mailbox")
-    extra = request_items - b_sz * 16
-    tail_block = triton.next_power_of_2(triton.cdiv(extra, b_sz)) if extra else 0
-    _tether_ple_hash_publish_kernel[(b_sz,)](
+    device, first_tensor = same_operand_device(
         bonus_ids,
         history,
         active,
@@ -143,19 +137,41 @@ def _tether_ple_publish_op(
         offsets,
         hashes,
         mailbox,
-        request_items,
-        int(eos_id),
-        TAIL_BLOCK=tail_block,
-        B_SZ=b_sz,
-        HEADS_PER_NGRAM=8,
-        num_warps=1,
-    )
-    _publish_flag[(1,)](
-        mailbox,
         sequence,
-        FLAG_IDX=mailbox.numel() - 1,
-        num_warps=1,
+        op_name="flare::tether_ple_publish",
+        require_cuda=True,
     )
+    b_sz = int(bonus_ids.shape[0])
+    # Helios reads graph.packed_tokens() * heads entries, including on
+    # restore. Zero is a valid ID, so write every slot in that prefix.
+    request_items = graph_tokens * 16
+    if not 0 < b_sz <= graph_tokens or hashes.numel() != b_sz * 16 or request_items >= mailbox.numel():
+        raise ValueError("Tether PLE request capacity does not fit its mailbox")
+    extra = request_items - b_sz * 16
+    tail_block = triton.next_power_of_2(triton.cdiv(extra, b_sz)) if extra else 0
+    with cuda_device_context(device, tensor=first_tensor):
+        _tether_ple_hash_publish_kernel[(b_sz,)](
+            bonus_ids,
+            history,
+            active,
+            multipliers,
+            primes,
+            offsets,
+            hashes,
+            mailbox,
+            request_items,
+            int(eos_id),
+            TAIL_BLOCK=tail_block,
+            B_SZ=b_sz,
+            HEADS_PER_NGRAM=8,
+            num_warps=1,
+        )
+        _publish_flag[(1,)](
+            mailbox,
+            sequence,
+            FLAG_IDX=mailbox.numel() - 1,
+            num_warps=1,
+        )
 
 
 @_tether_ple_publish_op.register_fake
@@ -171,16 +187,23 @@ def _tether_ple_publish_inactive_op(
     sequence: torch.Tensor,
     graph_tokens: int,
 ) -> None:
+    device, first_tensor = same_operand_device(
+        mailbox,
+        sequence,
+        op_name="flare::tether_ple_publish_inactive",
+        require_cuda=True,
+    )
     clear_ints = graph_tokens * 16
     if not 0 < clear_ints < mailbox.numel():
         raise ValueError("Tether PLE inactive graph exceeds its mailbox")
-    _clear_requests[(triton.cdiv(clear_ints, 256),)](mailbox, clear_ints, num_warps=4)
-    _publish_flag[(1,)](
-        mailbox,
-        sequence,
-        FLAG_IDX=mailbox.numel() - 1,
-        num_warps=2,
-    )
+    with cuda_device_context(device, tensor=first_tensor):
+        _clear_requests[(triton.cdiv(clear_ints, 256),)](mailbox, clear_ints, num_warps=4)
+        _publish_flag[(1,)](
+            mailbox,
+            sequence,
+            FLAG_IDX=mailbox.numel() - 1,
+            num_warps=2,
+        )
 
 
 @_tether_ple_publish_inactive_op.register_fake
@@ -285,8 +308,11 @@ class TetherPLEChannel:
             if channel.staging_bytes != expected:
                 raise ValueError(f"Tether PLE allocated {channel.staging_bytes} device bytes, expected {expected}")
             return channel
-        except BaseException:
-            mailbox.close()
+        except BaseException as exc:
+            try:
+                mailbox.close()
+            except Exception as close_exc:
+                exc.add_note(f"rollback close failure: {close_exc!r}")
             raise
 
     @property
@@ -324,7 +350,9 @@ class TetherPLEChannel:
         return t0
 
     def close(self) -> None:
-        self.mailbox.close()
+        if not getattr(self, "_mailbox_closed", False):
+            self.mailbox.close()
+            self._mailbox_closed = True
 
 
 @dataclass
@@ -343,8 +371,26 @@ class CombinedPLETable:
         return {**self.target.events(), **self.tether.events()}
 
     def close(self) -> None:
-        self.tether.close()
-        self.target.close()
+        primary = None
+        if not getattr(self, "_tether_closed", False):
+            try:
+                self.tether.close()
+            except BaseException as exc:
+                primary = exc
+            else:
+                self._tether_closed = True
+        if not getattr(self, "_target_closed", False):
+            try:
+                self.target.close()
+            except BaseException as exc:
+                if primary is None:
+                    primary = exc
+                else:
+                    primary.add_note(f"secondary close failure: {exc!r}")
+            else:
+                self._target_closed = True
+        if primary is not None:
+            raise primary
 
 
 class PreparedTetherPLEInactiveHook:

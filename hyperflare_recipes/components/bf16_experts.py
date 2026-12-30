@@ -9,7 +9,35 @@ import torch
 import triton
 import triton.language as tl
 
+from ignition.preparation.persistent import persistent_empty
 from ignition.preparation.triton import launch_triton, prepare_triton
+
+
+@triton.jit
+def _single_token_tile_experts_kernel(
+    top_k_index,
+    num_valid_tokens,
+    tile_expert_ids,
+    TOP_K: tl.constexpr,
+    NUM_EXPERTS: tl.constexpr,
+    BLOCK: tl.constexpr,
+):
+    pid = tl.program_id(0)
+    offsets = pid * BLOCK + tl.arange(0, BLOCK)
+    mask = offsets < TOP_K
+    live = tl.load(num_valid_tokens).to(tl.int32) > 0
+    expert = tl.load(top_k_index + offsets, mask=mask, other=-1).to(tl.int32)
+    valid = live & (expert >= 0) & (expert < NUM_EXPERTS)
+    tl.store(tile_expert_ids + offsets, tl.where(valid, expert, -1), mask=mask)
+
+
+def _single_token_pairs(top_k: int, device: torch.device) -> torch.Tensor:
+    # For one token, each route occupies lane zero of its own 16-row tile, and
+    # stage two writes back by route index regardless of tile order.
+    pairs = persistent_empty((top_k * 16,), dtype=torch.int32, device=device)
+    pairs.fill_(-1)
+    pairs[::16].copy_(torch.arange(top_k, dtype=torch.int32, device=device))
+    return pairs
 
 
 @triton.jit
@@ -273,26 +301,58 @@ class PreparedBF16Experts:
                 or any(t.device != source.device or not t.is_contiguous()
                        for t in (source, gate_up, down, ids, weights, output, valid_tokens))):
             raise ValueError("BF16 experts require matched source, weights, routes, and raw output geometry")
+        self.tokens = tokens
+        self.top_k = top_k
+        self.single_token = tokens == 1 and 1 <= top_k <= count
         self.output = output
-        if scratch is None:
-            scratch = BF16ExpertScratch.allocate(tokens, top_k, count, inter, buffers=buffers, device=source.device)
-        self.intermediate = scratch.intermediate
         pairs = tokens * top_k
         tile_m, tile_n, tile_k = 16, 64, 64
         tiles = min(pairs, triton.cdiv(pairs, tile_m) + count)
         padded = tiles * tile_m
-        counts, starts, tile_counts = scratch.counts, scratch.starts, scratch.tile_counts
-        ranks, sorted_ids, tile_experts = scratch.ranks, scratch.sorted_ids, scratch.tile_experts
-        self.bins = (
-            prepare_triton(_init_bins_kernel, (counts, tile_experts, sorted_ids, count, tiles, padded, 256),
-                           (triton.cdiv(max(padded, tiles, count), 256), 1, 1)),
-            prepare_triton(_count_routes_kernel, (ids, valid_tokens, counts, ranks, top_k, pairs, 256, count),
-                           (triton.cdiv(pairs, 256), 1, 1)),
-            prepare_triton(_scan_experts_kernel, (counts, starts, tile_counts, count, tile_m), (1, 1, 1)),
-            prepare_triton(_scatter_routes_kernel,
-                           (ids, valid_tokens, ranks, starts, sorted_ids, tile_experts, top_k, pairs, tile_m, 256, count),
-                           (triton.cdiv(pairs, 256), 1, 1)),
-        )
+        if scratch is None:
+            if self.single_token:
+                def zeros(shape, dtype=torch.int32):
+                    return (
+                        torch.zeros(shape, dtype=dtype, device=source.device)
+                        if buffers is None
+                        else buffers.zeros(shape, dtype)
+                    )
+                self.intermediate = zeros((pairs, inter), torch.bfloat16)
+                tile_experts = zeros((tiles,))
+                counts = starts = tile_counts = ranks = sorted_ids = None
+            else:
+                scratch = BF16ExpertScratch.allocate(
+                    tokens, top_k, count, inter, buffers=buffers, device=source.device
+                )
+        if scratch is not None:
+            self.intermediate = scratch.intermediate
+            counts, starts, tile_counts = scratch.counts, scratch.starts, scratch.tile_counts
+            ranks, sorted_ids, tile_experts = scratch.ranks, scratch.sorted_ids, scratch.tile_experts
+
+        if self.single_token:
+            sorted_ids = _single_token_pairs(top_k, source.device)
+            self.sorted_ids = sorted_ids
+            block = min(256, max(16, triton.next_power_of_2(top_k)))
+            self.bins = (
+                prepare_triton(
+                    _single_token_tile_experts_kernel,
+                    (ids, valid_tokens, tile_experts, top_k, count, block),
+                    (triton.cdiv(top_k, block), 1, 1),
+                    num_warps=1,
+                ),
+            )
+        else:
+            self.sorted_ids = None
+            self.bins = (
+                prepare_triton(_init_bins_kernel, (counts, tile_experts, sorted_ids, count, tiles, padded, 256),
+                               (triton.cdiv(max(padded, tiles, count), 256), 1, 1)),
+                prepare_triton(_count_routes_kernel, (ids, valid_tokens, counts, ranks, top_k, pairs, 256, count),
+                               (triton.cdiv(pairs, 256), 1, 1)),
+                prepare_triton(_scan_experts_kernel, (counts, starts, tile_counts, count, tile_m), (1, 1, 1)),
+                prepare_triton(_scatter_routes_kernel,
+                               (ids, valid_tokens, ranks, starts, sorted_ids, tile_experts, top_k, pairs, tile_m, 256, count),
+                               (triton.cdiv(pairs, 256), 1, 1)),
+            )
         self.first = prepare_triton(_moe_bf16_stage1_kernel,
             (source, gate_up, sorted_ids, tile_experts, self.intermediate,
              top_k, hidden, inter, tile_m, tile_n, tile_k, True),
@@ -303,10 +363,31 @@ class PreparedBF16Experts:
             (tiles, triton.cdiv(hidden, tile_n), 1), num_warps=4)
 
     def functional(self, *, session=None):
-        values = dict(source=self.first.args[0], ids=self.bins[1].args[0], weights=self.second.args[2],
-            valid_tokens=self.bins[1].args[1], output=self.output, intermediate=self.intermediate,
-            counts=self.bins[0].args[0], tile_experts=self.bins[0].args[1], sorted_ids=self.bins[0].args[2],
-            ranks=self.bins[1].args[3], starts=self.bins[2].args[1], tile_counts=self.bins[2].args[2])
+        if self.single_token:
+            values = dict(
+                source=self.first.args[0],
+                ids=self.bins[0].args[0],
+                weights=self.second.args[2],
+                valid_tokens=self.bins[0].args[1],
+                output=self.output,
+                intermediate=self.intermediate,
+                tile_experts=self.bins[0].args[2],
+            )
+        else:
+            values = dict(
+                source=self.first.args[0],
+                ids=self.bins[1].args[0],
+                weights=self.second.args[2],
+                valid_tokens=self.bins[1].args[1],
+                output=self.output,
+                intermediate=self.intermediate,
+                counts=self.bins[0].args[0],
+                tile_experts=self.bins[0].args[1],
+                sorted_ids=self.bins[0].args[2],
+                ranks=self.bins[1].args[3],
+                starts=self.bins[2].args[1],
+                tile_counts=self.bins[2].args[2],
+            )
         self.local_layout = {name: (tuple(value.shape), value.dtype) for name, value in values.items()}
         names = {id(value): name for name, value in values.items()}
         for operation in (*self.bins, self.first, self.second):
@@ -317,6 +398,11 @@ class PreparedBF16Experts:
         return self
 
     def run(self, source, ids, weights, num_valid_tokens):
+        if source.shape[0] != self.tokens or tuple(ids.shape) != (self.tokens, self.top_k):
+            raise ValueError(
+                f"PreparedBF16Experts prepared for ({self.tokens}, {self.top_k}) routes, "
+                f"got source rows {source.shape[0]} and ids shape {tuple(ids.shape)}"
+            )
         local = {name: torch.empty(shape, dtype=dtype, device=source.device)
                  for name, (shape, dtype) in self.local_layout.items()
                  if name not in ("source", "ids", "weights", "valid_tokens")}

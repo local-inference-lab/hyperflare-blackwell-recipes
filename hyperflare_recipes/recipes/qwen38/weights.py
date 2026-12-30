@@ -449,11 +449,17 @@ class QwenWeightLoader(DirectWeightLoader):
             import torch
             from ignition.preparation.persistent import persistent_copy
 
-            for key, name in (("k_scale", k_scale_name), ("v_scale", v_scale_name)):
-                scale = self.load_tensor(name, temporary=True).reshape(1).to(torch.float32)
-                if not bool(torch.isfinite(scale).all() and (scale > 0).all()):
-                    raise CheckpointError(f"{name}: KV cache scale must be finite and positive")
-                out[key] = persistent_copy(scale)
+            k_raw, v_raw = self.load_tensors((k_scale_name, v_scale_name), temporary=True)
+            k_scale = k_raw.reshape(1).to(torch.float32)
+            v_scale = v_raw.reshape(1).to(torch.float32)
+            pair = torch.cat((k_scale, v_scale))
+            bad_k, bad_v = (~(torch.isfinite(pair) & (pair > 0))).tolist()
+            if bad_k:
+                raise CheckpointError(f"{k_scale_name}: KV cache scale must be finite and positive")
+            if bad_v:
+                raise CheckpointError(f"{v_scale_name}: KV cache scale must be finite and positive")
+            out["k_scale"] = persistent_copy(k_scale)
+            out["v_scale"] = persistent_copy(v_scale)
         return out
 
     def load_experts(

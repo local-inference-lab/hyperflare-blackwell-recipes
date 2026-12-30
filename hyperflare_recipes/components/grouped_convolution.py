@@ -229,13 +229,22 @@ class PreparedGroupedConvolution:
             local = ensure_buffer("local_coefficients", channels // runtime.world_size, source.dtype)
             self.gather = PreparedChunkedAllGather(local, self.coefficients, runtime=runtime,
                 session=session, coordinator=coordinator, name=name + ".gather")
-        if isinstance(weights["projection"], torch.Tensor):
-            self.project = UnquantizedProjection(source, weights["projection"], local,
+        proj_weight = weights["projection"]
+        if isinstance(proj_weight, torch.Tensor):
+            self.project = UnquantizedProjection(source, proj_weight, local,
                                                  session=session, name=name + ".coefficients")
         else:
-            self.project = prepare_projection(source, weights["projection"], local,
-                                              session=session, name=name + ".coefficients",
-                                              activation_mode="auto", workspace=workspace)
+            from hyperflare_recipes.components.linear import projection_activation_mode
+
+            self.project = prepare_projection(
+                source,
+                proj_weight,
+                local,
+                session=session,
+                name=name + ".coefficients",
+                activation_mode=projection_activation_mode(proj_weight),
+                workspace=workspace,
+            )
         self._functional_layout = None
 
     def functional(self, *, session):

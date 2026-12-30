@@ -180,12 +180,13 @@ def test_enable_bf16_output_preserves_tile_and_rewarms_broadcast_embed():
     torch.testing.assert_close(out_got, bf16_ref, atol=2e-2, rtol=2e-2)
 
 
+@pytest.mark.parametrize("hidden,rank,down_rows", [(2048, 256, 260), (2048, 256, 272), (2560, 320, 324), (2560, 320, 336)])
 @pytest.mark.parametrize("rows", [512, 4096])
-@pytest.mark.parametrize("down_rows", [260, 272])
-def test_layer0_embed_broadcast_down_weff_and_gate_parity_and_compile(rows: int, down_rows: int):
+def test_layer0_embed_broadcast_down_weff_and_gate_parity_and_compile(rows: int, hidden: int, rank: int, down_rows: int):
     device = torch.device("cuda")
     torch.manual_seed(303 + rows + down_rows)
-    hidden, rank, streams, eps = 2048, 256, 4, 1e-6
+    streams, eps = 4, 1e-6
+    active_rows = rank + 4
 
     embed = torch.randn((rows, hidden), dtype=torch.bfloat16, device=device) * 0.5
     gain = (1.0 + 0.1 * torch.randn((streams * hidden,), dtype=torch.float32, device=device)).contiguous()
@@ -193,7 +194,7 @@ def test_layer0_embed_broadcast_down_weff_and_gate_parity_and_compile(rows: int,
     gate_weight = torch.randn((streams * hidden, rank), dtype=torch.bfloat16, device=device) * 0.05
 
     w_eff = (
-        down_weight[:260].float().view(260, streams, hidden) * gain.view(1, streams, hidden)
+        down_weight[:active_rows].float().view(active_rows, streams, hidden) * gain.view(1, streams, hidden)
     ).sum(dim=1).to(torch.bfloat16).contiguous()
 
     spec = warmup_embed_broadcast_down_weff(rows, hidden, w_eff, eps=eps, device=device)
@@ -211,7 +212,7 @@ def test_layer0_embed_broadcast_down_weff_and_gate_parity_and_compile(rows: int,
             out_d,
             ws_d,
             session=session,
-            name="layer0_gate",
+            name=f"layer0_gate_h{hidden}_r{rank}",
             allow_triton_gate=True,
             mxfp8_output_mode="bf16_and_mxfp8",
             emit_mxfp8_scale_rows=True,
@@ -233,10 +234,10 @@ def test_layer0_embed_broadcast_down_weff_and_gate_parity_and_compile(rows: int,
     # Canonical reference: 4-stream broadcast -> grouped RMSNorm -> down -> scaled_silu -> gate
     res_ref = embed[:, None, :].expand(rows, streams, hidden).reshape(rows, streams * hidden).contiguous()
     norm_ref, _ = _reference_grouped_rmsnorm(res_ref, gain, eps)
-    proj_ref = (norm_ref.float() @ down_weight[:260].float().t()).to(torch.bfloat16)
-    s0 = (proj_ref[:, :256].float() * 0.25).to(torch.bfloat16).float()
+    proj_ref = (norm_ref.float() @ down_weight[:active_rows].float().t()).to(torch.bfloat16)
+    s0 = (proj_ref[:, :rank].float() * 0.25).to(torch.bfloat16).float()
     bn_ref = (s0 * torch.sigmoid(s0)).to(torch.bfloat16)
-    inj_ref = proj_ref[:, 256:260]
+    inj_ref = proj_ref[:, rank:active_rows]
     mixed_ref = _reference_gate(bn_ref, gate_weight, norm_ref)
 
     assert torch.equal(res_got, res_ref)
@@ -284,12 +285,13 @@ def test_combine_only_mlp_parity_and_compile(rows: int, strided_slices: bool):
     torch.testing.assert_close(got, ref, atol=2e-2, rtol=2e-2)
 
 
+@pytest.mark.parametrize("hidden,rank,down_rows", [(2048, 256, 260), (2048, 256, 272), (2560, 320, 324), (2560, 320, 336)])
 @pytest.mark.parametrize("rows", [512, 4096])
-@pytest.mark.parametrize("down_rows", [260, 272])
-def test_layer1_ple_combine_down_no_norm_and_gate_parity_and_compile(rows: int, down_rows: int):
+def test_layer1_ple_combine_down_no_norm_and_gate_parity_and_compile(rows: int, hidden: int, rank: int, down_rows: int):
     device = torch.device("cuda")
     torch.manual_seed(505 + rows + down_rows)
-    hidden, rank, streams, eps = 2048, 256, 4, 1e-6
+    streams, eps = 4, 1e-6
+    active_rows = rank + 4
 
     residual = torch.randn((rows, streams * hidden), dtype=torch.bfloat16, device=device) * 0.4
     convolved = torch.randn((rows, streams * hidden), dtype=torch.bfloat16, device=device) * 0.2
@@ -301,7 +303,10 @@ def test_layer1_ple_combine_down_no_norm_and_gate_parity_and_compile(rows: int, 
     down_weight = torch.randn((down_rows, streams * hidden), dtype=torch.bfloat16, device=device) * 0.02
     gate_weight = torch.randn((streams * hidden, rank), dtype=torch.bfloat16, device=device) * 0.05
 
-    spec = warmup_ple_combine_down_no_norm(rows, hidden, gain, down_weight, eps=eps, device=device)
+    spec = warmup_ple_combine_down_no_norm(rows, hidden, gain, down_weight, eps=eps, device=device, lowrank=rank)
+    assert len(spec) == 6
+    assert spec[1]["BM"] == (16 if rank > 256 else 32)
+    assert spec[5] == 3
 
     src_d = torch.empty((rows, rank), dtype=torch.bfloat16, device=device)
     comb_d = torch.empty((rows, streams * hidden), dtype=torch.bfloat16, device=device)
@@ -316,7 +321,7 @@ def test_layer1_ple_combine_down_no_norm_and_gate_parity_and_compile(rows: int, 
             out_d,
             ws_d,
             session=session,
-            name="layer1_gate",
+            name=f"layer1_gate_h{hidden}_r{rank}",
             allow_triton_gate=True,
             mxfp8_output_mode="bf16_and_mxfp8",
             emit_mxfp8_scale_rows=True,
@@ -346,10 +351,10 @@ def test_layer1_ple_combine_down_no_norm_and_gate_parity_and_compile(rows: int, 
     pv = (gv + convolved.view(rows, streams, hidden).float()).to(torch.bfloat16).float()
     out_ref = (residual.view(rows, streams, hidden).float() + pv).to(torch.bfloat16).view(rows, streams * hidden)
     norm_ref, _ = _reference_grouped_rmsnorm(out_ref, gain, eps)
-    proj_ref = (norm_ref.float() @ down_weight[:260].float().t()).to(torch.bfloat16)
-    s0 = (proj_ref[:, :256].float() * 0.25).to(torch.bfloat16).float()
+    proj_ref = (norm_ref.float() @ down_weight[:active_rows].float().t()).to(torch.bfloat16)
+    s0 = (proj_ref[:, :rank].float() * 0.25).to(torch.bfloat16).float()
     bn_ref = (s0 * torch.sigmoid(s0)).to(torch.bfloat16)
-    inj_ref = proj_ref[:, 256:260]
+    inj_ref = proj_ref[:, rank:active_rows]
     mixed_ref = _reference_gate(bn_ref, gate_weight, norm_ref)
 
     assert torch.equal(out_got, out_ref)
@@ -357,3 +362,258 @@ def test_layer1_ple_combine_down_no_norm_and_gate_parity_and_compile(rows: int, 
     torch.testing.assert_close(mixed_got, mixed_ref, atol=3e-2, rtol=3e-2)
     deq_got = _dequant_from_raw(q_got, sr_got)
     torch.testing.assert_close(deq_got, mixed_ref.float(), atol=8e-2, rtol=8e-2)
+
+
+def test_layer1_ple_combine_down_no_norm_r320_smem_and_cudagraph():
+    """R=320 H=2560 M=4096 stays within SM121's 99 KiB SMEM limit and matches reference under CUDAGraph replay."""
+    from hyperflare_recipes.components import hyperconnection_combine as combine_mod
+
+    device = torch.device("cuda")
+    torch.manual_seed(555)
+    rows, hidden, rank, down_rows, streams, eps = 4096, 2560, 320, 336, 4, 1e-6
+    active_rows = rank + 4
+
+    hw_smem = combine_mod._device_max_shared_memory_optin(device)
+    assert hw_smem is not None and hw_smem > 0
+
+    residual = torch.randn((rows, streams * hidden), dtype=torch.bfloat16, device=device) * 0.4
+    convolved = torch.randn((rows, streams * hidden), dtype=torch.bfloat16, device=device) * 0.2
+    value = torch.randn((rows, hidden), dtype=torch.bfloat16, device=device) * 0.3
+    sig_gate = torch.sigmoid(torch.randn((rows, streams), dtype=torch.float32, device=device)).to(torch.bfloat16)
+    sig_gate[-32:, :] = -1.0
+    gain = (1.0 + 0.1 * torch.randn((streams * hidden,), dtype=torch.float32, device=device)).contiguous()
+    down_weight = torch.randn((down_rows, streams * hidden), dtype=torch.bfloat16, device=device) * 0.02
+
+    spec = warmup_ple_combine_down_no_norm(rows, hidden, gain, down_weight, eps=eps, device=device, lowrank=rank)
+    assert spec[1]["BM"] == 16
+    assert spec[5] == 3
+    from ignition.preparation.triton import warmup_triton
+
+    ple_kernel, ple_cfg = combine_mod._PLE_COMBINE_DOWN_KERNELS[spec[5]]
+    compiled = warmup_triton(
+        ple_kernel.fn,
+        (
+            residual,
+            convolved,
+            value,
+            sig_gate,
+            gain,
+            down_weight,
+            torch.empty_like(residual),
+            torch.empty((rows, streams), dtype=torch.float32, device=device),
+            torch.empty((rows, streams, active_rows), dtype=torch.float32, device=device),
+            rows,
+        ),
+        spec[0],
+        num_warps=ple_cfg.num_warps,
+        num_stages=ple_cfg.num_stages,
+        **spec[1],
+    )
+    assert int(compiled.metadata.shared) <= hw_smem
+
+    @torch.compile(fullgraph=True)
+    def run_ple_down(res, cnv, val, sg, gn, dw):
+        return launch_ple_combine_down_no_norm(res, cnv, val, sg, gn, dw, spec=spec)
+
+    out_buf = torch.empty_like(residual)
+    ir_buf = torch.empty((rows, streams), dtype=torch.float32, device=device)
+    bn_buf = torch.empty((rows, rank), dtype=torch.bfloat16, device=device)
+    inj_buf = torch.empty((rows, streams), dtype=torch.bfloat16, device=device)
+
+    stream = torch.cuda.Stream(device=device)
+    stream.wait_stream(torch.cuda.current_stream(device))
+
+    def step():
+        o, ir, bn, inj = run_ple_down(residual, convolved, value, sig_gate, gain, down_weight)
+        out_buf.copy_(o)
+        ir_buf.copy_(ir)
+        bn_buf.copy_(bn)
+        inj_buf.copy_(inj)
+
+    with torch.cuda.stream(stream):
+        step()
+    stream.synchronize()
+    graph = torch.cuda.CUDAGraph()
+    with torch.cuda.graph(graph, stream=stream):
+        step()
+    stream.synchronize()
+
+    out_buf.fill_(float("nan"))
+    ir_buf.fill_(float("nan"))
+    bn_buf.fill_(float("nan"))
+    inj_buf.fill_(float("nan"))
+    with torch.cuda.stream(stream):
+        graph.replay()
+    stream.synchronize()
+
+    live = (sig_gate.float() != -1.0).unsqueeze(-1)
+    gv = torch.where(
+        live,
+        (sig_gate.float().unsqueeze(-1) * value.float().unsqueeze(1)).to(torch.bfloat16).float(),
+        torch.zeros(1, device=device),
+    )
+    pv = (gv + convolved.view(rows, streams, hidden).float()).to(torch.bfloat16).float()
+    out_ref = (residual.view(rows, streams, hidden).float() + pv).to(torch.bfloat16).view(rows, streams * hidden)
+    norm_ref, ir_ref = _reference_grouped_rmsnorm(out_ref, gain, eps)
+    proj_ref = (norm_ref.float() @ down_weight[:active_rows].float().t()).to(torch.bfloat16)
+    s0 = (proj_ref[:, :rank].float() * 0.25).to(torch.bfloat16).float()
+    bn_ref = (s0 * torch.sigmoid(s0)).to(torch.bfloat16)
+    inj_ref = proj_ref[:, rank:active_rows]
+
+    assert torch.equal(out_buf, out_ref)
+    torch.testing.assert_close(ir_buf, ir_ref, atol=1e-4, rtol=1e-4)
+    torch.testing.assert_close(bn_buf, bn_ref, atol=3e-2, rtol=3e-2)
+    torch.testing.assert_close(inj_buf, inj_ref, atol=3e-2, rtol=3e-2)
+
+
+@pytest.mark.parametrize("hidden,rank", [(2048, 256), (2560, 320)])
+@pytest.mark.parametrize("emit_bf16", [False, True])
+def test_sm121_hc_gate_emit_mxfp8_packed_parity_and_graph_replay(hidden: int, rank: int, emit_bf16: bool):
+    """SM121 emit_mxfp8 packed HC gate matches reference MXFP8 values/scales under CUDAGraph replay."""
+    device = torch.device("cuda")
+    torch.manual_seed(606 + hidden + int(emit_bf16))
+    rows, streams = 512, 4
+    pack_bf16_cols = (hidden + hidden // 32 + 1) // 2 + 16
+
+    source = torch.randn((rows, rank), dtype=torch.bfloat16, device=device) * 0.2
+    weight = torch.randn((streams * hidden, rank), dtype=torch.bfloat16, device=device) * 0.05
+    normalized = torch.randn((rows, streams * hidden), dtype=torch.bfloat16, device=device) * 0.5
+    output = torch.empty((rows, hidden), dtype=torch.bfloat16, device=device)
+    workspace = torch.empty((rows, streams * hidden), dtype=torch.bfloat16, device=device)
+
+    with PreparationSession(device=device, autotune=False) as session:
+        gate = PreparedHyperconnectionGate(
+            source,
+            weight,
+            normalized,
+            output,
+            workspace,
+            session=session,
+            name=f"sm121_packed_h{hidden}_r{rank}",
+            allow_triton_gate=True,
+            emit_mxfp8=True,
+            mxfp8_pack_bf16_cols=pack_bf16_cols,
+            emit_bf16_with_mxfp8=emit_bf16,
+        )
+        assert gate.implementation == "triton_bptr_4acc_mxfp8_packed"
+        assert gate._evict_mxfp8_norm is True
+        session.prepare(())
+        gate.functional(session=session)
+        session.freeze()
+
+    @torch.compile(fullgraph=True)
+    def run_packed(s, n):
+        return gate.call_mxfp8_packed(s, n, pack_bf16_cols=pack_bf16_cols)
+
+    # Warm up and capture into CUDAGraph.
+    packed_out = torch.empty((rows, pack_bf16_cols), dtype=torch.bfloat16, device=device)
+    bf16_out = torch.full((rows, hidden), float("nan"), dtype=torch.bfloat16, device=device)
+    stream = torch.cuda.Stream(device=device)
+    stream.wait_stream(torch.cuda.current_stream(device))
+
+    def step():
+        bf16_got, pack_got = run_packed(source, normalized)
+        if emit_bf16:
+            assert bf16_got is not None
+            bf16_out.copy_(bf16_got)
+        else:
+            assert bf16_got is None
+        packed_out.copy_(pack_got)
+
+    with torch.cuda.stream(stream):
+        step()
+    stream.synchronize()
+    graph = torch.cuda.CUDAGraph()
+    with torch.cuda.graph(graph, stream=stream):
+        step()
+    stream.synchronize()
+    packed_out.fill_(float("nan"))
+    bf16_out.fill_(float("nan"))
+    with torch.cuda.stream(stream):
+        graph.replay()
+    stream.synchronize()
+
+    bf16_ref = _reference_gate(source, weight, normalized)
+    ref_enc = _reference_mxfp8(bf16_ref)
+    packed_u8 = packed_out.view(torch.uint8)
+    q_got = packed_u8[:, :hidden].view(torch.float8_e4m3fn)
+    sr_got = packed_u8[:, hidden : hidden + hidden // 32]
+    if not emit_bf16:
+        tail_got = packed_u8[:, hidden + hidden // 32 :]
+        assert torch.all(tail_got == 0)
+
+    if emit_bf16:
+        assert torch.isfinite(bf16_out).all()
+        torch.testing.assert_close(bf16_out, bf16_ref, atol=2e-2, rtol=2e-2)
+    sr_ref_u8 = ref_enc.scale_rows.squeeze(0).view(torch.uint8)
+    assert (sr_got.int() - sr_ref_u8.int()).abs().max().item() <= 1
+    deq_got = _dequant_from_raw(q_got, sr_got)
+    deq_ref = _dequant_from_raw(ref_enc.values, sr_ref_u8)
+    torch.testing.assert_close(deq_got, deq_ref, atol=5e-2, rtol=5e-2)
+
+
+def test_layer1_ple_combine_down_no_norm_r320_sass_zero_spills():
+    """R=320 H=2560 BM=16 cubin compiles with zero stack/spill traffic on GPU."""
+    import os
+    import re
+    import shutil
+    import subprocess
+    import tempfile
+    from ignition.preparation.triton import warmup_triton
+    from hyperflare_recipes.components import hyperconnection_combine as combine_mod
+
+    if os.environ.get("TRITON_INTERPRET") == "1":
+        pytest.skip("SASS check requires Triton JIT compiler")
+    cuobjdump = shutil.which("cuobjdump") or "/usr/local/cuda/bin/cuobjdump"
+    if not os.path.isfile(cuobjdump):
+        pytest.skip("cuobjdump not available")
+
+    device = torch.device("cuda", torch.cuda.current_device())
+    rows, hidden, rank, down_rows, streams, eps = 2048, 2560, 320, 336, 4, 1e-6
+    active_rows = rank + 4
+    gain = torch.ones((streams * hidden,), dtype=torch.float32, device=device)
+    down_weight = torch.zeros((down_rows, streams * hidden), dtype=torch.bfloat16, device=device)
+    spec = warmup_ple_combine_down_no_norm(rows, hidden, gain, down_weight, eps=eps, device=device, lowrank=rank)
+    assert spec[1]["BM"] == 16
+    assert spec[5] == 3
+    ple_kernel, ple_cfg = combine_mod._PLE_COMBINE_DOWN_KERNELS[spec[5]]
+    compiled = warmup_triton(
+        ple_kernel.fn,
+        (
+            torch.empty((rows, streams * hidden), dtype=torch.bfloat16, device=device),
+            torch.empty((rows, streams * hidden), dtype=torch.bfloat16, device=device),
+            torch.empty((rows, hidden), dtype=torch.bfloat16, device=device),
+            torch.empty((rows, streams), dtype=torch.bfloat16, device=device),
+            gain,
+            down_weight,
+            torch.empty((rows, streams * hidden), dtype=torch.bfloat16, device=device),
+            torch.empty((rows, streams), dtype=torch.float32, device=device),
+            torch.empty((rows, streams, active_rows), dtype=torch.float32, device=device),
+            rows,
+        ),
+        spec[0],
+        num_warps=ple_cfg.num_warps,
+        num_stages=ple_cfg.num_stages,
+        **spec[1],
+    )
+    with tempfile.NamedTemporaryFile(suffix=".cubin") as f:
+        f.write(compiled.asm["cubin"])
+        f.flush()
+        ru = subprocess.run(
+            [cuobjdump, "--dump-resource-usage", f.name],
+            capture_output=True,
+            text=True,
+            check=True,
+        ).stdout
+        sass = subprocess.run(
+            [cuobjdump, "--dump-sass", f.name],
+            capture_output=True,
+            text=True,
+            check=True,
+        ).stdout
+    m_stk = re.search(r"STACK:(\d+)", ru)
+    assert m_stk is not None and int(m_stk.group(1)) == 0, ru
+    ops = re.findall(r"\*/\s*(?:@!?P\d+\s+)?([A-Z0-9_.]+)", sass)
+    assert len(ops) > 0, sass
+    assert sum(1 for o in ops if o.startswith("LDL")) == 0
+    assert sum(1 for o in ops if o.startswith("STL")) == 0

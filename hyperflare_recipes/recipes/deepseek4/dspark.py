@@ -32,6 +32,7 @@ class PreparedDraft:
         name,
         workspace,
         examples=None,
+        tune_overlap: bool = True,
     ):
         self.weights, self.scratch = weights, scratch
         self.embedding = PreparedEmbedding(
@@ -65,6 +66,7 @@ class PreparedDraft:
                 defer_post=i + 1 < len(weights.draft.layers),
                 indices=self.indices,
                 examples=examples,
+                tune_overlap=tune_overlap,
             )
             for i, layer in enumerate(weights.draft.layers)
         )

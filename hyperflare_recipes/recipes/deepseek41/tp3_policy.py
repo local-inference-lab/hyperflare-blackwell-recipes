@@ -25,6 +25,7 @@ from __future__ import annotations
 import hashlib
 import json
 import math
+from collections.abc import Sequence
 from dataclasses import asdict, dataclass, field
 from typing import Any, ClassVar
 
@@ -115,6 +116,8 @@ _TP3_PREFILL_LADDERS: dict[int, tuple[int, ...]] = {
 # Default encoder-only skip-suffix capacities for TP=3 chunks.
 SKIP_SUFFIX_DEFAULT: tuple[int, ...] = (3072, 3584, 4096)
 
+TRELLISMX_DUO_LAYOUTS: tuple[str, ...] = ("local512",)
+
 
 def default_tp3_prefill_ladder(chunk_size: int) -> tuple[int, ...] | None:
     """Return the compact prefill ladder for a TP=3 chunk size, or None for default ladder."""
@@ -178,8 +181,9 @@ def _trellismx_host_staging_kwargs(
     use_dspark_markov: bool,
     use_vp: bool,
     shard_host_embed: bool,
+    use_duo: bool,
 ) -> dict[str, Any]:
-    """Shared host-staging placement fields for TrellisMX resident and offload policies."""
+    """Shared host-staging and DUO layout fields for TrellisMX resident and offload policies."""
     return {
         "embed_host": True,
         "embed_rows": True,
@@ -194,6 +198,8 @@ def _trellismx_host_staging_kwargs(
         "markov_stage_rows": use_dspark_markov and use_vp,
         "engram_staging_host": True,
         "admission_histogram_host": True,
+        "engram_full_projection": not use_duo,
+        "indexer_bench_mib": 32 if use_duo else 96,
     }
 
 
@@ -344,6 +350,17 @@ class MemoryPlacementPolicy:
             total += VISION_ARENA_BYTES
         return total
 
+    def planner_host_offload_credit(
+        self, world_size: int | None, *, per_rank_checkpoint_only: bool = False
+    ) -> int:
+        """Return per-rank planner weight credit for host-parked tensors."""
+        if per_rank_checkpoint_only and world_size is not None:
+            # base_weights_bytes() divides checkpoint device_bytes by world_size; credit
+            # only the parked checkpoint share per rank (excluding runtime vision arena).
+            checkpoint_bytes = self.host_offload_bytes - (VISION_ARENA_BYTES if self.vision_arena_host else 0)
+            return checkpoint_bytes // world_size
+        return self.host_offload_bytes
+
 
 @dataclass(frozen=True)
 class PrefillSchedulePolicy:
@@ -410,6 +427,7 @@ class PrefillSchedulePolicy:
     defer_l0_engram_blk0: bool = False
     split_wo_wait: bool = False
     wo_micro_chunk: bool = False
+    roce_asym_half_attn: bool = False
 
     # Streamed sharded Engram prefill.
     engram_proj_stream_dual: bool = False
@@ -516,6 +534,11 @@ class DecodeFusionPolicy:
     logprob_single_exchange: bool = False
     single_row_commit: bool = False
 
+    # SM120 persistent post-attention decode megakernel (b12x.decode: W4A8 MXFP4 & TrellisMX P8).
+    persistent_decode: bool = False
+    persistent_decode_max_tokens: int = 128
+    persistent_decode_wire_mode: str = "bf16"
+
     # Paced Blackwell TMA L2 weight prefetch overlapped with RoCE wait and attention.
     roce_l2_prefetch: bool = False
 
@@ -546,6 +569,14 @@ class DecodeFusionPolicy:
         ):
             raise ValueError(
                 f"engram2_stage1_layer ({self.engram2_stage1_layer}) must be < engram2_stage2_layer ({self.engram2_stage2_layer})"
+            )
+        if self.persistent_decode_max_tokens < 0 or self.persistent_decode_max_tokens > 128:
+            raise ValueError(
+                f"persistent_decode_max_tokens must be in 0..128, got {self.persistent_decode_max_tokens!r}"
+            )
+        if self.persistent_decode_wire_mode != "bf16":
+            raise ValueError(
+                f"persistent_decode_wire_mode must be 'bf16', got {self.persistent_decode_wire_mode!r}"
             )
 
     def pin_small_qproj_plans(self) -> dict[str, dict[str, Any]]:
@@ -592,6 +623,257 @@ class DecodeFusionPolicy:
         }
 
 
+LOCAL_PAGE_TOKENS = 128
+SUPPORTED_DCP_DEGREES = (2, 3, 4)
+
+_REQUIRED_DCP_B12X_MODULES: tuple[tuple[str, str], ...] = (
+    ("b12x.comm.pcie.pcie_dcp_kv_gather", "PCIeDCPKVGather"),
+    ("b12x.comm.pcie.pcie_dcp_topk", "PCIeDCPTopKOwnerExchange"),
+    ("b12x.comm.pcie.pcie_sm_allgather", "PCIeSmP2PAllGather"),
+    ("b12x.comm.pcie.pcie_dcp_kv_reconstruct", "PCIeDCPKVReconstruct"),
+)
+_REQUIRED_DSA_CAPS_FIELDS: tuple[str, ...] = ("emit_block_outputs", "dynamic_force_newest")
+_REQUIRED_DSA_BIND_KWARGS: tuple[str, ...] = (
+    "output_block_indices",
+    "output_block_scores",
+    "force_newest_rows",
+)
+_REQUIRED_DSA_HELPERS: tuple[str, ...] = (
+    "local_to_global_dcp_index",
+    "global_to_local_dcp_index",
+    "filter_expand_dcp_blocks",
+)
+
+
+def validate_dcp_degree(
+    dcp_degree: int | None,
+    *,
+    allow_none: bool = True,
+    error_cls: type[Exception] = ValueError,
+) -> int | None:
+    """Validate an explicit DeepSeek V4.1 DCP shard degree (1, 2, 3, or 4)."""
+    if dcp_degree is None:
+        if allow_none:
+            return None
+        raise TypeError("dcp_degree must be an integer")
+    if isinstance(dcp_degree, bool) or not isinstance(dcp_degree, int):
+        raise TypeError("dcp_degree must be an integer")
+    if dcp_degree not in (1, *SUPPORTED_DCP_DEGREES):
+        raise error_cls(f"DeepSeek V4.1 DCP degree must be 1, 2, 3, or 4, got {dcp_degree!r}")
+    return dcp_degree
+
+
+def dcp_page_tokens(dcp_degree: int) -> int:
+    """Return logical superpage token span: 128 when DCP=1, or 128 * dcp_degree for DCP in (2, 3, 4)."""
+    if isinstance(dcp_degree, bool):
+        raise TypeError("dcp_degree must be an integer")
+    degree = validate_dcp_degree(int(dcp_degree), allow_none=False)
+    assert degree is not None
+    return LOCAL_PAGE_TOKENS * degree
+
+
+def load_dcp_b12x_module(
+    mod_name: str,
+    *required_attrs: str,
+    context: str = "DeepSeek V4.1 DCP",
+    error_cls: type[Exception] = RuntimeError,
+) -> Any:
+    """Import a required ``b12x`` DCP module and verify attributes, failing closed."""
+    import importlib
+
+    try:
+        mod = importlib.import_module(mod_name)
+    except ImportError as exc:
+        raise error_cls(
+            f"{context} requires {mod_name} from local-inference-lab/flashinfer@main"
+        ) from exc
+    missing = [name for name in required_attrs if getattr(mod, name, None) is None]
+    if missing:
+        joined = ", ".join(f"{mod_name}.{name}" for name in missing)
+        raise error_cls(
+            f"{context} requires {joined} from local-inference-lab/flashinfer@main"
+        )
+    return mod
+
+
+def is_sm121_topology(capabilities: Sequence[tuple[int, int]] = ()) -> bool:
+    """Return True when any device in ``capabilities`` reports SM121 capability."""
+    return any(cap == (12, 1) for cap in capabilities)
+
+
+def is_dcp_roce_topology(
+    *,
+    spans_hosts: bool = False,
+    roce_ring: Any = None,
+    roce_chain: Any = None,
+) -> bool:
+    """Return True when the topology runs over multi-host or explicit RoCE links."""
+    return bool(spans_hosts or roce_ring or roce_chain)
+
+
+def require_dcp_b12x_support(*, error_cls: type[Exception] = RuntimeError) -> None:
+    """Fail closed when required b12x DCP communication or indexer extensions are unavailable."""
+    import dataclasses
+    import importlib
+    import inspect
+
+    missing: list[str] = []
+    for mod_name, attr_name in _REQUIRED_DCP_B12X_MODULES:
+        try:
+            mod = load_dcp_b12x_module(mod_name, attr_name)
+        except Exception:
+            missing.append(f"{mod_name}.{attr_name}")
+            continue
+        attr = getattr(mod, attr_name)
+        if attr_name == "PCIeDCPKVReconstruct" and not getattr(attr, "DYNAMIC_DCP_KV_RECONSTRUCT", False):
+            missing.append(f"{mod_name}.{attr_name}.DYNAMIC_DCP_KV_RECONSTRUCT")
+    try:
+        dsa = importlib.import_module("b12x.attention.dsa_indexer")
+    except Exception:
+        missing.append("b12x.attention.dsa_indexer")
+    else:
+        caps_cls = getattr(dsa, "Caps", None)
+        caps_fields = (
+            {f.name for f in dataclasses.fields(caps_cls)}
+            if caps_cls is not None and dataclasses.is_dataclass(caps_cls)
+            else set()
+        )
+        missing_caps = [name for name in _REQUIRED_DSA_CAPS_FIELDS if name not in caps_fields]
+        if missing_caps:
+            missing.append(f"b12x.attention.dsa_indexer.Caps({', '.join(missing_caps)})")
+        bind_fn = getattr(dsa, "bind", None)
+        bind_params: set[str] = set()
+        if callable(bind_fn):
+            try:
+                bind_params = set(inspect.signature(bind_fn).parameters)
+            except (TypeError, ValueError):
+                bind_params = set()
+        missing_bind = [name for name in _REQUIRED_DSA_BIND_KWARGS if name not in bind_params]
+        if missing_bind:
+            missing.append(f"b12x.attention.dsa_indexer.bind({', '.join(missing_bind)})")
+        missing_helpers = [name for name in _REQUIRED_DSA_HELPERS if not callable(getattr(dsa, name, None))]
+        if missing_helpers:
+            missing.append(f"b12x.attention.dsa_indexer({', '.join(missing_helpers)})")
+    if missing:
+        raise error_cls(
+            "DeepSeek V4.1 --dcp requires b12x DCP support from local-inference-lab/flashinfer@main; "
+            f"missing: {', '.join(missing)}"
+        )
+
+
+def validate_dcp_topology(
+    *,
+    dcp: bool = False,
+    dcp_degree: int | None = None,
+    world_size: int | None = None,
+    is_dfly2: bool = False,
+    is_sm103: bool = False,
+    is_sm121: bool = False,
+    is_roce: bool = False,
+    check_b12x: bool = False,
+    error_cls: type[Exception] = ValueError,
+) -> int | None:
+    """Validate and resolve DeepSeek V4.1 DCP degree across recipe, policy, and bootstrap.
+
+    Returns ``1`` when disabled, ``2``/``3``/``4`` when active and resolved, or ``None`` when
+    active with neither ``world_size`` nor ``dcp_degree`` specified yet (deferred to topology
+    resolution). Passing ``dcp_degree=1`` explicitly disables DCP.
+    """
+    validate_dcp_degree(dcp_degree, allow_none=True, error_cls=error_cls)
+    if dcp_degree == 1:
+        return 1
+    dcp_active = bool(dcp) or (dcp_degree is not None and dcp_degree > 1)
+    if not dcp_active:
+        return 1
+    if is_dfly2:
+        raise error_cls("DeepSeek V4.1 DCP supports Target + DSpark only; DFly2 is unsupported")
+    if is_sm103:
+        raise error_cls("DeepSeek V4.1 DCP is not supported on SM103; select SM120 GPUs")
+    if is_sm121:
+        raise error_cls("DeepSeek V4.1 DCP is not supported on SM121; select SM120 GPUs")
+    if is_roce:
+        raise error_cls("DeepSeek V4.1 DCP requires single-host PCIe TP=2/3/4")
+    resolved: int | None
+    if world_size is not None:
+        world = int(world_size)
+        if world not in SUPPORTED_DCP_DEGREES:
+            raise error_cls(f"DeepSeek V4.1 DCP requires TP in (2, 3, 4), got TP={world}")
+        resolved = world if dcp_degree is None else int(dcp_degree)
+        if resolved not in SUPPORTED_DCP_DEGREES or world % resolved != 0:
+            raise error_cls(
+                f"DeepSeek V4.1 DCP degree ({resolved}) must be in (2, 3, 4) "
+                f"and divide TP world size ({world})"
+            )
+    else:
+        resolved = None if dcp_degree is None else int(dcp_degree)
+    if check_b12x:
+        require_dcp_b12x_support(error_cls=error_cls)
+    return resolved
+
+
+def validate_trellismx_duo_layout(
+    *,
+    trellismx_duo_layout: str | None,
+    world_size: int | None = None,
+    trellismx: bool = False,
+    is_exl3: bool = False,
+    is_dfly2: bool = False,
+    is_sm103: bool = False,
+    is_sm121: bool = False,
+    is_roce: bool = False,
+    is_discrete_sm120: bool = True,
+    tiered_offload: bool = False,
+    allow_tp1: bool = False,
+    lcm_shards: int | None = None,
+    row_shard_prefill: bool = False,
+    row_shard_attention: bool = False,
+    prefill_chunk_size: int | None = None,
+    error_cls: type[Exception] = ValueError,
+) -> str | None:
+    """Validate DeepSeek V4.1 TrellisMX DUO layout constraints across recipe, policy, and bootstrap."""
+    if trellismx_duo_layout is None:
+        return None
+    if trellismx_duo_layout not in TRELLISMX_DUO_LAYOUTS:
+        raise error_cls(
+            f"trellismx_duo_layout must be one of {TRELLISMX_DUO_LAYOUTS} or None, got {trellismx_duo_layout!r}"
+        )
+    if is_exl3:
+        raise error_cls("--trellismx-duo-layout is not supported for DeepSeek V4.1 EXL3 checkpoints")
+    if not trellismx:
+        raise error_cls("--trellismx-duo-layout requires a TrellisMX checkpoint")
+    if is_dfly2:
+        raise error_cls("--trellismx-duo-layout is not supported with --speculative-method dfly2")
+    if is_sm103 or is_sm121 or is_roce or not is_discrete_sm120:
+        raise error_cls(
+            "--trellismx-duo-layout is supported only on single-host discrete SM120 GPUs"
+        )
+    if world_size is not None:
+        world = int(world_size)
+        if world > 2 or (world == 1 and not (tiered_offload or allow_tp1)):
+            raise error_cls(
+                f"--trellismx-duo-layout supports TP=1 offload or TP=2 (got TP={world})"
+            )
+    if lcm_shards is not None:
+        resolved_lcm = int(lcm_shards)
+        standalone_tp1 = (world_size is None or int(world_size) == 1) and (tiered_offload or allow_tp1)
+        if resolved_lcm != 2 and not (standalone_tp1 and resolved_lcm == 1):
+            raise error_cls(
+                f"--trellismx-duo-layout requires LCM=2 when unified LCM sharding is set (got lcm_shards={lcm_shards})"
+            )
+    if row_shard_prefill or row_shard_attention:
+        raise error_cls(
+            f"--trellismx-duo-layout {trellismx_duo_layout} cannot accompany --row-shard-prefill or --row-shard-attention"
+        )
+    if prefill_chunk_size is not None:
+        chunk = int(prefill_chunk_size)
+        if chunk > 512 and chunk % 512 != 0:
+            raise error_cls(
+                f"--trellismx-duo-layout {trellismx_duo_layout} requires --prefill-chunk-size <= 512 or a multiple of 512 "
+                f"(got {chunk})"
+            )
+    return trellismx_duo_layout
+
+
 @dataclass(frozen=True)
 class DeepSeek41TP3Policy:
     """Unified typed policy governing DeepSeek-V4.1 memory, prefill, and decode behavior."""
@@ -618,6 +900,21 @@ class DeepSeek41TP3Policy:
     decode: DecodeFusionPolicy = field(default_factory=DecodeFusionPolicy)
     resident_budget_bytes: int | None = None
     tiered_offload: bool = False
+    dcp_degree: int = 1
+    trellismx_duo_layout: str | None = None
+
+    def __post_init__(self) -> None:
+        validate_dcp_degree(self.dcp_degree, allow_none=False)
+        if (
+            self.dcp_degree > 1
+            and self.row_shard_attention
+            and self.prefill.row_shard_weights is not None
+            and len(set(self.prefill.row_shard_weights)) > 1
+        ):
+            raise ValueError(
+                "DeepSeek V4.1 DCP with row-sharded attention requires uniform row_shard_weights "
+                f"(got {self.prefill.row_shard_weights!r})"
+            )
 
     @classmethod
     def resolve(
@@ -636,10 +933,16 @@ class DeepSeek41TP3Policy:
         is_sm103: bool = False,
         is_sm121: bool = False,
         is_roce: bool = False,
+        is_discrete_sm120: bool = True,
         tiered_offload: bool = False,
         shared_extents: bool = False,
         multi_tp: bool = False,
+        lcm_shards: int | None = None,
         trellismx: bool = False,
+        is_exl3: bool = False,
+        dcp: bool = False,
+        dcp_degree: int | None = None,
+        trellismx_duo_layout: str | None = None,
         speculative_graph_budget: int = 64,
         resident_budget_bytes: int | None = None,
         staged_compile: bool = True,
@@ -647,6 +950,37 @@ class DeepSeek41TP3Policy:
         """Automatically resolve optimal SM120 / TP=1..4 (MXFP4 & TrellisMX) policies from topology & flags."""
         world = int(world_size)
         chunk = int(prefill_chunk_size)
+        use_duo = (
+            validate_trellismx_duo_layout(
+                trellismx_duo_layout=trellismx_duo_layout,
+                world_size=world,
+                trellismx=trellismx,
+                is_exl3=is_exl3,
+                is_dfly2=is_dfly2,
+                is_sm103=is_sm103,
+                is_sm121=is_sm121,
+                is_roce=is_roce,
+                is_discrete_sm120=is_discrete_sm120,
+                tiered_offload=tiered_offload,
+                lcm_shards=lcm_shards,
+                row_shard_prefill=row_shard_prefill,
+                row_shard_attention=row_shard_attention,
+                prefill_chunk_size=chunk,
+                error_cls=ValueError,
+            )
+            is not None
+        )
+        resolved_dcp_degree = validate_dcp_topology(
+            dcp=dcp,
+            dcp_degree=dcp_degree,
+            world_size=world,
+            is_dfly2=is_dfly2,
+            is_sm103=is_sm103,
+            is_sm121=is_sm121,
+            is_roce=is_roce,
+        )
+        assert resolved_dcp_degree is not None
+        dcp_degree = resolved_dcp_degree
         is_pcie_resident = (
             not is_sm103
             and not is_sm121
@@ -665,6 +999,14 @@ class DeepSeek41TP3Policy:
             and not tiered_offload
             and not trellismx
             and world in (3, 4)
+        )
+        is_roce_sm121_trellismx = bool(
+            is_roce
+            and is_sm121
+            and not is_sm103
+            and not tiered_offload
+            and trellismx
+            and world == 2
         )
         is_trellismx_pcie = not is_sm103 and not is_roce and bool(trellismx)
         is_trellismx_resident = is_trellismx_pcie and not tiered_offload
@@ -802,7 +1144,7 @@ class DeepSeek41TP3Policy:
 
             decode = DecodeFusionPolicy(
                 spec_graph_budget=int(speculative_graph_budget),
-                prune_wide_p64=True,
+                prune_wide_p64=False,
                 fuse_decode_prologue=True,
                 rotary_once=True,
                 glue_pass2=True,
@@ -835,6 +1177,9 @@ class DeepSeek41TP3Policy:
                 verify_correction_block=256,
                 logprob_single_exchange=use_vp,
                 single_row_commit=True,
+                persistent_decode=True,
+                persistent_decode_max_tokens=128,
+                persistent_decode_wire_mode="bf16",
             )
             return cls(
                 world_size=world,
@@ -845,6 +1190,7 @@ class DeepSeek41TP3Policy:
                 prefill=prefill,
                 decode=decode,
                 resident_budget_bytes=resident_budget_bytes,
+                dcp_degree=dcp_degree,
             )
 
         if is_tp4_resident:
@@ -867,7 +1213,7 @@ class DeepSeek41TP3Policy:
                 engram_projection_gather=False,
                 engram_full_projection=True,
                 peer_slab=True,
-                compact_oneshot=False,
+                compact_oneshot=True,
                 engram_single_chunk_decode=True,
                 scratch_pool_split=8,
                 examples_pool_flush_bytes=16 << 20,
@@ -909,7 +1255,7 @@ class DeepSeek41TP3Policy:
                 engram_lookup_mode="vec4",
                 engram_no_readiness_barrier=True,
                 staged_compile=bool(staged_compile),
-                staged_row_shard_max_tokens=tp4_rs_stage_max,
+                staged_row_shard_max_tokens=0 if dcp_degree > 1 else tp4_rs_stage_max,
             )
             decode = DecodeFusionPolicy(
                 spec_graph_budget=int(speculative_graph_budget),
@@ -945,6 +1291,9 @@ class DeepSeek41TP3Policy:
                 verify_correction_block=256,
                 logprob_single_exchange=use_vp,
                 single_row_commit=True,
+                persistent_decode=True,
+                persistent_decode_max_tokens=128,
+                persistent_decode_wire_mode="bf16",
             )
             return cls(
                 world_size=world,
@@ -955,9 +1304,10 @@ class DeepSeek41TP3Policy:
                 prefill=prefill,
                 decode=decode,
                 resident_budget_bytes=resident_budget_bytes,
+                dcp_degree=dcp_degree,
             )
 
-        if is_roce_sm121_resident:
+        if is_roce_sm121_resident or is_roce_sm121_trellismx:
             use_dspark_markov = bool(dspark and not is_dfly2)
             use_vp = bool(vocabulary_parallel_sampling)
             memory = MemoryPlacementPolicy(
@@ -974,6 +1324,9 @@ class DeepSeek41TP3Policy:
                 engram_single_chunk_decode=True,
                 scratch_pool_split=8,
                 examples_pool_flush_bytes=16 << 20,
+                tight_vram_export=is_roce_sm121_trellismx,
+                indexer_bench_mib=32 if is_roce_sm121_trellismx else 96,
+                unmap_dynamic_during_compile=is_roce_sm121_trellismx,
             )
             prefill = PrefillSchedulePolicy(
                 staged_compile=False,
@@ -982,9 +1335,10 @@ class DeepSeek41TP3Policy:
                 index_side_prefill=True,
                 prefill_shared_overlap=True,
                 prefill_shared_preinit_scatter=True,
-                prefill_strided_ffn_a=True,
-                async_csf_decode=True,
+                prefill_strided_ffn_a=not is_roce_sm121_trellismx,
+                async_csf_decode=not is_roce_sm121_trellismx,
                 wo_micro_chunk=True,
+                roce_asym_half_attn=bool(row_shard_prefill and row_shard_attention),
             )
             decode = DecodeFusionPolicy(
                 spec_graph_budget=int(speculative_graph_budget),
@@ -1024,27 +1378,33 @@ class DeepSeek41TP3Policy:
                 prefill=prefill,
                 decode=decode,
                 resident_budget_bytes=resident_budget_bytes,
+                dcp_degree=dcp_degree,
             )
 
+        engram_chunk_rows = 512 if use_duo else 0
         if is_trellismx_resident:
             use_dspark_markov = bool(dspark and not is_dfly2)
             use_vp = bool(vocabulary_parallel_sampling)
             sharded = world > 1
             use_rsa = bool(sharded and row_shard_prefill and row_shard_attention)
             use_rs = bool(sharded and row_shard_prefill and stream_overlap)
-            # Standalone non-unified TP=2 resident (2.35 bpw on 2x96 GiB) can use zero-rep
-            # attention when --row-shard-attention is explicitly enabled; unified multi-TP /
-            # shared-extent exports keep zero_rep_attention=False & weight_prepack=False so
-            # LCM weight layouts and fingerprints remain 100% identical across TP=1/2/3.
-            use_tp2_zra = bool(world == 2 and use_rsa and not shared_extents and not multi_tp)
+            # Zero-replication attention changes the weight layout and requires standalone TP2.
+            use_tp2_zra = world == 2 and use_rsa and not shared_extents and not multi_tp and not use_duo
             rs_stage_max = 2 * world * 1024 if sharded else 0
             tmx_ladder = default_trellismx_prefill_ladder(chunk, world_size=world)
             tmx_skip_suffix = default_trellismx_skip_suffix(chunk, world_size=world)
+            tmx_rs_only_dma = bool(
+                use_rs
+                and world in (2, 3)
+                and chunk >= 1024
+                and chunk % (2 * world * 128) == 0
+            )
             memory = MemoryPlacementPolicy(
                 **_trellismx_host_staging_kwargs(
                     use_dspark_markov=use_dspark_markov,
                     use_vp=use_vp,
-                    shard_host_embed=use_rs,
+                    shard_host_embed=use_rs and not use_duo,
+                    use_duo=use_duo,
                 ),
                 share_engram_token_map=True,
                 trim_vocab_gather=use_vp,
@@ -1053,20 +1413,19 @@ class DeepSeek41TP3Policy:
                 share_engram_residual=True,
                 zero_rep_attention=use_tp2_zra,
                 rep_wob=False,
-                engram_projection_gather=False,
-                engram_full_projection=True,
                 peer_slab=sharded,
-                compact_oneshot=False,
+                compact_oneshot=sharded,
                 engram_single_chunk_decode=True,
                 scratch_pool_split=8,
                 examples_pool_flush_bytes=16 << 20,
+                tight_vram_export=use_duo,
             )
             prefill = PrefillSchedulePolicy(
                 prefill_dma=sharded,
-                rs_only_dma=False,
+                rs_only_dma=tmx_rs_only_dma,
                 half_slot_prefill_ar=sharded,
                 chunked_live_rows_ar=True,
-                non_ar_packed_prefill_max_tokens=2048,
+                non_ar_packed_prefill_max_tokens=1024 if tmx_rs_only_dma else 2048,
                 prefill_graphs=tmx_ladder,
                 prefill_skip_suffix=tmx_skip_suffix,
                 weight_prepack=use_tp2_zra,
@@ -1099,14 +1458,14 @@ class DeepSeek41TP3Policy:
                 decollide_engram1_mlp0=use_rs,
                 fix_l14_engram_overlap=use_rs,
                 engram_prefill_chunk_rows=rs_stage_max if rs_stage_max > 0 else 6144,
-                engram_chunk_rows=0,
+                engram_chunk_rows=engram_chunk_rows,
                 engram_split_mb_pool=use_rs,
                 overlap_l1_engram_w4a8=use_rs,
                 hoist_kv_engram_dma=use_rsa,
                 engram_lookup_mode="vec4",
                 engram_no_readiness_barrier=True,
                 staged_compile=bool(staged_compile),
-                staged_row_shard_max_tokens=rs_stage_max,
+                staged_row_shard_max_tokens=0 if dcp_degree > 1 else rs_stage_max,
             )
             decode = DecodeFusionPolicy(
                 spec_graph_budget=int(speculative_graph_budget),
@@ -1143,6 +1502,9 @@ class DeepSeek41TP3Policy:
                 verify_correction_block=256,
                 logprob_single_exchange=use_vp,
                 single_row_commit=True,
+                persistent_decode=not is_sm121,
+                persistent_decode_max_tokens=128,
+                persistent_decode_wire_mode="bf16",
             )
             return cls(
                 world_size=world,
@@ -1153,6 +1515,8 @@ class DeepSeek41TP3Policy:
                 prefill=prefill,
                 decode=decode,
                 resident_budget_bytes=resident_budget_bytes,
+                dcp_degree=dcp_degree,
+                trellismx_duo_layout=trellismx_duo_layout,
             )
 
         if is_trellismx_offload:
@@ -1166,6 +1530,7 @@ class DeepSeek41TP3Policy:
                     use_dspark_markov=use_dspark_markov,
                     use_vp=use_vp,
                     shard_host_embed=False,
+                    use_duo=use_duo,
                 ),
                 share_engram_token_map=True,
                 trim_vocab_gather=use_vp,
@@ -1174,8 +1539,6 @@ class DeepSeek41TP3Policy:
                 share_engram_residual=True,
                 zero_rep_attention=False,
                 rep_wob=False,
-                engram_projection_gather=False,
-                engram_full_projection=True,
                 peer_slab=sharded,
                 scratch_pool_split=8,
                 examples_pool_flush_bytes=16 << 20,
@@ -1188,9 +1551,11 @@ class DeepSeek41TP3Policy:
                 prefill_skip_suffix=tmx_skip_suffix,
                 index_side_prefill=True,
                 wo_micro_chunk=True,
+                engram_chunk_rows=engram_chunk_rows,
                 engram_lookup_mode="vec4",
                 engram_no_readiness_barrier=True,
                 staged_compile=bool(staged_compile),
+                staged_row_shard_max_tokens=0 if dcp_degree > 1 else 6144,
             )
             decode = DecodeFusionPolicy(
                 spec_graph_budget=int(speculative_graph_budget),
@@ -1237,6 +1602,8 @@ class DeepSeek41TP3Policy:
                 decode=decode,
                 resident_budget_bytes=resident_budget_bytes,
                 tiered_offload=True,
+                dcp_degree=dcp_degree,
+                trellismx_duo_layout=trellismx_duo_layout,
             )
 
         # Conservative baseline for SM103, cross-host RoCE, and non-TrellisMX offload/shared-extent entries.
@@ -1246,6 +1613,7 @@ class DeepSeek41TP3Policy:
         )
         prefill = PrefillSchedulePolicy(
             staged_compile=bool(staged_compile) and not is_sm103,
+            staged_row_shard_max_tokens=0 if dcp_degree > 1 else 6144,
         )
         decode = DecodeFusionPolicy(
             spec_graph_budget=int(speculative_graph_budget),
@@ -1260,6 +1628,7 @@ class DeepSeek41TP3Policy:
             decode=decode,
             resident_budget_bytes=resident_budget_bytes,
             tiered_offload=bool(tiered_offload),
+            dcp_degree=dcp_degree,
         )
 
     def target_weight_fingerprint_fields(self) -> dict[str, Any]:

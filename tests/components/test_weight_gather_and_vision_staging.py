@@ -2,14 +2,19 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 Flare community contributors
 # SPDX-License-Identifier: Apache-2.0
 
-"""CPU unit tests for weight_gather, deepseek_vision staging/bounds, vision_staging, side_streams, and ReadinessTimings."""
+"""Unit and gated CUDA/TP tests for weight_gather, deepseek_vision staging/bounds, vision_staging, side_streams, and ReadinessTimings."""
 
 from __future__ import annotations
 
+from datetime import timedelta
+import os
+import sys
 from types import SimpleNamespace
 
 import pytest
 import torch
+import torch.distributed as dist
+import torch.multiprocessing as mp
 from torch._subclasses.fake_tensor import FakeTensorMode
 
 from hyperflare_recipes.components import (
@@ -1667,3 +1672,1323 @@ def test_readiness_timings_disabled_compat_cpu(monkeypatch):
                 timings=disabled_none,
                 intervals=(0, 1),
             )
+
+
+def _make_fake_multi_rank_dma_runtime(
+    all_rank_views, *, world: int, max_shard_bytes: int
+):
+    """Build a minimal CPU DmaAllReduce stand-in concatenating per-rank shard slices."""
+    max_bytes = max_shard_bytes * world
+
+    class _FakeDmaRuntime:
+        def __init__(self):
+            self.world_size = world
+            self.max_bytes = max_bytes
+            self.shard_capacity = max_shard_bytes
+
+        def should_reduce_scatter(self, tensor):
+            return tensor.numel() * tensor.element_size() <= self.max_bytes
+
+        def should_all_gather(self, tensor):
+            return tensor.numel() * tensor.element_size() <= self.shard_capacity
+
+        def all_gather(self, src_bf16, *, out, plan=None, **kwargs):
+            del plan, kwargs
+            src_u8 = src_bf16.contiguous().view(torch.uint8).reshape(-1)
+            src_bytes = src_u8.numel()
+            for l_idx, rank_views in enumerate(all_rank_views):
+                # 1. Exact single-view slice match.
+                for v_idx, v in enumerate(rank_views[0]):
+                    flat = v.contiguous().view(torch.uint8).reshape(-1)
+                    if src_bytes <= flat.numel():
+                        step = (
+                            max(1, v.shape[1] * v.element_size()) if v.ndim >= 2 else 1
+                        )
+                        for off in range(0, flat.numel() - src_bytes + 1, step):
+                            if torch.equal(flat[off : off + src_bytes], src_u8):
+                                parts = [
+                                    all_rank_views[l_idx][r][v_idx]
+                                    .contiguous()
+                                    .view(torch.uint8)
+                                    .reshape(-1)[off : off + src_bytes]
+                                    for r in range(world)
+                                ]
+                                out.copy_(
+                                    torch.cat(parts, dim=0)
+                                    .view(torch.bfloat16)
+                                    .view_as(out)
+                                )
+                                return
+                # 2. Coalesced packed pair match: concat of vals slice + scale slice.
+                for v_idx, s_idx in ((0, 1), (2, 3), (4, 5)):
+                    vf0 = (
+                        rank_views[0][v_idx].contiguous().view(torch.uint8).reshape(-1)
+                    )
+                    sf0 = (
+                        rank_views[0][s_idx].contiguous().view(torch.uint8).reshape(-1)
+                    )
+                    v_step = max(
+                        1,
+                        rank_views[0][v_idx].shape[1]
+                        * rank_views[0][v_idx].element_size(),
+                    )
+                    s_step = max(
+                        1,
+                        rank_views[0][s_idx].shape[1]
+                        * rank_views[0][s_idx].element_size(),
+                    )
+                    for v_off in range(0, vf0.numel(), v_step):
+                        for v_len in range(
+                            v_step, min(vf0.numel() - v_off, src_bytes) + 1, v_step
+                        ):
+                            s_len = src_bytes - v_len
+                            if s_len <= 0 or s_len > sf0.numel() or s_len % s_step != 0:
+                                continue
+                            for s_off in range(0, sf0.numel() - s_len + 1, s_step):
+                                if torch.equal(
+                                    src_u8[:v_len], vf0[v_off : v_off + v_len]
+                                ) and torch.equal(
+                                    src_u8[v_len:], sf0[s_off : s_off + s_len]
+                                ):
+                                    parts = []
+                                    for r in range(world):
+                                        rv = (
+                                            all_rank_views[l_idx][r][v_idx]
+                                            .contiguous()
+                                            .view(torch.uint8)
+                                            .reshape(-1)
+                                        )
+                                        rs = (
+                                            all_rank_views[l_idx][r][s_idx]
+                                            .contiguous()
+                                            .view(torch.uint8)
+                                            .reshape(-1)
+                                        )
+                                        parts.append(
+                                            torch.cat(
+                                                (
+                                                    rv[v_off : v_off + v_len],
+                                                    rs[s_off : s_off + s_len],
+                                                ),
+                                                dim=0,
+                                            )
+                                        )
+                                    out.copy_(
+                                        torch.cat(parts, dim=0)
+                                        .view(torch.bfloat16)
+                                        .view_as(out)
+                                    )
+                                    return
+            raise AssertionError("fake DMA runtime could not match source shard slice")
+
+    return _FakeDmaRuntime()
+
+
+def _build_cpu_ds41_gatherer(
+    monkeypatch,
+    *,
+    world: int,
+    num_heads: int,
+    o_groups: int,
+    max_shard_bytes: int,
+    weight_prepack: bool = False,
+    device: torch.device | str = "cpu",
+    workspace: ScratchArena | None = None,
+):
+    from hyperflare_recipes.components import collectives as _collectives
+
+    dev = torch.device(device)
+    shards, cfg, ref = _make_synthetic_ds41_shards(
+        world=world,
+        num_heads=num_heads,
+        head_dim=128,
+        q_lora_rank=128,
+        o_groups=o_groups,
+        o_lora_rank=128,
+        hidden_size=256,
+        device=dev,
+        seed=41 + world * 7 + num_heads,
+    )
+    geom = DS41AttentionWeightGatherer._build_geometry(shards[0], cfg, world)
+    rank_views = [[_extract_ds41_shard_views(shards[r], geom) for r in range(world)]]
+    rt = _make_fake_multi_rank_dma_runtime(
+        rank_views, world=world, max_shard_bytes=max_shard_bytes
+    )
+
+    class _FakeGatherShards:
+        def __init__(
+            self,
+            source,
+            output,
+            *,
+            runtime,
+            session=None,
+            coordinator=None,
+            name="",
+            concurrent=False,
+        ):
+            del source, output, session, coordinator, name, concurrent
+            self.single = False
+            self.dma = True
+            self.pcie = True
+            self.roce = False
+            self.runtime = runtime
+            self.plan = None
+
+        def functional(self, *, session=None):
+            del session
+            return self
+
+    monkeypatch.setattr(_collectives, "_dma", lambda obj: obj is rt)
+    monkeypatch.setattr(_collectives, "_roce", lambda obj: False)
+    monkeypatch.setattr(weight_gather, "_roce", lambda obj: False)
+    monkeypatch.setattr(weight_gather, "PreparedGatherShards", _FakeGatherShards)
+
+    pol = WeightGatherPolicy(
+        weight_prepack=weight_prepack,
+        asym_wg_dma=False,
+        wg_segmented_dma=False,
+        wg_scratch_views=False,
+        wg_decouple_wob=False,
+        wob_double_buf=False,
+    )
+    gatherer = DS41AttentionWeightGatherer(
+        [shards[0]],
+        cfg,
+        world_size=world,
+        runtime=rt,
+        coordinator=None,
+        session=None,
+        name="test_wg",
+        workspace=workspace,
+        device=dev,
+        policy=pol,
+    )
+    return gatherer, ref
+
+
+def test_uncoalesced_start_qb_and_woa_honor_caller_output_buffers(monkeypatch):
+    from torch.fx.experimental.proxy_tensor import make_fx
+
+    from hyperflare_recipes.components.weight_gather import _slice_dst_for_op
+    from hyperflare_recipes.recipes.deepseek41.staged import (
+        _verify_wg_handoff_destination,
+    )
+
+    # Case 1: TP=2 geometry where q_b and wo_a values each fit in one slice, but vals + scales exceed max_shard_bytes.
+    # For num_heads=4, head_dim=128, q_lora_rank=128, o_groups=4, o_lora_rank=128, world=2:
+    #   qb_v = 256 * 128 = 32768 B, qb_s = 2 * 1 * 512 = 1024 B -> qb total = 33792 B > 32768 B.
+    #   woa_v = 2 * 128 * 128 = 32768 B, woa_s = 2 * 1 * 512 = 1024 B -> woa total = 33792 B > 32768 B.
+    gatherer, ref = _build_cpu_ds41_gatherer(
+        monkeypatch, world=2, num_heads=4, o_groups=4, max_shard_bytes=32768
+    )
+    assert "qb" not in gatherer._packed_ops
+    assert "woa" not in gatherer._packed_ops
+    assert len(gatherer._tensor_ops["qb_vals"]) == 1
+    assert len(gatherer._tensor_ops["qb_sc"]) == 1
+    assert len(gatherer._tensor_ops["woa_vals"]) == 1
+    assert len(gatherer._tensor_ops["woa_sc"]) == 1
+
+    tok = torch.zeros((1,), dtype=torch.int32)
+    dep = torch.zeros((1,), dtype=torch.float32)
+    out_qb = gatherer.allocate_qb_buffers(torch.device("cpu"))
+    out_qb[0].view(torch.uint8).fill_(0xFF)
+    out_qb[1].fill_(0xFF)
+    pending_qb = gatherer.start_qb(0, [dep], channel_token=tok, out_qb=out_qb)
+    assert pending_qb.qb_vals_out is out_qb[0]
+    assert pending_qb.qb_sc_out is out_qb[1]
+    assert pending_qb.qb_vals_bufs == ()
+    assert pending_qb.qb_sc_bufs == ()
+    qb = gatherer.finish_qb(pending_qb, [dep])
+    assert qb.weight.values is out_qb[0]
+    assert torch.equal(out_qb[0].view(torch.uint8), ref["qb_vals"])
+    assert torch.equal(qb.weight.scale_mma.view(torch.uint8), ref["qb_sc"])
+
+    # Single-slice uncoalesced start_wo_a writes directly into caller out_woa buffers.
+    out_woa = gatherer.allocate_woa_buffers(torch.device("cpu"))
+    out_woa[0].view(torch.uint8).fill_(0xFF)
+    out_woa[1].fill_(0xFF)
+    pending_woa = gatherer.start_wo_a(0, [dep], channel_token=tok, out_woa=out_woa)
+    assert pending_woa.woa_vals_out is out_woa[0]
+    assert pending_woa.woa_sc_out is out_woa[1]
+    assert pending_woa.woa_vals_bufs == ()
+    assert pending_woa.woa_sc_bufs == ()
+    gatherer.wait_wo_a(pending_woa, [dep])
+    wo_a = gatherer.assemble_wo_a_from_pending(pending_woa)
+    assert torch.equal(wo_a.values.view(torch.uint8), ref["woa_vals"])
+    assert torch.equal(wo_a.scale_mma.view(torch.uint8), ref["woa_sc"])
+
+    # Verify start_qb_woa + unpack_layer also honors out_qb directly when uncoalesced.
+    out_qb2 = gatherer.allocate_qb_buffers(torch.device("cpu"))
+    out_qb2[0].view(torch.uint8).fill_(0xFF)
+    out_qb2[1].fill_(0xFF)
+    pending_qb_woa = gatherer.start_qb_woa(0, [dep], channel_token=tok, out_qb=out_qb2)
+    assert pending_qb_woa.qb_vals_out is out_qb2[0]
+    assert pending_qb_woa.qb_sc_out is out_qb2[1]
+    gatherer.wait_qb_woa(pending_qb_woa, [dep])
+    pending_wob = gatherer.start_wob(
+        0, [dep], channel_token=tok, pending_qb_woa=pending_qb_woa
+    )
+    gatherer.wait_wob(pending_wob, [dep])
+    unpacked = gatherer.unpack_layer(pending_qb_woa, pending_wob)
+    assert unpacked.q_b.weight.values is out_qb2[0]
+    assert torch.equal(out_qb2[0].view(torch.uint8), ref["qb_vals"])
+    assert torch.equal(unpacked.q_b.weight.scale_mma.view(torch.uint8), ref["qb_sc"])
+
+    # Case 2: Multi-slice uncoalesced fallback (max_shard_bytes=16384 forces 2 qb_vals & 2 woa_vals slices).
+    gatherer_ms, ref_ms = _build_cpu_ds41_gatherer(
+        monkeypatch, world=2, num_heads=4, o_groups=4, max_shard_bytes=16384
+    )
+    assert "qb" not in gatherer_ms._packed_ops
+    assert "woa" not in gatherer_ms._packed_ops
+    assert len(gatherer_ms._tensor_ops["qb_vals"]) == 2
+    assert len(gatherer_ms._tensor_ops["woa_vals"]) == 2
+
+    out_qb_ms = gatherer_ms.allocate_qb_buffers(torch.device("cpu"))
+    out_qb_ms[0].view(torch.uint8).fill_(0xFF)
+    out_qb_ms[1].fill_(0xFF)
+    p_qb_ms = gatherer_ms.start_qb(0, [dep], channel_token=tok, out_qb=out_qb_ms)
+    assert p_qb_ms.qb_vals_out is None
+    assert p_qb_ms.copy_out_qb == out_qb_ms
+    qb_ms = gatherer_ms.finish_qb(p_qb_ms, [dep])
+    assert qb_ms.weight.values is out_qb_ms[0]
+    assert torch.equal(out_qb_ms[0].view(torch.uint8), ref_ms["qb_vals"])
+    assert torch.equal(qb_ms.weight.scale_mma.view(torch.uint8), ref_ms["qb_sc"])
+
+    out_qb_ms2 = gatherer_ms.allocate_qb_buffers(torch.device("cpu"))
+    out_qb_ms2[0].view(torch.uint8).fill_(0xFF)
+    out_qb_ms2[1].fill_(0xFF)
+    p_qb_woa_ms = gatherer_ms.start_qb_woa(
+        0, [dep], channel_token=tok, out_qb=out_qb_ms2
+    )
+    assert p_qb_woa_ms.qb_vals_out is None
+    assert p_qb_woa_ms.copy_out_qb == out_qb_ms2
+    gatherer_ms.wait_qb_woa(p_qb_woa_ms, [dep])
+    p_wob_ms = gatherer_ms.start_wob(
+        0, [dep], channel_token=tok, pending_qb_woa=p_qb_woa_ms
+    )
+    gatherer_ms.wait_wob(p_wob_ms, [dep])
+    unpacked_ms = gatherer_ms.unpack_layer(p_qb_woa_ms, p_wob_ms)
+    assert unpacked_ms.q_b.weight.values is out_qb_ms2[0]
+    assert torch.equal(out_qb_ms2[0].view(torch.uint8), ref_ms["qb_vals"])
+    assert torch.equal(
+        unpacked_ms.q_b.weight.scale_mma.view(torch.uint8), ref_ms["qb_sc"]
+    )
+
+    out_woa_ms = gatherer_ms.allocate_woa_buffers(torch.device("cpu"))
+    out_woa_ms[0].view(torch.uint8).fill_(0xFF)
+    out_woa_ms[1].fill_(0xFF)
+    p_woa_ms = gatherer_ms.start_wo_a(0, [dep], channel_token=tok, out_woa=out_woa_ms)
+    assert p_woa_ms.woa_vals_out is out_woa_ms[0]
+    assert p_woa_ms.woa_sc_out is out_woa_ms[1]
+    gatherer_ms.wait_wo_a(p_woa_ms, [dep])
+    wo_a_ms = gatherer_ms.assemble_wo_a_from_pending(p_woa_ms)
+    assert torch.equal(wo_a_ms.values.view(torch.uint8), ref_ms["woa_vals"])
+    assert torch.equal(wo_a_ms.scale_mma.view(torch.uint8), ref_ms["woa_sc"])
+
+    # Case 3: Asymmetric world=3 padded uncoalesced fallback (world * local_q_rows > full_q_rows).
+    gatherer_a3, ref_a3 = _build_cpu_ds41_gatherer(
+        monkeypatch, world=3, num_heads=5, o_groups=5, max_shard_bytes=32768
+    )
+    assert "qb" not in gatherer_a3._packed_ops
+    assert "woa" not in gatherer_a3._packed_ops
+    out_qb_a3 = gatherer_a3.allocate_qb_buffers(torch.device("cpu"))
+    out_qb_a3[0].view(torch.uint8).fill_(0xFF)
+    out_qb_a3[1].fill_(0xFF)
+    p_qb_a3 = gatherer_a3.start_qb(0, [dep], channel_token=tok, out_qb=out_qb_a3)
+    assert p_qb_a3.qb_vals_out is None
+    assert p_qb_a3.copy_out_qb == out_qb_a3
+    qb_a3 = gatherer_a3.finish_qb(p_qb_a3, [dep])
+    assert qb_a3.weight.values is out_qb_a3[0]
+    assert torch.equal(out_qb_a3[0].view(torch.uint8), ref_a3["qb_vals"])
+    assert torch.equal(qb_a3.weight.scale_mma.view(torch.uint8), ref_a3["qb_sc"])
+
+    out_woa_a3 = gatherer_a3.allocate_woa_buffers(torch.device("cpu"))
+    out_woa_a3[0].view(torch.uint8).fill_(0xFF)
+    out_woa_a3[1].fill_(0xFF)
+    p_woa_a3 = gatherer_a3.start_wo_a(0, [dep], channel_token=tok, out_woa=out_woa_a3)
+    assert p_woa_a3.woa_vals_out is out_woa_a3[0]
+    assert p_woa_a3.woa_sc_out is out_woa_a3[1]
+    gatherer_a3.wait_wo_a(p_woa_a3, [dep])
+    wo_a_a3 = gatherer_a3.assemble_wo_a_from_pending(p_woa_a3)
+    assert torch.equal(wo_a_a3.values.view(torch.uint8), ref_a3["woa_vals"])
+    assert torch.equal(wo_a_a3.scale_mma.view(torch.uint8), ref_a3["woa_sc"])
+
+    # Case 4: Coalesced start_wo_a without scratch views honors caller out_woa buffers.
+    gatherer_coal, ref_coal = _build_cpu_ds41_gatherer(
+        monkeypatch,
+        world=2,
+        num_heads=4,
+        o_groups=4,
+        max_shard_bytes=65536,
+        weight_prepack=False,
+    )
+    assert "woa" in gatherer_coal._packed_ops
+    out_woa_coal = gatherer_coal.allocate_woa_buffers(torch.device("cpu"))
+    out_woa_coal[0].view(torch.uint8).fill_(0xFF)
+    out_woa_coal[1].fill_(0xFF)
+    p_woa_coal = gatherer_coal.start_wo_a(
+        0, [dep], channel_token=tok, out_woa=out_woa_coal
+    )
+    assert p_woa_coal.woa_packed is True
+    assert p_woa_coal.woa_vals_out is out_woa_coal[0]
+    assert p_woa_coal.woa_sc_out is out_woa_coal[1]
+    gatherer_coal.wait_wo_a(p_woa_coal, [dep])
+    wo_a_coal = gatherer_coal.assemble_wo_a_from_pending(p_woa_coal)
+    assert torch.equal(wo_a_coal.values.view(torch.uint8), ref_coal["woa_vals"])
+    assert torch.equal(wo_a_coal.scale_mma.view(torch.uint8), ref_coal["woa_sc"])
+
+    # Case 5: Non-contiguous destinations fall back safely; dtype/size/override mismatches fail closed.
+    qb_v_backing = torch.full((512, 160), 0xFF, dtype=torch.uint8).view(
+        torch.float8_e4m3fn
+    )
+    qb_v_noncontig = qb_v_backing[:, :128]
+    qb_s_backing = torch.full((1, 4, 1, 32, 4, 8), 0xFF, dtype=torch.uint8)
+    qb_s_noncontig = qb_s_backing[..., :4]
+    assert not qb_v_noncontig.is_contiguous()
+    assert not qb_s_noncontig.is_contiguous()
+    assert not gatherer._can_direct_gather_qb((qb_v_noncontig, qb_s_noncontig))
+    p_qb_nc = gatherer.start_qb(
+        0, [dep], channel_token=tok, out_qb=(qb_v_noncontig, qb_s_noncontig)
+    )
+    assert p_qb_nc.qb_vals_out is None
+    assert p_qb_nc.copy_out_qb == (qb_v_noncontig, qb_s_noncontig)
+    qb_nc = gatherer.finish_qb(p_qb_nc, [dep])
+    assert qb_nc.weight.values is qb_v_noncontig
+    assert torch.equal(qb_v_noncontig.contiguous().view(torch.uint8), ref["qb_vals"])
+    assert torch.equal(
+        qb_nc.weight.scale_mma.contiguous().view(torch.uint8), ref["qb_sc"]
+    )
+
+    woa_v_backing = torch.full((4, 128, 160), 0xFF, dtype=torch.uint8).view(
+        torch.float8_e4m3fn
+    )
+    woa_v_noncontig = woa_v_backing[:, :, :128]
+    woa_s_backing = torch.full((4, 1, 1, 32, 4, 8), 0xFF, dtype=torch.uint8)
+    woa_s_noncontig = woa_s_backing[..., :4]
+    assert not woa_v_noncontig.is_contiguous()
+    assert not woa_s_noncontig.is_contiguous()
+    assert not gatherer._can_direct_gather_woa((woa_v_noncontig, woa_s_noncontig))
+    p_woa_nc = gatherer.start_wo_a(
+        0, [dep], channel_token=tok, out_woa=(woa_v_noncontig, woa_s_noncontig)
+    )
+    assert p_woa_nc.woa_vals_out is woa_v_noncontig
+    assert p_woa_nc.woa_sc_out is woa_s_noncontig
+    gatherer.wait_wo_a(p_woa_nc, [dep])
+    wo_a_nc = gatherer.assemble_wo_a_from_pending(p_woa_nc)
+    assert torch.equal(wo_a_nc.values.contiguous().view(torch.uint8), ref["woa_vals"])
+    assert torch.equal(wo_a_nc.scale_mma.contiguous().view(torch.uint8), ref["woa_sc"])
+
+    bad_qb_dtype = (torch.empty((512, 128), dtype=torch.uint8), out_qb[1].clone())
+    assert not gatherer._can_direct_gather_qb(bad_qb_dtype)
+    p_qb_bad = gatherer.start_qb(0, [dep], channel_token=tok, out_qb=bad_qb_dtype)
+    with pytest.raises(ValueError, match="destination values expected"):
+        gatherer.finish_qb(p_qb_bad, [dep])
+
+    bad_woa_dtype = (torch.empty((4, 128, 128), dtype=torch.uint8), out_woa[1].clone())
+    assert not gatherer._can_direct_gather_woa(bad_woa_dtype)
+    with pytest.raises(ValueError, match="out_woa values expected"):
+        gatherer.start_wo_a(0, [dep], channel_token=tok, out_woa=bad_woa_dtype)
+
+    # Wrong-device caller carry buffers fail closed before _launch_group executes.
+    launch_calls = 0
+    orig_launch_group = gatherer._launch_group
+
+    def _spy_launch_group(*args, **kwargs):
+        nonlocal launch_calls
+        launch_calls += 1
+        return orig_launch_group(*args, **kwargs)
+
+    monkeypatch.setattr(gatherer, "_launch_group", _spy_launch_group)
+    bad_woa_val_dev = (
+        torch.empty((4, 128, 128), dtype=torch.float8_e4m3fn, device="meta"),
+        out_woa[1].clone(),
+    )
+    bad_woa_sc_dev = (
+        out_woa[0].clone(),
+        torch.empty((4, 1, 1, 32, 4, 4), dtype=torch.uint8, device="meta"),
+    )
+    assert not gatherer._can_direct_gather_woa(bad_woa_val_dev)
+    assert not gatherer._can_direct_gather_woa(bad_woa_sc_dev)
+    with pytest.raises(ValueError, match="out_woa values expected.*device cpu"):
+        gatherer.start_wo_a(0, [dep], channel_token=tok, out_woa=bad_woa_val_dev)
+    with pytest.raises(ValueError, match="out_woa scales expected.*device cpu"):
+        gatherer.start_wo_a(0, [dep], channel_token=tok, out_woa=bad_woa_sc_dev)
+    assert launch_calls == 0
+    monkeypatch.setattr(gatherer, "_launch_group", orig_launch_group)
+
+    bad_qb_val_dev = (
+        torch.empty((512, 128), dtype=torch.float8_e4m3fn, device="meta"),
+        out_qb[1].clone(),
+    )
+    assert not gatherer._can_direct_gather_qb(bad_qb_val_dev)
+    p_qb_bad_dev = gatherer.start_qb(0, [dep], channel_token=tok, out_qb=bad_qb_val_dev)
+    with pytest.raises(ValueError, match="destination values expected.*device cpu"):
+        gatherer.finish_qb(p_qb_bad_dev, [dep])
+
+    qb_v_op = gatherer._tensor_ops["qb_vals"][0][2]
+    with pytest.raises(ValueError, match="must be contiguous"):
+        _slice_dst_for_op(qb_v_op, qb_v_noncontig)
+    with pytest.raises(ValueError, match="smaller than required"):
+        _slice_dst_for_op(qb_v_op, torch.empty((16,), dtype=torch.uint8))
+
+    with pytest.raises(ValueError, match="slice count"):
+        gatherer._launch_group(
+            0,
+            (("qb_vals", 0),),
+            [dep],
+            channel_token=tok,
+            done_ev=None,
+            dst_overrides={"qb_vals": (out_qb[0], out_qb[0])},
+        )
+    with pytest.raises(ValueError, match="incompatible with coalesced pair gather"):
+        gatherer_coal._launch_group(
+            0,
+            (("woa_vals", 2), ("woa_sc", 3)),
+            [dep],
+            channel_token=tok,
+            done_ev=None,
+            packed_pairs=(("woa", "woa_vals", "woa_sc"),),
+            dst_overrides={"woa_vals": (out_woa_coal[0],)},
+        )
+
+    # Case 6: Full-graph Dynamo + FakeTensor tracing compatibility for direct and multi-slice fallback paths.
+    captured_graphs: list[torch.fx.GraphModule] = []
+
+    def _capture_backend(gm: torch.fx.GraphModule, example_inputs):
+        del example_inputs
+        captured_graphs.append(gm)
+        return gm.forward
+
+    def _trace_direct(dep_t, tok_t, qb_v, qb_s, woa_v, woa_s):
+        p_q = gatherer.start_qb(0, [dep_t], channel_token=tok_t, out_qb=(qb_v, qb_s))
+        q_w = gatherer.finish_qb(p_q, [dep_t])
+        p_w = gatherer.start_wo_a(
+            0, [dep_t], channel_token=tok_t, out_woa=(woa_v, woa_s)
+        )
+        gatherer.wait_wo_a(p_w, [dep_t])
+        w_w = gatherer.assemble_wo_a_from_pending(p_w)
+        return q_w.weight.values, w_w.values
+
+    def _trace_fallback(dep_t, tok_t, qb_v, qb_s, woa_v, woa_s):
+        p_q = gatherer_ms.start_qb(0, [dep_t], channel_token=tok_t, out_qb=(qb_v, qb_s))
+        q_w = gatherer_ms.finish_qb(p_q, [dep_t])
+        p_w = gatherer_ms.start_wo_a(
+            0, [dep_t], channel_token=tok_t, out_woa=(woa_v, woa_s)
+        )
+        gatherer_ms.wait_wo_a(p_w, [dep_t])
+        w_w = gatherer_ms.assemble_wo_a_from_pending(p_w)
+        return q_w.weight.values, w_w.values
+
+    torch._dynamo.reset()
+    c_direct = torch.compile(_trace_direct, backend=_capture_backend, fullgraph=True)
+    out_qb_tr = gatherer.allocate_qb_buffers(torch.device("cpu"))
+    out_woa_tr = gatherer.allocate_woa_buffers(torch.device("cpu"))
+    q_tr, w_tr = c_direct(
+        dep, tok, out_qb_tr[0], out_qb_tr[1], out_woa_tr[0], out_woa_tr[1]
+    )
+    assert q_tr is out_qb_tr[0]
+    assert torch.equal(out_qb_tr[0].view(torch.uint8), ref["qb_vals"])
+    assert torch.equal(w_tr.view(torch.uint8), ref["woa_vals"])
+    assert any(
+        "weight_dma_gather_slice" in str(n.target)
+        for n in captured_graphs[-1].graph.nodes
+    )
+
+    c_fallback = torch.compile(
+        _trace_fallback, backend=_capture_backend, fullgraph=True
+    )
+    out_qb_ms_tr = gatherer_ms.allocate_qb_buffers(torch.device("cpu"))
+    out_woa_ms_tr = gatherer_ms.allocate_woa_buffers(torch.device("cpu"))
+    q_ms_tr, w_ms_tr = c_fallback(
+        dep, tok, out_qb_ms_tr[0], out_qb_ms_tr[1], out_woa_ms_tr[0], out_woa_ms_tr[1]
+    )
+    assert q_ms_tr is out_qb_ms_tr[0]
+    assert torch.equal(out_qb_ms_tr[0].view(torch.uint8), ref_ms["qb_vals"])
+    assert torch.equal(w_ms_tr.view(torch.uint8), ref_ms["woa_vals"])
+    assert any(
+        "weight_dma_unpack_wo_a" in str(n.target)
+        for n in captured_graphs[-1].graph.nodes
+    )
+
+    with FakeTensorMode(allow_non_fake_inputs=True):
+        gm_fake_direct = make_fx(_trace_direct)(
+            dep, tok, out_qb_tr[0], out_qb_tr[1], out_woa_tr[0], out_woa_tr[1]
+        )
+        gm_fake_fallback = make_fx(_trace_fallback)(
+            dep,
+            tok,
+            out_qb_ms_tr[0],
+            out_qb_ms_tr[1],
+            out_woa_ms_tr[0],
+            out_woa_ms_tr[1],
+        )
+        assert any(
+            "weight_dma_gather_slice" in str(n.target)
+            for n in gm_fake_direct.graph.nodes
+        )
+        assert any(
+            "weight_dma_unpack_wo_a" in str(n.target)
+            for n in gm_fake_fallback.graph.nodes
+        )
+
+    # Case 7: Staged handoff guard fails closed if a weight gather omits or ignores caller carry slots.
+    good_handoff = [SimpleNamespace(q_b=qb, pending_wo=None, pending_woa=p_woa_ms)]
+    _verify_wg_handoff_destination(good_handoff, out_qb, out_woa_ms)
+    _verify_wg_handoff_destination(None, out_qb, out_woa_ms)
+    tuple_handoff = [SimpleNamespace(q_b=out_qb, pending_wo=None, pending_woa=None)]
+    _verify_wg_handoff_destination(tuple_handoff, out_qb, None)
+    wrong_qb = gatherer.allocate_qb_buffers(torch.device("cpu"))
+    with pytest.raises(RuntimeError, match="out_next_qb"):
+        _verify_wg_handoff_destination(good_handoff, wrong_qb, None)
+    with pytest.raises(RuntimeError, match="out_next_qb"):
+        _verify_wg_handoff_destination(tuple_handoff, (out_qb[0], wrong_qb[1]), None)
+    wrong_woa = gatherer_ms.allocate_woa_buffers(torch.device("cpu"))
+    with pytest.raises(RuntimeError, match="out_next_woa"):
+        _verify_wg_handoff_destination(good_handoff, out_qb, wrong_woa)
+    with pytest.raises(RuntimeError, match="produced no handoff"):
+        _verify_wg_handoff_destination([], out_qb, None)
+
+    # Case 8: Odd-byte-aligned destinations fail closed in _slice_dst_for_op and cleanly fall back in direct gather.
+    odd_raw = torch.empty(9, dtype=torch.uint8)[1:]
+    with pytest.raises(ValueError, match="2-byte aligned"):
+        _slice_dst_for_op(SimpleNamespace(dst_shape=(4,)), odd_raw)
+    even_raw = torch.empty(10, dtype=torch.uint8)[2:]
+    sliced_even = _slice_dst_for_op(SimpleNamespace(dst_shape=(4,)), even_raw)
+    assert sliced_even.shape == (4,) and sliced_even.dtype == torch.bfloat16
+
+    qb_v_odd = (
+        torch.full((out_qb[0].numel() + 1,), 0xFF, dtype=torch.uint8)[1:]
+        .view(torch.float8_e4m3fn)
+        .view(out_qb[0].shape)
+    )
+    qb_s_odd = torch.full((out_qb[1].numel() + 1,), 0xFF, dtype=torch.uint8)[1:].view(
+        out_qb[1].shape
+    )
+    assert not gatherer._can_direct_gather_qb((qb_v_odd, out_qb[1]))
+    assert not gatherer._can_direct_gather_qb((out_qb[0], qb_s_odd))
+    p_qb_odd = gatherer.start_qb(
+        0, [dep], channel_token=tok, out_qb=(qb_v_odd, qb_s_odd)
+    )
+    assert p_qb_odd.qb_vals_out is None
+    assert p_qb_odd.copy_out_qb == (qb_v_odd, qb_s_odd)
+    qb_odd = gatherer.finish_qb(p_qb_odd, [dep])
+    assert qb_odd.weight.values is qb_v_odd
+    assert torch.equal(qb_v_odd.view(torch.uint8), ref["qb_vals"])
+    assert torch.equal(qb_odd.weight.scale_mma.view(torch.uint8), ref["qb_sc"])
+
+    woa_v_odd = (
+        torch.full((out_woa[0].numel() + 1,), 0xFF, dtype=torch.uint8)[1:]
+        .view(torch.float8_e4m3fn)
+        .view(out_woa[0].shape)
+    )
+    woa_s_odd = torch.full((out_woa[1].numel() + 1,), 0xFF, dtype=torch.uint8)[1:].view(
+        out_woa[1].shape
+    )
+    assert not gatherer._can_direct_gather_woa((woa_v_odd, out_woa[1]))
+    assert not gatherer._can_direct_gather_woa((out_woa[0], woa_s_odd))
+    p_woa_odd = gatherer.start_wo_a(
+        0, [dep], channel_token=tok, out_woa=(woa_v_odd, woa_s_odd)
+    )
+    assert p_woa_odd.woa_vals_bufs != ()
+    gatherer.wait_wo_a(p_woa_odd, [dep])
+    wo_a_odd = gatherer.assemble_wo_a_from_pending(p_woa_odd)
+    assert torch.equal(wo_a_odd.values.view(torch.uint8), ref["woa_vals"])
+    assert torch.equal(wo_a_odd.scale_mma.view(torch.uint8), ref["woa_sc"])
+
+    # Compiled fullgraph direct-gather path also handles odd-offset runtime destinations cleanly.
+    qb_v_odd_c = (
+        torch.full((out_qb[0].numel() + 1,), 0xFF, dtype=torch.uint8)[1:]
+        .view(torch.float8_e4m3fn)
+        .view(out_qb[0].shape)
+    )
+    qb_s_odd_c = torch.full((out_qb[1].numel() + 1,), 0xFF, dtype=torch.uint8)[1:].view(
+        out_qb[1].shape
+    )
+    woa_v_odd_c = (
+        torch.full((out_woa[0].numel() + 1,), 0xFF, dtype=torch.uint8)[1:]
+        .view(torch.float8_e4m3fn)
+        .view(out_woa[0].shape)
+    )
+    woa_s_odd_c = torch.full((out_woa[1].numel() + 1,), 0xFF, dtype=torch.uint8)[1:].view(
+        out_woa[1].shape
+    )
+    q_tr_odd, w_tr_odd = c_direct(
+        dep, tok, qb_v_odd_c, qb_s_odd_c, woa_v_odd_c, woa_s_odd_c
+    )
+    assert q_tr_odd is qb_v_odd_c
+    assert torch.equal(qb_v_odd_c.view(torch.uint8), ref["qb_vals"])
+    assert torch.equal(qb_s_odd_c.permute(3, 4, 1, 5, 2, 0), ref["qb_sc"])
+    assert torch.equal(w_tr_odd.view(torch.uint8), ref["woa_vals"])
+    assert torch.equal(woa_s_odd_c.permute(3, 4, 1, 5, 2, 0), ref["woa_sc"])
+
+    # FakeTensor and FunctionalTensor alignment checks avoid data_ptr() and respect storage_offset
+    # (including unbacked symbolic sizes on CPU-only PyTorch).
+    from torch._subclasses.functional_tensor import (
+        FunctionalTensor,
+        FunctionalTensorMode,
+    )
+    from torch.fx.experimental.symbolic_shapes import ShapeEnv
+
+    shape_env = ShapeEnv()
+    with FakeTensorMode(shape_env=shape_env):
+        fake_base = torch.empty(10, dtype=torch.uint8, device="cpu")
+        assert weight_gather._is_byte_aligned(fake_base[2:], 2)
+        assert not weight_gather._is_byte_aligned(fake_base[1:], 2)
+        assert not weight_gather._is_byte_aligned(fake_base[2:], 4)
+        assert weight_gather._is_byte_aligned(fake_base[4:], 4)
+        sym_n = shape_env.create_unbacked_symint()
+        fake_sym = torch.empty((sym_n,), dtype=torch.uint8, device="cpu")
+        assert weight_gather._is_byte_aligned(fake_sym, 2)
+        with FunctionalTensorMode():
+            func_even = FunctionalTensor.to_functional(fake_base[2:])
+            func_odd = FunctionalTensor.to_functional(fake_base[1:])
+            assert weight_gather._is_byte_aligned(func_even, 2)
+            assert not weight_gather._is_byte_aligned(func_odd, 2)
+
+
+@pytest.mark.skipif(
+    os.environ.get("FLARE_RUN_CUDA_TESTS") != "1" or not torch.cuda.is_available(),
+    reason="requires FLARE_RUN_CUDA_TESTS=1 and a CUDA GPU",
+)
+@torch.no_grad()
+def test_uncoalesced_weight_gather_and_woa_unpack_cuda(monkeypatch):
+    """Verify CUDA _slice_dst_for_op, auxiliary-stream direct gather, and _copy_unpack_wo_a Triton vs fallback."""
+    from hyperflare_recipes.components.weight_gather import (
+        _copy_unpack_wo_a,
+        _slice_dst_for_op,
+    )
+
+    device = torch.device("cuda:0")
+    workspace = ScratchArena(device, overlap=True)
+
+    # Single-slice uncoalesced direct gather on CUDA with real auxiliary stream + CUDA events.
+    gatherer, ref = _build_cpu_ds41_gatherer(
+        monkeypatch,
+        world=2,
+        num_heads=4,
+        o_groups=4,
+        max_shard_bytes=32768,
+        device=device,
+        workspace=workspace,
+    )
+    assert gatherer.use_aux_stream is True
+    assert gatherer.stream_handle != 0
+    assert "qb" not in gatherer._packed_ops
+    assert "woa" not in gatherer._packed_ops
+
+    tok = torch.zeros((1,), dtype=torch.int32, device=device)
+    dep = torch.zeros((1,), dtype=torch.float32, device=device)
+
+    # _slice_dst_for_op zero-copy storage aliasing on contiguous CUDA FP8/uint8 buffers and fail-closed guards.
+    out_qb = gatherer.allocate_qb_buffers(device)
+    qb_v_op = gatherer._tensor_ops["qb_vals"][0][2]
+    qb_s_op = gatherer._tensor_ops["qb_sc"][0][2]
+    sliced_v = _slice_dst_for_op(qb_v_op, out_qb[0])
+    sliced_s = _slice_dst_for_op(qb_s_op, out_qb[1])
+    assert sliced_v.data_ptr() == out_qb[0].data_ptr()
+    assert sliced_s.data_ptr() == out_qb[1].data_ptr()
+    assert sliced_v.shape == qb_v_op.dst_shape and sliced_v.dtype == torch.bfloat16
+    assert sliced_s.shape == qb_s_op.dst_shape and sliced_s.dtype == torch.bfloat16
+    strided_cuda = torch.empty((512, 160), dtype=torch.uint8, device=device)[:, :128]
+    with pytest.raises(ValueError, match="must be contiguous"):
+        _slice_dst_for_op(qb_v_op, strided_cuda)
+    with pytest.raises(ValueError, match="smaller than required"):
+        _slice_dst_for_op(qb_v_op, torch.empty((16,), dtype=torch.uint8, device=device))
+
+    # Direct uncoalesced start_qb on CUDA aux stream.
+    out_qb[0].view(torch.uint8).fill_(0xFF)
+    out_qb[1].fill_(0xFF)
+    pending_qb = gatherer.start_qb(0, [dep], channel_token=tok, out_qb=out_qb)
+    assert pending_qb.qb_vals_out is out_qb[0]
+    assert pending_qb.qb_sc_out is out_qb[1]
+    assert pending_qb.qb_vals_bufs == ()
+    assert pending_qb.qb_sc_bufs == ()
+    qb = gatherer.finish_qb(pending_qb, [dep])
+    torch.cuda.synchronize(device)
+    assert qb.weight.values is out_qb[0]
+    assert torch.equal(out_qb[0].view(torch.uint8), ref["qb_vals"])
+    assert torch.equal(qb.weight.scale_mma.view(torch.uint8), ref["qb_sc"])
+
+    # Direct uncoalesced start_wo_a on CUDA aux stream.
+    out_woa = gatherer.allocate_woa_buffers(device)
+    out_woa[0].view(torch.uint8).fill_(0xFF)
+    out_woa[1].fill_(0xFF)
+    pending_woa = gatherer.start_wo_a(0, [dep], channel_token=tok, out_woa=out_woa)
+    assert pending_woa.woa_vals_out is out_woa[0]
+    assert pending_woa.woa_sc_out is out_woa[1]
+    assert pending_woa.woa_vals_bufs == ()
+    assert pending_woa.woa_sc_bufs == ()
+    gatherer.wait_wo_a(pending_woa, [dep])
+    wo_a = gatherer.assemble_wo_a_from_pending(pending_woa)
+    torch.cuda.synchronize(device)
+    assert torch.equal(wo_a.values.view(torch.uint8), ref["woa_vals"])
+    assert torch.equal(wo_a.scale_mma.view(torch.uint8), ref["woa_sc"])
+
+    # Direct uncoalesced start_qb_woa + start_wob + unpack_layer on CUDA aux stream.
+    out_qb2 = gatherer.allocate_qb_buffers(device)
+    out_woa2 = gatherer.allocate_woa_buffers(device)
+    out_qb2[0].view(torch.uint8).fill_(0xFF)
+    out_qb2[1].fill_(0xFF)
+    out_woa2[0].view(torch.uint8).fill_(0xFF)
+    out_woa2[1].fill_(0xFF)
+    pending_qb_woa = gatherer.start_qb_woa(0, [dep], channel_token=tok, out_qb=out_qb2)
+    assert pending_qb_woa.qb_vals_out is out_qb2[0]
+    assert pending_qb_woa.qb_sc_out is out_qb2[1]
+    gatherer.wait_qb_woa(pending_qb_woa, [dep])
+    pending_wob = gatherer.start_wob(
+        0, [dep], channel_token=tok, pending_qb_woa=pending_qb_woa, out_woa=out_woa2
+    )
+    gatherer.wait_wob(pending_wob, [dep])
+    unpacked = gatherer.unpack_layer(pending_qb_woa, pending_wob)
+    torch.cuda.synchronize(device)
+    assert unpacked.q_b.weight.values is out_qb2[0]
+    assert torch.equal(out_qb2[0].view(torch.uint8), ref["qb_vals"])
+    assert torch.equal(unpacked.q_b.weight.scale_mma.view(torch.uint8), ref["qb_sc"])
+    assert torch.equal(unpacked.output.wo_a.values.view(torch.uint8), ref["woa_vals"])
+    assert torch.equal(unpacked.output.wo_a.scale_mma.view(torch.uint8), ref["woa_sc"])
+    assert torch.equal(unpacked.output.wo_b.values.view(torch.uint8), ref["wob_vals"])
+    assert torch.equal(unpacked.output.wo_b.scale_mma.view(torch.uint8), ref["wob_sc"])
+
+    # Cross-device carry buffer rejection on CUDA (CPU buffers fail closed).
+    cpu_woa = gatherer.allocate_woa_buffers(torch.device("cpu"))
+    with pytest.raises(ValueError, match="out_woa values expected.*device cuda:0"):
+        gatherer.start_wo_a(0, [dep], channel_token=tok, out_woa=cpu_woa)
+    cpu_qb = gatherer.allocate_qb_buffers(torch.device("cpu"))
+    p_qb_cpu = gatherer.start_qb(0, [dep], channel_token=tok, out_qb=cpu_qb)
+    with pytest.raises(ValueError, match="destination values expected.*device cuda:0"):
+        gatherer.finish_qb(p_qb_cpu, [dep])
+
+    # _copy_unpack_wo_a CUDA Triton fast path (contiguous) vs PyTorch fallback (strided) for uncoalesced and packed inputs.
+    shards3, cfg3, ref3 = _make_synthetic_ds41_shards(
+        world=3,
+        num_heads=5,
+        head_dim=128,
+        q_lora_rank=128,
+        o_groups=5,
+        o_lora_rank=128,
+        hidden_size=256,
+        device=device,
+        seed=97,
+    )
+    g3 = DS41AttentionWeightGatherer._build_geometry(shards3[0], cfg3, 3)
+    rv3 = [_extract_ds41_shard_views(s, g3) for s in shards3]
+    woa_v_cat = torch.cat([rv[2] for rv in rv3], dim=0).contiguous()
+    woa_s_cat = torch.cat([rv[3] for rv in rv3], dim=0).contiguous()
+    woa_packed_cat = torch.stack(
+        [_prepack_pair_u8(rv[2], rv[3]).view(torch.bfloat16) for rv in rv3], dim=0
+    ).contiguous()
+
+    triton_launches = 0
+    real_kernel = weight_gather._fused_unpack_woa_kernel
+
+    class _KernelLaunchSpy:
+        def __getitem__(self, grid):
+            nonlocal triton_launches
+            triton_launches += 1
+            return real_kernel[grid]
+
+    monkeypatch.setattr(weight_gather, "_fused_unpack_woa_kernel", _KernelLaunchSpy())
+
+    for w1_packed, w1_v, w1_s in (
+        (False, [woa_v_cat], [woa_s_cat]),
+        (True, [woa_packed_cat], []),
+    ):
+        # Contiguous CUDA destinations dispatch to _fused_unpack_woa_kernel.
+        triton_launches = 0
+        contig_v = torch.full(
+            (g3.o_groups, g3.o_lora_rank, g3.group_width),
+            0xFF,
+            dtype=torch.uint8,
+            device=device,
+        ).view(torch.float8_e4m3fn)
+        contig_s = torch.full(
+            (g3.o_groups, g3.wo_a_m_tiles, g3.wo_a_k_tiles, 32, 4, 4),
+            0xFF,
+            dtype=torch.uint8,
+            device=device,
+        )
+        _copy_unpack_wo_a(
+            w1_v,
+            w1_s,
+            [],
+            [],
+            contig_v,
+            contig_s,
+            world=3,
+            o_groups=g3.o_groups,
+            local_groups=g3.local_groups,
+            w1_groups=g3.local_groups,
+            w2_groups=0,
+            o_lora_rank=g3.o_lora_rank,
+            group_width=g3.group_width,
+            wo_a_m_tiles=g3.wo_a_m_tiles,
+            wo_a_k_tiles=g3.wo_a_k_tiles,
+            w1_packed=w1_packed,
+            w2_packed=False,
+        )
+        torch.cuda.synchronize(device)
+        assert triton_launches == 1
+        assert torch.equal(
+            contig_v.permute(1, 2, 0).view(torch.uint8), ref3["woa_vals"]
+        )
+        assert torch.equal(contig_s.permute(3, 4, 1, 5, 2, 0), ref3["woa_sc"])
+
+        # Strided CUDA destinations skip the flat-pointer Triton kernel and mutate in place via PyTorch fallback.
+        triton_launches = 0
+        strided_v_backing = torch.full(
+            (g3.o_groups, g3.o_lora_rank, g3.group_width + 32),
+            0xFF,
+            dtype=torch.uint8,
+            device=device,
+        ).view(torch.float8_e4m3fn)
+        strided_v = strided_v_backing[:, :, : g3.group_width]
+        strided_s_backing = torch.full(
+            (g3.o_groups, g3.wo_a_m_tiles, g3.wo_a_k_tiles, 32, 4, 8),
+            0xFF,
+            dtype=torch.uint8,
+            device=device,
+        )
+        strided_s = strided_s_backing[..., :4]
+        assert not strided_v.is_contiguous() and not strided_s.is_contiguous()
+        _copy_unpack_wo_a(
+            w1_v,
+            w1_s,
+            [],
+            [],
+            strided_v,
+            strided_s,
+            world=3,
+            o_groups=g3.o_groups,
+            local_groups=g3.local_groups,
+            w1_groups=g3.local_groups,
+            w2_groups=0,
+            o_lora_rank=g3.o_lora_rank,
+            group_width=g3.group_width,
+            wo_a_m_tiles=g3.wo_a_m_tiles,
+            wo_a_k_tiles=g3.wo_a_k_tiles,
+            w1_packed=w1_packed,
+            w2_packed=False,
+        )
+        torch.cuda.synchronize(device)
+        assert triton_launches == 0
+        assert torch.equal(
+            strided_v.permute(1, 2, 0).contiguous().view(torch.uint8), ref3["woa_vals"]
+        )
+        assert torch.equal(
+            strided_s.permute(3, 4, 1, 5, 2, 0).contiguous(), ref3["woa_sc"]
+        )
+        assert torch.all(
+            strided_v_backing[:, :, g3.group_width :].view(torch.uint8) == 0xFF
+        )
+        assert torch.all(strided_s_backing[..., 4:] == 0xFF)
+
+
+def _uncoalesced_weight_gather_dma_rank(rank: int, world_size: int, rendezvous: str):
+    """Multi-GPU worker verifying real DmaAllReduce uncoalesced DS41 weight gathers into caller buffers."""
+    from b12x.comm.pcie import DmaAllReduce
+    from b12x.preparation import PreparationSession
+    from ignition.preparation.collectives import CollectivePreparation
+    from ignition.preparation.compilation import compile_forward
+
+    torch.cuda.set_device(rank)
+    device = torch.device("cuda", rank)
+    dist.init_process_group(
+        "gloo",
+        init_method=rendezvous,
+        rank=rank,
+        world_size=world_size,
+        timeout=timedelta(minutes=2),
+    )
+    group = dist.group.WORLD
+    coordinator = CollectivePreparation(group)
+    workspace = ScratchArena(device, overlap=True)
+
+    def _run_geometry(
+        *,
+        num_heads: int,
+        o_groups: int,
+        max_shard_bytes: int,
+        expect_direct: bool,
+        run_cuda_graph: bool,
+        seed: int,
+    ) -> None:
+        shards, cfg, ref = _make_synthetic_ds41_shards(
+            world=world_size,
+            num_heads=num_heads,
+            head_dim=128,
+            q_lora_rank=128,
+            o_groups=o_groups,
+            o_lora_rank=128,
+            hidden_size=256,
+            device=device,
+            seed=seed,
+        )
+        runtime = DmaAllReduce(
+            exchange_group=group,
+            device=device,
+            max_bytes=max_shard_bytes * world_size,
+        )
+        graph = torch.cuda.CUDAGraph() if run_cuda_graph else None
+        try:
+            pol = WeightGatherPolicy(
+                weight_prepack=True,
+                asym_wg_dma=True,
+                wg_segmented_dma=True,
+                wg_scratch_views=True,
+                wg_decouple_wob=expect_direct,
+                wob_double_buf=False,
+            )
+            with PreparationSession(
+                device=device,
+                autotune=True,
+                compile_workers=0,
+                collective_barrier=coordinator.barrier,
+            ) as session:
+                gatherer = DS41AttentionWeightGatherer(
+                    [shards[rank]],
+                    cfg,
+                    world_size=world_size,
+                    runtime=runtime,
+                    coordinator=coordinator,
+                    session=session,
+                    name=f"tp{world_size}_h{num_heads}_cap{max_shard_bytes}",
+                    workspace=workspace,
+                    device=device,
+                    policy=pol,
+                )
+                gatherer.functional(session=session)
+                assert gatherer.use_aux_stream is True
+                assert "qb" not in gatherer._packed_ops
+                assert "woa" not in gatherer._packed_ops
+
+                tok = torch.zeros((1,), dtype=torch.int32, device=device)
+                dep = torch.zeros((1,), dtype=torch.float32, device=device)
+
+                # 1. Eager start_qb -> finish_qb into poisoned carry buffers.
+                out_qb = gatherer.allocate_qb_buffers(device)
+                out_qb[0].view(torch.uint8).fill_(0xFF)
+                out_qb[1].fill_(0xFF)
+                dist.barrier(group=group)
+                p_qb = gatherer.start_qb(0, [dep], channel_token=tok, out_qb=out_qb)
+                if expect_direct:
+                    assert p_qb.qb_vals_out is out_qb[0]
+                    assert p_qb.qb_sc_out is out_qb[1]
+                    assert p_qb.qb_vals_bufs == ()
+                    assert p_qb.qb_sc_bufs == ()
+                else:
+                    assert p_qb.qb_vals_out is None
+                    assert p_qb.copy_out_qb == out_qb
+                qb = gatherer.finish_qb(p_qb, [dep])
+                torch.cuda.synchronize(device)
+                assert qb.weight.values is out_qb[0]
+                assert torch.equal(out_qb[0].view(torch.uint8), ref["qb_vals"])
+                assert torch.equal(qb.weight.scale_mma.view(torch.uint8), ref["qb_sc"])
+
+                # 2. Eager start_wo_a -> wait_wo_a -> assemble_wo_a_from_pending into poisoned carry buffers.
+                out_woa = gatherer.allocate_woa_buffers(device)
+                out_woa[0].view(torch.uint8).fill_(0xFF)
+                out_woa[1].fill_(0xFF)
+                dist.barrier(group=group)
+                p_woa = gatherer.start_wo_a(
+                    0, [dep], channel_token=tok, out_woa=out_woa
+                )
+                assert p_woa.woa_vals_out is out_woa[0]
+                assert p_woa.woa_sc_out is out_woa[1]
+                if expect_direct:
+                    assert p_woa.woa_vals_bufs == ()
+                    assert p_woa.woa_sc_bufs == ()
+                gatherer.wait_wo_a(p_woa, [dep])
+                wo_a = gatherer.assemble_wo_a_from_pending(p_woa)
+                torch.cuda.synchronize(device)
+                assert torch.equal(wo_a.values.view(torch.uint8), ref["woa_vals"])
+                assert torch.equal(wo_a.scale_mma.view(torch.uint8), ref["woa_sc"])
+
+                # 3. Eager start_qb_woa -> wait_qb_woa -> start_wob -> wait_wob -> unpack_layer.
+                out_qb2 = gatherer.allocate_qb_buffers(device)
+                out_woa2 = gatherer.allocate_woa_buffers(device)
+                out_qb2[0].view(torch.uint8).fill_(0xFF)
+                out_qb2[1].fill_(0xFF)
+                out_woa2[0].view(torch.uint8).fill_(0xFF)
+                out_woa2[1].fill_(0xFF)
+                dist.barrier(group=group)
+                p_qb_woa = gatherer.start_qb_woa(
+                    0, [dep], channel_token=tok, out_qb=out_qb2
+                )
+                if expect_direct:
+                    assert p_qb_woa.qb_vals_out is out_qb2[0]
+                    assert p_qb_woa.qb_sc_out is out_qb2[1]
+                else:
+                    assert p_qb_woa.qb_vals_out is None
+                    assert p_qb_woa.copy_out_qb == out_qb2
+                gatherer.wait_qb_woa(p_qb_woa, [dep])
+                p_wob = gatherer.start_wob(
+                    0,
+                    [dep],
+                    channel_token=tok,
+                    pending_qb_woa=p_qb_woa,
+                    out_woa=out_woa2,
+                )
+                gatherer.wait_wob(p_wob, [dep])
+                unpacked = gatherer.unpack_layer(p_qb_woa, p_wob)
+                torch.cuda.synchronize(device)
+                assert unpacked.q_b.weight.values is out_qb2[0]
+                assert torch.equal(out_qb2[0].view(torch.uint8), ref["qb_vals"])
+                assert torch.equal(
+                    unpacked.q_b.weight.scale_mma.view(torch.uint8), ref["qb_sc"]
+                )
+                assert torch.equal(
+                    unpacked.output.wo_a.values.view(torch.uint8), ref["woa_vals"]
+                )
+                assert torch.equal(
+                    unpacked.output.wo_a.scale_mma.view(torch.uint8), ref["woa_sc"]
+                )
+                assert torch.equal(
+                    unpacked.output.wo_b.values.view(torch.uint8), ref["wob_vals"]
+                )
+                assert torch.equal(
+                    unpacked.output.wo_b.scale_mma.view(torch.uint8), ref["wob_sc"]
+                )
+
+                # 4. Compiled CUDA graph capture and replay into poisoned caller carry buffers.
+                if run_cuda_graph and graph is not None:
+                    graph_qb = gatherer.allocate_qb_buffers(device)
+                    graph_woa = gatherer.allocate_woa_buffers(device)
+
+                    def _compiled_step():
+                        pq = gatherer.start_qb(
+                            0, [dep], channel_token=tok, out_qb=graph_qb
+                        )
+                        q_res = gatherer.finish_qb(pq, [dep])
+                        pw = gatherer.start_wo_a(
+                            0, [dep], channel_token=tok, out_woa=graph_woa
+                        )
+                        gatherer.wait_wo_a(pw, [dep])
+                        w_res = gatherer.assemble_wo_a_from_pending(pw)
+                        return q_res.weight.values, w_res.values
+
+                    dist.barrier(group=group)
+                    compiled = compile_forward(_compiled_step)
+                    compiled()
+                    torch.cuda.synchronize(device)
+                    stream = torch.cuda.Stream(device=device)
+                    stream.wait_stream(torch.cuda.current_stream(device))
+                    dist.barrier(group=group)
+                    with (
+                        runtime.capture(stream=stream),
+                        session.capture(),
+                        torch.cuda.graph(graph, stream=stream),
+                    ):
+                        compiled()
+                    torch.cuda.synchronize(device)
+                    session.freeze()
+
+                    for _ in range(2):
+                        graph_qb[0].view(torch.uint8).fill_(0xFF)
+                        graph_qb[1].fill_(0xFF)
+                        graph_woa[0].view(torch.uint8).fill_(0xFF)
+                        graph_woa[1].fill_(0xFF)
+                        torch.cuda.synchronize(device)
+                        dist.barrier(group=group)
+                        graph.replay()
+                        torch.cuda.synchronize(device)
+                        assert torch.equal(
+                            graph_qb[0].view(torch.uint8), ref["qb_vals"]
+                        )
+                        assert torch.equal(
+                            graph_qb[1].permute(3, 4, 1, 5, 2, 0), ref["qb_sc"]
+                        )
+                        assert torch.equal(
+                            graph_woa[0].permute(1, 2, 0).view(torch.uint8),
+                            ref["woa_vals"],
+                        )
+                        assert torch.equal(
+                            graph_woa[1].permute(3, 4, 1, 5, 2, 0), ref["woa_sc"]
+                        )
+                    dist.barrier(group=group)
+                    graph.reset()
+        finally:
+            if graph is not None:
+                graph.reset()
+            torch.cuda.synchronize(device)
+            dist.barrier(group=group)
+            if sys.exception() is None:
+                runtime.close()
+
+    try:
+        # Geometry A: uncoalesced single-slice unpadded direct gather + compiled CUDA graph replay.
+        _run_geometry(
+            num_heads=2 * world_size,
+            o_groups=2 * world_size,
+            max_shard_bytes=32768,
+            expect_direct=True,
+            run_cuda_graph=True,
+            seed=101 + world_size,
+        )
+        # Geometry B: multi-slice fallback (TP=2) or asymmetric padded fallback (TP=3), including compiled CUDA graph replay.
+        if world_size == 2:
+            _run_geometry(
+                num_heads=4,
+                o_groups=4,
+                max_shard_bytes=16384,
+                expect_direct=False,
+                run_cuda_graph=True,
+                seed=202,
+            )
+        else:
+            _run_geometry(
+                num_heads=5,
+                o_groups=5,
+                max_shard_bytes=32768,
+                expect_direct=False,
+                run_cuda_graph=True,
+                seed=303,
+            )
+    finally:
+        dist.destroy_process_group()
+
+
+@pytest.mark.skipif(
+    os.environ.get("FLARE_RUN_CUDA_TESTS") != "1"
+    or os.environ.get("FLARE_RUN_TP_CUDA_TESTS") != "1",
+    reason="requires FLARE_RUN_CUDA_TESTS=1 and FLARE_RUN_TP_CUDA_TESTS=1",
+)
+@pytest.mark.parametrize("world_size", [2, 3])
+def test_uncoalesced_weight_gather_real_dma_tp_cuda(world_size: int, tmp_path):
+    """Verify real multi-GPU PCIe DMA uncoalesced q_b and wo_a gathers populate caller carry buffers."""
+    if torch.cuda.device_count() < world_size:
+        pytest.skip(f"requires >= {world_size} CUDA GPUs")
+    mp.spawn(
+        _uncoalesced_weight_gather_dma_rank,
+        args=(world_size, (tmp_path / f"rendezvous_tp{world_size}").as_uri()),
+        nprocs=world_size,
+        join=True,
+    )
+
+
+@pytest.mark.parametrize(
+    "kernel_name",
+    [
+        "_compact_wob_last_rank_kernel",
+        "_fused_unpack_wob_kernel",
+        "_fused_unpack_woa_kernel",
+        "_fused_unpack_qb_kernel",
+    ],
+)
+def test_weight_gather_non_views3_sm120_ptx_evict_first_and_v4(kernel_name: str):
+    """Offline SM120 PTX check: non-views3 weight-gather unpackers stream loads with 128-bit evict_first and write-back stores."""
+    if os.environ.get("TRITON_INTERPRET") == "1":
+        pytest.skip("offline PTX compilation is unavailable under TRITON_INTERPRET=1")
+
+    import triton.compiler
+    from triton.backends.compiler import GPUTarget
+    from triton.compiler import ASTSource
+
+    if kernel_name == "_compact_wob_last_rank_kernel":
+        fn = weight_gather._compact_wob_last_rank_kernel
+        signature = {"SRC": "*i32", "DST": "*i32"}
+        constexprs = {
+            "HIDDEN": 5120,
+            "LOCAL_COLS_I32": 768,
+            "LAST_COLS_I32": 512,
+            "M_TILES": 40,
+            "LOCAL_KTILES": 24,
+            "LAST_KTILES": 16,
+            "FULL_VALS_I32": 3932160,
+            "LAST_VALS_I32": 2621440,
+            "BLOCK_I32": 512,
+        }
+    elif kernel_name == "_fused_unpack_wob_kernel":
+        fn = weight_gather._fused_unpack_wob_kernel
+        signature = {"SRC_VALS": "*i32", "SRC_SC": "*i32", "DST_VALS": "*i32", "DST_SC": "*i32"}
+        constexprs = {
+            "WORLD": 3,
+            "HIDDEN": 5120,
+            "LOCAL_COLS_I32": 768,
+            "LAST_COLS_I32": 512,
+            "FULL_COLS_I32": 2048,
+            "M_TILES": 40,
+            "LOCAL_KTILES": 24,
+            "LAST_KTILES": 16,
+            "FULL_KTILES": 64,
+            "RANK_VALS_STRIDE_I32": 4055040,
+            "RANK_SC_STRIDE_I32": 4055040,
+            "SC_LAST_DELTA_I32": -1310720,
+            "BLOCK_I32": 256,
+        }
+    elif kernel_name == "_fused_unpack_woa_kernel":
+        fn = weight_gather._fused_unpack_woa_kernel
+        signature = {
+            "W1_VALS": "*i32",
+            "W1_SC": "*i32",
+            "W2_VALS": "*i32",
+            "W2_SC": "*i32",
+            "DST_VALS": "*i32",
+            "DST_SC": "*i32",
+        }
+        constexprs = {
+            "WORLD": 3,
+            "O_GROUPS": 8,
+            "LOCAL_GROUPS": 3,
+            "W1_GROUPS": 2,
+            "O_RANK": 1024,
+            "GROUP_WIDTH_I32": 1024,
+            "M_TILES": 8,
+            "K_TILES": 32,
+            "W1_VALS_STRIDE_I32": 2162688,
+            "W1_SC_STRIDE_I32": 2162688,
+            "W2_VALS_STRIDE_I32": 1081344,
+            "W2_SC_STRIDE_I32": 1081344,
+            "W1_SC_LAST_DELTA_I32": 0,
+            "W2_SC_LAST_DELTA_I32": 0,
+            "ROWS_PER_CTA": 16,
+            "BLOCK_I32": 512,
+        }
+    elif kernel_name == "_fused_unpack_qb_kernel":
+        fn = weight_gather._fused_unpack_qb_kernel
+        signature = {"SRC_PACKED": "*i32", "DST_VALS": "*i32", "DST_SC": "*i32"}
+        constexprs = {
+            "WORLD": 3,
+            "FULL_Q_ROWS": 32768,
+            "LOCAL_Q_ROWS": 11008,
+            "Q_K_I32": 320,
+            "FULL_Q_MTILES": 256,
+            "LOCAL_Q_MTILES": 86,
+            "Q_KTILES": 10,
+            "VALS_I32_PER_RANK": 3522560,
+            "LAST_VALS_I32": 3440640,
+            "RANK_STRIDE_I32": 3632640,
+            "ROWS_PER_CTA": 32,
+            "BLOCK_I32": 512,
+        }
+    else:
+        raise AssertionError(kernel_name)
+
+    compiled = triton.compiler.compile(
+        ASTSource(
+            fn=fn,
+            signature=signature,
+            constexprs=constexprs,
+            attrs={(i,): [["tt.divisibility", 16]] for i in range(len(signature))},
+        ),
+        target=GPUTarget("cuda", 120, 32),
+        options={"num_warps": 4},
+    )
+    assert compiled.metadata.shared == 0
+
+    ptx = compiled.asm["ptx"]
+    assert "L2::evict_first" in ptx
+
+    evict_loads = [line for line in ptx.splitlines() if "ld.global" in line and "evict_first" in line]
+    normal_loads = [line for line in ptx.splitlines() if "ld.global" in line and "evict_first" not in line]
+    v4_loads = [line for line in evict_loads if ".v4.b32" in line or ".b128" in line]
+    evict_stores = [line for line in ptx.splitlines() if "st.global" in line and "evict_first" in line]
+    normal_stores = [line for line in ptx.splitlines() if "st.global" in line and "evict_first" not in line]
+    v4_stores = [line for line in normal_stores if ".v4.b32" in line or ".b128" in line]
+
+    assert len(evict_loads) > 0, f"{kernel_name}: expected evict_first ld.global ops"
+    assert len(normal_loads) == 0, f"{kernel_name}: expected all source loads to stream with evict_first, got {len(normal_loads)}"
+    assert len(evict_stores) == 0, f"{kernel_name}: expected live DST stores to stay write-back, got {len(evict_stores)} evict_first stores"
+    if constexprs["BLOCK_I32"] == 512:
+        assert len(v4_loads) > 0, f"{kernel_name}: expected 128-bit v4.b32 evict_first loads at BLOCK_I32=512"
+        assert len(v4_stores) > 0, f"{kernel_name}: expected 128-bit v4.b32 write-back stores at BLOCK_I32=512"

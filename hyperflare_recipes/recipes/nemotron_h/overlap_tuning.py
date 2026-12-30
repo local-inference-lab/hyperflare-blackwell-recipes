@@ -15,7 +15,7 @@ import hashlib
 import json
 
 import torch
-from b12x.preparation import PreparedCall, is_composite_plan
+from b12x.preparation import PreparedCall, get_active_sm_count, is_composite_plan
 
 from hyperflare_recipes.components.pdl_compile import pdl_compile_options
 from ignition.preparation.capture import capture_forwards, reset_captured_graphs
@@ -70,8 +70,6 @@ def active_sm_count_for_device(device) -> int:
     resolved = torch.device(device)
     if resolved.type != "cuda":
         return 1
-    from b12x._lib.utils.device import get_active_sm_count
-
     return max(1, int(get_active_sm_count(resolved)))
 
 

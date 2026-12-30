@@ -1,0 +1,17 @@
+{
+  "source": {
+    "repository": "RadixArk/GLM-5.4-NVFP4",
+    "revision": "846b0582a7c70ddbfc435c6f4a974833139c2c97",
+    "filename": "chat_template.jinja"
+  },
+  "source_sha256": "46b2e2137e2759355b3e0e3e90cf4bd172b568437a75588af5c457cc8c095b2e",
+  "result_sha256": "d4be048f0c2b4fe1fb69cf0f2bed1f74e753cc7d6e289a4badf930a0d8e1d9d4",
+  "insertions": [
+    5254,
+    10053,
+    10176,
+    10471,
+    10716,
+    10857
+  ]
+}

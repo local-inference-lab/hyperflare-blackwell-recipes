@@ -12,7 +12,7 @@ from b12x.preparation import PreparedCall
 
 from hyperflare_recipes.components.candidate_selection import PreparedCandidateSelection
 from hyperflare_recipes.components.pdl_compile import pdl_compile_options
-from ignition.preparation.capture import capture_forwards
+from ignition.preparation.capture import capture_forwards, reset_captured_graphs
 from ignition.preparation.composition_tuning import (
     PreparedComposition,
     composition_race_session,
@@ -237,8 +237,8 @@ def _measure_batch(fixtures, session, namespace):
                     trial.release_patterns()
         return results
     finally:
-        for graph in graphs.values():
-            graph.reset()
+        if graphs:
+            reset_captured_graphs(graphs, drain_device=device)
         for forward in compiled.values():
             forward.retire_after_capture()
         graphs.clear()

@@ -13,7 +13,7 @@ import pytest
 import torch
 
 from b12x.preparation.tuning import AutotuneEffort, CandidateIterator
-from b12x.preparation import scratch_buffer_spec
+from b12x.preparation import DetectedDevice, scratch_buffer_spec
 from b12x.preparation.types import DeviceIdentity
 from hyperflare_recipes.components import tether as module
 from hyperflare_recipes.components.native_operator import NativeConfig
@@ -105,32 +105,47 @@ def test_tether_cross_attention_contract_choices_defaults_and_off_effort():
 
     for device in _devices():
         capability = (0, 0) if device is None else device.compute_capability
+        wrapped = DetectedDevice(0, device) if device is not None else DetectedDevice(None, None)
         for window in (32, 64, 96, 128, 256, 512, 1024, 2048):
             expected_legal = _tether_legal_kv_splits(window)
             for k_blk in (1, 3, 7, 8):
                 for batch in (1, 2, 4, 6, 8, 16):
-                    query = _query(batch=batch, k_blk=k_blk, window=window, sink=min(16, window - 1))
+                    query_def = _query(
+                        batch=batch, k_blk=k_blk, window=window, sink=min(16, window - 1), autotune_effort="default"
+                    )
+                    query_aud = replace(query_def, autotune_effort="audit")
                     expected_default = _tether_kv_splits(batch, window, k_blk, capability)
 
-                    default_cfg = TETHER_CROSS_ATTN_CONTRACT.default_config(query, device)
-                    assert default_cfg == NativeConfig(expected_default)
-                    TETHER_CROSS_ATTN_CONTRACT.validate_config(query, default_cfg, device)
+                    for dev_arg in (device, wrapped):
+                        default_cfg = TETHER_CROSS_ATTN_CONTRACT.default_config(query_def, dev_arg)
+                        assert default_cfg == NativeConfig(expected_default)
+                        TETHER_CROSS_ATTN_CONTRACT.validate_config(query_def, default_cfg, dev_arg)
 
-                    choices = [cfg.tactic for _, cfg in TETHER_CROSS_ATTN_CONTRACT.choices(query, device)]
-                    assert choices[0] == expected_default
-                    assert set(choices) == set(expected_legal)
-                    assert len(choices) == len(expected_legal)
+                        def_choices = [cfg.tactic for _, cfg in TETHER_CROSS_ATTN_CONTRACT.choices(query_def, dev_arg)]
+                        aud_choices = [cfg.tactic for _, cfg in TETHER_CROSS_ATTN_CONTRACT.choices(query_aud, dev_arg)]
+                        off_choices_direct = [
+                            cfg for _, cfg in TETHER_CROSS_ATTN_CONTRACT.choices(replace(query_def, autotune_effort="off"), dev_arg)
+                        ]
+                        assert off_choices_direct == [NativeConfig(expected_default)]
+                        assert def_choices[0] == expected_default
+                        assert aud_choices[0] == expected_default
+                        assert set(aud_choices) == set(expected_legal)
+                        assert len(aud_choices) == len(expected_legal)
+                        assert set(def_choices) <= set(aud_choices)
+                        if device is None or capability != (12, 1):
+                            assert set(def_choices) == set(expected_legal)
 
                     # Effort OFF yields the exact heuristic default singleton.
-                    conf = TETHER_CROSS_ATTN_CONTRACT.configure(query, device=device)
+                    conf = TETHER_CROSS_ATTN_CONTRACT.configure(query_def, device=device)
                     off_conf = replace(conf, space=replace(conf.space, autotune_effort=AutotuneEffort.OFF))
                     off_choices = [cfg for _, cfg in CandidateIterator(off_conf)]
-                    assert off_choices == [default_cfg]
+                    assert off_choices == [NativeConfig(expected_default)]
 
 
-def test_tether_cross_attention_contract_exposes_all_splits_on_non_gb10_and_non_k7():
+def test_tether_cross_attention_contract_exposes_all_splits_in_audit_and_prunes_default():
     sm120 = DeviceIdentity(vendor="nvidia", compute_capability=(12, 0), sm_count=170, product_name="NVIDIA RTX 5090")
     sm103 = DeviceIdentity(vendor="nvidia", compute_capability=(10, 3), sm_count=148, product_name="NVIDIA B300")
+    sm121_48 = DeviceIdentity(vendor="nvidia", compute_capability=(12, 1), sm_count=48, product_name="NVIDIA GB10")
     sm121_40 = DeviceIdentity(vendor="nvidia", compute_capability=(12, 1), sm_count=40, product_name="NVIDIA GB10")
 
     for device, batch, k_blk, window in (
@@ -140,9 +155,114 @@ def test_tether_cross_attention_contract_exposes_all_splits_on_non_gb10_and_non_
         (sm121_40, 1, 3, 1024),
         (sm121_40, 4, 7, 512),
     ):
-        query = _query(batch=batch, k_blk=k_blk, window=window)
-        tactics = [cfg.tactic for _, cfg in TETHER_CROSS_ATTN_CONTRACT.choices(query, device)]
+        audit_q = _query(batch=batch, k_blk=k_blk, window=window, autotune_effort="audit")
+        tactics = [cfg.tactic for _, cfg in TETHER_CROSS_ATTN_CONTRACT.choices(audit_q, device)]
         assert set(tactics) == {1, 2, 4, 8, 16}
+
+    # On 48-SM GB10 Qwen4-35B Tether (kv_heads=2, W=1024, K=7), default effort prunes
+    # dominated split counts while preserving every silicon-optimal split per batch bucket.
+    expected_optimal = {1: 16, 2: 16, 4: 8, 6: 8, 8: 4, 16: 2}
+    total_default = 0
+    for batch, opt_split in expected_optimal.items():
+        q = _query(batch=batch, k_blk=7, q_heads=8, kv_heads=2, head_dim=256, window=1024, autotune_effort="default")
+        tactics = [cfg.tactic for _, cfg in TETHER_CROSS_ATTN_CONTRACT.choices(q, sm121_48)]
+        assert opt_split in tactics
+        assert len(tactics) <= 4
+        total_default += len(tactics)
+    assert total_default == 16  # down from 30 across the 6 buckets
+
+
+def test_tether_cross_attention_compile_payload_dedups_across_batches_and_effort(monkeypatch):
+    from b12x.preparation import plan_compile_jobs
+
+    # Environment variables must never override query defaults (Charter Principle 10).
+    monkeypatch.setenv("B12X_AUTOTUNE_EFFORT", "off")
+    assert _query().autotune_effort == "default"
+
+    # Session effort fails closed on None / autotune=False (even when _autotune_effort is DEFAULT).
+    assert module._session_tether_autotune_effort(None) == "off"
+    assert module._session_tether_autotune_effort(object()) == "off"
+    assert module._session_tether_autotune_effort(SimpleNamespace(autotune=True)) == "default"
+    assert module._session_tether_autotune_effort(SimpleNamespace(autotune=False)) == "off"
+    assert (
+        module._session_tether_autotune_effort(
+            SimpleNamespace(autotune=False, _autotune_effort=AutotuneEffort.DEFAULT)
+        )
+        == "off"
+    )
+    assert module._session_tether_autotune_effort(SimpleNamespace(autotune=False, autotune_effort="default")) == "off"
+    assert (
+        module._session_tether_autotune_effort(
+            SimpleNamespace(autotune=True, _autotune_effort=AutotuneEffort.OFF)
+        )
+        == "off"
+    )
+    assert module._session_tether_autotune_effort(SimpleNamespace(autotune=True, autotune_effort="audit")) == "audit"
+
+    sm121_48 = DetectedDevice(
+        0,
+        DeviceIdentity(vendor="nvidia", compute_capability=(12, 1), sm_count=48, product_name="NVIDIA GB10"),
+    )
+    payloads = set()
+    for batch in (1, 2, 4, 6, 8, 16):
+        for effort in ("off", "default", "audit"):
+            q = _query(batch=batch, k_blk=7, window=1024, autotune_effort=effort)
+            cp = module._tether_compile_payload(q)
+            payloads.add(cp)
+            canon = TetherCrossAttentionQuery(**dict(cp))
+            TETHER_CROSS_ATTN_CONTRACT.validate_query(canon, sm121_48)
+            assert canon.batch == 1
+            assert canon.autotune_effort == AutotuneEffort.DEFAULT.value
+    # All 6 batch buckets and all 3 efforts collapse to 1 canonical compile payload.
+    assert len(payloads) == 1
+
+    # End-to-end CompileJob deduplication through PreparedTetherCrossAttention.plan and plan_compile_jobs.
+    cfg = _tether_config()
+    dev = torch.device("cpu")
+    k_cache = torch.zeros((1, 64, 2, 256), dtype=torch.float8_e4m3fn, device=dev)
+    v_cache = torch.zeros_like(k_cache)
+    qsa_state = SimpleNamespace(main_k_cache=k_cache, main_v_cache=v_cache)
+    layer_weights = SimpleNamespace(
+        ctx_q_norm=torch.zeros((256,), dtype=torch.bfloat16, device=dev),
+        ctx_q_proj=torch.zeros((2048, 2048), dtype=torch.bfloat16, device=dev),
+        ctx_o_proj=torch.zeros((2048, 2048), dtype=torch.bfloat16, device=dev),
+    )
+    k_descale = torch.ones((1,), dtype=torch.float32, device=dev)
+    v_descale = torch.ones((1,), dtype=torch.float32, device=dev)
+    inv_freq = torch.ones((32,), dtype=torch.float32, device=dev)
+    monkeypatch.setattr(module, "_tether_projection", lambda *args, **kwargs: (lambda x: x))
+    monkeypatch.setattr(module, "declare", lambda session, reqs: None)
+    monkeypatch.setattr(module, "register_finalizer", lambda session, fn: None)
+
+    unique_jobs = set()
+    total_audit_pairs = 0
+    for batch in (1, 2, 4, 6, 8, 16):
+        op = PreparedTetherCrossAttention(
+            layer_weights,
+            qsa_state,
+            k_descale,
+            v_descale,
+            cfg,
+            batch=batch,
+            k_blk=7,
+            inv_freq=inv_freq,
+            max_cache_pages=128,
+            examples={},
+            session=SimpleNamespace(autotune=True, autotune_effort="audit"),
+            name=f"tether.b{batch}",
+            workspace=None,
+        )
+        for _k, c in TETHER_CROSS_ATTN_CONTRACT.choices(op.query, sm121_48):
+            total_audit_pairs += 1
+            for job in plan_compile_jobs(op.plan, c, sm121_48):
+                unique_jobs.add(job)
+    assert total_audit_pairs == 30
+    assert len(unique_jobs) == 5
+
+    # Reject invalid autotune_effort (including enum instance and wrong case).
+    for bad_effort in ("invalid", "DEFAULT", AutotuneEffort.DEFAULT):
+        with pytest.raises(ValueError, match="autotune_effort"):
+            TETHER_CROSS_ATTN_CONTRACT.validate_query(_query(autotune_effort=bad_effort), sm121_48)
 
 
 def test_tether_cross_attention_contract_json_roundtrip_and_overrides():
@@ -372,3 +492,49 @@ def test_prepared_tether_cross_attention_wires_contract_rebinds_and_validates(mo
         kwargs.update(bad_kwargs)
         with pytest.raises(ValueError, match="metadata differs"):
             op(normed, **kwargs)
+
+
+def test_tether_paged_kv_merge_evict_first_sm120_ptx():
+    import os
+    from triton.backends.compiler import GPUTarget
+    from triton.compiler import ASTSource, compile as triton_compile
+    from hyperflare_recipes.components import tether as tether_mod
+
+    assert tether_mod.TETHER_CROSS_ATTN_CONTRACT.semantic_version >= 2
+    if os.environ.get("TRITON_INTERPRET") == "1":
+        pytest.skip("SM120 PTX compilation check requires Triton JIT compiler")
+
+    compiled = triton_compile(
+        ASTSource(
+            fn=tether_mod._tether_paged_kv_merge_kernel,
+            signature={
+                "partial_out_ptr": "*fp32",
+                "partial_lse_ptr": "*fp32",
+                "active_ptr": "*i1",
+                "merged_out_ptr": "*bf16",
+            },
+            constexprs={
+                "K_BLK": 16,
+                "Q_HEADS": 16,
+                "HKV": 2,
+                "M_Q": 128,
+                "D_FULL": 256,
+                "SPLITS": 8,
+            },
+        ),
+        target=GPUTarget("cuda", 120, 32),
+        options={"num_warps": 4},
+    )
+    ptx = compiled.asm["ptx"]
+    ld_evict = [
+        line
+        for line in ptx.splitlines()
+        if "ld.global" in line and ("evict_first" in line or "L2::cache_hint" in line or ".cs" in line)
+    ]
+    st_evict = [
+        line
+        for line in ptx.splitlines()
+        if "st.global" in line and ("evict_first" in line or "L2::cache_hint" in line or ".cs" in line)
+    ]
+    assert len(ld_evict) > 0, "expected streaming evict_first PTX loads for partial_out"
+    assert len(st_evict) == 0, f"live merged_out stores must remain write-back: {st_evict[:4]}"

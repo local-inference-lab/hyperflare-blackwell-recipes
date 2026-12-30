@@ -7,6 +7,7 @@
 from __future__ import annotations
 
 from collections.abc import Callable, Mapping, Sequence
+import gc
 import hashlib
 import json
 from contextlib import nullcontext
@@ -14,7 +15,7 @@ from dataclasses import dataclass
 from functools import partial
 
 import torch
-from b12x.preparation import PreparedCall, is_composite_plan
+from b12x.preparation import PreparedCall, get_active_sm_count, is_composite_plan
 
 from hyperflare_recipes.components.collectives import order_barrier
 from hyperflare_recipes.components.dense_epilogues import (
@@ -1487,12 +1488,7 @@ def active_sm_count_for_device(device) -> int:
     dev = torch.device(device)
     if dev.type != "cuda":
         return 1
-    import b12x
-
-    getter = getattr(b12x, "get_active_sm_count", None)
-    if getter is None:
-        from b12x._lib.utils.device import get_active_sm_count as getter
-    return int(getter(dev))
+    return int(get_active_sm_count(dev))
 
 
 def session_autotune_enabled(session) -> bool:
@@ -1814,7 +1810,11 @@ class _MoEScheduleForward:
         result = self.moe._run_schedule(self.source_buf, schedule=self.schedule, **kwargs)
         if isinstance(result, tuple):
             routed, shared = result
-            self.output_buf.copy_(torch.add(routed, shared))
+            if self.output_buf.ndim == 3:
+                self.output_buf[0].copy_(routed)
+                self.output_buf[1].copy_(shared)
+            else:
+                torch.add(routed, shared, out=self.output_buf)
         else:
             self.output_buf.copy_(result)
 
@@ -1832,8 +1832,14 @@ def build_moe_schedule_trial(
     run_kwargs: Mapping[str, object] | None = None,
 ) -> SharedExpertScheduleTrial:
     """Build a standard BF16 MoE trial for ``SharedExpertScheduleTuning``."""
+    frozen_kwargs = dict(run_kwargs) if run_kwargs else {}
     source_buf, output_buf, bench_producers, holdout_producers, owners, resident_bytes = (
-        make_bf16_schedule_trial_buffers(tokens, hidden, device)
+        make_bf16_schedule_trial_buffers(
+            tokens, hidden, device,
+            combine_output=frozen_kwargs.get("combine_output", True),
+            prequant=frozen_kwargs.get("prequant"),
+            image_mask=frozen_kwargs.get("image_mask"),
+        )
     )
     live_counts = (
         torch.tensor([tokens], dtype=torch.int32, device=device)
@@ -1841,7 +1847,6 @@ def build_moe_schedule_trial(
         else None
     )
     trial_owners = (*owners, live_counts) if live_counts is not None else owners
-    frozen_kwargs = dict(run_kwargs) if run_kwargs else {}
 
     def build_candidate_forward(schedule: str):
         return _MoEScheduleForward(
@@ -1983,13 +1988,24 @@ def _schedule_session_cache_key(
     )
 
 
+def _attach_compilation_variant(forward, variant: str):
+    tag = str(variant) if variant else "shared"
+    existing = getattr(forward, "compilation_variant", None)
+    if existing and existing != "shared":
+        tag = existing if tag in ("shared", existing) else f"{existing}.{tag}"
+    setattr(forward, "compilation_variant", tag)
+    return forward
+
+
 def _schedule_forward_names(
     key: SharedExpertScheduleKey,
     schedule_candidates: Sequence[str],
     *,
-    plan_digest: str = "",
+    group_index: int = 0,
 ) -> dict[str, str]:
-    payload = {"geometry": key.to_geometry(), "plan_digest": str(plan_digest)}
+    payload: dict[str, object] = {"geometry": key.to_geometry()}
+    if group_index:
+        payload["group_index"] = int(group_index)
     key_digest = hashlib.sha256(
         json.dumps(payload, sort_keys=True, separators=(",", ":")).encode("utf-8")
     ).hexdigest()[:12]
@@ -2051,6 +2067,7 @@ def select_shared_expert_schedule(
     atol: float = 2e-2,
     _precompiled: tuple[dict[str, object], dict[str, object]] | None = None,
     _plan_digest: str | None = None,
+    _forward_names: dict[str, str] | None = None,
 ) -> dict[str, object]:
     """Select a ``ConcurrentSharedExpert`` overlap schedule via ``race_compositions``.
 
@@ -2105,11 +2122,19 @@ def select_shared_expert_schedule(
 
     reset_fn = partial(output_tensor.fill_, float("nan")) if reset_output is None else reset_output
     signature = _schedule_signature(key, signature_kind)
-    forward_names = _schedule_forward_names(key, schedule_candidates, plan_digest=eff_plan_digest)
+    # Keep catalog names rank-invariant across heterogeneous GPUs; isolate rank-specific
+    # child plan selections via ``compilation_variant`` so AOT cache never collides.
+    forward_names = (
+        _schedule_forward_names(key, schedule_candidates)
+        if _forward_names is None
+        else dict(_forward_names)
+    )
     owns_compiled = _precompiled is None
     forwards = (
         {
-            forward_names[schedule]: build_candidate_forward(schedule)
+            forward_names[schedule]: _attach_compilation_variant(
+                build_candidate_forward(schedule), eff_plan_digest
+            )
             for schedule in schedule_candidates
         }
         if owns_compiled
@@ -2123,7 +2148,7 @@ def select_shared_expert_schedule(
 
     graphs: dict[str, object] = {} if owns_compiled else _precompiled[0]
     compiled: dict[str, object] = {} if owns_compiled else _precompiled[1]
-    expected_outputs: list[tuple[torch.Tensor, float, float, float]] = []
+    expected_outputs: list[tuple[tuple[torch.Tensor, float, float, float], ...]] = []
     active_step = [0]
 
     def _run_producer(index: int, fn: Callable[[], None]) -> None:
@@ -2164,8 +2189,10 @@ def select_shared_expert_schedule(
                 else default_schedule
             )
             reference_forward = compiled[forward_names[reference_schedule]]
+            # Routed reduction jitter must not widen the shared branch's tolerance.
+            outputs = output_tensor.unbind() if output_tensor.ndim == 3 else (output_tensor,)
             for idx, prod in enumerate((*wrapped_producers, *wrapped_holdouts)):
-                samples: list[torch.Tensor] = []
+                samples = []
                 for rep_idx in range(3):
                     prod()
                     reset_fn()
@@ -2183,23 +2210,17 @@ def select_shared_expert_schedule(
                         raise AssertionError(
                             f"reference schedule {reference_schedule!r} produced non-finite output"
                         )
-                    samples.append(output_tensor.clone())
-                expected_outputs.append(
+                    samples.append(tuple(output.clone() for output in outputs))
+                expected_outputs.append(tuple(
                     measure_reference_repeatability(
-                        samples,
-                        reference_schedule=reference_schedule,
-                        rtol=rtol,
-                        atol=atol,
+                        branch, reference_schedule=reference_schedule, rtol=rtol, atol=atol,
                     )
-                )
+                    for branch in zip(*samples, strict=True)
+                ))
 
             def validate_fn() -> None:
-                validate_schedule_output_close(
-                    output_tensor,
-                    expected_outputs[active_step[0]],
-                    rtol=rtol,
-                    atol=atol,
-                )
+                for output, reference in zip(outputs, expected_outputs[active_step[0]], strict=True):
+                    validate_schedule_output_close(output, reference, rtol=rtol, atol=atol)
         else:
             validate_fn = validate_output
 
@@ -2270,6 +2291,9 @@ def select_shared_expert_schedule(
         compiled.clear()
         forwards.clear()
         expected_outputs.clear()
+        if owns_compiled and is_cuda:
+            gc.collect()
+            torch.cuda.empty_cache()
 
     record = dict(chosen)
     session_cache[cache_key] = record
@@ -2317,6 +2341,12 @@ class SharedExpertScheduleTuning:
     def update_key(self, entry: _ScheduleTargetEntry, *, key: SharedExpertScheduleKey) -> None:
         _validate_schedule_candidates(key, entry.default_schedule, None)
         entry.key = key
+
+    def bind_defaults(self) -> None:
+        """Bind each target's default without building trials or inspecting child plans."""
+        for entry in self._entries:
+            entry.apply_schedule(entry.default_schedule)
+        self._entries.clear()
 
     def _grouped_entries(
         self,
@@ -2395,6 +2425,7 @@ class SharedExpertScheduleTuning:
         by_device_resident_bytes: dict[torch.device, int] = {}
         captured_by_device: dict[torch.device, tuple[dict[str, object], dict[str, object]]] = {}
 
+        key_group_counts: dict[SharedExpertScheduleKey, int] = {}
         try:
             for key, plan_sig, entries in grouped:
                 rep = entries[0]
@@ -2415,8 +2446,12 @@ class SharedExpertScheduleTuning:
                         (key, entries, None, {}, eff_plan_digest, cache_key, schedule_candidates)
                     )
                     continue
+                group_idx = key_group_counts.get(key, 0)
+                key_group_counts[key] = group_idx + 1
+                # Keep catalog names rank-invariant across heterogeneous GPUs; isolate rank-specific
+                # child plan selections via ``compilation_variant`` so AOT cache never collides.
                 forward_names = _schedule_forward_names(
-                    key, schedule_candidates, plan_digest=eff_plan_digest
+                    key, schedule_candidates, group_index=group_idx
                 )
                 signature = _schedule_signature(key, trial.signature_kind)
                 device = trial.output_tensor.device
@@ -2442,7 +2477,9 @@ class SharedExpertScheduleTuning:
                 )
                 for schedule in schedule_candidates:
                     name = forward_names[schedule]
-                    dev_forwards[name] = trial.build_candidate_forward(schedule)
+                    dev_forwards[name] = _attach_compilation_variant(
+                        trial.build_candidate_forward(schedule), eff_plan_digest
+                    )
                     dev_signatures[name] = signature
                 prepared_groups.append(
                     (key, entries, trial, forward_names, eff_plan_digest, cache_key, schedule_candidates)
@@ -2518,11 +2555,15 @@ class SharedExpertScheduleTuning:
                             atol=trial.atol,
                             _precompiled=(group_graphs, group_compiled),
                             _plan_digest=eff_plan_digest,
+                            _forward_names=forward_names,
                         )
                     for entry in entries:
                         entry.apply_schedule(str(chosen["implementation"]))
                     report.append({"geometry": key.to_geometry(), "targets": len(entries), **chosen})
         finally:
+            used_cuda = any(device.type == "cuda" for device in by_device_forwards) or any(
+                device.type == "cuda" for device in captured_by_device
+            )
             for device, (dev_graphs, dev_compiled) in captured_by_device.items():
                 if dev_graphs:
                     reset_captured_graphs(
@@ -2530,6 +2571,19 @@ class SharedExpertScheduleTuning:
                     )
                 for forward in dev_compiled.values():
                     forward.retire_after_capture()
+            captured_by_device.clear()
+            by_device_forwards.clear()
+            by_device_signatures.clear()
+            prepared_groups.clear()
+            dev_graphs = None
+            dev_compiled = None
+            group_graphs = None
+            group_compiled = None
+            forward = None
+            trial = None
+            gc.collect()
+            if used_cuda:
+                torch.cuda.empty_cache()
         return report
 
 
@@ -2589,6 +2643,13 @@ def has_shared_expert_schedule_targets(session) -> bool:
     return bool(registry)
 
 
+def bind_default_shared_expert_schedules(session) -> None:
+    """Drain schedule targets when preparation skips forward compilation."""
+    registry = _session_schedule_registry(session, create=False)
+    if registry is not None:
+        registry.bind_defaults()
+
+
 def tune_shared_expert_schedules(
     session,
     *,
@@ -2616,18 +2677,43 @@ def make_bf16_schedule_trial_buffers(
     seeds: tuple[int, ...] = (701, 702, 703),
     holdout_seeds: tuple[int, ...] = (704,),
     scale: float = 0.1,
+    combine_output: bool = True,
+    prequant: tuple[torch.Tensor, torch.Tensor] | None = None,
+    image_mask: torch.Tensor | None = None,
 ):
-    """Allocate deterministic BF16 trial input/output buffers and pattern producers."""
+    """Allocate deterministic BF16 trial inputs and combined or separate branch outputs."""
     source_buf = torch.empty((rows, hidden), dtype=torch.bfloat16, device=device)
-    output_buf = torch.empty((rows, hidden), dtype=torch.bfloat16, device=device)
+    output_shape = (rows, hidden) if combine_output else (2, rows, hidden)
+    output_buf = torch.empty(output_shape, dtype=torch.bfloat16, device=device)
+    owners = [source_buf, output_buf]
+    if prequant is not None:
+        from hyperflare_recipes.fixtures.fused_moe import quantize_mxfp8_fixture
 
-    def _pattern(seed: int) -> torch.Tensor:
+        owners.extend(prequant)
+    if image_mask is not None:
+        owners.append(image_mask)
+
+    def _producer(seed: int, *, holdout: bool):
         gen = torch.Generator(device="cpu").manual_seed(seed)
-        return (torch.randn((rows, hidden), generator=gen, dtype=torch.bfloat16) * scale).to(device)
+        pattern = (torch.randn((rows, hidden), generator=gen, dtype=torch.bfloat16) * scale).to(device)
+        owners.append(pattern)
+        if prequant is not None:
+            # Split mHC supplies both encodings before the timed FFN starts.
+            values, scales = quantize_mxfp8_fixture(pattern)
+            owners.extend((values, scales))
 
-    bench_patterns = tuple(_pattern(seed) for seed in seeds)
-    holdout_patterns = tuple(_pattern(seed) for seed in holdout_seeds)
-    bench_producers = tuple(partial(source_buf.copy_, pattern) for pattern in bench_patterns)
-    holdout_producers = tuple(partial(source_buf.copy_, pattern) for pattern in holdout_patterns)
-    owners = (source_buf, output_buf, *bench_patterns, *holdout_patterns)
-    return source_buf, output_buf, bench_producers, holdout_producers, owners, sum(t.nbytes for t in owners)
+        def produce():
+            source_buf.copy_(pattern)
+            if prequant is not None:
+                prequant[0].copy_(values)
+                prequant[1].copy_(scales)
+            if image_mask is not None:
+                image_mask.zero_()
+                if holdout:
+                    image_mask[::2].fill_(True)
+
+        return produce
+
+    bench_producers = tuple(_producer(seed, holdout=False) for seed in seeds)
+    holdout_producers = tuple(_producer(seed, holdout=True) for seed in holdout_seeds)
+    return source_buf, output_buf, bench_producers, holdout_producers, tuple(owners), sum(t.nbytes for t in owners)

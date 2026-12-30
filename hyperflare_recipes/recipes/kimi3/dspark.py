@@ -258,19 +258,34 @@ def _draft_stage_kv_windows(
                 dst_base = (r * CAPACITY + off) * (KV_HEADS * PADDED_HEAD_DIM) + kh * PADDED_HEAD_DIM
                 if valid:
                     if from_hist:
-                        k_val = tl.load(KeyHist + state_row * kh_row_stride + hist_pos * kh_pos_stride + kh * kh_head_stride + d)
-                        v_val = tl.load(ValHist + state_row * vh_row_stride + hist_pos * vh_pos_stride + kh * vh_head_stride + d)
+                        k_val = tl.load(
+                            KeyHist + state_row * kh_row_stride + hist_pos * kh_pos_stride + kh * kh_head_stride + d,
+                            eviction_policy="evict_first",
+                        )
+                        v_val = tl.load(
+                            ValHist + state_row * vh_row_stride + hist_pos * vh_pos_stride + kh * vh_head_stride + d,
+                            eviction_policy="evict_first",
+                        )
                     else:
-                        k_val = tl.load(CurKey + cur_idx * cur_k_stride + kh * HEAD_DIM + d)
-                        v_val = tl.load(QKV + cur_idx * qkv_stride + qkv_v_offset + kh * HEAD_DIM + d)
+                        k_val = tl.load(
+                            CurKey + cur_idx * cur_k_stride + kh * HEAD_DIM + d,
+                            eviction_policy="evict_first",
+                        )
+                        v_val = tl.load(
+                            QKV + cur_idx * qkv_stride + qkv_v_offset + kh * HEAD_DIM + d,
+                            eviction_policy="evict_first",
+                        )
                     tl.store(StagedK + dst_base + d, k_val)
                     tl.store(StagedV + dst_base + d, v_val)
+                    if PADDED_HEAD_DIM > HEAD_DIM:
+                        tl.store(StagedK + dst_base + HEAD_DIM + d, zero)
+                        tl.store(StagedV + dst_base + HEAD_DIM + d, zero)
                 else:
-                    tl.store(StagedK + dst_base + d, zero)
-                    tl.store(StagedV + dst_base + d, zero)
-                if PADDED_HEAD_DIM > HEAD_DIM:
-                    tl.store(StagedK + dst_base + HEAD_DIM + d, zero)
-                    tl.store(StagedV + dst_base + HEAD_DIM + d, zero)
+                    tl.store(StagedK + dst_base + d, zero, eviction_policy="evict_first")
+                    tl.store(StagedV + dst_base + d, zero, eviction_policy="evict_first")
+                    if PADDED_HEAD_DIM > HEAD_DIM:
+                        tl.store(StagedK + dst_base + HEAD_DIM + d, zero, eviction_policy="evict_first")
+                        tl.store(StagedV + dst_base + HEAD_DIM + d, zero, eviction_policy="evict_first")
 
 
 @triton.jit
@@ -759,15 +774,16 @@ class SpeculativePreparation:
 
         # The anchor predicts the first draft, so a block holds one position per draft.
         self.block_size, self.logit_offset = max(1, draft_tokens), 0
-        context_type, draft_type, scratch_type = PreparedContext, PreparedDraft, DraftScratch
+        context_type, draft_type, allocate_scratch = PreparedContext, PreparedDraft, DraftScratch.allocate
         if weights.config.draft.window is None:
-            from hyperflare_recipes.recipes.kimi31.dspark import DraftScratch as scratch_type
+            from hyperflare_recipes.recipes.kimi31.dspark import DraftScratch as MLADraftScratch
             from hyperflare_recipes.recipes.kimi31.dspark import PreparedContext as context_type
             from hyperflare_recipes.recipes.kimi31.dspark import PreparedDraft as draft_type
 
-            context_type = partial(context_type, context=collectives["context"])
-            draft_type = partial(draft_type, context=collectives["context"],
-                                 latents=collectives["latent_runtimes"][-1])
+            context = collectives["context"]
+            allocate_scratch = partial(MLADraftScratch.allocate, context_size=context.shards.world)
+            context_type = partial(context_type, context=context)
+            draft_type = partial(draft_type, context=context, latents=collectives["latent_runtimes"][-1])
         draft_kwargs = dict(block=self.block_size, embedding_runtime=collectives["embedding_runtime"])
         if draft_type is PreparedDraft:
             draft_kwargs["row_tuning"] = decoder_buffers.row_tuning
@@ -778,7 +794,7 @@ class SpeculativePreparation:
         self.rng = SpeculativeRngState.allocate(pool.backing.device, capacity=requests.capacity)
         self.generation, self.offset = (persistent_zeros(requests.generation.shape, requests.generation.dtype,
             requests.generation.device) for _ in range(2))
-        self.draft_scratch = scratch_type.allocate(weights.config, weights.shard,
+        self.draft_scratch = allocate_scratch(weights.config, weights.shard,
             requests.capacity * self.block_size, self.block_size, pool.backing.device)
 
     def release_examples(self):

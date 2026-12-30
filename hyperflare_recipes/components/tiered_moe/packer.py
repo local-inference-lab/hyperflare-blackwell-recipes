@@ -7,7 +7,7 @@ from __future__ import annotations
 
 from collections.abc import Callable, Mapping
 import contextlib
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from functools import lru_cache
 import hashlib
 import json
@@ -1229,72 +1229,199 @@ class TrellisSlabLayout:
     atom_rate_bytes: tuple[int, ...] = ()
 
 
-def persist_p8_runtime_fields(p8_rt: Any, *, include_streams: bool = False) -> None:
-    """Copy P8 runtime persistent tensors into Ignition's CoreStorage arena and record metadata."""
+_P8_RUNTIME_PERSISTENT_ATTRS = (
+    "scale_component_packed",
+    "ones",
+    "expert_rate",
+    "w13_expert_base_upload",
+    "w13_expert_base",
+    "w2_expert_base",
+    "sentinel",
+    "zero_lut",
+    "zero_rotation",
+)
+
+
+def _tensor_storage_key(tensor: torch.Tensor) -> tuple:
+    return (
+        tensor.untyped_storage().data_ptr(),
+        tensor.storage_offset(),
+        tuple(tensor.shape),
+        tuple(tensor.stride()),
+        tensor.dtype,
+        tensor.device,
+    )
+
+
+def _view_persisted_storage(base: torch.Tensor, tensor: torch.Tensor) -> torch.Tensor | None:
+    """Return a view of ``base`` matching ``tensor``'s byte offset, dtype, and shape when exact."""
+    if not base.is_contiguous():
+        return None
+    if tensor.is_contiguous():
+        byte_offset = tensor.storage_offset() * tensor.element_size()
+        byte_end = byte_offset + tensor.nbytes
+        if byte_offset < 0 or byte_end > base.nbytes:
+            return None
+        return base.reshape(-1).view(torch.uint8)[byte_offset:byte_end].view(tensor.dtype).reshape(tensor.shape)
+    if (
+        base.dtype == tensor.dtype
+        and base.storage_offset() == 0
+        and tensor.storage_offset() >= 0
+        and all(step >= 0 for step in tensor.stride())
+    ):
+        span = 1 + sum((size - 1) * step for size, step in zip(tensor.shape, tensor.stride()))
+        if tensor.storage_offset() + span <= base.numel():
+            return base.reshape(-1).as_strided(tensor.shape, tensor.stride(), tensor.storage_offset())
+    return None
+
+
+def persist_p8_runtime_fields(
+    p8_rt: Any,
+    *,
+    include_streams: bool = False,
+    return_storage_map: bool = False,
+) -> dict[int, torch.Tensor] | None:
+    """Copy P8 runtime persistent tensors into Ignition's CoreStorage arena and record metadata.
+
+    When ``active_core_storage()`` is absent, skips ``persistent_copy`` while still recording
+    numeric tensor metadata. Supports inline CSF scale payloads, separate uniform K4 scale
+    planes, and compact aliased scale storage without duplicating aliased buffers. When
+    ``include_streams`` is True, persists ``w13_stream``/``w2_stream`` and rebinds
+    ``w13_dummy``/``w2_dummy`` directly onto the persisted storage (or copies unaliased
+    dummy descriptors) so no runtime allocation remains pinned in a transient pool.
+    """
     import dataclasses
 
+    from ignition.preparation.persistent import active_core_storage
+
+    rt_device = getattr(p8_rt, "device", None)
+    device_type = None if rt_device is None else torch.device(rt_device).type
+    persist = active_core_storage() is not None
+    moved: dict[tuple, torch.Tensor] = {}
+    storage_map: dict[int, torch.Tensor] = {}
+
+    def _move(tensor: Any) -> Any:
+        if not persist or not isinstance(tensor, torch.Tensor):
+            return tensor
+        if device_type is not None and tensor.device.type != device_type:
+            return tensor
+        key = _tensor_storage_key(tensor)
+        copied = moved.get(key)
+        if copied is None:
+            old_storage = tensor.untyped_storage()
+            base = storage_map.get(old_storage.data_ptr())
+            if base is not None:
+                copied = _view_persisted_storage(base, tensor)
+            if copied is None:
+                copied = persistent_copy(tensor)
+                if (
+                    tensor.storage_offset() == 0
+                    and tensor.is_contiguous()
+                    and tensor.nbytes == old_storage.nbytes()
+                ):
+                    storage_map[old_storage.data_ptr()] = copied
+            moved[key] = copied
+        return copied
+
     if include_streams:
-        old = p8_rt.w13_stream
-        p8_rt.w13_stream = persistent_copy(old)
-        del old
-        old = p8_rt.w2_stream
-        p8_rt.w2_stream = persistent_copy(old)
-        del old
-        if torch.cuda.is_available():
+        streams_moved = False
+        for attr in ("w13_stream", "w2_stream"):
+            tensor = getattr(p8_rt, attr, None)
+            if isinstance(tensor, torch.Tensor):
+                moved_tensor = _move(tensor)
+                if moved_tensor is not tensor:
+                    setattr(p8_rt, attr, moved_tensor)
+                    streams_moved = True
+                record_numeric_tensor(moved_tensor)
+                del tensor
+
+        for dummy_attr, stream_attr, dim1 in (
+            ("w13_dummy", "w13_stream", 2 * int(getattr(p8_rt, "intermediate", 0))),
+            ("w2_dummy", "w2_stream", int(getattr(p8_rt, "hidden", 0))),
+        ):
+            dummy = getattr(p8_rt, dummy_attr, None)
+            stream = getattr(p8_rt, stream_attr, None)
+            if isinstance(dummy, torch.Tensor):
+                moved_dummy = _move(dummy)
+                if moved_dummy is not dummy:
+                    setattr(p8_rt, dummy_attr, moved_dummy)
+                if not isinstance(stream, torch.Tensor) or (
+                    moved_dummy.untyped_storage().data_ptr() != stream.untyped_storage().data_ptr()
+                ):
+                    record_numeric_tensor(moved_dummy)
+                del dummy
+            elif (
+                streams_moved
+                and isinstance(stream, torch.Tensor)
+                and hasattr(p8_rt, "experts")
+                and dim1 > 0
+            ):
+                experts = int(p8_rt.experts)
+                row_bytes = (stream.numel() * stream.element_size()) // (experts * dim1) if experts > 0 else 0
+                if experts > 0 and row_bytes > 0:
+                    setattr(
+                        p8_rt,
+                        dummy_attr,
+                        stream.reshape(-1)
+                        .view(torch.uint8)[: experts * dim1 * row_bytes]
+                        .reshape(experts, dim1, row_bytes),
+                    )
+        if persist and streams_moved and device_type != "cpu" and torch.cuda.is_available():
             torch.cuda.empty_cache()
 
-        experts = p8_rt.experts
-        hidden = p8_rt.hidden
-        intermediate = p8_rt.intermediate
-        w13_row_bytes = p8_rt.w13_stream.numel() * 4 // (experts * 2 * intermediate)
-        w2_row_bytes = p8_rt.w2_stream.numel() * 4 // (experts * hidden)
-        p8_rt.w13_dummy = (
-            p8_rt.w13_stream.view(torch.uint8)
-            .reshape(-1)[: experts * 2 * intermediate * w13_row_bytes]
-            .reshape(experts, 2 * intermediate, w13_row_bytes)
-        )
-        p8_rt.w2_dummy = (
-            p8_rt.w2_stream.view(torch.uint8)
-            .reshape(-1)[: experts * hidden * w2_row_bytes]
-            .reshape(experts, hidden, w2_row_bytes)
-        )
+    has_csf_payload = (
+        getattr(p8_rt, "w13_csf_payload", None) is not None
+        or getattr(p8_rt, "w2_csf_payload", None) is not None
+    )
+    if has_csf_payload:
+        csf_moved = False
+        for payload_attr, sfb_attr, scale_attr in (
+            ("w13_csf_payload", "w13_sfb", "w13_scale_mx"),
+            ("w2_csf_payload", "w2_sfb", "w2_scale_mx"),
+        ):
+            payload = getattr(p8_rt, payload_attr, None)
+            if payload is not None:
+                storage = _move(payload.storage)
+                if storage is not payload.storage:
+                    setattr(p8_rt, payload_attr, dataclasses.replace(payload, storage=storage))
+                    sfb = storage.reshape(-1).view(torch.int32)
+                    setattr(p8_rt, sfb_attr, sfb)
+                    setattr(p8_rt, scale_attr, sfb)
+                    csf_moved = True
+                del payload
+                sfb = getattr(p8_rt, sfb_attr, None)
+                if isinstance(sfb, torch.Tensor):
+                    record_numeric_tensor(sfb)
+        if include_streams and persist and csf_moved and device_type != "cpu" and torch.cuda.is_available():
+            torch.cuda.empty_cache()
+    else:
+        for sfb_attr, scale_attr in (("w13_sfb", "w13_scale_mx"), ("w2_sfb", "w2_scale_mx")):
+            sfb = getattr(p8_rt, sfb_attr, None)
+            moved_sfb = None
+            if isinstance(sfb, torch.Tensor):
+                moved_sfb = _move(sfb)
+                if moved_sfb is not sfb:
+                    setattr(p8_rt, sfb_attr, moved_sfb)
+                record_numeric_tensor(moved_sfb)
+            scale_mx = getattr(p8_rt, scale_attr, None)
+            if isinstance(scale_mx, torch.Tensor):
+                moved_scale = _move(scale_mx)
+                if moved_scale is not scale_mx:
+                    setattr(p8_rt, scale_attr, moved_scale)
+                if moved_sfb is None or (
+                    moved_scale.untyped_storage().data_ptr() != moved_sfb.untyped_storage().data_ptr()
+                ):
+                    record_numeric_tensor(moved_scale)
 
-    old_w13_p = p8_rt.w13_csf_payload
-    w13_storage = persistent_copy(old_w13_p.storage)
-    p8_rt.w13_csf_payload = dataclasses.replace(old_w13_p, storage=w13_storage)
-    del old_w13_p
-    old_w2_p = p8_rt.w2_csf_payload
-    w2_storage = persistent_copy(old_w2_p.storage)
-    p8_rt.w2_csf_payload = dataclasses.replace(old_w2_p, storage=w2_storage)
-    del old_w2_p
-    p8_rt.w13_sfb = w13_storage.view(torch.int32).reshape(-1)
-    p8_rt.w2_sfb = w2_storage.view(torch.int32).reshape(-1)
-    p8_rt.w13_scale_mx = p8_rt.w13_sfb
-    p8_rt.w2_scale_mx = p8_rt.w2_sfb
-    if include_streams and torch.cuda.is_available():
-        torch.cuda.empty_cache()
+    for attr in _P8_RUNTIME_PERSISTENT_ATTRS:
+        tensor = getattr(p8_rt, attr, None)
+        if isinstance(tensor, torch.Tensor):
+            moved_tensor = _move(tensor)
+            if moved_tensor is not tensor:
+                setattr(p8_rt, attr, moved_tensor)
+            record_numeric_tensor(moved_tensor)
 
-    for attr in (
-        "scale_component_packed",
-        "ones",
-        "expert_rate",
-        "w13_expert_base",
-        "w2_expert_base",
-        "w13_expert_base_upload",
-        "sentinel",
-        "zero_lut",
-        "zero_rotation",
-    ):
-        t = getattr(p8_rt, attr, None)
-        if t is not None:
-            pt = persistent_copy(t)
-            setattr(p8_rt, attr, pt)
-            record_numeric_tensor(pt)
-    if include_streams:
-        for t in (p8_rt.w13_stream, p8_rt.w2_stream):
-            record_numeric_tensor(t)
-    for t in (p8_rt.w13_sfb, p8_rt.w2_sfb):
-        record_numeric_tensor(t)
+    return storage_map if return_storage_map else None
 
 
 def _trellismx_p8_runtime(prepared: Any) -> Any | None:
@@ -2978,6 +3105,13 @@ class TieredExpertExtentPacker:
             dummy_min_bytes = trellis_min_dummy_pool_bytes(E, H, inter)
             with retained_storage_context(), temporary_expert_loading():
                 self._trellis_dummy_pool = torch.empty((dummy_min_bytes,), dtype=torch.uint8, device=device)
+        eff_options = options
+        if eff_options is not None and inter % 128 != 0:
+            eff_options = replace(
+                eff_options,
+                csf_inline_scales=False,
+                small_m_scheduler=False,
+            )
         with layer_transient_scope():
             p8_rt = P8NativeTPMoE(
                 P8TensorSource(scale_tensors, metadata),
@@ -2989,7 +3123,7 @@ class TieredExpertExtentPacker:
                 hidden=H,
                 intermediate=inter,
                 swiglu_limit=float(swiglu_limit),
-                options=options,
+                options=eff_options,
                 external_stream_pool=self._trellis_dummy_pool,
             )
             del scale_tensors

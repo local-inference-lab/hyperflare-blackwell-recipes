@@ -159,6 +159,24 @@ def test_tiered_runtime_from_weights_handles_glm_qwen_and_direct_layouts():
     assert TieredMoeRuntime.from_weights(plain_weights) is None
 
 
+@pytest.mark.parametrize("location", ["layers", "mtp"])
+def test_compiled_tiered_lookup_stops_at_first_bound_expert(location):
+    first, later = _dummy_scales(0), _dummy_scales(1)
+    first.bind_runtime(SimpleNamespace(bias=torch.tensor([3])))
+    later.bind_runtime(SimpleNamespace(bias=torch.tensor([9])))
+    children = {"empty": None, "router": SimpleNamespace(experts=first), "later": later}
+    weights = SimpleNamespace(
+        layers=[children] if location == "layers" else [],
+        mtp=children if location == "mtp" else None,
+    )
+
+    def lookup(x):
+        return x + TieredMoeRuntime.from_weights(weights).bias
+
+    compiled = torch.compile(lookup, backend="eager", fullgraph=True, dynamic=False)
+    torch.testing.assert_close(compiled(torch.tensor([2])), torch.tensor([5]))
+
+
 def test_prepared_routed_experts_dispatches_offloaded_scales_and_validates(monkeypatch):
     scales = _dummy_scales(layer=2)
     source = torch.zeros((4, 64), dtype=torch.bfloat16)
@@ -1123,6 +1141,7 @@ def test_recipe_prepare_resolves_default_learned_predictor_before_rank_launch(tm
         trellismx_source: object = None
         policy: object = None
         is_sm121: object = None
+        online_mxfp8: bool = False
 
     def _fake_resolve(mode, weights, *, model_tag=None, hub_cache=None, include_default_knapsack=False):
         assert weights is None
@@ -1550,6 +1569,8 @@ def test_unified_resident_child_expands_scales_and_separates_checkpoint_extents(
         minimum_pages: int = 0
         expert_activation: str = "a16"
         expand_expert_scales: bool = False
+        online_mxfp8: bool = False
+        draft_snapshot: object = None
         chat_template: object = None
 
     monkeypatch.setattr(

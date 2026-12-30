@@ -118,12 +118,25 @@ class ResidualStream:
         elif addend is not None:
             delta = delta + addend
         rows, hidden = self.prefix.shape
-        delta = self.prefix if delta is None else delta
+        if delta is None and mode != KEEP:
+            raise ValueError("residual ADD/REPLACE requires a delta tensor")
+        delta_arg = (
+            torch.empty((1,), dtype=self.prefix.dtype, device=self.prefix.device)
+            if delta is None
+            else delta
+        )
+        delta_stride = 0 if delta is None else delta.stride(0)
+        mixture_arg = (
+            torch.empty((1,), dtype=output.dtype, device=output.device)
+            if mixture is None
+            else mixture
+        )
+        mixture_stride = 0 if mixture is None else mixture.stride(0)
         tile, warps = TILES[min(sources, len(TILES) - 1)]
         torch.library.wrap_triton(_mix)[(rows,)](
-            self.prefix, delta, self.blocks, score, norm, output, output if mixture is None else mixture,
-            self.prefix.stride(0), delta.stride(0), self.blocks.stride(0), self.blocks.stride(1),
-            output.stride(0), (output if mixture is None else mixture).stride(0), float(eps),
+            self.prefix, delta_arg, self.blocks, score, norm, output, mixture_arg,
+            self.prefix.stride(0), delta_stride, self.blocks.stride(0), self.blocks.stride(1),
+            output.stride(0), mixture_stride, float(eps),
             float(output_eps), hidden, sources, write, mode, mixture is not None, triton.next_power_of_2(hidden),
-            tile, num_warps=warps)
+            tile, False, num_warps=warps)
         return output

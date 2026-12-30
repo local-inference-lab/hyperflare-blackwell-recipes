@@ -25,7 +25,7 @@ from b12x.preparation import PreparedCall
 
 from hyperflare_recipes.components.collectives import _all_reduce
 from hyperflare_recipes.components.pdl_compile import pdl_compile_options
-from ignition.preparation.capture import capture_forwards
+from ignition.preparation.capture import capture_forwards, reset_captured_graphs
 from ignition.preparation.composition_tuning import (
     PreparedComposition,
     composition_race_session,
@@ -1216,8 +1216,8 @@ class RowReductionTuning:
                         finally:
                             fixture.release_patterns()
             finally:
-                for graph in graphs.values():
-                    graph.reset()
+                if graphs:
+                    reset_captured_graphs(graphs, drain_device=self.device)
                 for forward in compiled.values():
                     forward.retire_after_capture()
                 graphs.clear()

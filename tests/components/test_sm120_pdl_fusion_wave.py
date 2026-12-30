@@ -66,6 +66,57 @@ class _DummySession(RecordedPreparationSession):
         return self._benchmark_resources[key]
 
 
+class _FakeCudaTensor(torch.Tensor):
+    """CPU-backed torch.Tensor subclass reporting a synthetic CUDA device for CPU tests."""
+
+    @staticmethod
+    def __new__(cls, data: torch.Tensor, cuda_index: int = 0):
+        tensor = torch.Tensor._make_subclass(cls, data, require_grad=False)
+        tensor._fake_device = torch.device("cuda", int(cuda_index))
+        return tensor
+
+    @property
+    def is_cuda(self) -> bool:
+        return True
+
+    @property
+    def device(self) -> torch.device:
+        return self._fake_device
+
+    @classmethod
+    def __torch_function__(cls, func, types, args=(), kwargs=None):
+        if kwargs is None:
+            kwargs = {}
+        cuda_index = 0
+
+        def _unwrap(value):
+            nonlocal cuda_index
+            if isinstance(value, _FakeCudaTensor):
+                cuda_index = value._fake_device.index
+                return value.as_subclass(torch.Tensor)
+            if isinstance(value, tuple):
+                return tuple(_unwrap(item) for item in value)
+            if isinstance(value, list):
+                return [_unwrap(item) for item in value]
+            return value
+
+        unwrapped_args = tuple(_unwrap(arg) for arg in args)
+        unwrapped_kwargs = {key: _unwrap(val) for key, val in kwargs.items()}
+        result = func(*unwrapped_args, **unwrapped_kwargs)
+        if isinstance(result, torch.Tensor) and not isinstance(result, _FakeCudaTensor):
+            return _FakeCudaTensor(result, cuda_index=cuda_index)
+        return result
+
+
+def _fake_cuda_empty(
+    shape: tuple[int, ...],
+    *,
+    dtype: torch.dtype,
+    cuda_index: int = 0,
+) -> _FakeCudaTensor:
+    return _FakeCudaTensor(torch.empty(shape, dtype=dtype), cuda_index=cuda_index)
+
+
 def _fake_sm120_device(_device=None):
     return b12x_device.DetectedDevice(
         ordinal=0,
@@ -385,94 +436,133 @@ def test_prepared_mlp_and_ungated_mlp_select_fused_act_down() -> None:
     assert ungated_mxfp8_scaled.activation_plan is not None
 
 
-def test_prepared_rope_kv_moe_combine_mhc_declarations() -> None:
+def test_prepared_rope_kv_moe_combine_mhc_declarations(monkeypatch) -> None:
     session = _DummySession()
 
     # 1) PreparedFusedRoPENVFP4KVWriter
     m, hq, hkv, d, p = 8, 16, 4, 128, 64
     writer = PreparedFusedRoPENVFP4KVWriter(
-        torch.empty((m, hq, d), dtype=torch.bfloat16),
-        torch.empty((m, hkv, d), dtype=torch.bfloat16),
-        torch.empty((m, hkv, d), dtype=torch.bfloat16),
-        torch.empty((m, hq, d), dtype=torch.bfloat16),
-        torch.empty((4, p, hkv, d // 2), dtype=torch.uint8),
-        torch.empty((4, p, hkv, d // 2), dtype=torch.uint8),
-        torch.empty((4, p, hkv, d // 16), dtype=torch.uint8),
-        torch.empty((4, p, hkv, d // 16), dtype=torch.uint8),
-        torch.empty((m,), dtype=torch.int64),
-        torch.empty((m,), dtype=torch.int64),
-        torch.empty((d // 2,), dtype=torch.float32),
+        _fake_cuda_empty((m, hq, d), dtype=torch.bfloat16),
+        _fake_cuda_empty((m, hkv, d), dtype=torch.bfloat16),
+        _fake_cuda_empty((m, hkv, d), dtype=torch.bfloat16),
+        _fake_cuda_empty((m, hq, d), dtype=torch.bfloat16),
+        _fake_cuda_empty((4, p, hkv, d // 2), dtype=torch.uint8),
+        _fake_cuda_empty((4, p, hkv, d // 2), dtype=torch.uint8),
+        _fake_cuda_empty((4, p, hkv, d // 16), dtype=torch.uint8),
+        _fake_cuda_empty((4, p, hkv, d // 16), dtype=torch.uint8),
+        _fake_cuda_empty((m,), dtype=torch.int64),
+        _fake_cuda_empty((m,), dtype=torch.int64),
+        _fake_cuda_empty((d // 2,), dtype=torch.float32),
         session=session,
         name="rope_nvfp4_kv",
-        q_norm_weight=torch.empty((d,), dtype=torch.bfloat16),
-        k_norm_weight=torch.empty((d,), dtype=torch.bfloat16),
+        q_norm_weight=_fake_cuda_empty((d,), dtype=torch.bfloat16),
+        k_norm_weight=_fake_cuda_empty((d,), dtype=torch.bfloat16),
     )
     assert writer.plan.component_id == "attention.fused_rope_nvfp4_kv"
+    assert writer.plan._device == torch.device("cuda", 0)
     assert len(tuple(writer.plan.contract.iterate(writer.plan.contract.configure(writer.plan.query, device=None)))) == 1
+    writer_req = next(req for req in session.requests if req.name == "rope_nvfp4_kv")
+    seen_writer_kwargs = []
+    writer_call = writer_req.prepare_call(
+        SimpleNamespace(run=lambda **kw: seen_writer_kwargs.append(kw))
+    )
+    writer_call.run()
+    assert len(seen_writer_kwargs) == 1
+    assert seen_writer_kwargs[0]["query"].device == torch.device("cuda", 0)
+    assert tuple(seen_writer_kwargs[0]["q_out"].shape) == (m, hq, d)
     fn_writer = writer.functional()
     assert fn_writer.plan is writer.plan
 
     # Reject mismatched or unsupported QK norm weight dtypes.
     with pytest.raises(ValueError, match="k_norm_weight dtype"):
         PreparedFusedRoPENVFP4KVWriter(
-            torch.empty((m, hq, d), dtype=torch.bfloat16),
-            torch.empty((m, hkv, d), dtype=torch.bfloat16),
-            torch.empty((m, hkv, d), dtype=torch.bfloat16),
-            torch.empty((m, hq, d), dtype=torch.bfloat16),
-            torch.empty((4, p, hkv, d // 2), dtype=torch.uint8),
-            torch.empty((4, p, hkv, d // 2), dtype=torch.uint8),
-            torch.empty((4, p, hkv, d // 16), dtype=torch.uint8),
-            torch.empty((4, p, hkv, d // 16), dtype=torch.uint8),
-            torch.empty((m,), dtype=torch.int64),
-            torch.empty((m,), dtype=torch.int64),
-            torch.empty((d // 2,), dtype=torch.float32),
+            _fake_cuda_empty((m, hq, d), dtype=torch.bfloat16),
+            _fake_cuda_empty((m, hkv, d), dtype=torch.bfloat16),
+            _fake_cuda_empty((m, hkv, d), dtype=torch.bfloat16),
+            _fake_cuda_empty((m, hq, d), dtype=torch.bfloat16),
+            _fake_cuda_empty((4, p, hkv, d // 2), dtype=torch.uint8),
+            _fake_cuda_empty((4, p, hkv, d // 2), dtype=torch.uint8),
+            _fake_cuda_empty((4, p, hkv, d // 16), dtype=torch.uint8),
+            _fake_cuda_empty((4, p, hkv, d // 16), dtype=torch.uint8),
+            _fake_cuda_empty((m,), dtype=torch.int64),
+            _fake_cuda_empty((m,), dtype=torch.int64),
+            _fake_cuda_empty((d // 2,), dtype=torch.float32),
             session=session,
             name="rope_nvfp4_kv_bad_mismatch",
-            q_norm_weight=torch.empty((d,), dtype=torch.bfloat16),
-            k_norm_weight=torch.empty((d,), dtype=torch.float32),
+            q_norm_weight=_fake_cuda_empty((d,), dtype=torch.bfloat16),
+            k_norm_weight=_fake_cuda_empty((d,), dtype=torch.float32),
         )
     with pytest.raises(ValueError, match="q_norm_weight dtype"):
         PreparedFusedRoPENVFP4KVWriter(
-            torch.empty((m, hq, d), dtype=torch.bfloat16),
-            torch.empty((m, hkv, d), dtype=torch.bfloat16),
-            torch.empty((m, hkv, d), dtype=torch.bfloat16),
-            torch.empty((m, hq, d), dtype=torch.bfloat16),
-            torch.empty((4, p, hkv, d // 2), dtype=torch.uint8),
-            torch.empty((4, p, hkv, d // 2), dtype=torch.uint8),
-            torch.empty((4, p, hkv, d // 16), dtype=torch.uint8),
-            torch.empty((4, p, hkv, d // 16), dtype=torch.uint8),
-            torch.empty((m,), dtype=torch.int64),
-            torch.empty((m,), dtype=torch.int64),
-            torch.empty((d // 2,), dtype=torch.float32),
+            _fake_cuda_empty((m, hq, d), dtype=torch.bfloat16),
+            _fake_cuda_empty((m, hkv, d), dtype=torch.bfloat16),
+            _fake_cuda_empty((m, hkv, d), dtype=torch.bfloat16),
+            _fake_cuda_empty((m, hq, d), dtype=torch.bfloat16),
+            _fake_cuda_empty((4, p, hkv, d // 2), dtype=torch.uint8),
+            _fake_cuda_empty((4, p, hkv, d // 2), dtype=torch.uint8),
+            _fake_cuda_empty((4, p, hkv, d // 16), dtype=torch.uint8),
+            _fake_cuda_empty((4, p, hkv, d // 16), dtype=torch.uint8),
+            _fake_cuda_empty((m,), dtype=torch.int64),
+            _fake_cuda_empty((m,), dtype=torch.int64),
+            _fake_cuda_empty((d // 2,), dtype=torch.float32),
             session=session,
             name="rope_nvfp4_kv_bad_fp16",
-            q_norm_weight=torch.empty((d,), dtype=torch.float16),
-            k_norm_weight=torch.empty((d,), dtype=torch.float16),
+            q_norm_weight=_fake_cuda_empty((d,), dtype=torch.float16),
+            k_norm_weight=_fake_cuda_empty((d,), dtype=torch.float16),
         )
 
     # 2) PreparedMoeCombineNorm: priming synthesizes in-bounds unpermute_indices.
     h, top_k = 1024, 8
-    bad_unpermute = torch.full((m, top_k), 999999, dtype=torch.int32)
+    bad_unpermute = _FakeCudaTensor(torch.full((m, top_k), 999999, dtype=torch.int32))
     moe_cn = PreparedMoeCombineNorm(
-        torch.empty((m * top_k, h), dtype=torch.bfloat16),
+        _fake_cuda_empty((m * top_k, h), dtype=torch.bfloat16),
         bad_unpermute,
-        torch.empty((m, top_k), dtype=torch.float32),
-        torch.empty((m, h), dtype=torch.bfloat16),
+        _fake_cuda_empty((m, top_k), dtype=torch.float32),
+        _fake_cuda_empty((m, h), dtype=torch.bfloat16),
         session=session,
         name="moe_combine_norm",
-        shared_expert=torch.empty((m, h), dtype=torch.bfloat16),
-        residual=torch.empty((m, h), dtype=torch.bfloat16),
-        norm_weight=torch.empty((h,), dtype=torch.bfloat16),
+        shared_expert=_fake_cuda_empty((m, h), dtype=torch.bfloat16),
+        residual=_fake_cuda_empty((m, h), dtype=torch.bfloat16),
+        norm_weight=_fake_cuda_empty((h,), dtype=torch.bfloat16),
     )
     assert moe_cn.plan.component_id == "moe.combine_norm"
-    assert len(tuple(moe_cn.plan.contract.iterate(moe_cn.plan.contract.configure(moe_cn.plan.query, device=None)))) == 1
+    assert moe_cn.plan._device == torch.device("cuda", 0)
+    moe_candidates = tuple(
+        moe_cn.plan.contract.iterate(moe_cn.plan.contract.configure(moe_cn.plan.query, device=None))
+    )
+    assert len(moe_candidates) == 4
+    assert {cfg.num_warps for _, cfg in moe_candidates} == {4, 8, 16, 32}
+    assert all(cfg.use_pdl is True for _, cfg in moe_candidates)
     moe_req = next(req for req in session.requests if req.name == "moe_combine_norm")
     seen_moe_indices = []
-    moe_call = moe_req.prepare_call(
-        SimpleNamespace(run=lambda _eo, idx, *_a, **_kw: seen_moe_indices.append(idx))
-    )
+    seen_arange_devices = []
+    real_arange = torch.arange
+
+    def _cpu_backed_cuda_arange(*args, **kwargs):
+        device = kwargs.get("device")
+        if device is not None:
+            parsed = torch.device(device)
+            if parsed.type == "cuda":
+                seen_arange_devices.append(parsed)
+                cpu_kwargs = dict(kwargs)
+                cpu_kwargs["device"] = "cpu"
+                return _FakeCudaTensor(
+                    real_arange(*args, **cpu_kwargs),
+                    cuda_index=0 if parsed.index is None else parsed.index,
+                )
+        return real_arange(*args, **kwargs)
+
+    with monkeypatch.context() as mp:
+        mp.setattr(torch, "arange", _cpu_backed_cuda_arange)
+        moe_call = moe_req.prepare_call(
+            SimpleNamespace(run=lambda _eo, idx, *_a, **_kw: seen_moe_indices.append(idx))
+        )
     moe_call.run()
+    assert seen_arange_devices == [torch.device("cuda", 0)]
     assert len(seen_moe_indices) == 1
+    assert seen_moe_indices[0].device == torch.device("cuda", 0)
+    assert tuple(seen_moe_indices[0].shape) == (m, top_k)
+    assert seen_moe_indices[0].dtype == torch.int32
     assert int(seen_moe_indices[0].min()) >= 0
     assert int(seen_moe_indices[0].max()) < m * top_k
     assert moe_call.priming_owners == (seen_moe_indices[0],)

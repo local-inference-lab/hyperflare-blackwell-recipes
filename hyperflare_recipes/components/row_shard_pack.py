@@ -81,15 +81,24 @@ def _unpack_mxfp8_to_bases_kernel(
     if row < ROWS:
         in_row = PACKED + row * TOTAL_I32
         val_row = A_VALUES + row * H_I32
-        for off in tl.static_range(0, H_I32, 256):
-            idx = off + tl.arange(0, 256)
+        for off in tl.static_range(0, H_I32, 512):
+            idx = off + tl.arange(0, 512)
             mask = idx < H_I32
-            tl.store(val_row + idx, tl.load(in_row + idx, mask=mask), mask=mask)
-        sc_words = tl.load(in_row + H_I32 + kt, mask=kt_mask)
+            tl.store(
+                val_row + idx,
+                tl.load(in_row + idx, mask=mask, eviction_policy="evict_first"),
+                mask=mask,
+            )
+        sc_words = tl.load(in_row + H_I32 + kt, mask=kt_mask, eviction_policy="evict_first")
         tl.store(SCALE_ROWS + row * K_TILES + kt, sc_words, mask=kt_mask)
         tl.store(SCALE_MMA + mma_idx, sc_words, mask=kt_mask)
     else:
-        tl.store(SCALE_MMA + mma_idx, tl.full((K_TILES_POW2,), 0x7F7F7F7F, dtype=tl.int32), mask=kt_mask)
+        tl.store(
+            SCALE_MMA + mma_idx,
+            tl.full((K_TILES_POW2,), 0x7F7F7F7F, dtype=tl.int32),
+            mask=kt_mask,
+            eviction_policy="evict_first",
+        )
 
 
 @triton.autotune(configs=[_PACK_TRITON_CONFIG], key=[])
@@ -123,11 +132,15 @@ def _unpack_mxfp8_extra_to_bases_kernel(
     if row < ROWS:
         in_row = PACKED + row * TOTAL_I32
         val_row = A_VALUES + row * H_I32
-        for off in tl.static_range(0, H_I32, 256):
-            idx = off + tl.arange(0, 256)
+        for off in tl.static_range(0, H_I32, 512):
+            idx = off + tl.arange(0, 512)
             mask = idx < H_I32
-            tl.store(val_row + idx, tl.load(in_row + idx, mask=mask), mask=mask)
-        sc_words = tl.load(in_row + H_I32 + kt, mask=kt_mask)
+            tl.store(
+                val_row + idx,
+                tl.load(in_row + idx, mask=mask, eviction_policy="evict_first"),
+                mask=mask,
+            )
+        sc_words = tl.load(in_row + H_I32 + kt, mask=kt_mask, eviction_policy="evict_first")
         tl.store(SCALE_ROWS + row * K_TILES + kt, sc_words, mask=kt_mask)
         tl.store(SCALE_MMA + mma_idx, sc_words, mask=kt_mask)
         col_off = tl.load(EXTRA_COL_OFF_I32_PTR).to(tl.int64)
@@ -136,11 +149,21 @@ def _unpack_mxfp8_extra_to_bases_kernel(
         ex_load_mask = ex_mask & (col_off >= 0) & (col_off + ex < EXTRA_BF16_I32)
         tl.store(
             EXTRA_OUT + row * EXTRA_SLICE_I32 + ex,
-            tl.load(in_row + H_I32 + K_TILES + col_off + ex, mask=ex_load_mask, other=0),
+            tl.load(
+                in_row + H_I32 + K_TILES + col_off + ex,
+                mask=ex_load_mask,
+                other=0,
+                eviction_policy="evict_first",
+            ),
             mask=ex_mask,
         )
     else:
-        tl.store(SCALE_MMA + mma_idx, tl.full((K_TILES_POW2,), 0x7F7F7F7F, dtype=tl.int32), mask=kt_mask)
+        tl.store(
+            SCALE_MMA + mma_idx,
+            tl.full((K_TILES_POW2,), 0x7F7F7F7F, dtype=tl.int32),
+            mask=kt_mask,
+            eviction_policy="evict_first",
+        )
 
 
 def write_extra_into_packed_mxfp8(

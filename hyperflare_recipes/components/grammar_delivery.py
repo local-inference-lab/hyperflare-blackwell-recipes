@@ -49,11 +49,16 @@ def recipe_max_packed_rows(capacity: int, config, *, min_packed_rows: int = 0) -
 def grammar_delivery_enabled(*, shard=None) -> bool:
     """Return whether this rank attaches asynchronous grammar delivery.
 
-    Helios accepts ``Execution.grammar_delivery`` on single-rank cores only
-    (multi-rank and cluster topologies reject it at load time and retain
-    synchronous grammar delivery).
+    Helios supports ``Execution.grammar_delivery`` on single-rank cores,
+    single-host multi-rank tensor-parallel cores (up to 16 local ranks sharing
+    one coordinator worker and portable mapped-host staging), and multi-host
+    tensor-parallel cores (rank 0 evaluates grammars and replicates compact
+    masks to peer ranks). Every tensor-parallel rank attaches an identical
+    descriptor so cross-rank manifest validation succeeds.
     """
-    return shard is None or shard.world_size <= 1
+    if shard is not None and int(shard.world_size) < 1:
+        raise ValueError(f"grammar_delivery requires shard.world_size >= 1, got {shard.world_size!r}")
+    return True
 
 
 def attach_recipe_grammar_delivery(
@@ -66,18 +71,17 @@ def attach_recipe_grammar_delivery(
     readiness_interval: int | None = None,
     min_packed_rows: int = 0,
     shard=None,
-) -> GrammarDeliveryState | None:
+) -> GrammarDeliveryState:
     """Allocate and bind ``GrammarDeliveryState`` sized to a recipe's graph catalog.
 
     Derives ``max_packed_rows`` from the recipe's speculative round and packed shape
     catalogs plus request capacity, and ``commit_token_capacity`` from
     ``completion.token_capacity`` so exported manifests never under-size packed
-    grammar buffers. On multi-rank topologies (``shard.world_size > 1``), Helios
-    rejects ``Execution.grammar_delivery`` across all ranks, so multi-rank exports
-    return ``None`` and fall back to synchronous grammar delivery.
+    grammar buffers. Every rank in a single-rank, single-host TP, or multi-host
+    TP topology attaches the same ``Execution.grammar_delivery`` descriptor so
+    Helios's cross-rank topology check agrees across ranks.
     """
-    if not grammar_delivery_enabled(shard=shard):
-        return None
+    grammar_delivery_enabled(shard=shard)
     max_rows = recipe_max_packed_rows(requests.capacity, config, min_packed_rows=min_packed_rows)
     return GrammarDeliveryState.attach(
         requests,

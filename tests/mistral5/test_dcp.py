@@ -23,7 +23,7 @@ from hyperflare_recipes.components.collectives import (
     create_all_gather_runtime,
     create_all_reduce_runtime,
 )
-from hyperflare_recipes.components.head_exchange import create_head_exchange
+from hyperflare_recipes.components.head_exchange import PreparedLseReduceScatter, create_head_exchange
 from hyperflare_recipes.components.parallel import TensorParallelShard
 from hyperflare_recipes.components.selected_attention import PreparedSelectedAttention
 from hyperflare_recipes.recipes.mistral5.attention import (
@@ -157,11 +157,15 @@ def _mini_config() -> Mistral5Config:
     os.environ.get("FLARE_RUN_CUDA_TESTS") != "1" or not torch.cuda.is_available(),
     reason="requires an assigned CUDA GPU (FLARE_RUN_CUDA_TESTS=1)",
 )
-@pytest.mark.parametrize("world", [2, 4])
+@pytest.mark.parametrize("world", [2, 4, 8])
 def test_context_shards_mapping(world: int):
     device = torch.device("cuda:0")
-    tables = torch.tensor([[10, 20, 30, 40]], dtype=torch.int32, device=device)
-    positions = torch.tensor([-1, 0, 1, 2, 3, 63, 64, 127, 128, 129, 255, 256, 257], dtype=torch.int64, device=device)
+    tables = torch.tensor([[10, 20, 30, 40, 50, 60, 70, 80, 90]], dtype=torch.int32, device=device)
+    positions = torch.tensor(
+        [-1, 0, 1, 2, 3, 63, 64, 127, 128, 129, 255, 256, 257, 511, 512, 513],
+        dtype=torch.int64,
+        device=device,
+    )
 
     all_slots = []
     for r in range(world):
@@ -191,12 +195,12 @@ def test_context_shards_mapping(world: int):
     os.environ.get("FLARE_RUN_CUDA_TESTS") != "1" or not torch.cuda.is_available(),
     reason="requires an assigned CUDA GPU (FLARE_RUN_CUDA_TESTS=1)",
 )
-@pytest.mark.parametrize("world", [2, 4])
+@pytest.mark.parametrize("world", [2, 4, 8])
 def test_pack_and_merge_owned_topk_exact(world: int) -> None:
-    """Score-only pack + bitonic merge agrees across all ranks on exact global top-2048 and honors merge gate."""
+    """Score-only pack and binary-search merge agree across all ranks on exact global top-2048 and honor merge gate."""
     device = torch.device("cuda", 0)
     topk = 2048
-    rows = 6
+    rows = 10
     gen = torch.Generator(device="cpu").manual_seed(1234 + world)
 
     # Row 0: global_len=1 (only rank 0 has local_len=1; others have local_len=0!)
@@ -205,12 +209,19 @@ def test_pack_and_merge_owned_topk_exact(world: int) -> None:
     # Row 3: global_len=2500 (> topk, mixed positive/negative scores)
     # Row 4: global_len=5000 (exact ties across ranks & within rank!)
     # Row 5: global_len=5000 with negative scores and out-of-range/NaN garbage
-    global_lens = [1, 128, 2048, 2500, 5000, 5000]
+    # Row 6: all ranks full (local_len=topk) with -0.0/+0.0/extreme-float (+inf/-FLT_MAX) ties and -inf slots
+    # Row 7: all ranks full with identical +0.0 (rank 0 takes lo == topk; peers take lo == 0)
+    # Row 8: rank (world - 1) takes topk - 1 entries and rank 0 takes 1 (lo == topk - 1 boundary)
+    # Row 9: rank (world - 1) holds -FLT_MAX while lower ranks hold only -inf / NaN
+    global_lens = [1, 128, 2048, 2500, 5000, 5000, world * topk, world * topk, world * topk, world * topk]
 
     local_indices_per_rank = []
     local_scores_per_rank = []
     local_lens_per_rank = []
     packed_per_rank = []
+    flt_max = float(torch.finfo(torch.float32).max)
+    subnormal = float(torch.tensor(1, dtype=torch.int32).view(torch.float32).item())
+    extreme_vals = [-flt_max, -subnormal, -0.0, 0.0, subnormal, flt_max, float("inf"), -float("inf")]
 
     for r in range(world):
         idx_r = torch.full((rows, topk), -1, dtype=torch.int32)
@@ -228,6 +239,31 @@ def test_pack_and_merge_owned_topk_exact(world: int) -> None:
                     scr_r[row, :n] = torch.randint(-3, 4, (n,), generator=gen).to(torch.float32)
                 elif row == 5:
                     scr_r[row, :n] = -torch.rand(n, generator=gen) * 100.0 - 0.1
+                elif row == 6:
+                    scr_r[row, :n] = torch.tensor(
+                        [extreme_vals[(i + r) % len(extreme_vals)] for i in range(n)], dtype=torch.float32
+                    )
+                elif row == 7:
+                    scr_r[row, :n] = 0.0
+                elif row == 8:
+                    idx_r[row, :n] = torch.arange(n, dtype=torch.int32)
+                    if r == world - 1:
+                        scr_r[row, : n - 1] = 100.0
+                        scr_r[row, n - 1] = -50.0
+                    elif r == 0:
+                        scr_r[row, 0] = 200.0
+                        scr_r[row, 1:n] = -100.0
+                    else:
+                        scr_r[row, :n] = -200.0
+                elif row == 9:
+                    idx_r[row, :n] = torch.arange(n, dtype=torch.int32)
+                    if r == world - 1:
+                        scr_r[row, :n] = -flt_max
+                    else:
+                        scr_r[row, :n] = torch.tensor(
+                            [-float("inf") if i % 2 == 0 else float("nan") for i in range(n)],
+                            dtype=torch.float32,
+                        )
                 else:
                     scr_r[row, :n] = torch.randn(n, generator=gen) * 10.0
             # Poison unused slots with out-of-range indices and huge/NaN scores to verify guards
@@ -249,8 +285,9 @@ def test_pack_and_merge_owned_topk_exact(world: int) -> None:
 
     gathered = torch.cat(packed_per_rank, dim=1).contiguous()
 
-    # Exact Python reference under deterministic total order (score, 3 - rank, -local_idx)
+    # Exact Python reference under deterministic total order (score, -rank, -local_idx)
     ref_owned = [[[] for _ in range(rows)] for _ in range(world)]
+    expected_total_per_row = [0] * rows
     for row, glen in enumerate(global_lens):
         all_cands = []
         for r in range(world):
@@ -258,33 +295,43 @@ def test_pack_and_merge_owned_topk_exact(world: int) -> None:
             idxs = local_indices_per_rank[r][row].cpu().tolist()
             scrs = local_scores_per_rank[r][row].cpu().tolist()
             for li, sc in zip(idxs, scrs):
-                if 0 <= li < ll and sc == sc:
-                    all_cands.append((sc, 3 - r, -li, r, li))
+                if 0 <= li < ll and sc == sc and sc > -float("inf"):
+                    sc_norm = 0.0 if sc == 0.0 else sc
+                    all_cands.append((sc_norm, -r, -li, r, li))
         all_cands.sort(reverse=True)
-        for _sc, _rt, _nli, r, li in all_cands[:topk]:
+        expected_total_per_row[row] = min(topk, len(all_cands))
+        for _sc, _nr, _nli, r, li in all_cands[:topk]:
             ref_owned[r][row].append(li)
 
     total_owned_per_row = [0] * rows
     for r in range(world):
         shards = ContextShards.on(r, world, device)
-        out = torch.full((rows, topk), -99, dtype=torch.int32, device=device)
-        merge_owned_topk(gathered, local_indices_per_rank[r], local_lens_per_rank[r], out, shards)
+        if r == 0:
+            # Verify safe in-place aliasing matching production attention.py.
+            out = local_indices_per_rank[r].clone()
+            merge_owned_topk(gathered, out, local_lens_per_rank[r], out, shards)
+        else:
+            out = torch.full((rows, topk), -99, dtype=torch.int32, device=device)
+            merge_owned_topk(gathered, local_indices_per_rank[r], local_lens_per_rank[r], out, shards)
         out_cpu = out.cpu()
         for row, glen in enumerate(global_lens):
             got = [x for x in out_cpu[row].tolist() if x >= 0]
             pad = out_cpu[row].tolist()[len(got):]
             assert all(x == -1 for x in pad), f"rank={r} row={row} non--1 padding"
-            assert sorted(got) == sorted(ref_owned[r][row]), (
+            assert got == ref_owned[r][row], (
                 f"rank={r} row={row} mismatch: got {len(got)} vs ref {len(ref_owned[r][row])}"
             )
             total_owned_per_row[row] += len(got)
 
-    for row, glen in enumerate(global_lens):
-        assert total_owned_per_row[row] == min(topk, glen)
+    assert len(ref_owned[0][7]) == topk and all(len(ref_owned[r][7]) == 0 for r in range(1, world))
+    assert len(ref_owned[world - 1][8]) == topk - 1 and len(ref_owned[0][8]) == 1
+    assert len(ref_owned[world - 1][9]) == topk and all(len(ref_owned[r][9]) == 0 for r in range(world - 1))
+    for row in range(rows):
+        assert total_owned_per_row[row] == expected_total_per_row[row]
 
     # Verify merge_gate bypasses pack + merge when max(pos) < topk, and activates when any pos >= topk
     gate = torch.full((1,), -1, dtype=torch.int32, device=device)
-    short_pos = torch.tensor([0, 10, 500, 2047, -1, 1024], dtype=torch.int64, device=device)
+    short_pos = torch.tensor([0, 10, 500, 2047, -1, 1024, 100, 0, 5, 2047], dtype=torch.int64, device=device)
     compute_merge_gate(short_pos, gate, topk=topk)
     assert int(gate.item()) == 0
 
@@ -298,7 +345,7 @@ def test_pack_and_merge_owned_topk_exact(world: int) -> None:
     )
     assert torch.all(sentinel_out == 42)
 
-    long_pos = torch.tensor([0, 10, 2048, 100, -1, 50], dtype=torch.int64, device=device)
+    long_pos = torch.tensor([0, 10, 2048, 100, -1, 50, 0, 1, 2, 3], dtype=torch.int64, device=device)
     compute_merge_gate(long_pos, gate, topk=topk)
     assert int(gate.item()) == 1
 
@@ -825,6 +872,274 @@ def _worker_tp2_dcp2_mtp_parity(rank: int, port: int, result_path: str):
         cand_rt.close()
     finally:
         dist.destroy_process_group()
+
+
+def _worker_tp2_dcp2_merge_collective_gate1_parity(rank: int, port: int, result_path: str):
+    """Exercise 2-GPU DCP2 gate=1 candidate all-gather, binary-search merge, selected attention, and LSE combine."""
+    torch.cuda.set_device(rank)
+    device = torch.device(f"cuda:{rank}")
+    dist.init_process_group(
+        backend="gloo",
+        init_method=f"tcp://127.0.0.1:{port}",
+        world_size=2,
+        rank=rank,
+    )
+    try:
+        world = 2
+        topk = 2048
+        seq_len = 2500
+        rows = 8
+        heads = 16
+        local_heads = heads // world
+        kv_heads = 1
+        head_dim = 256
+        num_pages = 48
+
+        gen = torch.Generator(device="cpu").manual_seed(202612)
+        q_full = (torch.randn((rows, heads, head_dim), generator=gen, dtype=torch.bfloat16) * 0.2).to(device)
+        k_full = (torch.randn((seq_len, kv_heads, head_dim), generator=gen, dtype=torch.bfloat16) * 0.2).to(device)
+        v_full = (torch.randn((seq_len, kv_heads, head_dim), generator=gen, dtype=torch.bfloat16) * 0.2).to(device)
+
+        q_pos_list = [0, 127, 128, 2047, 2048, 2499, 2499, 2499]
+        q_pos = torch.tensor(q_pos_list, dtype=torch.int64, device=device)
+        req_ids = torch.zeros((rows,), dtype=torch.int32, device=device)
+        pt = torch.arange(num_pages, dtype=torch.int32, device=device).unsqueeze(0)
+
+        flt_max = float(torch.finfo(torch.float32).max)
+        extreme_vals = [-flt_max, -0.0, 0.0, flt_max, -float("inf"), float("nan")]
+        local_indices_cpu = [torch.full((rows, topk), -1, dtype=torch.int32) for _ in range(world)]
+        local_scores_cpu = [torch.full((rows, topk), -float("inf"), dtype=torch.float32) for _ in range(world)]
+        local_lens_cpu = [torch.zeros((rows,), dtype=torch.int32) for _ in range(world)]
+
+        for r in range(world):
+            for row, pos in enumerate(q_pos_list):
+                glen = pos + 1
+                ll = glen // world + int(glen % world > r)
+                local_lens_cpu[r][row] = ll
+                n = min(ll, topk)
+                if n > 0:
+                    perm = torch.randperm(ll, generator=gen)[:n].to(torch.int32)
+                    local_indices_cpu[r][row, :n] = perm
+                    if row == 6:
+                        # Heavy cross-rank ties including -0.0 and +0.0.
+                        vals = torch.randint(-2, 3, (n,), generator=gen).to(torch.float32)
+                        vals[vals == 0.0] = torch.tensor(
+                            [-0.0 if (i + r) % 2 == 0 else 0.0 for i in range(int((vals == 0.0).sum().item()))],
+                            dtype=torch.float32,
+                        )
+                        local_scores_cpu[r][row, :n] = vals
+                    elif row == 7:
+                        local_scores_cpu[r][row, :n] = torch.tensor(
+                            [extreme_vals[(i + r) % len(extreme_vals)] for i in range(n)],
+                            dtype=torch.float32,
+                        )
+                    else:
+                        local_scores_cpu[r][row, :n] = torch.randn(n, generator=gen) * 5.0
+
+        # Build exact global-sort reference under (score, -rank, -local_idx).
+        ref_owned = [[[] for _ in range(rows)] for _ in range(world)]
+        ref_global = torch.full((rows, topk), -1, dtype=torch.int32)
+        for row in range(rows):
+            cands = []
+            for r in range(world):
+                ll = int(local_lens_cpu[r][row].item())
+                for li, sc in zip(local_indices_cpu[r][row].tolist(), local_scores_cpu[r][row].tolist()):
+                    if 0 <= li < ll and sc == sc and sc > -float("inf"):
+                        sc_norm = 0.0 if sc == 0.0 else sc
+                        cands.append((sc_norm, -r, -li, r, li))
+            cands.sort(reverse=True)
+            top = cands[:topk]
+            for _sc, _nr, _nli, r, li in top:
+                ref_owned[r][row].append(li)
+            # Pass ascending global positions to the reference attention so parity also asserts
+            # order invariance against DCP ranks' descending (score, -local_idx) output order.
+            for col, gpos in enumerate(sorted(li * world + r for _sc, _nr, _nli, r, li in top)):
+                ref_global[row, col] = gpos
+
+        def make_fp8_cache():
+            k_c = torch.zeros((num_pages, PAGE_TOKENS, kv_heads, head_dim), dtype=torch.float8_e4m3fn, device=device)
+            v_c = torch.zeros_like(k_c)
+            k_s = torch.zeros((num_pages, PAGE_TOKENS, kv_heads, head_dim // 128), dtype=torch.float32, device=device)
+            v_s = torch.zeros_like(k_s)
+            return k_c, v_c, k_s, v_s
+
+        k_shard, v_shard, ks_shard, vs_shard = make_fp8_cache()
+        shard_idxs = torch.arange(rank, seq_len, world, device=device)
+        write_fp8_block128_kv(
+            k_full[shard_idxs],
+            v_full[shard_idxs],
+            k_shard,
+            v_shard,
+            ks_shard,
+            vs_shard,
+            torch.arange(shard_idxs.numel(), dtype=torch.int64, device=device),
+        )
+
+        cand_rt = create_all_gather_runtime(dist.group.WORLD, device, max_rows=rows, columns=2 * topk * world)
+        head_rt = create_head_exchange(dist.group.WORLD, device, max_rows=rows, heads=heads, head_dim=head_dim)
+        coord = CollectivePreparation(dist.group.WORLD)
+        shards = ContextShards.on(rank, world, device)
+
+        own_indices = local_indices_cpu[rank].to(device)
+        own_scores = local_scores_cpu[rank].to(device)
+        local_lens = local_lens_cpu[rank].to(device)
+        local_q_pos = local_lens.to(torch.int64) - 1
+        gate = torch.full((1,), -1, dtype=torch.int32, device=device)
+        packed = torch.empty((rows, topk), dtype=torch.float32, device=device)
+        gathered = torch.empty((rows, world * topk), dtype=torch.float32, device=device)
+        partial_out = torch.empty((rows, heads, head_dim), dtype=torch.bfloat16, device=device)
+        partial_lse = torch.empty((rows, heads), dtype=torch.float32, device=device)
+        combined_shard = torch.empty((rows, local_heads, head_dim), dtype=torch.bfloat16, device=device)
+
+        ws = ScratchArena(device)
+        with PreparationSession(
+            device=device,
+            autotune_effort="off",
+            checkpoint="test-dcp-gate1",
+            workload_schema="test",
+            numerical_policy="default",
+            coordinator=coord,
+        ) as session:
+            session.register_scratch(ws)
+            gather_op = PreparedAllGather(
+                packed.view(torch.bfloat16).view(rows, 2 * topk),
+                gathered.view(torch.bfloat16).view(rows, 2 * topk * world),
+                runtime=cand_rt,
+                session=session,
+                coordinator=coord,
+                name="dcp_gate1_cand_ag",
+                has_gate=True,
+            )
+            attn_op = PreparedSelectedAttention(
+                q_full,
+                k_shard,
+                v_shard,
+                pt,
+                req_ids,
+                local_q_pos,
+                own_indices,
+                partial_out,
+                output_lse=partial_lse,
+                key_scales=ks_shard,
+                value_scales=vs_shard,
+                session=session,
+                workspace=ws,
+                name="dcp_gate1_attn",
+            )
+            lse_op = PreparedLseReduceScatter(
+                partial_out,
+                partial_lse,
+                combined_shard,
+                runtime=head_rt,
+                session=session,
+                coordinator=coord,
+                name="dcp_gate1_lse_rs",
+            )
+            session.tune()
+
+            compute_merge_gate(q_pos, gate, topk=topk)
+            gate_val = int(gate.item())
+            pack_scores(own_indices, own_scores, local_lens, packed, gate=gate)
+            gather_op(packed.view(torch.bfloat16).view(rows, 2 * topk), gate=gate)
+            merge_owned_topk(gathered, own_indices, local_lens, own_indices, shards, gate=gate)
+            attn_op()
+            lse_op(partial_out, partial_lse)
+
+        # Verify bit-exact merged owned indices (in descending (score, -local_idx) order) and -1 padding.
+        merged_cpu = own_indices.cpu()
+        exact_ok = True
+        for row in range(rows):
+            vals = merged_cpu[row].tolist()
+            got = [x for x in vals if x >= 0]
+            pad = vals[len(got) :]
+            if got != ref_owned[rank][row] or not all(x == -1 for x in pad):
+                exact_ok = False
+                break
+
+        # Compare rank's LSE-reduced head shard against single-shard full-context selected attention on the exact global top-k.
+        k_full_c, v_full_c, ks_full_c, vs_full_c = make_fp8_cache()
+        write_fp8_block128_kv(
+            k_full,
+            v_full,
+            k_full_c,
+            v_full_c,
+            ks_full_c,
+            vs_full_c,
+            torch.arange(seq_len, dtype=torch.int64, device=device),
+        )
+        out_full = torch.empty_like(q_full)
+        ws_ref = ScratchArena(device)
+        with PreparationSession(
+            device=device,
+            autotune_effort="off",
+            checkpoint="test-dcp-gate1-ref",
+            workload_schema="test",
+            numerical_policy="default",
+        ) as session:
+            session.register_scratch(ws_ref)
+            ref_op = PreparedSelectedAttention(
+                q_full,
+                k_full_c,
+                v_full_c,
+                pt,
+                req_ids,
+                q_pos,
+                ref_global.to(device),
+                out_full,
+                key_scales=ks_full_c,
+                value_scales=vs_full_c,
+                session=session,
+                workspace=ws_ref,
+                name="dcp_gate1_ref_attn",
+            )
+            session.tune()
+            ref_op()
+
+        h0 = rank * local_heads
+        ref_shard = out_full[:, h0 : h0 + local_heads, :]
+        max_diff = (combined_shard.float() - ref_shard.float()).abs().max().item()
+        cos = torch.nn.functional.cosine_similarity(
+            combined_shard.float().flatten(), ref_shard.float().flatten(), dim=0
+        ).item()
+
+        local_res = {
+            "gate": gate_val,
+            "exact_ok": exact_ok,
+            "max_diff": max_diff,
+            "cos": cos,
+        }
+        gathered_res = [None, None]
+        dist.all_gather_object(gathered_res, local_res)
+        if rank == 0:
+            torch.save(gathered_res, result_path)
+
+        cand_rt.close()
+        head_rt.close()
+    finally:
+        dist.destroy_process_group()
+
+
+@pytest.mark.skipif(
+    os.environ.get("FLARE_RUN_CUDA_TESTS") != "1"
+    or os.environ.get("FLARE_RUN_TP_CUDA_TESTS") != "1"
+    or torch.cuda.device_count() < 2,
+    reason="requires FLARE_RUN_CUDA_TESTS=1, FLARE_RUN_TP_CUDA_TESTS=1, and two assigned GPUs",
+)
+def test_tp2_dcp2_merge_collective_gate1_parity():
+    port = _free_port()
+    with tempfile.NamedTemporaryFile(suffix=".pt", delete=False) as f:
+        result_path = f.name
+    try:
+        mp.spawn(_worker_tp2_dcp2_merge_collective_gate1_parity, args=(port, result_path), nprocs=2, join=True)
+        results = torch.load(result_path, weights_only=False)
+        for rank, res in enumerate(results):
+            assert res["gate"] == 1, f"rank {rank} expected gate=1, got {res}"
+            assert res["exact_ok"], f"rank {rank} merged indices diverged from exact global-sort oracle: {res}"
+            assert res["max_diff"] < 2e-2, f"rank {rank} attention max diff too large: {res}"
+            assert res["cos"] > 0.9999, f"rank {rank} attention cosine similarity too low: {res}"
+    finally:
+        if os.path.exists(result_path):
+            os.remove(result_path)
 
 
 @pytest.mark.skipif(

@@ -29,7 +29,7 @@ from hyperflare_recipes.components.linear import (
     ensure_persistent_flags,
     pack_persistent_flags,
 )
-from hyperflare_recipes.components.moe import PreparedRouter, PreparedRoutedExperts, RouterScratch
+from hyperflare_recipes.components.moe import PreparedRouter, PreparedRoutedExperts, RouterScratch, slice_valid_tokens
 from hyperflare_recipes.components.projection_overlap import ConcurrentProjectionChain
 from hyperflare_recipes.components.column_pair_gather import PreparedColumnPairGather
 from hyperflare_recipes.components.recurrent import DeltaMetadata, _commit_convolution
@@ -553,7 +553,7 @@ class PreparedLatentMoE:
                 self.router = PreparedRouter(logits_full, routes, score_func="sigmoid", correction_bias=weights["correction"],
                     renormalize=True, routed_scaling_factor=c["routed_scaling_factor"], session=session,
                     name=name + ".route",
-                    num_valid_tokens=None if self.pipelined else num_valid_tokens).functional(session=session)
+                    num_valid_tokens=num_valid_tokens).functional(session=session)
         # Pipelined, split, and tiered-offloaded MoE overlap the cooperative persistent W4A16
         # kernel with auxiliary-stream collectives or lookahead predictors; reserving SMs keeps
         # the cooperative grid below the active SM count so concurrent CTAs schedule without
@@ -672,7 +672,7 @@ class PreparedLatentMoE:
                 gathered = self.router_gather(router_input.view(torch.bfloat16)).view(torch.float32)
                 logits = gathered.view(source.shape[0], self.world, self.router_width)[:, :, :self.local_experts].reshape(source.shape[0], -1)
                 latent = self.down_reduce(self.down(source.index_select(1, self.hidden_columns)))
-            routes = self.router(logits, num_valid_tokens=None if self.pipelined else num_valid_tokens)
+            routes = self.router(logits, num_valid_tokens=num_valid_tokens)
             ids, route_weights = routes.ids, routes.weights
         if getattr(self.experts, "_is_tiered_routed_experts", False):
             if pending_pred_out is not None:
@@ -1128,6 +1128,19 @@ class PreparedDecoder:
             residual = ResidualStream(prefix, blocks, torch.empty_like(delta))
             auxiliary = (None if not self.auxiliary_layers else
                 torch.empty((self.tokens, len(self.auxiliary_layers) * self.hidden), dtype=delta.dtype, device=delta.device))
+        live_tokens = m.live_counts[:1]
+        pipe_valid_0 = (
+            slice_valid_tokens(live_tokens, 0, self.pipeline_chunk)
+            if self.pipeline_chunk is not None else None
+        )
+        pipe_valid_1 = (
+            slice_valid_tokens(live_tokens, self.pipeline_chunk, self.pipeline_chunk)
+            if self.pipeline_chunk is not None else None
+        )
+        pipe_valid_full = (
+            slice_valid_tokens(live_tokens, 0, 2 * self.pipeline_chunk)
+            if self.pipeline_chunk is not None else None
+        )
         for index, (w, attention, mlp, reduce, concurrent_reduce, row_shard_ops) in enumerate(self.layers):
             committed, boundary = -(-index // size), index % size == 0
             captured = None
@@ -1337,7 +1350,7 @@ class PreparedDecoder:
                         p_mlp_ag_1 = start_ag_half(
                             cag_sm_halves[1], m_sh_1, dependencies=(p_att_rs_1[0].output,), anchors=(full_logits_0,)
                         )
-                        routes_0 = mlp.router(full_logits_0)
+                        routes_0 = mlp.router(full_logits_0, num_valid_tokens=pipe_valid_0)
                         partial_0 = mlp.experts(latent_0, routes_0.ids, routes_0.weights)
                         _ = finish_rs_half(crs_halves[1], p_att_rs_1, partial_0)
                         mlp_in_1 = finish_ag_half(cag_sm_halves[1], p_mlp_ag_1, partial_0)
@@ -1345,7 +1358,7 @@ class PreparedDecoder:
                         p_att_rs_1 = start_rs_half(
                             crs_halves[1], att_out_1, dependencies=(latent_0,), anchors=(full_logits_0,)
                         )
-                        routes_0 = mlp.router(full_logits_0)
+                        routes_0 = mlp.router(full_logits_0, num_valid_tokens=pipe_valid_0)
                         partial_0 = mlp.experts(latent_0, routes_0.ids, routes_0.weights)
                         att_sh_1 = finish_rs_half(crs_halves[1], p_att_rs_1, partial_0)
 
@@ -1389,7 +1402,7 @@ class PreparedDecoder:
                         p_next_ag_0 = start_ag_half(
                             next_cag_sm_0, next_h_sh_0, dependencies=(p_mlp_rs_0[0].output,), anchors=(full_logits_1,)
                         )
-                        routes_1 = mlp.router(full_logits_1)
+                        routes_1 = mlp.router(full_logits_1, num_valid_tokens=pipe_valid_1)
                         partial_1 = mlp.experts(latent_1, routes_1.ids, routes_1.weights)
                         _ = finish_rs_half(crs_halves[0], p_mlp_rs_0, partial_1)
                         next_hidden_0 = finish_ag_half(next_cag_sm_0, p_next_ag_0, partial_1)
@@ -1401,7 +1414,7 @@ class PreparedDecoder:
                         p_mlp_rs_0 = start_rs_half(
                             crs_halves[0], out_0, dependencies=(latent_1,), anchors=(full_logits_1,)
                         )
-                        routes_1 = mlp.router(full_logits_1)
+                        routes_1 = mlp.router(full_logits_1, num_valid_tokens=pipe_valid_1)
                         partial_1 = mlp.experts(latent_1, routes_1.ids, routes_1.weights)
                         delta_sh_0 = finish_rs_half(crs_halves[0], p_mlp_rs_0, partial_1)
 
@@ -1517,7 +1530,7 @@ class PreparedDecoder:
                     p_mlp_ag_1 = start_ag_half(
                         cag_halves[1], m_sh_1, dependencies=(latent_0,), anchors=(full_logits_0,)
                     )
-                    routes_0 = mlp.router(full_logits_0)
+                    routes_0 = mlp.router(full_logits_0, num_valid_tokens=pipe_valid_0)
                     partial_0 = mlp.experts(latent_0, routes_0.ids, routes_0.weights)
                     mlp_in_1 = finish_ag_half(cag_halves[1], p_mlp_ag_1, partial_0)
 
@@ -1558,7 +1571,7 @@ class PreparedDecoder:
                         p_next_ag_0 = start_ag_half(
                             next_cag_sm_0, next_h_sh_0, dependencies=(p_mlp_rs_0[0].output,), anchors=(full_logits_1,)
                         )
-                        routes_1 = mlp.router(full_logits_1)
+                        routes_1 = mlp.router(full_logits_1, num_valid_tokens=pipe_valid_1)
                         partial_1 = mlp.experts(latent_1, routes_1.ids, routes_1.weights)
                         _ = finish_rs_half(crs_halves[0], p_mlp_rs_0, partial_1)
                         next_hidden_0 = finish_ag_half(next_cag_sm_0, p_next_ag_0, partial_1)
@@ -1570,7 +1583,7 @@ class PreparedDecoder:
                         p_mlp_rs_0 = start_rs_half(
                             crs_halves[0], out_0, dependencies=(latent_1,), anchors=(full_logits_1,)
                         )
-                        routes_1 = mlp.router(full_logits_1)
+                        routes_1 = mlp.router(full_logits_1, num_valid_tokens=pipe_valid_1)
                         partial_1 = mlp.experts(latent_1, routes_1.ids, routes_1.weights)
                         delta_sh_0 = finish_rs_half(crs_halves[0], p_mlp_rs_0, partial_1)
 
@@ -1610,7 +1623,7 @@ class PreparedDecoder:
                     # Keep routed MoE unsplit so 896-expert W4 weights are read once per layer.
                     latent = torch.cat((latent_0, latent_1), dim=0)
                     full_logits = torch.cat((full_logits_0, full_logits_1), dim=0)
-                    routes = mlp.router(full_logits)
+                    routes = mlp.router(full_logits, num_valid_tokens=pipe_valid_full)
                     partial = mlp.experts(latent, routes.ids, routes.weights)
 
                     normed_0_raw = mlp.expert_rs(partial[:h], dependencies=(mlp_in_1, latent_1))
@@ -1772,7 +1785,7 @@ class PreparedDecoder:
                     # Keep routed MoE unsplit so 896-expert W4 weights are read once per layer.
                     latent = torch.cat((latent_0, latent_1), dim=0)
                     full_logits = torch.cat((full_logits_0, full_logits_1), dim=0)
-                    routes = mlp.router(full_logits)
+                    routes = mlp.router(full_logits, num_valid_tokens=pipe_valid_full)
                     partial = mlp.experts(latent, routes.ids, routes.weights)
 
                     latent_sum_0 = (

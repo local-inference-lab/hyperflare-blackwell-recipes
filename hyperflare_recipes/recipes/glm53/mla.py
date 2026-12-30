@@ -825,13 +825,13 @@ class PreparedGlmMLA:
         end = (m.positions.max() + 1).reshape(1)
         self.context_gather(s, m.block_table[0], end)
         # Selected indices are global positions, which index the slab directly.
-        s.visible.copy_(m.positions + 1)
+        visible = (m.positions + 1).to(torch.int32)
         for start, end, absorb, attention, expand in self.slices:
             absorbed = absorb(query[start:end].transpose(0, 1)).transpose(0, 1)
-            attended = attention(absorbed, physical[start:end], s.visible[start:end],
+            attended = attention(absorbed, physical[start:end], visible[start:end],
                 selected_lengths[start:end], cache=s.slab.view(-1, 64, 528))
-            expanded = expand(attended.transpose(0, 1)).transpose(0, 1)
-            s.expanded[start:end].copy_(expanded)
+            expand(attended.transpose(0, 1), output=s.expanded[start:end].transpose(0, 1))
+        return visible
 
     def rebind_pages(self):
         """Write and attend through the state's current page pools after they were replaced."""
@@ -898,8 +898,9 @@ class PreparedGlmMLA:
             gather_context=gather is not None and gather.uses_records, empty=True)
         p = self.projections
         projected = p["qkv_a_proj"](source)
-        s.projected_input.copy_(projected)
-        rms_norm(s.query_input, self.module.q_a_layernorm.weight, s.query_residual,
+        query_input = projected[:, :1536]
+        latent_input = projected[:, 1536:2048]
+        rms_norm(query_input, self.module.q_a_layernorm.weight, s.query_residual,
             self.module.q_a_layernorm.variance_epsilon, round_before_weight=True)
         chain = self.query_chain
         chain_pending = None
@@ -907,48 +908,50 @@ class PreparedGlmMLA:
             chain_pending = chain.start(s.query_residual, s.query, s.absorbed_query, s.gathered)
             # Anchor the auxiliary query-chain fork ahead of main-stream latent norm, cache write,
             # and indexer stages so TorchInductor cannot sink start_glm_query_chain to its join.
-            order_barrier(s.projected_input, [s.absorbed_query])
+            order_barrier(projected, [s.absorbed_query])
             order_barrier(s.query_residual, [s.absorbed_query])
             query = s.query
         else:
             query = p["q_b_proj"](s.query_residual).view(source.shape[0], self.heads, 256)
             if self.context is None:
                 absorbed_query = self.query_absorption(query.transpose(0, 1)).transpose(0, 1)
-                s.absorbed_query.copy_(absorbed_query)
-        rms_norm(s.latent_input, self.module.kv_a_layernorm.weight, s.latent,
+                s = replace(s, absorbed_query=absorbed_query)
+        rms_norm(latent_input, self.module.kv_a_layernorm.weight, s.latent,
             self.module.kv_a_layernorm.variance_epsilon, round_before_weight=True)
         self.writer(s.latent, metadata.token_slots)
         selection, index_scratch = self.indexer.forward(source, s.query_residual,
-            s.projected_input[:, 2048:2176], s.projected_input[:, 2176:2208], metadata, s.index)
+            projected[:, 2048:2176], projected[:, 2176:2208], metadata, s.index)
         selected_indices, selected_lengths, page_table = selection
-        s = replace(s, index=index_scratch, query=query)
+        s = replace(s, projected_input=projected, query_input=query_input, latent_input=latent_input,
+                    index=index_scratch, query=query)
         chain_result = chain.finish(chain_pending, selected_indices) if chain is not None else None
         if self.context is None:
-            s.visible.copy_(metadata.positions + 1)
+            visible = (metadata.positions + 1).to(torch.int32)
+            s = replace(s, visible=visible)
             if self.sm103_prefill:
                 end = metadata.positions.max().reshape(1) + 1
                 attended = self.attention(chain_result if chain_result is not None else s.absorbed_query,
                     selected_indices, selected_lengths, page_table[0], end, cache=self.cache)
             else:
                 attended = self.attention(chain_result if chain_result is not None else s.absorbed_query,
-                    selected_indices, s.visible, selected_lengths, cache=self.cache)
-            expanded = self.value_expansion(attended.transpose(0, 1)).transpose(0, 1)
-            s.expanded.copy_(expanded)
+                    selected_indices, visible, selected_lengths, cache=self.cache)
+            self.value_expansion(attended.transpose(0, 1), output=s.expanded.transpose(0, 1))
         elif self.mode == "prefill":
-            self.attend_gathered_context(s, metadata, query, selected_indices, selected_lengths)
+            visible = self.attend_gathered_context(s, metadata, query, selected_indices, selected_lengths)
+            s = replace(s, visible=visible)
         else:
-            s.visible.copy_(self.context.shards.local_tokens(metadata.positions + 1))
+            visible = self.context.shards.local_tokens(metadata.positions + 1).to(torch.int32)
+            s = replace(s, visible=visible)
             for start, end, absorb, gather, attention, combine, expand in self.slices:
                 count = end - start
                 absorbed = s.absorbed_query[start:end] if chain is not None else absorb(query[start:end].transpose(0, 1)).transpose(0, 1)
                 gathered = (chain_result[start:end] if chain is not None else
                             gather(absorbed.view(count, -1)).view(count, self.heads * self.context_ranks, 512))
                 # The head exchange uses its own channel, so it reads the partial output and LSE in place.
-                partial, lse = attention(gathered, selected_indices[start:end], s.visible[start:end],
+                partial, lse = attention(gathered, selected_indices[start:end], visible[start:end],
                     selected_lengths[start:end], cache=self.cache)
                 attended = combine(partial, lse)
-                expanded = expand(attended.transpose(0, 1)).transpose(0, 1)
-                s.expanded[start:end].copy_(expanded)
+                expand(attended.transpose(0, 1), output=s.expanded[start:end].transpose(0, 1))
         output = project_attention_output(p["o_proj"], s.expanded, self.steering, token_scale)
         return output, replace(s, output=output)
 
