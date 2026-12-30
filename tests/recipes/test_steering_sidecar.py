@@ -2312,3 +2312,77 @@ def test_qwen38_staged_compilation_disabled_when_steering_active() -> None:
     malformed.state = SimpleNamespace(gdn_partitions=None, ple_partitions=None, inputs=object())
     with pytest.raises(AttributeError):
         _decoder_can_stage(malformed)
+
+
+def test_deepseek41_steering_sidecar_isolated_from_tuning_identity() -> None:
+    """DeepSeek V4.1 steering sidecar changes core and forward identities without busting b12x tuning cache."""
+    import hashlib
+    import json
+
+    from hyperflare_recipes.recipes.deepseek41 import bootstrap as ds_bootstrap
+
+    base_payload = ds_bootstrap._preparation_identity_payload(
+        {"model_type": "deepseek_v3"},
+        ["header-0"],
+        world_size=4,
+    )
+    base_payload_dcp = {**base_payload, "dcp_degree": 2}
+    tiered = {"tiered_moe_offload": "disabled"}
+    sha_a = "aa" * 32
+    sha_b = "bb" * 32
+
+    tuning_none, core_none = ds_bootstrap._preparation_identities(
+        base_payload, tiered_fields=tiered, steering_sidecar_sha256=None
+    )
+    tuning_a, core_a = ds_bootstrap._preparation_identities(
+        base_payload, tiered_fields=tiered, steering_sidecar_sha256=sha_a
+    )
+    tuning_b, core_b = ds_bootstrap._preparation_identities(
+        base_payload, tiered_fields=tiered, steering_sidecar_sha256=sha_b
+    )
+    # b12x kernel tuning cache is shared across steering variants.
+    assert tuning_none == tuning_a == tuning_b
+    # Exported core identity stays isolated per steering sidecar revision and matches legacy hash.
+    assert len({core_none, core_a, core_b}) == 3
+    expected_legacy_core_a = hashlib.sha256(
+        json.dumps({**base_payload, **tiered, "steering_sidecar_sha256": sha_a}, sort_keys=True).encode()
+    ).hexdigest()
+    assert core_a == expected_legacy_core_a
+
+    # DCP degree > 1 preserves exact legacy core identity while sharing tuning identity across steering.
+    tuning_dcp_none, core_dcp_none = ds_bootstrap._preparation_identities(
+        base_payload_dcp, tiered_fields=tiered, steering_sidecar_sha256=None
+    )
+    tuning_dcp_a, core_dcp_a = ds_bootstrap._preparation_identities(
+        base_payload_dcp, tiered_fields=tiered, steering_sidecar_sha256=sha_a
+    )
+    assert tuning_dcp_none == tuning_dcp_a
+    assert tuning_dcp_none != tuning_none
+    assert core_dcp_none != core_dcp_a
+    assert core_dcp_a == hashlib.sha256(
+        json.dumps({**base_payload_dcp, **tiered, "steering_sidecar_sha256": sha_a}, sort_keys=True).encode()
+    ).hexdigest()
+
+    # Non-steering core-only modifiers still isolate core identity without changing tuning identity.
+    tuning_hv, core_hv = ds_bootstrap._preparation_identities(
+        base_payload, tiered_fields=tiered, host_vision_weights=True, steering_sidecar_sha256=sha_a
+    )
+    tuning_eq, core_eq = ds_bootstrap._preparation_identities(
+        base_payload, tiered_fields=tiered, engram_quantization="bf16", steering_sidecar_sha256=sha_a
+    )
+    assert tuning_hv == tuning_eq == tuning_a
+    assert core_hv != core_a and core_eq != core_a
+
+    # Fail closed if a caller ever attempts to pass steering_sidecar_sha256 inside tuning_payload.
+    with pytest.raises(ValueError, match="steering_sidecar_sha256"):
+        ds_bootstrap._preparation_identities({**base_payload, "steering_sidecar_sha256": sha_a})
+
+    # Forward compilation namespace also isolates steering sidecar revisions.
+    w_none = SimpleNamespace(steering=None)
+    w_a = SimpleNamespace(steering=SimpleNamespace(layers={0: object()}, sha256=bytes.fromhex(sha_a)))
+    w_b = SimpleNamespace(steering=SimpleNamespace(layers={0: object()}, sha256=bytes.fromhex(sha_b)))
+    ns_none = ds_bootstrap.build_forward_namespace(w_none, None)
+    ns_a = ds_bootstrap.build_forward_namespace(w_a, None)
+    ns_b = ds_bootstrap.build_forward_namespace(w_b, None)
+    assert ns_none != ns_a
+    assert ns_a != ns_b
