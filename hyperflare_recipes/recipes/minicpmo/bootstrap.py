@@ -14,6 +14,7 @@ from pathlib import Path
 import torch
 
 from hyperflare_recipes.components.grammar_delivery import attach_recipe_grammar_delivery
+from hyperflare_recipes.components.image_specs import minicpmo_image_spec
 from hyperflare_recipes.components.mixed_batch import non_mixed_forward_inputs
 from hyperflare_recipes.components.model import validate_max_position_embeddings
 from hyperflare_recipes.components.packed_prefill import (
@@ -23,7 +24,7 @@ from hyperflare_recipes.components.packed_prefill import (
     packed_prefill_shapes as _packed_prefill_shapes,
     require_packed_prefill_support,
 )
-from hyperflare_recipes.components.paged_batch import BatchInputs, Metadata, prepare_batch
+from hyperflare_recipes.components.paged_batch import BatchInputs, Metadata, RotaryBatchInputs, prepare_batch
 from hyperflare_recipes.components.paged_generation import PreparedGeneration
 from hyperflare_recipes.components.paged_maintenance import PreparedMaintenance
 from hyperflare_recipes.components.paged_resume import PreparedResume
@@ -39,6 +40,7 @@ from ignition.components.capacity import batch_capacities, prefill_capacities, r
 from ignition.components.completion import CompletionOutputs, VECTOR_TOKENS_FIELD
 from ignition.components.sampling import AdmissionBuffers, DeviceRequestState
 from ignition.components.state_transfer import StateCommands
+from ignition.components.vision_state import PrefillVisionInputs, VisionState
 from ignition.declaration import SamplingDefaults
 from ignition.preparation import runtime_core_pb2 as contract_proto
 from ignition.preparation.bootstrap import BasePreparationConfig
@@ -57,13 +59,33 @@ from ignition.progress import phase
 
 from .audio import PreparedAudioEncoder
 from .audio_state import AudioInputs, AudioState, PrefillAudioInputs, PreparedAudioEncode
-from .config import AUDIO_MAX_TOKENS, ModelConfig, PAGE_TOKENS, validate_kv_cache_dtype
+from .config import (
+    AUDIO_MAX_TOKENS,
+    ModelConfig,
+    PAGE_TOKENS,
+    VISION_MAX_PATCHES,
+    VISION_PATCHES_PER_FEATURE,
+    validate_kv_cache_dtype,
+)
 from .contract import prepare as prepare_contract
 from .decoder import PreparedDecoder, Scratch
 from .frontend import resolve_eos_token_ids, runtime_assets
 from .pool import ContinuationPool, continuation_layout, page_bytes
 from .recipe import MiniCPMOParameters, RECIPE
+from .vision import PreparedVision, VisionMetadata, VisionScratch
+from .vision_state import FEATURES, PATCH_CAPACITIES, PreparedVisionGeneration, VisionInputs
 from .weights import ModelWeights
+
+
+@dataclass(frozen=True)
+class _MultimodalPrefillValidator:
+    """Picklable prefill validator composing ``VisionState`` and ``AudioState`` checks across compile workers."""
+
+    vision: VisionState
+    audio: AudioState
+
+    def __call__(self, tokens: torch.Tensor, lengths: torch.Tensor) -> torch.Tensor:
+        return self.vision.validate_prefill(tokens, lengths) & self.audio.validate_prefill(tokens, lengths)
 
 
 def _default_parameters() -> MiniCPMOParameters:
@@ -96,6 +118,21 @@ class PreparationConfig(BasePreparationConfig):
     @property
     def audio_enabled(self) -> bool:
         return self.parameters.audio.enabled
+
+    @property
+    def vision_enabled(self) -> bool:
+        if self.benchmark_selection is not None:
+            return False
+        vision_param = getattr(self.parameters, "vision", None)
+        if vision_param is None:
+            return False
+        return not bool(vision_param.language_model_only)
+
+    @property
+    def image_concurrency(self) -> int:
+        if not self.vision_enabled:
+            return 0
+        return int(self.parameters.vision.effective_image_concurrency(self.max_active))
 
     @property
     def packed_prefill_shapes(self) -> tuple[tuple[int, int, int], ...]:
@@ -173,6 +210,7 @@ def session_identity(
     online_mxfp8: bool,
     kv_cache_dtype: str = "fp8",
     audio: bool = False,
+    vision: dict | None = None,
 ) -> str:
     """Return a deterministic SHA-256 tuning identity for one MiniCPM-o preparation."""
     return hashlib.sha256(
@@ -182,6 +220,7 @@ def session_identity(
                 "headers": headers,
                 **({} if kv_cache_dtype == "fp8" else {"kv_cache_dtype": kv_cache_dtype}),
                 **({"audio": True} if audio else {}),
+                **({} if vision is None else {"vision": vision}),
                 "online_mxfp8": online_mxfp8,
                 "contract": "minicpmo.graph-inputs.v1",
             },
@@ -191,7 +230,7 @@ def session_identity(
 
 
 def _declared_weight_roots(weights: ModelWeights):
-    """Group canonical layer modules, prepared projections, MoE containers, and audio weights."""
+    """Group canonical layer modules, prepared projections, MoE containers, audio, and vision weights."""
     roots: dict[str, object] = {
         "embedding": weights.tree.embed_tokens,
         "norm": weights.tree.norm,
@@ -199,6 +238,8 @@ def _declared_weight_roots(weights: ModelWeights):
     }
     if getattr(weights, "audio", None) is not None:
         roots["audio"] = weights.audio
+    if getattr(weights, "vision", None) is not None:
+        roots["vision"] = weights.vision
     components = {name: name for name in roots}
     prepared = dict(weights.projections)
     for index, layer in enumerate(weights.tree.layers):
@@ -250,6 +291,7 @@ def prepare(snapshot, config: PreparationConfig, *, progress=None, core_storage)
             progress=progress,
             online_mxfp8=config.online_mxfp8,
             include_audio=config.audio_enabled,
+            include_vision=config.vision_enabled,
             config=model_config,
         )
     if config.audio_enabled and weights.audio is None:
@@ -262,10 +304,23 @@ def prepare(snapshot, config: PreparationConfig, *, progress=None, core_storage)
             f"MiniCPM-o audio requires a prefill chunk of at least {AUDIO_MAX_TOKENS} tokens "
             f"(got {config.prefill_chunk_size})"
         )
+    if config.vision_enabled and weights.vision is None:
+        raise ValueError(
+            "MiniCPM-o vision preparation requires the 27-layer MiniCPMV4.7 vision tower; "
+            "pass --language-model-only for text/audio-only checkpoints"
+        )
+    min_vision_chunk = VISION_MAX_PATCHES // VISION_PATCHES_PER_FEATURE
+    if weights.vision is not None and config.prefill_chunk_size < min_vision_chunk:
+        raise ValueError(
+            f"MiniCPM-o vision requires a prefill chunk of at least {min_vision_chunk} tokens "
+            f"(got {config.prefill_chunk_size})"
+        )
     release_unused()
 
+    use_vision = weights.vision is not None and config.image_concurrency > 0
+    patches = PATCH_CAPACITIES if use_vision else ()
     bytes_per_page = page_bytes(weights.config)
-    layout = continuation_layout(weights.config, rotary_offset=False)
+    layout = continuation_layout(weights.config, rotary_offset=use_vision)
     snapshots = layout.snapshot_capacity(config.snapshot_budget_bytes)
     if snapshots < 1:
         raise ValueError("snapshot budget must hold at least one MiniCPM-o continuation row")
@@ -283,7 +338,7 @@ def prepare(snapshot, config: PreparationConfig, *, progress=None, core_storage)
             state_rows + 1,
             pages,
             device,
-            rotary_offset=False,
+            rotary_offset=use_vision,
             storage=core_storage,
             maximum_pages=total_memory // bytes_per_page,
             maximum_rows=total_memory // layout.row_bytes,
@@ -291,7 +346,7 @@ def prepare(snapshot, config: PreparationConfig, *, progress=None, core_storage)
         )
         vocabulary = weights.config.vocabulary
         requests = DeviceRequestState.allocate(device, vocab_size=vocabulary, capacity=slots)
-        inputs = BatchInputs.allocate(
+        inputs = (RotaryBatchInputs if use_vision else BatchInputs).allocate(
             max(config.prefill_chunk_size, decode_tokens, config.packed_prefill_max_tokens, slots),
             blocks,
             device,
@@ -320,6 +375,11 @@ def prepare(snapshot, config: PreparationConfig, *, progress=None, core_storage)
             online_mxfp8=config.online_mxfp8,
             kv_cache_dtype=config.kv_cache_dtype,
             audio=weights.audio is not None,
+            vision=(
+                None
+                if not use_vision
+                else {"image_slots": config.image_concurrency, "patch_capacities": list(patches)}
+            ),
         )
         session = RecordedPreparationSession(
             compile_workers=config.compile_workers,
@@ -378,6 +438,22 @@ def prepare(snapshot, config: PreparationConfig, *, progress=None, core_storage)
                 feature_slots=slots,
             )
             buffers.update(audio_inputs.buffers(), **audio_prefill.buffers())
+
+        vision_state = vision_inputs = vision_prefill = None
+        vision_owners = []
+        if use_vision:
+            vision_inputs = VisionInputs.allocate(device)
+            vision_prefill = PrefillVisionInputs.allocate(prefill_tokens_cap, device)
+            vision_state = VisionState(
+                inputs,
+                vision_prefill,
+                requests,
+                image_token=weights.config.vision_token_id,
+                features=FEATURES,
+                hidden=weights.config.hidden,
+                image_slots=config.image_concurrency,
+            )
+            buffers.update(vision_inputs.buffers(), **vision_prefill.buffers())
 
     scoring = PromptScoring.allocate(config, device, buffers, frame=frame)
     forwards, signatures = {}, {}
@@ -446,9 +522,65 @@ def prepare(snapshot, config: PreparationConfig, *, progress=None, core_storage)
             )
             audio_owners.extend((audio_encoder, audio_forward))
 
-        forward_inputs = non_mixed_forward_inputs(inputs, exclude=("prefill_positions",))
-        prefill_inputs = (*forward_inputs, "audio_feature_slots") if audio_state is not None else forward_inputs
-        decode_inputs = forward_inputs
+        if use_vision:
+            from transformers.models.minicpmv4_7.configuration_minicpmv4_7 import MiniCPMV4_7VisionConfig
+            from transformers.models.minicpmv4_7.modeling_minicpmv4_7 import MiniCPMV4_7VisionModel
+
+            vision_fields = (*vision_inputs.buffers(), "vision_feature_slot")
+            v_cfg = MiniCPMV4_7VisionConfig.from_dict(weights.config.vision_config)
+            v_cfg.insert_layer_id = int(weights.config.insert_layer_id)
+            for capacity in reversed(patches):
+                v_scratch = VisionScratch.allocate(
+                    capacity,
+                    device,
+                    out_hidden_size=weights.config.hidden,
+                )
+                v_meta = VisionMetadata.allocate(capacity, device)
+                with torch.device("meta"):
+                    v_module = MiniCPMV4_7VisionModel(v_cfg)
+                v_module.eval().requires_grad_(False)
+                v_encoder = PreparedVision(
+                    v_module,
+                    v_scratch,
+                    v_meta,
+                    weights.vision,
+                    session=session,
+                    name=f"vision{capacity}",
+                    attention_workspace=arena,
+                )
+                v_forward = PreparedVisionGeneration(
+                    v_encoder,
+                    vision_inputs,
+                    vision_state,
+                    completion,
+                    frame,
+                    sequence,
+                )
+                add(
+                    f"vision{capacity}",
+                    v_forward,
+                    "vision",
+                    1,
+                    capacity,
+                    vision_fields,
+                    enabled=None,
+                )
+                vision_owners.extend((v_meta, v_scratch, v_encoder, v_forward))
+
+        decode_inputs = non_mixed_forward_inputs(inputs, exclude=("prefill_positions",))
+        base_prefill_inputs = non_mixed_forward_inputs(inputs) if use_vision else decode_inputs
+        prefill_inputs = (
+            *base_prefill_inputs,
+            *(vision_prefill.buffers() if vision_state is not None else ()),
+            *(("audio_feature_slots",) if audio_state is not None else ()),
+        )
+
+        if vision_state is None:
+            prefill_validator = None if audio_state is None else audio_state.validate_prefill
+        elif audio_state is None:
+            prefill_validator = vision_state.validate_prefill
+        else:
+            prefill_validator = _MultimodalPrefillValidator(vision_state, audio_state)
         for kind, mode, sizes in prefill_modes(
             prefill_sizes,
             () if prefill_only else reversed(batch_sizes),
@@ -480,6 +612,7 @@ def prepare(snapshot, config: PreparationConfig, *, progress=None, core_storage)
                         sample=sample,
                         native_dense_activations=config.native_dense_activations,
                         audio=audio_state if mode == "prefill" else None,
+                        vision=vision_state if mode == "prefill" else None,
                     )
                     batch = prepare_batch(
                         inputs,
@@ -488,9 +621,7 @@ def prepare(snapshot, config: PreparationConfig, *, progress=None, core_storage)
                         mode=mode,
                         shard=weights.shard,
                         pool=pool,
-                        validate_prefill=(
-                            audio_state.validate_prefill if (mode == "prefill" and audio_state is not None) else None
-                        ),
+                        validate_prefill=prefill_validator if mode == "prefill" else None,
                     )
                     forward = PreparedGeneration(
                         decoder,
@@ -560,7 +691,7 @@ def prepare(snapshot, config: PreparationConfig, *, progress=None, core_storage)
                 sample=True,
                 absorb_context=False,
             )
-            add(name, forward, "terminal_prefill", batch_rows, req_tokens, forward_inputs, packed=packed_tokens)
+            add(name, forward, "terminal_prefill", batch_rows, req_tokens, base_prefill_inputs, packed=packed_tokens)
 
         row_inputs = ("request_state_rows", "row_slot_ids", "row_generations", "live_rows")
         for capacity in reversed(batch_sizes):
@@ -670,7 +801,11 @@ def prepare(snapshot, config: PreparationConfig, *, progress=None, core_storage)
 
     assets = runtime_assets(snapshot)
     eos_ids = resolve_eos_token_ids(snapshot, weights.config)
-    frontend = prepare_frontend(snapshot, eos_token_ids=eos_ids)
+    frontend = prepare_frontend(
+        snapshot,
+        eos_token_ids=eos_ids,
+        image_spec=minicpmo_image_spec(snapshot) if use_vision else None,
+    )
     server_config = dict(
         identity=identity,
         model_id=snapshot.name,
@@ -690,6 +825,9 @@ def prepare(snapshot, config: PreparationConfig, *, progress=None, core_storage)
             vocabulary=vocabulary,
             audio=audio_state is not None,
             audio_slots=slots if audio_state is not None else 0,
+            vision=use_vision,
+            image_slots=config.image_concurrency if use_vision else 0,
+            vision_token_id=weights.config.vision_token_id,
         ),
     )
     if config.benchmark_selection is not None:
@@ -731,6 +869,7 @@ def prepare(snapshot, config: PreparationConfig, *, progress=None, core_storage)
         speculative_graph_budget=None,
         graph_buffer_bytes=0,
         private_buffer_bytes=0,
+        **({} if vision_state is None else {"vision_feature_bytes": vision_state.arena.nbytes}),
     )
     if scoring is not None:
         memory.update(scoring.memory_report())
@@ -777,6 +916,7 @@ def prepare(snapshot, config: PreparationConfig, *, progress=None, core_storage)
                     arena.tensor,
                     [f.scratch_tensors() for f in forwards.values() if hasattr(f, "scratch_tensors")],
                     *(() if audio_state is None else audio_state.zero_tensors()),
+                    *(() if vision_state is None else (vision_state.arena,)),
                 ]
             ),
             *completion.zero_ranges(),
@@ -801,5 +941,9 @@ def prepare(snapshot, config: PreparationConfig, *, progress=None, core_storage)
             audio_inputs,
             audio_prefill,
             audio_owners,
+            vision_state,
+            vision_inputs,
+            vision_prefill,
+            vision_owners,
         ),
     )

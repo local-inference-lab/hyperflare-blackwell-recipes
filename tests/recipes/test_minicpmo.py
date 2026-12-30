@@ -27,8 +27,10 @@ from hyperflare_recipes.recipes.minicpmo.config import (
     state_row_bytes,
 )
 from hyperflare_recipes.recipes.minicpmo.recipe import (
+    BF16_IMAGE_STATE_ROW_BYTES,
     BF16_PAGE_BYTES,
     BF16_STATE_ROW_BYTES,
+    FP8_IMAGE_STATE_ROW_BYTES,
     FP8_PAGE_BYTES,
     FP8_STATE_ROW_BYTES,
     LLM_DEVICE_BYTES,
@@ -178,8 +180,18 @@ def test_pool_meta_layouts_and_96gb_planning():
     fp8_plan = planning.fit(model.recipe, model.checkpoint, gpu, parameters=RECIPE.parameters, reserve_bytes=0)
     assert fp8_plan.fits
     assert fp8_plan.weights_bytes == LLM_DEVICE_BYTES
-    assert fp8_plan.costs.state_row_bytes == FP8_STATE_ROW_BYTES
+    assert fp8_plan.costs.state_row_bytes == FP8_IMAGE_STATE_ROW_BYTES
     assert fp8_plan.costs.page_bytes == FP8_PAGE_BYTES
+
+    lmonly_params = replace(
+        RECIPE.parameters,
+        vision=replace(RECIPE.parameters.vision, language_model_only=True),
+    )
+    lmonly_plan = planning.fit(model.recipe, model.checkpoint, gpu, parameters=lmonly_params, reserve_bytes=0)
+    assert lmonly_plan.fits
+    assert lmonly_plan.costs.state_row_bytes == FP8_STATE_ROW_BYTES
+    assert fp8_plan.costs.graph_bytes > lmonly_plan.costs.graph_bytes
+    assert lmonly_plan.pages > fp8_plan.pages
 
     bf16_params = replace(
         RECIPE.parameters,
@@ -187,7 +199,7 @@ def test_pool_meta_layouts_and_96gb_planning():
     )
     bf16_plan = planning.fit(model.recipe, model.checkpoint, gpu, parameters=bf16_params, reserve_bytes=0)
     assert bf16_plan.fits
-    assert bf16_plan.costs.state_row_bytes == BF16_STATE_ROW_BYTES
+    assert bf16_plan.costs.state_row_bytes == BF16_IMAGE_STATE_ROW_BYTES
     assert bf16_plan.costs.page_bytes == BF16_PAGE_BYTES
 
     mxfp8_params = replace(

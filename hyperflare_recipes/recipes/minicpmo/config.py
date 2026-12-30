@@ -49,6 +49,115 @@ AUDIO_TOKEN_ID = 248_076
 AUDIO_APM_BYTES = 614_432_768
 AUDIO_UPLOAD_BYTES = AUDIO_CHANNELS * AUDIO_MAX_SAMPLES * 4 + 32
 
+# 27-layer 1152-dim SigLIP/NaViT vision encoder (`vpm.*`) + 2x2 window merger + 2x2 downsample MLP (`resampler.*`).
+VISION_NUM_CHANNELS = 3
+VISION_PATCH_SIZE = 14
+VISION_PATCH_FEATURES = VISION_NUM_CHANNELS * VISION_PATCH_SIZE * VISION_PATCH_SIZE  # 588
+VISION_SPATIAL_MERGE_SIZE = 4
+VISION_PATCHES_PER_FEATURE = VISION_SPATIAL_MERGE_SIZE * VISION_SPATIAL_MERGE_SIZE  # 16
+VISION_SCALE_RESOLUTION = 448
+VISION_MAX_SLICE_NUMS = 9
+VISION_MAX_VIEWS = 1 + VISION_MAX_SLICE_NUMS  # thumbnail + up to 9 high-res slices
+VISION_IMAGE_SIZE = 980
+VISION_POSITION_GRID_SIZE = VISION_IMAGE_SIZE // VISION_PATCH_SIZE  # 70
+VISION_NUM_POSITIONS = VISION_POSITION_GRID_SIZE * VISION_POSITION_GRID_SIZE  # 4900
+VISION_HIDDEN_SIZE = 1152
+VISION_HEADS = 16
+VISION_HEAD_DIM = VISION_HIDDEN_SIZE // VISION_HEADS  # 72
+VISION_INTERMEDIATE_SIZE = 4304
+VISION_LAYERS = 27
+VISION_INSERT_LAYER_ID = 6
+VISION_WINDOW_KERNEL_SIZE = (2, 2)
+VISION_MERGE_KERNEL_SIZE = (2, 2)
+VISION_MERGER_TIMES = 1
+VISION_MERGED_HIDDEN_SIZE = VISION_HIDDEN_SIZE * 4  # 4608
+VISION_WINDOW_INTERMEDIATE_SIZE = VISION_INTERMEDIATE_SIZE * 4  # 17216
+VISION_LAYER_NORM_EPS = 1e-6
+VISION_TOKEN_ID = 248_077  # `<unk>` visual placeholder (disjoint from `<|audio_pad|>` = 248076)
+VISION_PATCH_CAPACITIES: tuple[int, ...] = (1024, 4096, 8192, 16384)
+VISION_MAX_PATCHES = VISION_PATCH_CAPACITIES[-1]
+VISION_FEATURES_PER_REQUEST = 8192
+VISION_MAX_IMAGES = 64
+# 453 BF16 `vpm.*` parameters (1,044,598,624 B); `resampler.mlp.0.*` scales with `text_hidden` (61,373,440 B at 2048).
+VISION_VPM_BYTES = 1_044_598_624
+VISION_UPLOAD_BYTES = VISION_MAX_PATCHES * VISION_PATCH_FEATURES * 4 + VISION_MAX_PATCHES * 2 * 8 + 28
+
+
+def vision_resampler_bytes(text_hidden: int) -> int:
+    """Return BF16 byte count for ``resampler.mlp.0`` (LayerNorm(4608) -> Linear(4608, 4608) -> GELU -> Linear(4608, H))."""
+    m = VISION_MERGED_HIDDEN_SIZE
+    return (m + m + m * m + m + text_hidden * m + text_hidden) * 2
+
+
+def vision_tower_bytes(text_hidden: int = 2048) -> int:
+    """Return resident BF16 byte count for ``vpm.*`` plus ``resampler.mlp.0.*``."""
+    return VISION_VPM_BYTES + vision_resampler_bytes(text_hidden)
+
+
+def vision_slot_bytes(text_hidden: int = 2048) -> int:
+    """Return BF16 byte count for one per-request vision feature arena slot."""
+    return VISION_FEATURES_PER_REQUEST * text_hidden * 2
+
+
+def matches_supported_vision_contract(
+    config: Any,
+    *,
+    insert_layer_id: Any = VISION_INSERT_LAYER_ID,
+    merge_kernel_size: Any = VISION_MERGE_KERNEL_SIZE,
+    merger_times: Any = VISION_MERGER_TIMES,
+    downsample_mode: Any = "16x",
+    drop_vision_last_layer: Any = False,
+    mrope_mode: Any = "canvas",
+) -> bool:
+    """Return whether ``config`` matches the 27-layer 1152-dim MiniCPMV4.7 vision tower contract."""
+    if config is None:
+        return False
+    get = config.get if isinstance(config, dict) else (lambda key, default=None: getattr(config, key, default))
+    win = get("window_kernel_size", VISION_WINDOW_KERNEL_SIZE)
+    merge = merge_kernel_size
+    cfg_insert = get("insert_layer_id", insert_layer_id)
+    return (
+        get("model_type", "minicpmv4_7_vision") == "minicpmv4_7_vision"
+        and get("hidden_size") == VISION_HIDDEN_SIZE
+        and get("intermediate_size") == VISION_INTERMEDIATE_SIZE
+        and get("num_hidden_layers") == VISION_LAYERS
+        and get("num_attention_heads") == VISION_HEADS
+        and get("num_channels", VISION_NUM_CHANNELS) == VISION_NUM_CHANNELS
+        and get("patch_size") == VISION_PATCH_SIZE
+        and get("image_size") == VISION_IMAGE_SIZE
+        and get("hidden_act", "gelu_pytorch_tanh") == "gelu_pytorch_tanh"
+        and _matches_numeric(get("layer_norm_eps", VISION_LAYER_NORM_EPS), VISION_LAYER_NORM_EPS)
+        and isinstance(win, (list, tuple))
+        and tuple(win) == VISION_WINDOW_KERNEL_SIZE
+        and type(cfg_insert) is int
+        and cfg_insert == VISION_INSERT_LAYER_ID
+        and type(insert_layer_id) is int
+        and insert_layer_id == VISION_INSERT_LAYER_ID
+        and isinstance(merge, (list, tuple))
+        and tuple(merge) == VISION_MERGE_KERNEL_SIZE
+        and type(merger_times) is int
+        and merger_times == VISION_MERGER_TIMES
+        and downsample_mode == "16x"
+        and bool(drop_vision_last_layer) is False
+        and mrope_mode == "canvas"
+    )
+
+
+def supports_vision_config(config: ModelConfig) -> bool:
+    """Return whether a parsed ``ModelConfig`` carries the supported MiniCPMV4.7 vision tower contract."""
+    return bool(
+        config.init_vision
+        and matches_supported_vision_contract(
+            config.vision_config,
+            insert_layer_id=config.insert_layer_id,
+            merge_kernel_size=config.merge_kernel_size,
+            merger_times=config.merger_times,
+            downsample_mode=config.downsample_mode,
+            drop_vision_last_layer=config.drop_vision_last_layer,
+            mrope_mode=config.mrope_mode,
+        )
+    )
+
 
 def _matches_numeric(value: Any, expected: float) -> bool:
     return type(value) in (int, float) and float(value) == expected
@@ -281,6 +390,15 @@ class ModelConfig:
     audio_pool_step: int = AUDIO_POOL_STEP
     audio_chunk_length: float = AUDIO_CHUNK_LENGTH_S
     audio_token_id: int = AUDIO_TOKEN_ID
+    vision_config: dict[str, Any] | None = None
+    init_vision: bool = False
+    insert_layer_id: int = VISION_INSERT_LAYER_ID
+    merge_kernel_size: tuple[int, int] = VISION_MERGE_KERNEL_SIZE
+    merger_times: int = VISION_MERGER_TIMES
+    downsample_mode: str = "16x"
+    drop_vision_last_layer: bool = False
+    mrope_mode: str = "canvas"
+    vision_token_id: int = VISION_TOKEN_ID
 
     @classmethod
     def from_dict(cls, raw: dict[str, Any], *, kv_cache_dtype: str = "fp8") -> ModelConfig:
@@ -380,6 +498,46 @@ class ModelConfig:
                 f"MiniCPM-o audio_token_id ({raw_audio_tok}) must lie below vocab_size ({text['vocab_size']})"
             )
 
+        raw_vision = raw.get("vision_config")
+        if raw_vision is not None and not isinstance(raw_vision, dict):
+            raise ValueError("MiniCPM-o vision_config must be a JSON object when present")
+        vision_config = dict(raw_vision) if isinstance(raw_vision, dict) else None
+        raw_init_vision = raw.get("init_vision", vision_config is not None)
+        if type(raw_init_vision) is not bool:
+            raise ValueError(f"MiniCPM-o init_vision must be a boolean, got {raw_init_vision!r}")
+        insert_layer_id = raw.get(
+            "insert_layer_id",
+            vision_config.get("insert_layer_id", VISION_INSERT_LAYER_ID) if vision_config is not None else VISION_INSERT_LAYER_ID,
+        )
+        if type(insert_layer_id) is not int:
+            raise ValueError(f"MiniCPM-o insert_layer_id must be an integer, got {insert_layer_id!r}")
+        raw_merge = raw.get("merge_kernel_size", VISION_MERGE_KERNEL_SIZE)
+        if (
+            not isinstance(raw_merge, (list, tuple))
+            or len(raw_merge) != 2
+            or any(type(v) is not int or v <= 0 for v in raw_merge)
+        ):
+            raise ValueError(f"MiniCPM-o merge_kernel_size must be a 2-tuple of positive ints, got {raw_merge!r}")
+        merger_times = raw.get("merger_times", VISION_MERGER_TIMES)
+        if type(merger_times) is not int or merger_times <= 0:
+            raise ValueError(f"MiniCPM-o merger_times must be a positive integer, got {merger_times!r}")
+        downsample_mode = raw.get("downsample_mode", "16x")
+        if not isinstance(downsample_mode, str) or not downsample_mode:
+            raise ValueError(f"MiniCPM-o downsample_mode must be a non-empty string, got {downsample_mode!r}")
+        drop_vision_last = raw.get("drop_vision_last_layer", False)
+        if type(drop_vision_last) is not bool:
+            raise ValueError(f"MiniCPM-o drop_vision_last_layer must be a boolean, got {drop_vision_last!r}")
+        mrope_mode = raw.get("mrope_mode", "canvas")
+        if not isinstance(mrope_mode, str) or not mrope_mode:
+            raise ValueError(f"MiniCPM-o mrope_mode must be a non-empty string, got {mrope_mode!r}")
+        raw_vision_tok = raw.get("vision_token_id", VISION_TOKEN_ID)
+        if type(raw_vision_tok) is not int or raw_vision_tok < 0:
+            raise ValueError(f"MiniCPM-o vision_token_id must be a non-negative integer, got {raw_vision_tok!r}")
+        if ("vision_token_id" in raw or (vision_config is not None and raw_init_vision)) and raw_vision_tok >= text["vocab_size"]:
+            raise ValueError(
+                f"MiniCPM-o vision_token_id ({raw_vision_tok}) must lie below vocab_size ({text['vocab_size']})"
+            )
+
         return cls(
             text=text,
             quantization=_parse_quantization(raw),
@@ -389,6 +547,15 @@ class ModelConfig:
             audio_pool_step=pool_step,
             audio_chunk_length=float(chunk_length),
             audio_token_id=raw_audio_tok,
+            vision_config=vision_config,
+            init_vision=raw_init_vision,
+            insert_layer_id=insert_layer_id,
+            merge_kernel_size=(int(raw_merge[0]), int(raw_merge[1])),
+            merger_times=merger_times,
+            downsample_mode=downsample_mode,
+            drop_vision_last_layer=drop_vision_last,
+            mrope_mode=mrope_mode,
+            vision_token_id=raw_vision_tok,
         )
 
     @classmethod

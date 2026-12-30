@@ -487,6 +487,7 @@ prep_cfg = PreparationConfig(
         autotune_effort="off",
         compile_workers=4,
         audio=replace(RECIPE.parameters.audio, enabled=False),
+        vision=replace(RECIPE.parameters.vision, language_model_only=True),
     ),
     device=0,
     context=1024,

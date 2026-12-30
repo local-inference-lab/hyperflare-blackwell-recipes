@@ -18,10 +18,23 @@ from .config import (
     AUDIO_MAX_SAMPLES,
     AUDIO_SAMPLE_RATE,
     PAGE_TOKENS,
+    VISION_FEATURES_PER_REQUEST,
+    VISION_MAX_IMAGES,
+    VISION_PATCHES_PER_FEATURE,
+    VISION_PATCH_CAPACITIES,
+    VISION_PATCH_FEATURES,
+    VISION_TOKEN_ID,
     validate_kv_cache_dtype,
 )
 
 VOCABULARY = 248_168
+VISION = dict(
+    features_per_request=VISION_FEATURES_PER_REQUEST,
+    max_images=VISION_MAX_IMAGES,
+    patches_per_feature=VISION_PATCHES_PER_FEATURE,
+    patch_capacities=list(VISION_PATCH_CAPACITIES),
+    patch_features=VISION_PATCH_FEATURES,
+)
 
 # Exact MiniCPM-o 5.5 audio soft-token framing: 16 kHz mono PCM -> ceil(samples / 160)
 # Whisper mel frames (clamped to 3,000) -> (mel - 1) // 2 + 1 stride-2 CNN frames ->
@@ -70,8 +83,8 @@ def transcription_frontend() -> dict:
     )
 
 
-def frontend() -> dict:
-    """Declare Qwen-coder tool parsing, ``<think>`` reasoning tags, and ``system`` prefix boundary."""
+def frontend(*, vision: bool = False, vision_token_id: int = VISION_TOKEN_ID) -> dict:
+    """Declare Qwen-coder tool parsing, ``<think>`` reasoning tags, ``system`` prefix boundary, and optional sliced-canvas vision."""
     return c.frontend(
         tools=p.QWEN_CODER,
         wrapping_newlines=1,
@@ -85,7 +98,10 @@ def frontend() -> dict:
             required_start="<|im_start|>system\n",
             required_marker="<|im_end|>",
         ),
-        position_dimensions=0,
+        image_preparation=p.SLICED_CANVAS_IMAGE_PREPARATION if vision else None,
+        image_layout=p.SLICED_CANVAS_IMAGE_LAYOUT if vision else None,
+        position_dimensions=3 if vision else 0,
+        image_tokens=dict(feature_token=int(vision_token_id)) if vision else None,
     )
 
 
@@ -114,13 +130,29 @@ def prepare(
     vocabulary: int = VOCABULARY,
     audio: bool = False,
     audio_slots: int = 0,
+    vision: bool = False,
+    image_slots: int = 0,
+    vision_token_id: int = VISION_TOKEN_ID,
 ) -> dict:
     """Build the version-3 serving ModelContract for MiniCPM-o 5.5."""
+    vision_active = bool(vision) or image_slots > 0
+    if vision_active and image_slots <= 0:
+        raise ValueError("MiniCPM-o vision contract requires positive image_slots")
+    kinds = {s.kind for s in signatures.values()}
+    if "vision" in kinds and not vision_active:
+        raise ValueError("MiniCPM-o vision graphs require vision=True and positive image_slots")
     inputs = {
         kind: c.text_inputs(kind)
-        for kind in {s.kind for s in signatures.values()}
-        if kind != "audio_encode"
+        for kind in kinds
+        if kind not in ("audio_encode", "vision")
     }
+    vision_sigs = [s for s in signatures.values() if s.kind == "vision"]
+    if vision_active and not vision_sigs:
+        raise ValueError("MiniCPM-o vision contract requires at least one vision graph signature")
+    if vision_sigs:
+        inputs["vision"] = c.vision_inputs(
+            {field for s in vision_sigs for field in s.inputs}
+        )
     audio_encode_sigs = [s for s in signatures.values() if s.kind == "audio_encode"]
     if audio and not audio_encode_sigs:
         raise ValueError("MiniCPM-o audio contract requires at least one audio_encode graph signature")
@@ -130,17 +162,22 @@ def prepare(
         )
     mixed_contract_inputs(inputs, world_size=1)
     strip_fields = [
-        "prefill_positions",
-        "vision_token_indices",
-        "vision_feature_slot",
         "vision_left",
         "vision_right",
         "language_indices",
     ]
+    if not vision_active:
+        strip_fields.extend(
+            (
+                "prefill_positions",
+                "vision_token_indices",
+                "vision_feature_slot",
+            )
+        )
     if not audio:
         strip_fields.append("audio_feature_slots")
     for kind, values in inputs.items():
-        if kind == "audio_encode":
+        if kind in ("audio_encode", "vision"):
             continue
         for field in strip_fields:
             values.pop(field, None)
@@ -151,9 +188,21 @@ def prepare(
         for name, tensor in pool.pages.items()
     ]
     graphs = c.graph_contracts(signatures, inputs, continuation=continuation, pending=pending, cursor=None)
+    if vision_active:
+        prefill_kinds = (p.PREFILL, p.SCORED_PREFILL, p.MIXED) + (
+            (p.TERMINAL_PREFILL,) if hasattr(p, "TERMINAL_PREFILL") else ()
+        )
+        missing = [
+            graph["graph"]
+            for graph in graphs
+            if graph["kind"] in prefill_kinds
+            and not any(value["source"] == p.PROMPT_POSITION for value in graph["inputs"])
+        ]
+        if missing:
+            raise ValueError("three-axis prefill graphs must bind prompt positions: " + ", ".join(missing))
     kv_dtype_name = getattr(pool, "kv_cache_dtype", "fp8")
     encoding = partial(checkpoint_encoding, kv_cache_dtype=kv_dtype_name)
-    frontend_contract = dict(FRONTEND)
+    frontend_contract = frontend(vision=vision_active, vision_token_id=vision_token_id)
     audio_input = None
     if audio:
         frontend_contract["transcription"] = transcription_frontend()
@@ -173,7 +222,7 @@ def prepare(
             *regions,
         ],
         graphs=graphs,
-        vision=None,
+        vision={**VISION, "feature_slots": int(image_slots)} if vision_active else None,
         audio_input=audio_input,
         frontend=frontend_contract,
     )

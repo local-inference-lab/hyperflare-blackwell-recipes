@@ -35,6 +35,7 @@ from ignition.parameters import (
     ParameterScope,
     PromptLogprobsParameters,
     RecipeParameters,
+    VisionParameters,
     param,
 )
 from ignition.preparation.bootstrap import common_preparation_kwargs
@@ -43,7 +44,10 @@ from .config import (
     AUDIO_MAX_TOKENS,
     AUDIO_UPLOAD_BYTES,
     PAGE_TOKENS,
+    VISION_UPLOAD_BYTES,
     audio_tower_bytes,
+    vision_slot_bytes,
+    vision_tower_bytes,
 )
 
 _CHECKPOINT_SUPPORTS_ONLINE_QUANTIZED_BYTES = any(
@@ -67,6 +71,12 @@ def _audio_supported(context: ParameterContext | None) -> bool:
         return True
     return _checkpoint_audio_hidden(context.checkpoint) is not None
 
+
+def _vision_supported(context: ParameterContext | None) -> bool:
+    if context is None or context.checkpoint is None or not context.checkpoint.ranks:
+        return True
+    return any(cost.vision_bytes > 0 for cost in context.checkpoint.ranks.values())
+
 MODEL_ID = "openbmb/MiniCPM-o-5_5"
 REVISION = "b2edea784972888c43d42ce5c76d97ea5814d4b9"
 ARCHITECTURE = "MiniCPMO"
@@ -77,6 +87,11 @@ BF16_PAGE_BYTES = FP8_PAGE_BYTES * 2  # 2,621,440
 # Thirty GDN layers (8192x3 BF16 conv + 32x128x128 FP32 recurrent) + 20 KV page planes + tail.
 FP8_STATE_ROW_BYTES = 65_704_192
 BF16_STATE_ROW_BYTES = 67_014_912
+FP8_IMAGE_STATE_ROW_BYTES = FP8_STATE_ROW_BYTES + 256  # 65,704,448
+BF16_IMAGE_STATE_ROW_BYTES = BF16_STATE_ROW_BYTES + 256  # 67,015,168
+VISION_TOWER_BYTES = vision_tower_bytes(2048)  # 1,105,972,064
+VISION_BYTES = VISION_TOWER_BYTES + VISION_UPLOAD_BYTES  # 1,144,769,404
+VISION_SLOT_BYTES = vision_slot_bytes(2048)  # 33,554,432
 _GRAPH_BYTES = 4 << 30
 
 # Indexed safetensors bytes across all 16 shards and resident llm.* language-backbone bytes.
@@ -138,6 +153,8 @@ def _minicpmo_bf16_rank_costs(costs: Any, context: ParameterContext) -> tuple[in
     """Map FP8 KV rank costs to exact 128-token BF16 KV state-row and page costs."""
     if (costs.state_row_bytes, costs.page_bytes) == (FP8_STATE_ROW_BYTES, FP8_PAGE_BYTES):
         return BF16_STATE_ROW_BYTES, BF16_PAGE_BYTES
+    if (costs.state_row_bytes, costs.page_bytes) == (FP8_IMAGE_STATE_ROW_BYTES, FP8_PAGE_BYTES):
+        return BF16_IMAGE_STATE_ROW_BYTES, BF16_PAGE_BYTES
     if (
         type(costs.state_row_bytes) is not int
         or type(costs.page_bytes) is not int
@@ -197,7 +214,14 @@ def _estimate_llm_device_bytes(config) -> int:
 
 def _inspect_replacement(metadata: Path, replacement: Checkpoint) -> Checkpoint | None:
     """Validate local or unpinned MiniCPMO metadata and derive geometry-exact RankCosts."""
-    from .config import ModelConfig, extract_text_config, kv_page_bytes, state_row_bytes, supports_audio_config
+    from .config import (
+        ModelConfig,
+        extract_text_config,
+        kv_page_bytes,
+        state_row_bytes,
+        supports_audio_config,
+        supports_vision_config,
+    )
 
     raw = json.loads((metadata / "config.json").read_text(encoding="utf-8"))
     if not isinstance(raw, dict):
@@ -219,7 +243,20 @@ def _inspect_replacement(metadata: Path, replacement: Checkpoint) -> Checkpoint 
     page = kv_page_bytes(config, kv_cache_dtype="fp8")
     row = state_row_bytes(config, kv_cache_dtype="fp8", rotary_offset=False)
     graph_bytes = (1 << 30) if replacement.stored_bytes <= (4 << 30) else _GRAPH_BYTES
-    ranks = MappingProxyType({1: RankCosts(row, page, graph_bytes)})
+    has_vision = supports_vision_config(config)
+    rank_cost = (
+        RankCosts(
+            row,
+            page,
+            graph_bytes,
+            vision_bytes=vision_tower_bytes(config.hidden) + VISION_UPLOAD_BYTES,
+            vision_slot_bytes=vision_slot_bytes(config.hidden),
+            image_state_row_bytes=state_row_bytes(config, kv_cache_dtype="fp8", rotary_offset=True),
+        )
+        if has_vision
+        else RankCosts(row, page, graph_bytes)
+    )
+    ranks = MappingProxyType({1: rank_cost})
 
     estimated_llm = _estimate_llm_device_bytes(config)
     device_bytes = min(replacement.stored_bytes, estimated_llm) if not config.quantization else replacement.stored_bytes
@@ -317,14 +354,34 @@ class MiniCPMOParameters(RecipeParameters):
     audio: MiniCPMOAudioParameters = MiniCPMOAudioParameters()
 
     def _for_context(self, context: ParameterContext | None) -> MiniCPMOParameters:
-        if self.audio.enabled and not _audio_supported(context):
-            return replace(self, audio=replace(self.audio, enabled=False))
-        return self
+        updated = self
+        if updated.audio.enabled and not _audio_supported(context):
+            updated = replace(updated, audio=replace(updated.audio, enabled=False))
+        if (
+            updated.vision is not None
+            and not updated.vision.language_model_only
+            and not _vision_supported(context)
+        ):
+            updated = replace(
+                updated,
+                vision=replace(updated.vision, language_model_only=True, image_concurrency=None),
+            )
+        return updated
 
     def resolve(self, args: Any, configuration: Any, alias: str, context: ParameterContext) -> MiniCPMOParameters:
         resolved = super().resolve(args, configuration, alias, context)
         if resolved.audio.enabled and not _audio_supported(context):
             resolved = replace(resolved, audio=replace(resolved.audio, enabled=False))
+        if (
+            resolved.vision is not None
+            and not resolved.vision.language_model_only
+            and not _vision_supported(context)
+            and "--image-concurrency" not in context.explicit_flags
+        ):
+            resolved = replace(
+                resolved,
+                vision=replace(resolved.vision, language_model_only=True, image_concurrency=None),
+            )
         return resolved
 
     def validate(self, context: ParameterContext) -> None:
@@ -375,16 +432,31 @@ def prepare(
         retain_graphs=retain_graphs,
     )
     if selection is not None:
+        params = kwargs["parameters"]
         kwargs["parameters"] = replace(
-            kwargs["parameters"],
+            params,
             max_concurrency=selection.max_batch,
-            audio=replace(kwargs["parameters"].audio, enabled=False),
+            audio=replace(params.audio, enabled=False),
+            vision=(
+                None
+                if params.vision is None
+                else replace(params.vision, language_model_only=True, image_concurrency=None)
+            ),
         )
-    elif not _audio_supported(plan.parameter_context) and kwargs["parameters"].audio.enabled:
-        kwargs["parameters"] = replace(
-            kwargs["parameters"],
-            audio=replace(kwargs["parameters"].audio, enabled=False),
-        )
+    else:
+        params = kwargs["parameters"]
+        if not _audio_supported(plan.parameter_context) and params.audio.enabled:
+            params = replace(params, audio=replace(params.audio, enabled=False))
+        if (
+            params.vision is not None
+            and not params.vision.language_model_only
+            and not _vision_supported(plan.parameter_context)
+        ):
+            params = replace(
+                params,
+                vision=replace(params.vision, language_model_only=True, image_concurrency=None),
+            )
+        kwargs["parameters"] = params
     config = PreparationConfig(
         **kwargs,
         benchmark_selection=selection,
@@ -397,7 +469,18 @@ def usage(prepared):
     return (RankUsage(prepared.memory_report["pages"], prepared.memory_report["free_device_bytes"]),)
 
 
-_RANKS = MappingProxyType({1: RankCosts(FP8_STATE_ROW_BYTES, FP8_PAGE_BYTES, _GRAPH_BYTES)})
+_RANKS = MappingProxyType(
+    {
+        1: RankCosts(
+            FP8_STATE_ROW_BYTES,
+            FP8_PAGE_BYTES,
+            _GRAPH_BYTES,
+            vision_bytes=VISION_BYTES,
+            vision_slot_bytes=VISION_SLOT_BYTES,
+            image_state_row_bytes=FP8_IMAGE_STATE_ROW_BYTES,
+        )
+    }
+)
 
 RECIPE = Recipe(
     name="minicpmo",
@@ -448,12 +531,13 @@ RECIPE = Recipe(
         max_concurrency_limit=32,
         prefill_chunk=4096,
         speculation=None,
-        vision=None,
+        vision=VisionParameters(separable_encoder=True),
         prompt_logprobs=PromptLogprobsParameters(),
         mixed_prefill=None,
     ),
     verification_rows=0,
     benchmark_world_sizes=(1,),
+    benchmark_language_model_only=True,
     speculation_study=False,
     ranks=_RANKS,
     plain_ranks=_RANKS,

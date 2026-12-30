@@ -472,6 +472,7 @@ class PreparedDecoder:
         partitions=None,
         native_dense_activations: bool = False,
         audio=None,
+        vision=None,
     ):
         if not sample and (mode != "prefill" or scoring is not None):
             raise ValueError("non-sampling decoders require unscored prefill mode")
@@ -484,6 +485,7 @@ class PreparedDecoder:
         self.metadata = metadata
         self.pool = pool
         self.audio = audio
+        self.vision = vision
         dense_activation_mode = "quantized" if native_dense_activations else "auto"
 
         self.embedding = PreparedEmbedding(
@@ -739,6 +741,8 @@ class PreparedDecoder:
         slots = torch.where(m.positions >= 0, page.long() * PAGE_TOKENS + m.positions % PAGE_TOKENS, -1)
         lengths = torch.where(m.lengths > 0, m.starts + m.lengths, 0).to(m.lengths.dtype)
         hidden = self.embedding(token_ids=m.token_ids, num_rows=m.live_counts[:1])
+        if self.vision is not None:
+            self.vision.inject(m, hidden)
         if self.audio is not None:
             self.audio.inject(m, hidden)
         normalized = self.layers[0].layer.input_layernorm(hidden)

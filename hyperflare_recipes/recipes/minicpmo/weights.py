@@ -22,14 +22,21 @@ from ignition.preparation.persistent import allocated_tensor_bytes
 from ignition.preparation.tensor_metadata import record_numeric_tensor
 
 from .audio import AudioWeights
-from .config import LM_HEAD_PREFIX, ModelConfig, TEXT_PREFIX, supports_audio_config
+from .config import LM_HEAD_PREFIX, ModelConfig, TEXT_PREFIX, supports_audio_config, supports_vision_config
 from .moe import BF16ExpertWeights, MiniCPMMoeWeights
+from .vision import VisionWeights
 
 
 def should_load_audio(config: ModelConfig, tensor_names, *, include_audio: bool = True) -> bool:
     """Return whether checkpoint preparation should load ``apm.*`` and ``audio_projection_layer.*``."""
     del tensor_names
     return bool(include_audio and supports_audio_config(config))
+
+
+def should_load_vision(config: ModelConfig, tensor_names, *, include_vision: bool = True) -> bool:
+    """Return whether checkpoint preparation should load ``vpm.*`` and ``resampler.*``."""
+    del tensor_names
+    return bool(include_vision and supports_vision_config(config))
 
 
 class _MiniCPMOWeightLoader(DirectWeightLoader):
@@ -77,6 +84,7 @@ class ModelWeights:
     head: object
     allocated_bytes: int
     audio: AudioWeights | None = None
+    vision: VisionWeights | None = None
     shard: TensorParallelShard = TensorParallelShard(0, 1)
 
     @classmethod
@@ -88,6 +96,7 @@ class ModelWeights:
         progress=None,
         online_mxfp8: bool = False,
         include_audio: bool = True,
+        include_vision: bool = True,
         config: ModelConfig | None = None,
     ) -> ModelWeights:
         from transformers import Qwen3_5MoeTextConfig, Qwen3_5MoeTextModel
@@ -105,16 +114,23 @@ class ModelWeights:
             raise ValueError("untied MiniCPM-o checkpoint is missing llm.lm_head weights")
 
         load_audio = should_load_audio(config, manifest.tensors, include_audio=include_audio)
+        load_vision = should_load_vision(config, manifest.tensors, include_vision=include_vision)
         text_prefixes = (TEXT_PREFIX + ".", LM_HEAD_PREFIX + ".") if has_lm_head_tensors else (TEXT_PREFIX + ".",)
-        prefixes = (*text_prefixes, "apm.", "audio_projection_layer.") if load_audio else text_prefixes
+        prefixes = list(text_prefixes)
+        if load_audio:
+            prefixes.extend(("apm.", "audio_projection_layer."))
+        if load_vision:
+            prefixes.extend(("vpm.", "resampler."))
+        prefixes_tuple = tuple(prefixes)
         before = allocated_tensor_bytes(device)
         moe_layers: list[MiniCPMMoeWeights] = []
         audio_weights: AudioWeights | None = None
+        vision_weights: VisionWeights | None = None
 
         with _MiniCPMOWeightLoader(
             manifest,
             device,
-            prefixes=prefixes,
+            prefixes=prefixes_tuple,
             quantization=config.quantization,
             progress=progress,
         ) as loader:
@@ -316,6 +332,18 @@ class ModelWeights:
                     pool_step=config.audio_pool_step,
                     chunk_length=config.audio_chunk_length,
                 )
+            if load_vision:
+                vision_weights = VisionWeights.from_checkpoint(
+                    loader,
+                    config.vision_config,
+                    config.hidden,
+                    insert_layer_id=config.insert_layer_id,
+                    merge_kernel_size=config.merge_kernel_size,
+                    merger_times=config.merger_times,
+                    downsample_mode=config.downsample_mode,
+                    drop_vision_last_layer=config.drop_vision_last_layer,
+                    mrope_mode=config.mrope_mode,
+                )
 
         return cls(
             config=config,
@@ -325,4 +353,5 @@ class ModelWeights:
             head=head,
             allocated_bytes=allocated_tensor_bytes(device) - before,
             audio=audio_weights,
+            vision=vision_weights,
         )
