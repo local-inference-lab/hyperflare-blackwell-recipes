@@ -804,8 +804,6 @@ def _validate_exl3_matrix_meta(loader, prefix: str, *, bits: int | float, in_fea
         raise ValueError(f"{prefix}.suh: expected fp16({in_features},), got {suh_src.dtype}{tuple(suh_src.shape)}")
     if svh_src.dtype != torch.float16 or tuple(svh_src.shape) != (out_features,):
         raise ValueError(f"{prefix}.svh: expected fp16({out_features},), got {svh_src.dtype}{tuple(svh_src.shape)}")
-    mul1 = loader.load_tensor(f"{prefix}.mul1", temporary=True)
-    validate_mul1_sentinel(mul1, name=f"{prefix}.mul1")
     return tile_words
 
 
@@ -850,8 +848,8 @@ def load_ergo_exl3_wqkv(
     loader._copy(svh[:local_q], svh_src[q0 * dim : q1 * dim])
     loader._copy(svh[local_q : local_q + local_kv], svh_src[q_total + k0 * dim : q_total + k1 * dim])
     loader._copy(svh[local_q + local_kv :], svh_src[q_total + kv_total + k0 * dim : q_total + kv_total + k1 * dim])
-    suh = loader.load_tensor(f"{prefix}.suh")
-    loader._session.flush()
+    suh, mul1 = loader.load_tensors((f"{prefix}.suh", f"{prefix}.mul1"), temporary=(False, True))
+    validate_mul1_sentinel(mul1, name=f"{prefix}.mul1")
     return prepare_trellis_linear_weight(trellis, suh, svh, codebook="mul1", params_dtype=torch.float16)
 
 
@@ -890,8 +888,8 @@ def load_ergo_exl3_kv_from_wqkv(
     loader._copy(trellis[:, lkv_t:, :], trellis_src[:, v_t0:v_t1, :])
     loader._copy(svh[:local_kv], svh_src[q_total + k0 * dim : q_total + k1 * dim])
     loader._copy(svh[local_kv:], svh_src[q_total + kv_total + k0 * dim : q_total + kv_total + k1 * dim])
-    suh = loader.load_tensor(f"{prefix}.suh")
-    loader._session.flush()
+    suh, mul1 = loader.load_tensors((f"{prefix}.suh", f"{prefix}.mul1"), temporary=(False, True))
+    validate_mul1_sentinel(mul1, name=f"{prefix}.mul1")
     return prepare_trellis_linear_weight(trellis, suh, svh, codebook="mul1", params_dtype=torch.float16)
 
 
@@ -930,10 +928,12 @@ def load_ergo_exl3_linear(
             slice(None),
         )
     )
-    suh, svh, trellis = loader.load_tensors(
-        (f"{prefix}.suh", f"{prefix}.svh", f"{prefix}.trellis"),
-        extents=(k_extent, n_extent, trellis_extent),
+    suh, svh, trellis, mul1 = loader.load_tensors(
+        (f"{prefix}.suh", f"{prefix}.svh", f"{prefix}.trellis", f"{prefix}.mul1"),
+        extents=(k_extent, n_extent, trellis_extent, None),
+        temporary=(False, False, False, True),
     )
+    validate_mul1_sentinel(mul1, name=f"{prefix}.mul1")
     return prepare_trellis_linear_weight(trellis, suh, svh, codebook="mul1", params_dtype=torch.float16)
 
 

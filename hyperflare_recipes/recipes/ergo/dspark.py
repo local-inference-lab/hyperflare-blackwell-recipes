@@ -550,10 +550,9 @@ class PreparedDraft:
         head_weight = weights.head if draft.draft_head is None else draft.draft_head
         gather_runtime = vocabulary_runtime if draft_vocabulary_runtime is None else draft_vocabulary_runtime
         self.d2t = draft.d2t
-        self.full_vocab = config.vocabulary
-        self.full_logits = (
-            scratch.logits if self.d2t is not None and not vocabulary_parallel else None
-        )
+        if vocabulary_parallel and self.d2t is not None:
+            raise ValueError("Ergo pruned-vocab DSpark draft requires vocabulary_parallel_sampling=False")
+        self.full_logits = scratch.logits if self.d2t is not None else None
         head_output = (
             scratch.local_logits
             if vocabulary_parallel
@@ -582,14 +581,9 @@ class PreparedDraft:
         head_hidden = self.norm(hidden[metadata.sample_indices].contiguous())
         logits = self.head(head_hidden)
         if self.d2t is not None:
-            if self.full_logits is not None:
-                self.full_logits.fill_(float("-inf"))
-                self.full_logits.index_copy_(1, self.d2t, logits)
-                logits = self.full_logits
-            else:
-                logits = torch.full(
-                    (logits.shape[0], self.full_vocab), float("-inf"), dtype=logits.dtype, device=logits.device
-                ).index_copy(1, self.d2t, logits)
+            self.full_logits.fill_(float("-inf"))
+            self.full_logits.index_copy_(1, self.d2t, logits)
+            logits = self.full_logits
         return logits, None, {"head_hidden": head_hidden.view(self.batch, -1, self.hidden_size)}
 
 

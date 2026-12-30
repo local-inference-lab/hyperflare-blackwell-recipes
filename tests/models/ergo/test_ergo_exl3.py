@@ -586,6 +586,77 @@ def test_dspark_config_accepts_exl3_pruned_vocab_and_validates_shards() -> None:
     assert DSparkConfig.from_dict(full_vocab_no_head, target).exl3_bits is not None
 
 
+def test_synthetic_exl3_dspark_checkpoint_head_variants(tmp_path: Path) -> None:
+    from hyperflare_recipes.reference.ergo import create_synthetic_exl3_dspark_checkpoint
+    from hyperflare_recipes.recipes.ergo.dspark_config import DSparkConfig
+    from hyperflare_recipes.recipes.ergo.dspark_weights import (
+        _inspect_draft_checkpoint,
+        _validate_exl3_draft_checkpoint,
+    )
+
+    target_dir = tmp_path / "target"
+    target_dir.mkdir()
+    target_config = {
+        "architectures": ["ErgoForCausalLM"],
+        "model_type": "ergo",
+        "hidden_size": 256,
+        "num_hidden_layers": 2,
+        "num_attention_heads": 4,
+        "num_key_value_heads": 2,
+        "head_dim": 128,
+        "moe_intermediate_size": 256,
+        "shared_intermediate_size": 256,
+        "num_experts": 8,
+        "num_experts_per_tok": 2,
+        "num_dense_blocks": 0,
+        "global_attention_every_n_layers": 2,
+        "max_position_embeddings": 512,
+        "vocab_size": 256,
+        "moe_routed_scaling_factor": 1.0,
+        "moe_routing_method": "sigmoid_topk",
+        "moe_expert_output_rms_norm": True,
+        "tie_word_embeddings": False,
+        "local_attention_window": 128,
+        "global_attention_scale": None,
+        "rms_norm_eps": 1e-12,
+        "rope_theta": 1_000_000.0,
+    }
+    (target_dir / "config.json").write_text(json.dumps(target_config), encoding="utf-8")
+    target = ModelConfig.load(target_dir)
+
+    with_head = create_synthetic_exl3_dspark_checkpoint(
+        tmp_path / "draft-head", target_dir, target_layer_ids=(0, 1), seed=11
+    )
+    head_cfg = DSparkConfig.load(with_head, target)
+    head_manifest = _inspect_draft_checkpoint(with_head)
+    _validate_exl3_draft_checkpoint(head_manifest, head_cfg)
+    assert head_cfg.exl3_bits["head"] == 4
+    assert "draft_head.trellis" in head_manifest.tensors
+
+    no_head = create_synthetic_exl3_dspark_checkpoint(
+        tmp_path / "draft-nohead",
+        target_dir,
+        target_layer_ids=(0, 1),
+        include_head=False,
+        seed=12,
+    )
+    no_head_cfg = DSparkConfig.load(no_head, target)
+    no_head_manifest = _inspect_draft_checkpoint(no_head)
+    _validate_exl3_draft_checkpoint(no_head_manifest, no_head_cfg)
+    assert "head" not in no_head_cfg.exl3_bits
+    assert not any(name.startswith("draft_head.") for name in no_head_manifest.tensors)
+
+    with pytest.raises(ValueError, match="pruned draft_vocab_size requires EXL3 'head'"):
+        create_synthetic_exl3_dspark_checkpoint(
+            tmp_path / "draft-pruned-nohead",
+            target_dir,
+            target_layer_ids=(0, 1),
+            pruned_vocab_size=128,
+            include_head=False,
+            seed=13,
+        )
+
+
 def test_ergoq2_shard_names_and_recipe_hook(tmp_path: Path) -> None:
     from ignition.preparation.checkpoint import inspect_indexed_checkpoint
     from safetensors.torch import save_file

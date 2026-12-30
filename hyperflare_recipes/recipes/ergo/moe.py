@@ -368,7 +368,8 @@ class PreparedMoE(torch.nn.Module):
 
         route_width = top_k * hidden
         raw_reduce_2d = raw_routes_ex[:reduce_chunk].view(reduce_chunk, route_width)
-        routed_slice_ex = example("routed_out", (reduce_chunk, hidden))
+        self.routed = example("routed_out", (tokens, hidden))
+        routed_slice_ex = self.routed[:reduce_chunk]
         use_rs = False
         if shard.world_size > 1 and reduce_chunk >= 64 and reduce_chunk % shard.world_size == 0:
             local_reduce_chunk = reduce_chunk // shard.world_size
@@ -664,11 +665,16 @@ class PreparedMoE(torch.nn.Module):
         routes_weights: torch.Tensor,
         routes_ids: torch.Tensor,
         chunk_live: torch.Tensor,
+        routed: torch.Tensor,
     ) -> torch.Tensor:
         route_width = self.top_k * self.hidden
-        routed = torch.empty(
-            (self.expert_chunk, self.hidden), dtype=partial_routes.dtype, device=partial_routes.device
-        )
+        if (
+            tuple(routed.shape) != (self.expert_chunk, self.hidden)
+            or routed.dtype != partial_routes.dtype
+            or routed.device != partial_routes.device
+            or not routed.is_contiguous()
+        ):
+            raise ValueError("routed MoE output must match the declared contiguous expert-chunk buffer")
         if self.reduce_chunk == self.expert_chunk:
             r_partial = partial_routes.view(self.reduce_chunk, route_width)
             if self.use_reduce_scatter:
@@ -717,11 +723,13 @@ class PreparedMoE(torch.nn.Module):
                 )
         return routed
 
-    def _forward_routed_chunk(self, hidden: torch.Tensor, live_count: torch.Tensor) -> torch.Tensor:
+    def _forward_routed_chunk(
+        self, hidden: torch.Tensor, live_count: torch.Tensor, routed: torch.Tensor
+    ) -> torch.Tensor:
         router_logits = self.router_proj(hidden)
         routes = self.router(router_logits, num_valid_tokens=live_count)
         partial_routes = self.experts(hidden, routes.ids, routes.weights)
-        return self._reduce_and_finalize(partial_routes, routes.weights, routes.ids, live_count)
+        return self._reduce_and_finalize(partial_routes, routes.weights, routes.ids, live_count, routed)
 
     def forward(self, hidden: torch.Tensor, metadata) -> tuple[torch.Tensor, torch.Tensor]:
         live = metadata.live_counts[:1]
@@ -729,13 +737,15 @@ class PreparedMoE(torch.nn.Module):
             routes, partial_routes, shared_partial = self._run_local(
                 hidden, overlap=self.concurrent_shared, launch_order=None, live=live
             )
-            routed = self._reduce_and_finalize(partial_routes, routes.weights, routes.ids, live)
+            routed = self._reduce_and_finalize(partial_routes, routes.weights, routes.ids, live, self.routed)
             shared = self.shared_reduce(shared_partial)
             return routed, shared
-        routed_parts = []
         for start in range(0, self.tokens, self.expert_chunk):
             slice_live = (live - start).clamp(0, self.expert_chunk).to(live.dtype)
-            routed_parts.append(self._forward_routed_chunk(hidden[start : start + self.expert_chunk], slice_live))
-        routed = torch.cat(routed_parts, dim=0)
+            self._forward_routed_chunk(
+                hidden[start : start + self.expert_chunk],
+                slice_live,
+                self.routed[start : start + self.expert_chunk],
+            )
         shared = self.shared_reduce(self.shared_mlp(hidden))
-        return routed, shared
+        return self.routed, shared

@@ -876,9 +876,17 @@ def create_synthetic_exl3_dspark_checkpoint(
     enable_confidence_head: bool = True,
     confidence_head_with_markov: bool = True,
     pruned_vocab_size: int | None = None,
+    include_head: bool = True,
     seed: int = 200,
 ) -> Path:
-    """Write a synthetic 4-bit EXL3 MUL1 Ergo DSpark draft checkpoint with optional pruned vocabulary."""
+    """Write a synthetic EXL3 MUL1 Ergo DSpark draft checkpoint with per-class bitrates.
+
+    The ``exl3`` metadata assigns 4-bit rates to ``qkv``, ``o``, ``gate``, ``up``,
+    and ``down`` with 6-bit ``fc``; ``include_head=True`` also assigns a 4-bit
+    ``head``. ``include_head=False`` omits the ``head`` entry and ``draft_head``
+    tensors for full-vocabulary drafts that reuse the target checkpoint head;
+    pruned draft vocabularies require an EXL3 ``head``.
+    """
     from hyperflare_recipes.components.exl3_mul1 import EXL3_MUL1_SENTINEL, _exl3_half_bits
     from hyperflare_recipes.recipes.ergo.dspark_config import DSparkConfig
 
@@ -932,7 +940,15 @@ def create_synthetic_exl3_dspark_checkpoint(
         "use_cache": True,
         "use_sliding_window": True,
         "vocab_size": target.vocabulary,
-        "exl3": {"qkv": 4, "o": 4, "gate": 4, "up": 4, "down": 4, "fc": 6, "head": 4},
+        "exl3": {
+            "qkv": 4,
+            "o": 4,
+            "gate": 4,
+            "up": 4,
+            "down": 4,
+            "fc": 6,
+            **({"head": 4} if include_head else {}),
+        },
     }
     DSparkConfig.from_dict(raw, target)
 
@@ -966,7 +982,8 @@ def create_synthetic_exl3_dspark_checkpoint(
         "markov_head.markov_w2.weight": randn((draft_vocab, markov_rank)),
     }
     exl3_matrix("fc", len(target_layer_ids) * hidden, hidden, 6, 0.06)
-    exl3_matrix("draft_head", hidden, draft_vocab, 4, 0.08)
+    if include_head:
+        exl3_matrix("draft_head", hidden, draft_vocab, 4, 0.08)
     if draft_vocab != target.vocabulary:
         step = max(1, target.vocabulary // draft_vocab)
         tensors["d2t"] = torch.arange(0, draft_vocab * step, step, dtype=torch.int32)

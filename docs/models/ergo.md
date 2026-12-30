@@ -22,9 +22,10 @@
       hidden, shared, dense, and routed-expert partitions must align to
       128-channel EXL3 Hadamard blocks at TP4, TP8, and TP16. Present
       qualification covers synthetic single-rank `ergoq-2` CPU tests and SM120
-      CUDA parity; multi-rank TP4/TP8/TP16 export, native `flare run` serving,
-      and 4-bit EXL3 DSpark acceptance remain unqualified and are tracked in
-      [docs/TODO.txt](../TODO.txt).
+      CUDA parity reported at `88f5f705`; CUDA reruns covering the EXL3 loader
+      paths and EXL3 DSpark parity are pending, and multi-rank TP4/TP8/TP16
+      export, native `flare run` serving, and EXL3 DSpark acceptance remain
+      unqualified and are tracked in [docs/TODO.txt](../TODO.txt).
   - `ergo_parallax` (`ergo-parallax`): Single-GPU TP1 SM103 GB300 Parallax
     preparation for `Amazon-FMR/Ergo@5700ec7d` with HBM/Grace split-tier MoE
     placement, 1,048,576-token context, 128-token global pages, text-only,
@@ -36,12 +37,13 @@
   `--kv-cache-dtype nvfp4`, reducing global KV page bytes by 43.75%). DSpark
   (`Amazon-FMR/Ergo-dspark`, a local `dspark/` directory, or an explicit
   `--draft-checkpoint PATH`) adds 5 paged draft layers to physical KV pages and
-  partial-page continuation slots. Draft checkpoints are BF16 or 4-bit EXL3
-  `mul1` (`exl3` metadata for `qkv`, `o`, `gate`, `up`, `down`, and `fc`, plus
-  optional `head`; BF16 norms, Markov heads, and optional confidence head).
-  EXL3 drafts may prune `draft_vocab_size` below the target vocabulary and map
-  draft rows through a strictly increasing `d2t` int32 table, which requires
-  EXL3 `head` metadata. `ergo` defaults to 8 drafts (packed 128-row target cap,
+  partial-page continuation slots. Draft checkpoints are BF16 or EXL3 `mul1`
+  with per-class bitrates in `exl3` metadata for `qkv`, `o`, `gate`, `up`,
+  `down`, and `fc`, plus optional `head`. BF16 norms and Markov heads are always
+  present, and the confidence head is optional. Full-vocabulary EXL3 drafts may
+  omit `head` and reuse the target checkpoint's output head; pruned drafts
+  require EXL3 `head` metadata and map draft rows through a strictly increasing
+  `d2t` int32 table. `ergo` defaults to 8 drafts (packed 128-row target cap,
   64-graph budget) and `ergo_parallax` defaults to 7 drafts (packed 64-row
   target cap, 64-graph budget).
 - **Split-tier `down_proj` scale clamping (`ergo_parallax`):** Default

@@ -1685,13 +1685,25 @@ class DirectWeightLoader:
         self._session.flush()
         return target
 
-    def load_tensors(self, names: Sequence[str], *, extents=None, temporary=False) -> tuple[torch.Tensor, ...]:
-        """Transfer independent weights together, returning ready GPU tensors."""
+    def load_tensors(
+        self, names: Sequence[str], *, extents=None, temporary: bool | Sequence[bool] = False
+    ) -> tuple[torch.Tensor, ...]:
+        """Transfer independent weights together, returning ready GPU tensors.
+
+        ``temporary`` may be a single flag or one flag per transferred name so
+        transient operands share the batch's single flush.
+        """
         self._require_open()
         if extents is None:
             extents = (None,) * len(names)
-        targets = tuple(self._queue_tensor(name, extent=extent, temporary=temporary)
-                        for name, extent in zip(names, extents, strict=True))
+        if isinstance(temporary, bool):
+            temporary_flags = (temporary,) * len(names)
+        else:
+            temporary_flags = tuple(temporary)
+            if len(temporary_flags) != len(names) or any(type(flag) is not bool for flag in temporary_flags):
+                raise ValueError("load_tensors temporary must be a bool or one bool per tensor name")
+        targets = tuple(self._queue_tensor(name, extent=extent, temporary=temp)
+                        for name, extent, temp in zip(names, extents, temporary_flags, strict=True))
         self._session.flush()
         return targets
 

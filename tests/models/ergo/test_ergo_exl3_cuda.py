@@ -624,12 +624,14 @@ def test_ergo_exl3_dspark_parity(tmp_path, monkeypatch) -> None:
         compiled_forwards=False,
         autotune_effort="off",
     )
-    for pruned in (False, True):
+    for pruned, include_head in ((False, True), (True, True), (False, False)):
+        label = f"pruned={pruned},head={include_head}"
         draft_snapshot = create_synthetic_exl3_dspark_checkpoint(
-            tmp_path / ("ergo-dspark-exl3-pruned" if pruned else "ergo-dspark-exl3"),
+            tmp_path / f"ergo-dspark-exl3-{'pruned' if pruned else 'full'}-{'head' if include_head else 'nohead'}",
             snapshot,
             pruned_vocab_size=512 if pruned else None,
-            seed=310 + int(pruned),
+            include_head=include_head,
+            seed=310 + 2 * int(pruned) + int(include_head),
         )
         config = PreparationConfig(
             parameters=params,
@@ -657,12 +659,12 @@ def test_ergo_exl3_dspark_parity(tmp_path, monkeypatch) -> None:
                 got = local_draft_logits[pos]
                 expected = ref_logits[pos]
                 finite = torch.isfinite(expected)
+                assert bool(torch.isfinite(got).equal(finite))
                 if pruned:
-                    assert bool(torch.isfinite(got).equal(finite))
                     assert bool(torch.isneginf(got[~finite]).all())
                     assert int(finite.sum()) == 512
                 cosine = F.cosine_similarity(got[finite], expected[finite], dim=0).item()
-                assert cosine > 0.99, f"EXL3 DSpark pruned={pruned} pos {pos} cosine {cosine}"
+                assert cosine > 0.99, f"EXL3 DSpark {label} pos {pos} cosine {cosine}"
         finally:
             prepared.close()
 
