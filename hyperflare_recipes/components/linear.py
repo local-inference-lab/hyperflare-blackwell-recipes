@@ -1441,7 +1441,7 @@ class TrellisLinearProjection:
         self.in_features = int(packed.in_features)
         self.out_features = int(packed.out_features)
         self.device = source.device
-        self.c_tmp_elements = 0
+        self.c_tmp_elements: int | None = None
         self._bound_scratch: tuple[torch.Tensor, ...] | None = None
         self._arena = workspace if isinstance(workspace, ScratchArena) else None
 
@@ -1502,10 +1502,18 @@ class TrellisLinearProjection:
 
         def _finalize():
             c_tmp_nbytes = next(
-                spec.nbytes
-                for spec in self.plan.memory_requirements().scratch
-                if spec.name == "trellis_linear.c_tmp"
+                (
+                    spec.nbytes
+                    for spec in self.plan.memory_requirements().scratch
+                    if spec.name == "trellis_linear.c_tmp"
+                ),
+                None,
             )
+            if c_tmp_nbytes is None or int(c_tmp_nbytes) <= 0 or int(c_tmp_nbytes) % 4 != 0:
+                raise ValueError(
+                    f"{name}: trellis_linear plan missing valid 4-byte-aligned "
+                    f"'trellis_linear.c_tmp' scratch spec, got {c_tmp_nbytes!r}"
+                )
             self.c_tmp_elements = int(c_tmp_nbytes) // 4
             if self.output is not None:
                 if self._arena is not None:
@@ -1538,10 +1546,14 @@ class TrellisLinearProjection:
         rhs = (self.weight if weight is None else weight).packed
         out = _resolve_projection_output(self.output, self.output_layout, output, source.device)
         if self.output is None:
+            if self.c_tmp_elements is None:
+                raise RuntimeError("functional projection requires preparation before execution")
             gemm_out = torch.empty((self.rows, self.out_features), dtype=torch.bfloat16, device=source.device)
             rot_f16 = torch.empty((self.rows, self.in_features), dtype=torch.float16, device=source.device)
             c_tmp = torch.empty((self.c_tmp_elements,), dtype=torch.float32, device=source.device)
         else:
+            if self._bound_scratch is None:
+                raise RuntimeError("projection requires preparation before execution")
             gemm_out, rot_f16, c_tmp = self._bound_scratch
         _trellis_linear_out(
             source,

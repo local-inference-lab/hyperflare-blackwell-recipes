@@ -1059,3 +1059,171 @@ def test_dspark_pruned_scratch_skips_full_vocabulary_logits() -> None:
     full = DraftScratch.allocate(full_cfg, shard, 8, 4, torch.device("cpu"))
     assert full.logits is not None and full.logits.shape == (8, 256)
     assert full.pruned_logits is None
+
+
+def test_load_ergo_exl3_wqkv_and_kv_flush_before_prepare(monkeypatch) -> None:
+    from types import SimpleNamespace
+
+    from hyperflare_recipes.recipes.ergo import exl3 as ergo_exl3
+
+    hidden, q_heads, kv_heads, dim, bits = 128, 2, 1, 128, 4
+    q_total = q_heads * dim
+    kv_total = kv_heads * dim
+    total_n = q_total + 2 * kv_total
+    tile_words = 16 * bits
+    prefix = "layers.0.attn.qkv_proj"
+    events: list[str] = []
+
+    class _FakeSession:
+        def flush(self) -> None:
+            events.append("flush")
+
+    class _FakeLoader:
+        def __init__(self) -> None:
+            self.device = torch.device("cpu")
+            self._session = _FakeSession()
+            self._sources = {
+                f"{prefix}.trellis": torch.zeros(
+                    (hidden // 16, total_n // 16, tile_words), dtype=torch.int16
+                ),
+                f"{prefix}.suh": torch.ones((hidden,), dtype=torch.float16),
+                f"{prefix}.svh": torch.ones((total_n,), dtype=torch.float16),
+                f"{prefix}.mul1": torch.tensor([0x83DCD12D], dtype=torch.int64),
+            }
+
+        def _copy(self, dst, src, *, numeric=True) -> None:
+            del dst, src, numeric
+            events.append("copy")
+
+        def load_tensors(self, names, *, temporary=None):
+            del temporary
+            return tuple(self._sources[n] for n in names)
+
+    def _fake_prepare(trellis, suh, svh, **kwargs):
+        del trellis, suh, svh, kwargs
+        events.append("prepare")
+        return SimpleNamespace(prepared=True)
+
+    monkeypatch.setattr(ergo_exl3, "prepare_trellis_linear_weight", _fake_prepare)
+    monkeypatch.setattr(ergo_exl3, "persistent_empty", lambda shape, dtype, device: torch.empty(shape, dtype=dtype, device=device))
+
+    loader = _FakeLoader()
+    ergo_exl3.load_ergo_exl3_wqkv(
+        loader,
+        prefix,
+        bits=bits,
+        hidden=hidden,
+        q_total=q_total,
+        kv_total=kv_total,
+        q0=0,
+        q1=q_heads,
+        k0=0,
+        k1=kv_heads,
+        dim=dim,
+    )
+    assert events[-2:] == ["flush", "prepare"]
+    assert events.count("copy") >= 6
+
+    events.clear()
+    ergo_exl3.load_ergo_exl3_kv_from_wqkv(
+        loader,
+        prefix,
+        bits=bits,
+        hidden=hidden,
+        q_total=q_total,
+        kv_total=kv_total,
+        k0=0,
+        k1=kv_heads,
+        dim=dim,
+    )
+    assert events[-2:] == ["flush", "prepare"]
+    assert events.count("copy") >= 4
+
+
+def test_trellis_linear_projection_unfinalized_and_c_tmp_spec_validation(monkeypatch) -> None:
+    from types import SimpleNamespace
+
+    from hyperflare_recipes.components import linear as linear_mod
+
+    finalizers: list = []
+
+    class _FakePlan:
+        def __init__(self, scratch_specs):
+            self._scratch_specs = scratch_specs
+
+        def request(self, **kwargs):
+            return kwargs
+
+        def memory_requirements(self):
+            return SimpleNamespace(scratch=self._scratch_specs)
+
+    class _FakeTrellisLinear:
+        @staticmethod
+        def query_from_weight(*args, **kwargs):
+            del args, kwargs
+            return SimpleNamespace()
+
+        def __init__(self, scratch_specs):
+            self._plan = _FakePlan(scratch_specs)
+
+        def plan(self, *args, **kwargs):
+            del args, kwargs
+            return self._plan
+
+    monkeypatch.setattr(torch.cuda, "current_device", lambda: 0)
+    monkeypatch.setattr(linear_mod, "declare", lambda session, reqs: None)
+    monkeypatch.setattr(
+        linear_mod,
+        "register_finalizer",
+        lambda session, fn, workspace=None: finalizers.append(fn),
+    )
+
+    packed = SimpleNamespace(
+        in_features=128,
+        out_features=128,
+        params_dtype=torch.float16,
+        suh=torch.ones((128,), dtype=torch.float16),
+        svh=torch.ones((128,), dtype=torch.float16),
+        scale=torch.ones((1,), dtype=torch.uint8),
+        global_scale=torch.ones((1,), dtype=torch.float32),
+    )
+    weight = SimpleNamespace(packed=packed)
+    source = torch.zeros((16, 128), dtype=torch.bfloat16)
+    output = torch.zeros((16, 128), dtype=torch.bfloat16)
+
+    def _build(name: str, scratch_specs):
+        import b12x.gemm
+
+        finalizers.clear()
+        monkeypatch.setattr(b12x.gemm, "trellis_linear", _FakeTrellisLinear(scratch_specs))
+        return linear_mod.TrellisLinearProjection(
+            session=SimpleNamespace(),
+            name=name,
+            weight=weight,
+            source=source,
+            output=output,
+        )
+
+    # Unfinalized bound projection fails closed.
+    bound = _build("proj_bound", (SimpleNamespace(name="trellis_linear.c_tmp", nbytes=64),))
+    with pytest.raises(RuntimeError, match="projection requires preparation before execution"):
+        bound(source)
+
+    # Unfinalized functional projection fails closed.
+    func = _build("proj_func", (SimpleNamespace(name="trellis_linear.c_tmp", nbytes=64),))
+    func.functional(session=SimpleNamespace())
+    assert func.c_tmp_elements is None
+    with pytest.raises(
+        RuntimeError, match="functional projection requires preparation before execution"
+    ):
+        func(source, output=output)
+
+    # Missing, zero, and misaligned c_tmp scratch specs fail with contextual ValueError.
+    for label, specs in (
+        ("missing", ()),
+        ("zero", (SimpleNamespace(name="trellis_linear.c_tmp", nbytes=0),)),
+        ("misaligned", (SimpleNamespace(name="trellis_linear.c_tmp", nbytes=6),)),
+    ):
+        _build(f"proj_{label}", specs)
+        with pytest.raises(ValueError, match=f"proj_{label}:.*trellis_linear\\.c_tmp"):
+            finalizers[-1]()

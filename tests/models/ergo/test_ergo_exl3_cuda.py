@@ -714,6 +714,32 @@ def _check_ergoq2_stages(prepared, ref: dict, prompt: torch.Tensor) -> dict[str,
     return errors
 
 
+def _assert_no_pinned_transient_attrs(prepared, *, expect_draft: bool = True) -> None:
+    """Verify neither PreparedDraft.full_logits nor PreparedMoE.routed is retained."""
+    from hyperflare_recipes.recipes.ergo.dspark import PreparedDraft
+    from hyperflare_recipes.recipes.ergo.moe import PreparedMoE
+
+    checked_draft = 0
+    checked_moe = 0
+    for res in prepared.resources:
+        if not isinstance(res, dict):
+            continue
+        for fwd in res.values():
+            draft = getattr(fwd, "draft", None)
+            if isinstance(draft, PreparedDraft):
+                checked_draft += 1
+                assert not hasattr(draft, "full_logits")
+            decoder = getattr(fwd, "decoder", None)
+            for layer in getattr(decoder, "layers", ()):
+                ff = getattr(layer, "feed_forward", None)
+                if isinstance(ff, PreparedMoE):
+                    checked_moe += 1
+                    assert not hasattr(ff, "routed")
+    assert checked_moe > 0, "expected to inspect at least one PreparedMoE"
+    if expect_draft:
+        assert checked_draft > 0, "expected to inspect at least one PreparedDraft"
+
+
 def _check_dspark_stages(
     prepared, snapshot: Path, draft_snapshot: Path, prompt: torch.Tensor, first_token: int
 ) -> dict[str, float]:
@@ -1036,14 +1062,7 @@ def test_ergo_exl3_dspark_parity(tmp_path, monkeypatch) -> None:
         )
         prepared = prepare(snapshot, config)
         try:
-            for fwd in prepared.resources:
-                if isinstance(fwd, dict):
-                    for item in fwd.values():
-                        for attr in ("layers",):
-                            for layer in getattr(item, attr, ()):
-                                moe_mod = getattr(layer, "mlp", None)
-                                if moe_mod is not None:
-                                    assert not hasattr(moe_mod, "routed")
+            _assert_no_pinned_transient_attrs(prepared, expect_draft=True)
             first_token, local_draft_logits, _ = _run_dspark_draft_and_greedy_rounds(
                 prepared, prompt, rounds=2
             )
@@ -1263,14 +1282,7 @@ def test_ergo_exl3_dspark_pruned_compiled_with_core_storage(tmp_path) -> None:
         with CoreStorage(rank=0, world=1, device=device.index) as storage:
             prepared = prepare(snapshot, config, core_storage=storage)
             try:
-                for res in prepared.resources:
-                    if isinstance(res, dict):
-                        for fwd in res.values():
-                            if isinstance(fwd, PreparedDraft):
-                                assert not hasattr(fwd, "full_logits")
-                            for layer in getattr(fwd, "layers", ()):
-                                if isinstance(getattr(layer, "mlp", None), PreparedMoE):
-                                    assert not hasattr(layer.mlp, "routed")
+                _assert_no_pinned_transient_attrs(prepared, expect_draft=True)
                 first_token, local_draft_logits, _ = _run_dspark_draft_and_greedy_rounds(
                     prepared, prompt, rounds=2
                 )

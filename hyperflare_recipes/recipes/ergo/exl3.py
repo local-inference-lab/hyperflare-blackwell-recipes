@@ -886,6 +886,7 @@ def load_ergo_exl3_wqkv(
     loader._copy(svh[:local_q], svh_src[q0 * dim : q1 * dim])
     loader._copy(svh[local_q : local_q + local_kv], svh_src[q_total + k0 * dim : q_total + k1 * dim])
     loader._copy(svh[local_q + local_kv :], svh_src[q_total + kv_total + k0 * dim : q_total + kv_total + k1 * dim])
+    loader._session.flush()
     return prepare_trellis_linear_weight(trellis, suh, svh, codebook="mul1", params_dtype=torch.float16)
 
 
@@ -932,6 +933,7 @@ def load_ergo_exl3_kv_from_wqkv(
     loader._copy(trellis[:, lkv_t:, :], trellis_src[:, v_t0:v_t1, :])
     loader._copy(svh[:local_kv], svh_src[q_total + k0 * dim : q_total + k1 * dim])
     loader._copy(svh[local_kv:], svh_src[q_total + kv_total + k0 * dim : q_total + kv_total + k1 * dim])
+    loader._session.flush()
     return prepare_trellis_linear_weight(trellis, suh, svh, codebook="mul1", params_dtype=torch.float16)
 
 
@@ -993,11 +995,7 @@ def load_ergo_exl3_experts(
 ):
     """Load routed Ergo ``ergoq-2`` EXL3 MUL1 experts natively into ``b12x`` ``TrellisWeights``."""
     from b12x.moe import fused_moe
-    from b12x.moe._shared.trellis_codebooks import (
-        trellis_half_bits,
-        trellis_tile_i16,
-        trellis_uniform_rate_byte,
-    )
+    from b12x.moe._shared.trellis_codebooks import trellis_uniform_rate_byte
     from b12x.moe.fused_moe import (
         ActivationMode,
         ActivationSpec,
@@ -1029,7 +1027,7 @@ def load_ergo_exl3_experts(
     i0_tile, i1_tile = first // 16, last // 16
 
     def _section_bytes(bits: int | float) -> int:
-        return h_tiles * 32 * trellis_half_bits(bits)
+        return h_tiles * 32 * _exl3_half_bits(bits, allowed=EXL3_EXPERT_BITS)
 
     row_bytes = sum(
         _section_bytes(up_bits[e]) + _section_bytes(down_bits[e]) for e in range(num_experts)
@@ -1044,8 +1042,8 @@ def load_ergo_exl3_experts(
     for e in range(num_experts):
         ub = up_bits[e]
         db = down_bits[e]
-        u_tile_w = trellis_tile_i16(ub)
-        d_tile_w = trellis_tile_i16(db)
+        u_tile_w = 8 * _exl3_half_bits(ub, allowed=EXL3_EXPERT_BITS)
+        d_tile_w = 8 * _exl3_half_bits(db, allowed=EXL3_EXPERT_BITS)
         u_name = f"{prefix}.up_proj.{e}"
         d_name = f"{prefix}.down_proj.{e}"
         u_src = loader._sources[f"{u_name}.trellis"]
@@ -1082,8 +1080,8 @@ def load_ergo_exl3_experts(
 
         for off in range(count):
             e = start_e + off
-            u_tile_w = trellis_tile_i16(up_bits[e])
-            d_tile_w = trellis_tile_i16(down_bits[e])
+            u_tile_w = 8 * _exl3_half_bits(up_bits[e], allowed=EXL3_EXPERT_BITS)
+            d_tile_w = 8 * _exl3_half_bits(down_bits[e], allowed=EXL3_EXPERT_BITS)
             u_name = f"{prefix}.up_proj.{e}"
             d_name = f"{prefix}.down_proj.{e}"
             b_up = torch.empty((h_tiles, 2 * slots, u_tile_w), dtype=torch.int16, device=loader.device)
@@ -1270,8 +1268,8 @@ def estimate_ergo_exl3_bytes(
         db = widths["dense"][i]
         dense += _mat_bytes(hidden, q_total + 2 * kv_total, db)
         dense += _mat_bytes(q_total, hidden, db)
-        # Layer norms, QK norms, residual scales.
-        native += (6 * hidden + 2 * int(config["head_dim"])) * 4
+        # Layer norms, QK norms, residual scales (4 norms + 2 branch/residual pairs).
+        native += (8 * hidden + 2 * int(config["head_dim"])) * 4
         if i < num_dense:
             dense += _mat_bytes(hidden, first_inter, db)
             dense += _mat_bytes(first_inter, hidden, db)
