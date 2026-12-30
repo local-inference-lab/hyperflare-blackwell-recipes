@@ -666,9 +666,12 @@ def _load_top_table(
     if total_rows > rows:
         out[rows:].zero_()
     target = out[:rows]
-    code = loader._sources[f"{name}.code"]
-    length = loader._sources[f"{name}.length"]
-    offset = loader._sources[f"{name}.offset"]
+    code, length, offset = (
+        tensor.cpu()
+        for tensor in loader.load_tensors(
+            (f"{name}.code", f"{name}.length", f"{name}.offset"), temporary=True
+        )
+    )
     if device.type == "cuda":
         raw_src = loader._sources[f"{name}.raw"]
         stream_src = loader._sources[f"{name}.stream"]
