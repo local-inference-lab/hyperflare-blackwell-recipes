@@ -194,6 +194,7 @@ def _install_boundaries(monkeypatch, checkpoint):
             uuid="CPU-construction",
             shared_memory_per_block_optin=101376,
             shared_memory_per_multiprocessor=101376,
+            total_memory=96 << 30,
         ),
         "mem_get_info": lambda *a: (96 << 30, 96 << 30),
         "memory_allocated": lambda *a: 0,
