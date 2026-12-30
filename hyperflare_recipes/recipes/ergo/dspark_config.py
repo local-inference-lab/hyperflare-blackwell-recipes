@@ -297,16 +297,15 @@ class DSparkConfig:
 
     def validate_shard(self, shard: TensorParallelShard) -> None:
         local_q, local_kv = self.local_heads(shard)
-        shard.partition(self.hidden, alignment=64)
-        shard.partition(self.intermediate, alignment=32)
+        bits = self.exl3_bits
+        shard.partition(self.hidden, alignment=128 if bits is not None else 64)
+        shard.partition(self.intermediate, alignment=128 if bits is not None else 32)
         shard.padded_partition(self.raw["vocab_size"], alignment=64)
-        if self.exl3_bits is not None:
-            shard.partition(self.hidden, alignment=128)
-            shard.partition(self.intermediate, alignment=128)
+        if bits is not None:
             if (local_q * self.head_dim) % 128 or (local_kv * self.head_dim) % 128:
                 raise ValueError(
                     f"Ergo EXL3 DSpark requires 128-aligned local Q ({local_q * self.head_dim}) "
                     f"and KV ({local_kv * self.head_dim}) widths"
                 )
-            if self.has_pruned_vocab or "head" in self.exl3_bits:
+            if self.has_pruned_vocab or "head" in bits:
                 shard.partition(self.draft_vocab_size, alignment=128)

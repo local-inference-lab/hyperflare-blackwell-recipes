@@ -209,7 +209,7 @@ class DraftScratch:
     output: torch.Tensor
     mlp: MLPScratch
     local_logits: torch.Tensor
-    logits: torch.Tensor
+    logits: torch.Tensor | None
     pruned_logits: torch.Tensor | None = None
 
     @classmethod
@@ -243,7 +243,7 @@ class DraftScratch:
             output=empty(tokens, hidden),
             mlp=MLPScratch.allocate(tokens, hidden, local_inter, device),
             local_logits=empty(tokens, local_vocab),
-            logits=empty(tokens, config.vocabulary),
+            logits=None if d.has_pruned_vocab else empty(tokens, config.vocabulary),
             pruned_logits=None if pruned_shape is None else empty(*pruned_shape),
         )
 
@@ -513,8 +513,12 @@ class PreparedDraft:
         self.head_hidden_shape = (self.batch, block, config.hidden)
         self.local_logit_shape = tuple(scratch.local_logits.shape)
         self.local_logit_dtype = scratch.local_logits.dtype
-        self.logit_shape = self.local_logit_shape if vocabulary_parallel else tuple(scratch.logits.shape)
-        self.logit_dtype = self.local_logit_dtype if vocabulary_parallel else scratch.logits.dtype
+        if vocabulary_parallel:
+            self.logit_shape = self.local_logit_shape
+            self.logit_dtype = self.local_logit_dtype
+        else:
+            self.logit_shape = (int(scratch.hidden.shape[0]), int(weights.config.vocabulary))
+            self.logit_dtype = self.local_logit_dtype
 
         self.embedding = PreparedShardedEmbedding(
             weights.embedding,

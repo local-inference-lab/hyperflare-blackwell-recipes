@@ -16,6 +16,7 @@ from ignition.preparation.persistent import (
     allocated_tensor_bytes,
     persistent_copy,
     persistent_empty,
+    persistent_zeros,
 )
 from ignition.preparation.rebuild_manifest import weight_container
 from ignition.preparation.tensor_metadata import record_numeric_tensor
@@ -79,6 +80,24 @@ class LayerWeights:
     post_ffn_residual_coef: torch.Tensor
 
 
+def _load_bf16_head_rows(loader, device, *, v0: int, v1: int, width: int) -> torch.Tensor:
+    """Load a row-sharded BF16 LM head, zeroing ranks whose vocabulary slice is empty."""
+    if width <= 0 or v0 < 0:
+        raise ValueError(f"head: invalid padded geometry width={width}, v0={v0}")
+    if v1 <= v0:
+        head = persistent_zeros((width, loader.config.hidden), dtype=torch.bfloat16, device=device)
+        record_numeric_tensor(head)
+        return head
+    head_src = loader._sources["output.weight"]
+    if head_src.dtype != torch.bfloat16 or head_src.shape != (loader.config.vocabulary, loader.config.hidden):
+        raise ValueError("Ergo output.weight must be BF16 [vocab_size, hidden_size]")
+    head = persistent_empty((width, loader.config.hidden), dtype=torch.bfloat16, device=device)
+    loader._copy(head[: v1 - v0], head_src[v0:v1])
+    loader._session.flush()
+    head[v1 - v0 :].zero_()
+    return head
+
+
 @weight_container(("embedding", "norm", "head", "layers", "draft", "steering"))
 @dataclass(frozen=True)
 class ModelWeights:
@@ -119,13 +138,7 @@ class ModelWeights:
             if config.expert_quantization == "exl3":
                 head = load_ergo_exl3_head(loader, device, v0=v0, v1=v1, width=width)
             else:
-                head_src = loader._sources["output.weight"]
-                if head_src.dtype != torch.bfloat16 or head_src.shape != (config.vocabulary, config.hidden):
-                    raise ValueError("Ergo output.weight must be BF16 [vocab_size, hidden_size]")
-                head = persistent_empty((width, config.hidden), dtype=torch.bfloat16, device=device)
-                loader._copy(head[: v1 - v0], head_src[v0:v1])
-                loader._session.flush()
-                head[v1 - v0 :].zero_()
+                head = _load_bf16_head_rows(loader, device, v0=v0, v1=v1, width=width)
             layers = tuple(loader.load_layer(i) for i in range(config.layers))
         draft = None
         if draft_snapshot is not None:

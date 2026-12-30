@@ -101,7 +101,7 @@ class PreparationConfig(BasePreparationConfig):
     minimum_pages: int = 8
     draft_checkpoint: str | None = None
     draft_is_embedded: bool = False
-    draft_allow_hub_fallback: bool = True
+    draft_allow_hub_fallback: bool | None = None
 
     @property
     def kv_cache_dtype(self) -> str:
@@ -182,6 +182,8 @@ class PreparationConfig(BasePreparationConfig):
             raise ValueError("snapshot budget must be positive and headroom nonnegative")
         if self.draft_checkpoint is not None and self.parameters.speculation is None:
             raise ValueError("draft_checkpoint requires enabled speculation")
+        if self.draft_allow_hub_fallback is not None and type(self.draft_allow_hub_fallback) is not bool:
+            raise TypeError("draft_allow_hub_fallback must be None or bool")
         if self.mtp_only and (
             not self.drafting
             or max(self.speculative_widths, default=1) <= 1
@@ -262,6 +264,10 @@ def prepare_rank(snapshot, config: PreparationConfig, *, rank=0, group=None, pro
         from hyperflare_recipes.components.draft_snapshot import resolve_draft_snapshot
         from .dspark_config import DRAFT_DIRECTORY, DSPARK_ALLOW_PATTERNS, DSPARK_REPOSITORY, DSPARK_REVISION
 
+        if config.draft_allow_hub_fallback is not None:
+            allow_hub_fallback = config.draft_allow_hub_fallback
+        else:
+            allow_hub_fallback = config.draft_checkpoint is None or config.draft_is_embedded
         draft_snapshot = resolve_draft_snapshot(
             config.draft_checkpoint,
             repository=DSPARK_REPOSITORY,
@@ -272,7 +278,7 @@ def prepare_rank(snapshot, config: PreparationConfig, *, rank=0, group=None, pro
             allow_sharded=True,
             local_subdir=snapshot / DRAFT_DIRECTORY,
             expect_local_subdir=config.draft_is_embedded,
-            allow_hub_fallback=(config.draft_allow_hub_fallback and config.parameters.draft_checkpoint is None),
+            allow_hub_fallback=allow_hub_fallback,
         ).resolve()
     weights = ModelWeights.load(
         manifest,

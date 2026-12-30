@@ -603,7 +603,13 @@ def _qwen3_rotate_half(values: torch.Tensor, positions: torch.Tensor, theta: flo
     return values * cos + torch.cat((-right, left), dim=-1) * sin
 
 
-def _draft_matrix_weight(draft_tensors: dict[str, torch.Tensor], draft_cfg, prefix: str) -> torch.Tensor:
+def _draft_matrix_weight(
+    draft_tensors: dict[str, torch.Tensor],
+    draft_cfg,
+    prefix: str,
+    *,
+    cache=None,
+) -> torch.Tensor:
     if draft_cfg.exl3_bits is None:
         return draft_tensors[f"{prefix}.weight"]
     from hyperflare_recipes.components.exl3_mul1 import dequantize_mul1_linear
@@ -614,22 +620,55 @@ def _draft_matrix_weight(draft_tensors: dict[str, torch.Tensor], draft_cfg, pref
         draft_tensors[f"{prefix}.svh"],
         mul1=draft_tensors[f"{prefix}.mul1"],
         name=prefix,
+        cache=cache,
     )
 
 
 def _draft_attention_weights(
-    draft_tensors: dict[str, torch.Tensor], draft_cfg, prefix: str
-) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+    draft_tensors: dict[str, torch.Tensor],
+    draft_cfg,
+    prefix: str,
+    *,
+    cache=None,
+    include_qkv: bool = False,
+) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor | None]:
     if draft_cfg.exl3_bits is None:
-        return (
-            draft_tensors[f"{prefix}.self_attn.q_proj.weight"],
-            draft_tensors[f"{prefix}.self_attn.k_proj.weight"],
-            draft_tensors[f"{prefix}.self_attn.v_proj.weight"],
-        )
+        wq = draft_tensors[f"{prefix}.self_attn.q_proj.weight"]
+        wk = draft_tensors[f"{prefix}.self_attn.k_proj.weight"]
+        wv = draft_tensors[f"{prefix}.self_attn.v_proj.weight"]
+        combined = torch.cat((wq, wk, wv), dim=0) if include_qkv else None
+        return wq, wk, wv, combined
     q_width = draft_cfg.heads * draft_cfg.head_dim
     kv_width = draft_cfg.kv_heads * draft_cfg.head_dim
-    qkv = _draft_matrix_weight(draft_tensors, draft_cfg, f"{prefix}.self_attn.qkv_proj")
-    return tuple(segment.contiguous() for segment in qkv.split((q_width, kv_width, kv_width), dim=0))
+    qkv = _draft_matrix_weight(draft_tensors, draft_cfg, f"{prefix}.self_attn.qkv_proj", cache=cache)
+    wq, wk, wv = (segment.contiguous() for segment in qkv.split((q_width, kv_width, kv_width), dim=0))
+    return wq, wk, wv, qkv if include_qkv else None
+
+
+def _draft_attention(
+    q: torch.Tensor,
+    all_k: torch.Tensor,
+    all_v: torch.Tensor,
+    attn_mask: torch.Tensor,
+    *,
+    backend: str,
+    blk_len: int,
+    q_heads: int,
+    head_dim: int,
+) -> torch.Tensor:
+    q_heads_first = q.transpose(0, 1).unsqueeze(0)
+    k_heads_first = all_k.transpose(0, 1).unsqueeze(0)
+    v_heads_first = all_v.transpose(0, 1).unsqueeze(0)
+    if backend == "sdpa":
+        attended = F.scaled_dot_product_attention(
+            q_heads_first, k_heads_first, v_heads_first, attn_mask=attn_mask
+        ).squeeze(0)
+    else:
+        scores = torch.matmul(q_heads_first, k_heads_first.transpose(-2, -1)) * (head_dim**-0.5)
+        scores = scores + attn_mask[0, 0].to(scores.dtype)
+        probs = torch.softmax(scores, dim=-1, dtype=torch.float32).to(q_heads_first.dtype)
+        attended = torch.matmul(probs, v_heads_first).squeeze(0)
+    return attended.transpose(0, 1).reshape(blk_len, q_heads * head_dim)
 
 
 @torch.no_grad()
@@ -640,17 +679,32 @@ def dspark_reference_forward(
     block_ids,
     *,
     device: str | torch.device = "cpu",
-) -> dict[str, torch.Tensor]:
-    """Canonical PyTorch reference for Amazon-FMR/Ergo-dspark conditioned on target context taps."""
+    attn_backend: str = "sdpa",
+    return_stages: bool = False,
+) -> dict[str, object]:
+    """Canonical PyTorch reference for Amazon-FMR/Ergo-dspark conditioned on target context taps.
+
+    ``attn_backend`` selects ``"sdpa"`` or ``"eager"`` attention math to calibrate
+    canonical backend spread. When ``return_stages`` is true, the returned mapping
+    also contains per-layer draft stage tensors for isolation checks.
+    """
     from safetensors.torch import load_file
 
     from hyperflare_recipes.recipes.ergo.dspark_config import DSparkConfig
 
+    if attn_backend not in ("sdpa", "eager"):
+        raise ValueError(f"unsupported draft attention backend: {attn_backend!r}")
     target_snapshot = Path(target_snapshot)
     draft_snapshot = Path(draft_snapshot)
     device = torch.device(device)
     target_cfg = ModelConfig.load(target_snapshot)
     draft_cfg = DSparkConfig.load(draft_snapshot, target_cfg)
+    if draft_cfg.exl3_bits is not None:
+        from hyperflare_recipes.components.exl3_mul1 import Exl3DequantCache
+
+        dequant_cache = Exl3DequantCache()
+    else:
+        dequant_cache = None
 
     ctx_ids = torch.as_tensor(context_ids, dtype=torch.long, device=device)
     blk_ids = torch.as_tensor(block_ids, dtype=torch.long, device=device)
@@ -662,18 +716,26 @@ def dspark_reference_forward(
 
     target_reader = _CheckpointReader(target_snapshot, device)
     draft_tensors = {k: v.to(device) for k, v in load_file(str(draft_snapshot / "model.safetensors")).items()}
+    stages: dict[str, object] | None = {"layers": []} if return_stages else None
 
     ctx_len = ctx_ids.numel()
     blk_len = blk_ids.numel()
     ctx_positions = torch.arange(ctx_len, dtype=torch.long, device=device)
     blk_positions = torch.arange(ctx_len, ctx_len + blk_len, dtype=torch.long, device=device)
 
-    projected = F.linear(auxiliary, _draft_matrix_weight(draft_tensors, draft_cfg, "fc"))
+    fc_weight = _draft_matrix_weight(draft_tensors, draft_cfg, "fc", cache=dequant_cache)
+    projected = F.linear(auxiliary, fc_weight)
     context_hidden = _rms_norm(projected, draft_tensors["hidden_norm.weight"], draft_cfg.eps, out_dtype=torch.bfloat16)
+    if stages is not None:
+        stages["projected"] = projected
+        stages["context_hidden"] = context_hidden
+        stages["fc_weight"] = fc_weight
 
     unique, inverse = blk_ids.unique(sorted=True, return_inverse=True)
     unique_embeds = torch.stack([target_reader.read("tok_embeddings.weight", int(tok)).to(torch.bfloat16) for tok in unique.tolist()])
     hidden = unique_embeds[inverse]
+    if stages is not None:
+        stages["embedding"] = hidden
 
     q_heads = draft_cfg.heads
     kv_heads = draft_cfg.kv_heads
@@ -688,8 +750,12 @@ def dspark_reference_forward(
 
     for layer in range(draft_cfg.layers):
         prefix = f"layers.{layer}"
+        layer_input = hidden
         normed = _rms_norm(hidden, draft_tensors[f"{prefix}.input_layernorm.weight"], draft_cfg.eps, out_dtype=torch.bfloat16)
-        wq, wk, wv = _draft_attention_weights(draft_tensors, draft_cfg, prefix)
+        wq, wk, wv, full_qkv = _draft_attention_weights(
+            draft_tensors, draft_cfg, prefix, cache=dequant_cache, include_qkv=stages is not None
+        )
+        qkv_proj = F.linear(normed, full_qkv) if stages is not None else None
 
         ctx_k = F.linear(context_hidden, wk).view(ctx_len, kv_heads, head_dim)
         ctx_v = F.linear(context_hidden, wv).view(ctx_len, kv_heads, head_dim)
@@ -710,24 +776,65 @@ def dspark_reference_forward(
             all_k = all_k.repeat_interleave(groups, dim=1)
             all_v = all_v.repeat_interleave(groups, dim=1)
 
-        attended = F.scaled_dot_product_attention(
-            q.transpose(0, 1).unsqueeze(0),
-            all_k.transpose(0, 1).unsqueeze(0),
-            all_v.transpose(0, 1).unsqueeze(0),
-            attn_mask=attn_mask,
-        ).squeeze(0).transpose(0, 1).reshape(blk_len, q_heads * head_dim)
-        attn_out = F.linear(attended, _draft_matrix_weight(draft_tensors, draft_cfg, f"{prefix}.self_attn.o_proj"))
+        attended = _draft_attention(
+            q,
+            all_k,
+            all_v,
+            attn_mask,
+            backend=attn_backend,
+            blk_len=blk_len,
+            q_heads=q_heads,
+            head_dim=head_dim,
+        )
+        output_weight = _draft_matrix_weight(
+            draft_tensors, draft_cfg, f"{prefix}.self_attn.o_proj", cache=dequant_cache
+        )
+        attn_out = F.linear(attended, output_weight)
         hidden = hidden + attn_out
+        after_attn = hidden
 
         mlp_in = _rms_norm(hidden, draft_tensors[f"{prefix}.post_attention_layernorm.weight"], draft_cfg.eps, out_dtype=torch.bfloat16)
-        gate = F.linear(mlp_in, _draft_matrix_weight(draft_tensors, draft_cfg, f"{prefix}.mlp.gate_proj"))
-        up = F.linear(mlp_in, _draft_matrix_weight(draft_tensors, draft_cfg, f"{prefix}.mlp.up_proj"))
-        mlp_out = F.linear((F.silu(gate.float()) * up.float()).to(torch.bfloat16), _draft_matrix_weight(draft_tensors, draft_cfg, f"{prefix}.mlp.down_proj"))
+        gate_weight = _draft_matrix_weight(
+            draft_tensors, draft_cfg, f"{prefix}.mlp.gate_proj", cache=dequant_cache
+        )
+        up_weight = _draft_matrix_weight(
+            draft_tensors, draft_cfg, f"{prefix}.mlp.up_proj", cache=dequant_cache
+        )
+        down_weight = _draft_matrix_weight(
+            draft_tensors, draft_cfg, f"{prefix}.mlp.down_proj", cache=dequant_cache
+        )
+        gate = F.linear(mlp_in, gate_weight)
+        up = F.linear(mlp_in, up_weight)
+        mlp_out = F.linear((F.silu(gate.float()) * up.float()).to(torch.bfloat16), down_weight)
         hidden = hidden + mlp_out
+        if stages is not None:
+            stages["layers"].append(
+                {
+                    "input": layer_input,
+                    "input_normed": normed,
+                    "qkv_proj_weight": full_qkv,
+                    "qkv_proj": qkv_proj,
+                    "q": q,
+                    "k": k,
+                    "v": v,
+                    "attended": attended,
+                    "o_proj_weight": output_weight,
+                    "attn_out": attn_out,
+                    "after_attn": after_attn,
+                    "mlp_in": mlp_in,
+                    "gate_weight": gate_weight,
+                    "up_weight": up_weight,
+                    "down_weight": down_weight,
+                    "gate": gate,
+                    "up": up,
+                    "mlp_out": mlp_out,
+                    "output": hidden,
+                }
+            )
 
     head_hidden = _rms_norm(hidden, draft_tensors["norm.weight"], draft_cfg.eps, out_dtype=torch.bfloat16)
     if draft_cfg.exl3_bits is not None and "head" in draft_cfg.exl3_bits:
-        head_weight = _draft_matrix_weight(draft_tensors, draft_cfg, "draft_head")
+        head_weight = _draft_matrix_weight(draft_tensors, draft_cfg, "draft_head", cache=dequant_cache)
     else:
         head_weight = target_reader.read("output.weight").to(torch.bfloat16)
     draft_logits = F.linear(head_hidden, head_weight)
@@ -741,7 +848,12 @@ def dspark_reference_forward(
         base_logits[:, d2t] = draft_logits
     else:
         base_logits = draft_logits
-    return {"base_logits": base_logits, "head_hidden": head_hidden}
+    result: dict[str, object] = {"base_logits": base_logits, "head_hidden": head_hidden}
+    if stages is not None:
+        stages["head_hidden"] = head_hidden
+        stages["draft_head_weight"] = head_weight
+        result["stages"] = stages
+    return result
 
 
 def create_synthetic_dspark_checkpoint(

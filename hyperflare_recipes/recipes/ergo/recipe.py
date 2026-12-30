@@ -126,7 +126,7 @@ def prepare(
     if plan.speculation is not None:
         from hyperflare_recipes.components.draft_snapshot import has_draft_checkpoint_files
 
-        override = getattr(plan.parameters, "draft_checkpoint", None)
+        override = plan.parameters.draft_checkpoint
         local_draft = Path(snapshot) / DRAFT_DIRECTORY
         if override is not None:
             draft_checkpoint = str(Path(override).expanduser().resolve())

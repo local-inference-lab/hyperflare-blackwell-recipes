@@ -369,6 +369,7 @@ def test_ergo_prepare_rank_resolves_peer_draft_checkpoint(tmp_path, monkeypatch,
         hosts=("spark-0", "spark-1"),
         draft_checkpoint=str(rank0_link),
         draft_is_embedded=(case in ("peer_local_subdir", "peer_embedded_missing")),
+        draft_allow_hub_fallback=True if case == "peer_download" else None,
     )
     if case == "peer_embedded_missing":
         with pytest.raises(FileNotFoundError, match="embedded draft checkpoint"):
@@ -406,3 +407,40 @@ def test_ergo_prepare_rank_resolves_peer_draft_checkpoint(tmp_path, monkeypatch,
     else:
         assert seen_draft[0] == rank0_real.resolve()
         assert downloads == []
+
+
+def test_ergo_direct_config_explicit_draft_peer_fails_fast_without_hub(tmp_path, monkeypatch):
+    from types import SimpleNamespace
+    from ignition.parameters import SpeculationParameters
+    from hyperflare_recipes.recipes.ergo import bootstrap as ergo_bootstrap
+
+    downloads = []
+    monkeypatch.setattr(
+        "huggingface_hub.snapshot_download",
+        lambda repo, **kw: downloads.append((repo, kw)) or str(tmp_path / "hub"),
+    )
+    monkeypatch.setattr(torch.cuda, "set_device", lambda _d: None)
+    monkeypatch.setattr(
+        ergo_bootstrap,
+        "inspect_indexed_checkpoint",
+        lambda _p: SimpleNamespace(shards=()),
+    )
+    model_snapshot = tmp_path / "model"
+    model_snapshot.mkdir()
+    missing_draft = tmp_path / "missing_draft"
+    missing_draft.mkdir()
+    params = replace(
+        ergo_bootstrap._default_parameters(),
+        speculation=SpeculationParameters(draft_tokens=3),
+    )
+    config = ergo_bootstrap.PreparationConfig(
+        parameters=params,
+        devices=(0, 0),
+        hosts=("spark-0", "spark-1"),
+        draft_checkpoint=str(missing_draft),
+        draft_is_embedded=False,
+    )
+    assert config.draft_allow_hub_fallback is None
+    with pytest.raises(FileNotFoundError, match="refusing to fall back"):
+        ergo_bootstrap.prepare_rank(model_snapshot, config, rank=1, group=object())
+    assert downloads == []

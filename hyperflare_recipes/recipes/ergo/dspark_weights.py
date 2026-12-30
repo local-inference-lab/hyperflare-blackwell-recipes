@@ -313,7 +313,12 @@ class DraftWeights:
         progress=None,
     ) -> DraftWeights:
         from ignition.preparation.persistent import persistent_copy
-        from .exl3 import load_ergo_exl3_kv_from_wqkv, load_ergo_exl3_linear, load_ergo_exl3_wqkv
+        from .exl3 import (
+            _load_wqkv_shared_inputs,
+            load_ergo_exl3_kv_from_wqkv,
+            load_ergo_exl3_linear,
+            load_ergo_exl3_wqkv,
+        )
 
         d = config.draft
         bits = d.exl3_bits
@@ -360,6 +365,13 @@ class DraftWeights:
             for index in range(d.layers):
                 prefix = f"layers.{index}"
                 qkv_prefix = f"{prefix}.self_attn.qkv_proj"
+                qkv_tile_words, qkv_suh = _load_wqkv_shared_inputs(
+                    loader,
+                    qkv_prefix,
+                    bits=bits["qkv"],
+                    hidden=hidden,
+                    total_n=q_total + 2 * kv_total,
+                )
                 qkv = load_ergo_exl3_wqkv(
                     loader,
                     qkv_prefix,
@@ -372,6 +384,8 @@ class DraftWeights:
                     k0=kv_h0,
                     k1=kv_h1,
                     dim=d.head_dim,
+                    validated_tile_words=qkv_tile_words,
+                    suh=qkv_suh,
                 )
                 context_kv_layers.append(
                     load_ergo_exl3_kv_from_wqkv(
@@ -384,6 +398,8 @@ class DraftWeights:
                         k0=kv_h0,
                         k1=kv_h1,
                         dim=d.head_dim,
+                        validated_tile_words=qkv_tile_words,
+                        suh=qkv_suh,
                     )
                 )
                 output = load_ergo_exl3_linear(

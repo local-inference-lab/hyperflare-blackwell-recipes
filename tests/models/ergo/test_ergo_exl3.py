@@ -913,3 +913,149 @@ def test_ergo_roce_gather_bytes_guards_pruned_vocab() -> None:
 
     src = inspect.getsource(bootstrap.prepare_rank)
     assert "config.drafting and weights.config.draft.has_pruned_vocab" in src
+
+
+class _FakeHeadLoader:
+    def __init__(self, sources, *, vocabulary: int = 100, hidden: int = 256, device=None):
+        from types import SimpleNamespace
+
+        self._sources = sources
+        self.config = SimpleNamespace(vocabulary=vocabulary, hidden=hidden)
+        self.device = torch.device("cpu") if device is None else torch.device(device)
+        self._session = SimpleNamespace(flush=lambda: None)
+
+    def load_tensors(self, names, *, extents=None, temporary=True):
+        del temporary
+        outputs = []
+        for index, name in enumerate(names):
+            tensor = self._sources[name]
+            extent = None if extents is None else extents[index]
+            if extent is not None:
+                tensor = tensor[extent]
+            outputs.append(tensor.contiguous().to(self.device))
+        return tuple(outputs)
+
+    def _copy(self, dst, src, *, numeric=True):
+        del numeric
+        dst.copy_(src)
+
+
+def test_load_ergo_exl3_padded_head_empty_and_partial_ranks() -> None:
+    from hyperflare_recipes.recipes.ergo.exl3 import _load_top_table, load_ergo_exl3_head
+    from hyperflare_recipes.recipes.ergo.weights import _load_bf16_head_rows
+
+    vocab, hidden, width = 100, 256, 64
+    gen = torch.Generator(device="cpu").manual_seed(2026)
+    head = (torch.randn((vocab, hidden), generator=gen) * 0.5).bfloat16()
+    code, length, offset, raw, stream = _encode_exact_exponents(head)
+    exl3_sources = {
+        "head.code": code,
+        "head.length": length,
+        "head.offset": offset,
+        "head.raw": raw,
+        "head.stream": stream,
+        "output.weight": head,
+    }
+    loader = _FakeHeadLoader(exl3_sources, vocabulary=vocab, hidden=hidden)
+    cpu = torch.device("cpu")
+
+    # Rank 2 of TP4 starts past the unaligned vocabulary and must be fully zeroed.
+    empty = load_ergo_exl3_head(loader, cpu, v0=128, v1=100, width=width)
+    assert empty.shape == (width, hidden) and empty.dtype == torch.bfloat16
+    assert not empty.count_nonzero()
+
+    # Rank 1 has 36 live rows followed by 28 zero-padded rows.
+    partial = load_ergo_exl3_head(loader, cpu, v0=64, v1=100, width=width)
+    assert partial.shape == (width, hidden)
+    assert torch.equal(partial[:36].contiguous().view(torch.uint8), head[64:100].contiguous().view(torch.uint8))
+    assert not partial[36:].count_nonzero()
+
+    # Exact zero-row range and inverted range handling.
+    zero = _load_top_table(
+        loader, "head", cpu, start_row=0, stop_row=0, col_start=0, col_stop=hidden, pad_rows=width
+    )
+    assert zero.shape == (width, hidden) and not zero.count_nonzero()
+    with pytest.raises(ValueError, match="invalid row range"):
+        _load_top_table(
+            loader, "head", cpu, start_row=100, stop_row=64, col_start=0, col_stop=hidden, pad_rows=width
+        )
+
+    # Non-EXL3 fallback and EXL3 fallback without head.raw share the same empty-rank behavior.
+    bf16_loader = _FakeHeadLoader({"output.weight": head}, vocabulary=vocab, hidden=hidden)
+    bf16_empty = _load_bf16_head_rows(bf16_loader, cpu, v0=128, v1=100, width=width)
+    assert bf16_empty.shape == (width, hidden) and not bf16_empty.count_nonzero()
+    bf16_partial = _load_bf16_head_rows(bf16_loader, cpu, v0=64, v1=100, width=width)
+    assert torch.equal(bf16_partial[:36], head[64:100])
+    assert not bf16_partial[36:].count_nonzero()
+    fallback_empty = load_ergo_exl3_head(bf16_loader, cpu, v0=128, v1=100, width=width)
+    assert fallback_empty.shape == (width, hidden) and not fallback_empty.count_nonzero()
+    fallback_partial = load_ergo_exl3_head(bf16_loader, cpu, v0=64, v1=100, width=width)
+    assert torch.equal(fallback_partial[:36], head[64:100])
+    assert not fallback_partial[36:].count_nonzero()
+
+
+def test_dspark_pruned_scratch_skips_full_vocabulary_logits() -> None:
+    from types import SimpleNamespace
+
+    from hyperflare_recipes.recipes.ergo.dspark import DraftScratch
+    from hyperflare_recipes.recipes.ergo.dspark_config import DSparkConfig
+
+    target = SimpleNamespace(hidden=256, vocabulary=256, layers=2)
+    raw = {
+        "architectures": ["DSparkDraftModel"],
+        "model_type": "qwen3",
+        "hidden_act": "silu",
+        "attention_bias": False,
+        "tie_word_embeddings": False,
+        "hidden_size": 256,
+        "intermediate_size": 512,
+        "num_hidden_layers": 2,
+        "num_attention_heads": 2,
+        "num_key_value_heads": 1,
+        "head_dim": 128,
+        "vocab_size": 256,
+        "draft_vocab_size": 128,
+        "num_target_layers": 2,
+        "block_size": 4,
+        "sliding_window": 128,
+        "use_sliding_window": True,
+        "layer_types": ["sliding_attention"] * 2,
+        "markov_rank": 64,
+        "markov_head_type": "vanilla",
+        "rms_norm_eps": 1e-12,
+        "rope_theta": 1000000,
+        "rope_parameters": {"rope_type": "default", "rope_theta": 1000000},
+        "dflash_config": {
+            "attention_mode": "gqa",
+            "projector_type": "dspark",
+            "markov_head_type": "vanilla",
+            "markov_rank": 64,
+            "mask_token_id": 4,
+            "target_layer_ids": [0, 1],
+        },
+        "exl3": {"qkv": 4, "o": 4, "gate": 4, "up": 4, "down": 4, "fc": 6, "head": 4},
+    }
+    draft = DSparkConfig.from_dict(raw, target)
+    config = SimpleNamespace(
+        draft=draft,
+        hidden=256,
+        vocabulary=256,
+        vocabulary_partition=lambda _shard: (0, 256, 256),
+    )
+    shard = TensorParallelShard(0, 1)
+    pruned = DraftScratch.allocate(config, shard, 8, 4, torch.device("cpu"))
+    assert pruned.logits is None
+    assert pruned.pruned_logits is not None and pruned.pruned_logits.shape == (8, 128)
+    trimmed = pruned.rows(4, 4)
+    assert trimmed.logits is None
+    assert trimmed.pruned_logits is not None and trimmed.pruned_logits.shape == (4, 128)
+
+    full_cfg = SimpleNamespace(
+        draft=DSparkConfig.from_dict(dict(raw, draft_vocab_size=256), target),
+        hidden=256,
+        vocabulary=256,
+        vocabulary_partition=lambda _shard: (0, 256, 256),
+    )
+    full = DraftScratch.allocate(full_cfg, shard, 8, 4, torch.device("cpu"))
+    assert full.logits is not None and full.logits.shape == (8, 256)
+    assert full.pruned_logits is None

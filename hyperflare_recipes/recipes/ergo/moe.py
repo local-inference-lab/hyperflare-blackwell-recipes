@@ -366,8 +366,7 @@ class PreparedMoE(torch.nn.Module):
 
         route_width = top_k * hidden
         raw_reduce_2d = raw_routes_ex[:reduce_chunk].view(reduce_chunk, route_width)
-        routed_ex = example("routed_out", (tokens, hidden))
-        routed_slice_ex = routed_ex[:reduce_chunk]
+        routed_slice_ex = example("routed_out", (reduce_chunk, hidden))
         use_rs = False
         if shard.world_size > 1 and reduce_chunk >= 64 and reduce_chunk % shard.world_size == 0:
             local_reduce_chunk = reduce_chunk // shard.world_size

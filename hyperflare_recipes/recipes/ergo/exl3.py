@@ -7,6 +7,7 @@ from __future__ import annotations
 
 from collections.abc import Mapping
 from dataclasses import dataclass
+from functools import cache
 import json
 from pathlib import Path
 from typing import Any
@@ -27,7 +28,7 @@ from hyperflare_recipes.components.weights import (
     prepare_experts_weights,
     prepare_trellis_linear_weight,
 )
-from ignition.preparation.persistent import persistent_empty
+from ignition.preparation.persistent import persistent_empty, persistent_zeros
 from ignition.preparation.tensor_metadata import record_numeric_tensor
 
 __all__ = [
@@ -487,6 +488,7 @@ def decode_exact_exponents_cpu(
     )
 
 
+@cache
 def _get_triton_decode_kernel():
     import triton
     import triton.language as tl
@@ -649,21 +651,24 @@ def _load_top_table(
 ) -> torch.Tensor:
     width = 4 if name == "embedding" else 2
     out_dtype = torch.float32 if width == 4 else torch.bfloat16
+    if stop_row < start_row:
+        raise ValueError(f"{name}: invalid row range [{start_row}, {stop_row})")
     rows = stop_row - start_row
     cols = col_stop - col_start
     total_rows = rows if pad_rows is None else int(pad_rows)
     if total_rows < rows:
         raise ValueError(f"{name}: padded rows {total_rows} < active rows {rows}")
+    if rows == 0:
+        out = persistent_zeros((total_rows, cols), dtype=out_dtype, device=device)
+        record_numeric_tensor(out)
+        return out
     out = persistent_empty((total_rows, cols), dtype=out_dtype, device=device)
     if total_rows > rows:
         out[rows:].zero_()
     target = out[:rows]
-    code, length, offset = (
-        tensor.cpu()
-        for tensor in loader.load_tensors(
-            (f"{name}.code", f"{name}.length", f"{name}.offset"), temporary=True
-        )
-    )
+    code = loader._sources[f"{name}.code"]
+    length = loader._sources[f"{name}.length"]
+    offset = loader._sources[f"{name}.offset"]
     if device.type == "cuda":
         raw_src = loader._sources[f"{name}.raw"]
         stream_src = loader._sources[f"{name}.stream"]
@@ -768,6 +773,12 @@ def load_ergo_exl3_embedding(loader, device: torch.device, *, h0: int, h1: int) 
 
 def load_ergo_exl3_head(loader, device: torch.device, *, v0: int, v1: int, width: int) -> torch.Tensor:
     """Load row-sharded BF16 Ergo LM head from ``exact_exponents_v1`` or pre-expanded fallback."""
+    if width <= 0 or v0 < 0:
+        raise ValueError(f"head: invalid padded geometry width={width}, v0={v0}")
+    if v1 <= v0:
+        head = persistent_zeros((width, loader.config.hidden), dtype=torch.bfloat16, device=device)
+        record_numeric_tensor(head)
+        return head
     if "head.raw" in loader._sources:
         return _load_top_table(
             loader,
@@ -779,14 +790,9 @@ def load_ergo_exl3_head(loader, device: torch.device, *, v0: int, v1: int, width
             col_stop=loader.config.hidden,
             pad_rows=width,
         )
-    head_src = loader._sources["output.weight"]
-    if head_src.dtype != torch.bfloat16 or head_src.shape != (loader.config.vocabulary, loader.config.hidden):
-        raise ValueError("Ergo output.weight must be BF16 [vocab_size, hidden_size]")
-    head = persistent_empty((width, loader.config.hidden), dtype=torch.bfloat16, device=device)
-    loader._copy(head[: v1 - v0], head_src[v0:v1])
-    loader._session.flush()
-    head[v1 - v0 :].zero_()
-    return head
+    from .weights import _load_bf16_head_rows
+
+    return _load_bf16_head_rows(loader, device, v0=v0, v1=v1, width=width)
 
 
 def _validate_exl3_matrix_meta(loader, prefix: str, *, bits: int | float, in_features: int, out_features: int) -> int:
@@ -807,6 +813,27 @@ def _validate_exl3_matrix_meta(loader, prefix: str, *, bits: int | float, in_fea
     return tile_words
 
 
+def _load_wqkv_shared_inputs(
+    loader,
+    prefix: str,
+    *,
+    bits: int | float,
+    hidden: int,
+    total_n: int,
+    validated_tile_words: int | None = None,
+    suh: torch.Tensor | None = None,
+) -> tuple[int, torch.Tensor]:
+    """Validate packed QKV trellis metadata once and load its shared ``suh``/sentinel."""
+    if validated_tile_words is None:
+        validated_tile_words = _validate_exl3_matrix_meta(
+            loader, prefix, bits=bits, in_features=hidden, out_features=total_n
+        )
+    if suh is None:
+        suh, mul1 = loader.load_tensors((f"{prefix}.suh", f"{prefix}.mul1"), temporary=(False, True))
+        validate_mul1_sentinel(mul1, name=f"{prefix}.mul1")
+    return validated_tile_words, suh
+
+
 def load_ergo_exl3_wqkv(
     loader,
     prefix: str,
@@ -820,11 +847,19 @@ def load_ergo_exl3_wqkv(
     k0: int,
     k1: int,
     dim: int,
+    validated_tile_words: int | None = None,
+    suh: torch.Tensor | None = None,
 ):
     """Load TP-sliced QKV EXL3 matrix natively with zero transpose or dequantization."""
     total_n = q_total + 2 * kv_total
-    tile_words = _validate_exl3_matrix_meta(
-        loader, prefix, bits=bits, in_features=hidden, out_features=total_n
+    tile_words, suh = _load_wqkv_shared_inputs(
+        loader,
+        prefix,
+        bits=bits,
+        hidden=hidden,
+        total_n=total_n,
+        validated_tile_words=validated_tile_words,
+        suh=suh,
     )
     local_q = (q1 - q0) * dim
     local_kv = (k1 - k0) * dim
@@ -848,8 +883,6 @@ def load_ergo_exl3_wqkv(
     loader._copy(svh[:local_q], svh_src[q0 * dim : q1 * dim])
     loader._copy(svh[local_q : local_q + local_kv], svh_src[q_total + k0 * dim : q_total + k1 * dim])
     loader._copy(svh[local_q + local_kv :], svh_src[q_total + kv_total + k0 * dim : q_total + kv_total + k1 * dim])
-    suh, mul1 = loader.load_tensors((f"{prefix}.suh", f"{prefix}.mul1"), temporary=(False, True))
-    validate_mul1_sentinel(mul1, name=f"{prefix}.mul1")
     return prepare_trellis_linear_weight(trellis, suh, svh, codebook="mul1", params_dtype=torch.float16)
 
 
@@ -864,11 +897,19 @@ def load_ergo_exl3_kv_from_wqkv(
     k0: int,
     k1: int,
     dim: int,
+    validated_tile_words: int | None = None,
+    suh: torch.Tensor | None = None,
 ):
     """Extract TP-sliced K+V rows from a packed EXL3 QKV matrix into a TrellisLinearWeight."""
     total_n = q_total + 2 * kv_total
-    tile_words = _validate_exl3_matrix_meta(
-        loader, prefix, bits=bits, in_features=hidden, out_features=total_n
+    tile_words, suh = _load_wqkv_shared_inputs(
+        loader,
+        prefix,
+        bits=bits,
+        hidden=hidden,
+        total_n=total_n,
+        validated_tile_words=validated_tile_words,
+        suh=suh,
     )
     local_kv = (k1 - k0) * dim
     local_n = 2 * local_kv
@@ -888,8 +929,6 @@ def load_ergo_exl3_kv_from_wqkv(
     loader._copy(trellis[:, lkv_t:, :], trellis_src[:, v_t0:v_t1, :])
     loader._copy(svh[:local_kv], svh_src[q_total + k0 * dim : q_total + k1 * dim])
     loader._copy(svh[local_kv:], svh_src[q_total + kv_total + k0 * dim : q_total + kv_total + k1 * dim])
-    suh, mul1 = loader.load_tensors((f"{prefix}.suh", f"{prefix}.mul1"), temporary=(False, True))
-    validate_mul1_sentinel(mul1, name=f"{prefix}.mul1")
     return prepare_trellis_linear_weight(trellis, suh, svh, codebook="mul1", params_dtype=torch.float16)
 
 

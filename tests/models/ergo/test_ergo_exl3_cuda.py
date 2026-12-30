@@ -98,6 +98,55 @@ def test_exact_exponents_cuda_bit_exact_and_corrupt_detection() -> None:
         decode_exact_exponents_cuda(2, code, length, offset, raw, bad_stream, out_bad)
 
 
+def test_ergo_exl3_padded_vocab_head_unaligned_cuda() -> None:
+    from types import SimpleNamespace
+
+    from hyperflare_recipes.recipes.ergo.exl3 import load_ergo_exl3_head
+
+    device = _device()
+    vocab, hidden, width = 100, 256, 64
+    gen = torch.Generator(device="cpu").manual_seed(2027)
+    head = (torch.randn((vocab, hidden), generator=gen) * 0.5).bfloat16()
+    code, length, offset, raw, stream = _encode_exact_exponents(head)
+
+    class _FakeLoader:
+        _sources = {
+            "head.code": code,
+            "head.length": length,
+            "head.offset": offset,
+            "head.raw": raw,
+            "head.stream": stream,
+        }
+        device = torch.device("cuda", torch.cuda.current_device())
+        config = SimpleNamespace(vocabulary=vocab, hidden=hidden)
+
+        def load_tensors(self, names, *, extents=None, temporary=True):
+            del temporary
+            outputs = []
+            for index, name in enumerate(names):
+                tensor = self._sources[name]
+                extent = None if extents is None else extents[index]
+                if extent is not None:
+                    tensor = tensor[extent]
+                outputs.append(tensor.contiguous().to(self.device))
+            return tuple(outputs)
+
+    loader = _FakeLoader()
+    empty = load_ergo_exl3_head(loader, device, v0=128, v1=100, width=width)
+    torch.cuda.synchronize(device)
+    assert empty.shape == (width, hidden) and empty.dtype == torch.bfloat16 and empty.device == device
+    assert not empty.count_nonzero()
+
+    partial = load_ergo_exl3_head(loader, device, v0=64, v1=100, width=width)
+    torch.cuda.synchronize(device)
+    assert partial.shape == (width, hidden)
+    assert torch.equal(
+        partial[:36].cpu().contiguous().view(torch.uint8),
+        head[64:100].contiguous().view(torch.uint8),
+    )
+    assert not partial[36:].count_nonzero()
+
+
 @pytest.mark.parametrize("k,n,bits,m", [(512, 256, 6, 16), (512, 512, 5, 32)])
 def test_trellis_linear_projection_parity_compile_cudagraph_and_transient(
     core_storage, k: int, n: int, bits: int, m: int
@@ -375,9 +424,18 @@ def _rms_norm(x: torch.Tensor, w: torch.Tensor, eps: float) -> torch.Tensor:
     return xf * torch.rsqrt((xf * xf).mean(dim=-1, keepdim=True) + eps) * w.float()
 
 
-def _ergoq2_reference_forward(ref: dict, ids: torch.Tensor, device: torch.device) -> torch.Tensor:
+def _ergoq2_reference_forward(
+    ref: dict,
+    ids: torch.Tensor,
+    device: torch.device,
+    *,
+    attn_backend: str = "eager",
+    return_stages: bool = False,
+):
     from hyperflare_recipes.recipes.ergo.residual import residual_coefficients
 
+    if attn_backend not in ("eager", "sdpa"):
+        raise ValueError(f"unsupported reference attention backend: {attn_backend!r}")
     cfg = ref["config"]
     eps = float(cfg["rms_norm_eps"])
     hidden = cfg["hidden_size"]
@@ -405,10 +463,12 @@ def _ergoq2_reference_forward(ref: dict, ids: torch.Tensor, device: torch.device
             dq["dns"] = [_dq(mat) for mat in lref["dns"]]
         dq_layers.append(dq)
 
+    stages: dict[str, object] | None = {"layers": []} if return_stages else None
     h = _rms_norm(x, ref["layers"][0]["attn_norm"].to(device), eps).bfloat16().float()
     for i, lref in enumerate(ref["layers"]):
         layer_dq = dq_layers[i]
         is_local = (i + 1) % cfg["global_attention_every_n_layers"] != 0
+        layer_stage = {"attn_input": h, "dq": layer_dq} if stages is not None else None
         qkv = h @ layer_dq["wqkv"].T
         q, k, v = qkv.split((qh * hd, kvh * hd, kvh * hd), dim=-1)
         q = _rms_norm(q.view(t_len, qh, hd), lref["q_norm"].to(device), eps).bfloat16().float()
@@ -423,15 +483,33 @@ def _ergoq2_reference_forward(ref: dict, ids: torch.Tensor, device: torch.device
                 ten[..., 1::2] = e1 * cs + e0 * sn
         k_exp = k.repeat_interleave(qh // kvh, dim=1)
         v_exp = v.repeat_interleave(qh // kvh, dim=1)
-        scores = torch.einsum("thd,shd->hts", q, k_exp) / (hd**0.5)
         idx = torch.arange(t_len, device=device)
         diff = idx[:, None] - idx[None, :]
         mask = diff < 0
         if is_local:
             mask = mask | (diff >= cfg["local_attention_window"])
-        scores = scores.masked_fill(mask[None], float("-inf"))
-        attn = torch.softmax(scores, dim=-1)
-        ctx = torch.einsum("hts,shd->thd", attn, v_exp).reshape(t_len, qh * hd).bfloat16().float()
+        if attn_backend == "sdpa":
+            bias = torch.zeros((t_len, t_len), dtype=torch.float32, device=device).masked_fill(
+                mask, float("-inf")
+            )
+            ctx = (
+                F.scaled_dot_product_attention(
+                    q.transpose(0, 1).unsqueeze(0),
+                    k_exp.transpose(0, 1).unsqueeze(0),
+                    v_exp.transpose(0, 1).unsqueeze(0),
+                    attn_mask=bias,
+                )
+                .squeeze(0)
+                .transpose(0, 1)
+                .reshape(t_len, qh * hd)
+                .bfloat16()
+                .float()
+            )
+        else:
+            scores = torch.einsum("thd,shd->hts", q, k_exp) / (hd**0.5)
+            scores = scores.masked_fill(mask[None], float("-inf"))
+            attn = torch.softmax(scores, dim=-1)
+            ctx = torch.einsum("hts,shd->thd", attn, v_exp).reshape(t_len, qh * hd).bfloat16().float()
         ao = (ctx @ layer_dq["wo"].T).bfloat16().float()
 
         bc, rc = residual_coefficients(lref["post_attn_res"].to(device))
@@ -439,8 +517,12 @@ def _ergoq2_reference_forward(ref: dict, ids: torch.Tensor, device: torch.device
         b = _rms_norm(x, lref["ffn_norm"].to(device), eps).bfloat16().float()
 
         if i == 0:
-            z = F.relu(b @ layer_dq["up"].T).bfloat16().float()
+            up_raw = b @ layer_dq["up"].T
+            z = F.relu(up_raw).bfloat16().float()
             fo = ((z * z) @ layer_dq["down"].T).bfloat16().float()
+            if layer_stage is not None:
+                layer_stage["dense_up"] = up_raw
+                layer_stage["dense_out"] = fo
         else:
             logits = b @ lref["gate"].to(device).float()
             probs = torch.sigmoid(logits)
@@ -458,9 +540,25 @@ def _ergoq2_reference_forward(ref: dict, ids: torch.Tensor, device: torch.device
                     y = _rms_norm(y, eon[e], eps).bfloat16().float()
                     routed[tok] += y * top_w[tok, r]
             sz = F.relu(b @ layer_dq["sup"].T).bfloat16().float()
-            so = ((sz * sz) @ layer_dq["sdn"].T).bfloat16().float()
-            so = _rms_norm(so, lref["son"].to(device), eps).bfloat16().float()
+            shared_raw = ((sz * sz) @ layer_dq["sdn"].T).bfloat16().float()
+            so = _rms_norm(shared_raw, lref["son"].to(device), eps).bfloat16().float()
             fo = (routed.bfloat16().float() + so).bfloat16().float()
+            if layer_stage is not None:
+                layer_stage["routed"] = routed
+                layer_stage["shared"] = shared_raw
+                layer_stage["fo"] = fo
+
+        if layer_stage is not None:
+            layer_stage.update(
+                qkv=qkv,
+                q=q,
+                k=k,
+                v=v,
+                attended=ctx,
+                attn_out=ao,
+                ffn_input=b,
+            )
+            stages["layers"].append(layer_stage)
 
         bc, rc = residual_coefficients(lref["post_ffn_res"].to(device))
         x = bc * _rms_norm(fo, lref["post_ffn_norm"].to(device), eps) + rc * x
@@ -468,7 +566,264 @@ def _ergoq2_reference_forward(ref: dict, ids: torch.Tensor, device: torch.device
             h = _rms_norm(x, ref["layers"][i + 1]["attn_norm"].to(device), eps).bfloat16().float()
 
     final = _rms_norm(x, ref["norm"].to(device), eps).bfloat16().float()
-    return final @ ref["head"].to(device).float().T
+    logits = final @ ref["head"].to(device).float().T
+    if return_stages:
+        return logits, stages
+    return logits
+
+
+def _relative_l2(actual: torch.Tensor, expected: torch.Tensor) -> float:
+    actual_f = actual.float()
+    expected_f = expected.float()
+    return float((actual_f - expected_f).norm() / expected_f.norm().clamp_min(1e-12))
+
+
+def _packed_trellis_i16(weight) -> torch.Tensor:
+    packed = weight.packed
+    return packed.trellis.view(torch.int16).reshape(
+        packed.in_features // 16, packed.out_features // 16, -1
+    )
+
+
+def _check_ergoq2_stages(prepared, ref: dict, prompt: torch.Tensor) -> dict[str, float]:
+    """Compare isolated EXL3 dequant, projections, attention, and MoE stages against the FP32 reference."""
+    from hyperflare_recipes.components.exl3_mul1 import Exl3DequantCache
+    from hyperflare_recipes.components.paged_batch import Metadata
+    from hyperflare_recipes.components.window_attention import stage_windows
+    from hyperflare_recipes.recipes.ergo.pool import KV_DTYPE, PAGE_TOKENS
+
+    device = _device()
+    forwards = next(r for r in prepared.resources if isinstance(r, dict) and "prefill128" in r)
+    decoder = forwards["prefill128"].decoder
+    weights = decoder.weights
+    prefix_len = 128
+    _, stages = _ergoq2_reference_forward(
+        ref, prompt[:prefix_len], device, return_stages=True
+    )
+    pages = torch.tensor([[0, 1, 2, 3]], dtype=torch.int32, device=device)
+    metadata = Metadata.allocate(prefix_len, 1, 4, device, samples=1)
+    metadata.set(
+        starts=torch.tensor([0], dtype=torch.int64, device=device),
+        lengths=torch.tensor([prefix_len], dtype=torch.int32, device=device),
+        state_rows=torch.tensor([0], dtype=torch.int64, device=device),
+        pages=pages,
+        tokens=prompt[:prefix_len].to(device=device, dtype=torch.int64).view(1, prefix_len),
+        live_rows=torch.tensor([1], dtype=torch.int32, device=device),
+    )
+    errors: dict[str, float] = {}
+    cache = Exl3DequantCache()
+
+    def compare(name: str, actual: torch.Tensor, expected: torch.Tensor) -> None:
+        value = _relative_l2(actual, expected)
+        errors[name] = value
+        assert value < 0.03, f"ergoq-2 stage {name} relative_l2 {value}"
+
+    def check_dequant(name: str, weight, expected: torch.Tensor) -> None:
+        got = dequantize_mul1_linear(
+            _packed_trellis_i16(weight), weight.packed.suh, weight.packed.svh, cache=cache
+        )
+        compare(name, got, expected)
+
+    for index, ref_layer in enumerate(stages["layers"]):
+        layer = decoder.layers[index]
+        dq = ref_layer["dq"]
+        check_dequant(f"layer{index}.wqkv_dequant", weights.layers[index].attention.wqkv, dq["wqkv"])
+        check_dequant(f"layer{index}.wo_dequant", weights.layers[index].attention.wo, dq["wo"])
+        feed_forward = weights.layers[index].feed_forward
+        if index == 0:
+            check_dequant(f"layer{index}.up_dequant", feed_forward.up, dq["up"])
+            check_dequant(f"layer{index}.down_dequant", feed_forward.down, dq["down"])
+        else:
+            check_dequant(f"layer{index}.shared_up_dequant", feed_forward.shared_up, dq["sup"])
+            check_dequant(f"layer{index}.shared_down_dequant", feed_forward.shared_down, dq["sdn"])
+
+        attn_in = ref_layer["attn_input"].to(device).bfloat16().contiguous()
+        qkv = layer.attention.qkv_proj(attn_in)
+        compare(f"layer{index}.qkv_proj", qkv, ref_layer["qkv"])
+        q, k, v = layer.attention.qk_norm_rope(qkv, metadata.positions)
+        compare(f"layer{index}.q", q, ref_layer["q"])
+        compare(f"layer{index}.k", k, ref_layer["k"])
+        compare(f"layer{index}.v", v, ref_layer["v"])
+
+        attention_impl = layer.attention
+        geometry = attention_impl.geometry
+        if geometry.window < 0:
+            columns = (metadata.positions.clamp_min(0) // PAGE_TOKENS).clamp(
+                max=metadata.token_page_table.shape[1] - 1
+            )
+            rows = torch.arange(metadata.positions.numel(), device=device)
+            page_ids = metadata.token_page_table[rows, columns]
+            slots = torch.where(
+                (metadata.positions >= 0) & (page_ids >= 0),
+                page_ids.long() * PAGE_TOKENS + metadata.positions.remainder(PAGE_TOKENS),
+                -1,
+            )
+            lengths = torch.where(metadata.lengths > 0, (metadata.starts + metadata.lengths).int(), 0)
+            attention_impl.writer(k, v, slots)
+            attended = attention_impl.attention(
+                q,
+                page_table=metadata.page_table,
+                cache_seqlens=lengths,
+                cu_seqlens_q=metadata.query_start_loc,
+            )
+        else:
+            window_key = torch.empty(attention_impl.window_pages_shape, dtype=KV_DTYPE, device=device)
+            window_value = torch.empty(attention_impl.window_pages_shape, dtype=KV_DTYPE, device=device)
+            stage_windows(attention_impl.key_cache, k, window_key, metadata)
+            stage_windows(attention_impl.value_cache, v, window_value, metadata)
+            lengths = torch.where(
+                metadata.lengths > 0,
+                metadata.starts.clamp(max=geometry.window).int() + metadata.lengths,
+                0,
+            )
+            attended = attention_impl.attention(
+                q,
+                k_cache=window_key,
+                v_cache=window_value,
+                cache_seqlens=lengths,
+                cu_seqlens_q=metadata.query_start_loc,
+            )
+        attended_flat = attended.reshape(prefix_len, -1).contiguous()
+        compare(f"layer{index}.attention", attended_flat, ref_layer["attended"])
+        o_out = attention_impl.o_proj(
+            attended_flat.reshape(prefix_len, attention_impl.heads * attention_impl.dim)
+        )
+        compare(f"layer{index}.attn_out", attention_impl.reduce(o_out), ref_layer["attn_out"])
+
+        ffn_in = ref_layer["ffn_input"].to(device).bfloat16().contiguous()
+        if index == 0:
+            dense_mlp = layer.feed_forward.mlp
+            compare(f"layer{index}.dense_up", dense_mlp.up_projection(ffn_in), ref_layer["dense_up"])
+            compare(f"layer{index}.dense_out", layer.feed_forward(ffn_in), ref_layer["dense_out"])
+        else:
+            moe = layer.feed_forward
+            live = torch.tensor([prefix_len], dtype=torch.int32, device=device)
+            routes, partial_routes, shared_partial = moe._run_local(
+                ffn_in, overlap=None, launch_order=None, live=live
+            )
+            routed = moe._reduce_and_finalize(partial_routes, routes.weights, routes.ids, live, None)
+            shared = moe.shared_reduce(shared_partial)
+            compare(f"layer{index}.routed_moe", routed, ref_layer["routed"])
+            compare(f"layer{index}.shared_moe", shared, ref_layer["shared"])
+    return errors
+
+
+def _check_dspark_stages(
+    prepared, snapshot: Path, draft_snapshot: Path, prompt: torch.Tensor, first_token: int
+) -> dict[str, float]:
+    """Compare isolated EXL3 DSpark projections, attention, and MLP stages against the FP32 reference."""
+    from hyperflare_recipes.components.exl3_mul1 import Exl3DequantCache
+    from hyperflare_recipes.components.paged_batch import Metadata
+    from hyperflare_recipes.recipes.ergo.dspark import PreparedDraft, rotate_half
+    from hyperflare_recipes.reference.ergo import dspark_reference_forward
+
+    device = _device()
+    forwards = next(
+        r for r in prepared.resources if isinstance(r, dict) and "speculative1x5-tokens5" in r
+    )
+    spec_forward = forwards["speculative1x5-tokens5"]
+    draft = spec_forward.draft
+    assert isinstance(draft, PreparedDraft)
+    draft_weights = forwards["prefill128"].decoder.weights.draft
+    assert draft_weights is not None
+    context_len = int(prompt.numel())
+    block_ids = torch.tensor([[first_token, 4, 4, 4]], dtype=torch.int64, device=device)
+    draft_metadata = Metadata.pack(
+        torch.tensor([context_len], dtype=torch.int64, device=device),
+        torch.tensor([4], dtype=torch.int32, device=device),
+        torch.tensor([1], dtype=torch.int32, device=device),
+        prepared.buffers["page_tables"][:1],
+        block_ids,
+        torch.tensor([1], dtype=torch.int32, device=device),
+        token_capacity=4,
+        sample_count=4,
+    )
+    ref = dspark_reference_forward(
+        snapshot,
+        draft_snapshot,
+        prompt,
+        [first_token, 4, 4, 4],
+        device="cuda",
+        return_stages=True,
+    )
+    stages = ref["stages"]
+    errors: dict[str, float] = {}
+    cache = Exl3DequantCache()
+
+    def compare(name: str, actual: torch.Tensor, expected: torch.Tensor) -> None:
+        value = _relative_l2(actual, expected)
+        errors[name] = value
+        assert value < 0.03, f"EXL3 DSpark stage {name} relative_l2 {value}"
+
+    def check_dequant(name: str, weight, expected: torch.Tensor) -> None:
+        got = dequantize_mul1_linear(
+            _packed_trellis_i16(weight), weight.packed.suh, weight.packed.svh, cache=cache
+        )
+        compare(name, got, expected)
+
+    hidden_size = int(draft_weights.layers[0].qkv.packed.in_features)
+    q_total = int(draft_weights.layers[0].output.packed.in_features)
+    for slot, projection in enumerate(draft_weights.projection):
+        expected = stages["fc_weight"][:, slot * hidden_size : (slot + 1) * hidden_size]
+        check_dequant(f"projection{slot}_dequant", projection, expected)
+    if draft_weights.draft_head is not None:
+        check_dequant("draft_head_dequant", draft_weights.draft_head, stages["draft_head_weight"])
+
+    embedding = draft.embedding(
+        token_ids=draft_metadata.token_ids, num_rows=draft_metadata.live_counts[:1]
+    ).to(torch.bfloat16)
+    compare("embedding", embedding, stages["embedding"])
+    for index, layer in enumerate(draft.layers):
+        ref_layer = stages["layers"][index]
+        layer_weights = draft_weights.layers[index]
+        check_dequant(f"layer{index}.qkv_dequant", layer_weights.qkv, ref_layer["qkv_proj_weight"])
+        check_dequant(
+            f"layer{index}.context_kv_dequant",
+            draft_weights.context_kv[index],
+            ref_layer["qkv_proj_weight"][q_total:],
+        )
+        check_dequant(f"layer{index}.o_proj_dequant", layer_weights.output, ref_layer["o_proj_weight"])
+        check_dequant(f"layer{index}.gate_dequant", layer_weights.mlp.gate, ref_layer["gate_weight"])
+        check_dequant(f"layer{index}.up_dequant", layer_weights.mlp.up, ref_layer["up_weight"])
+        check_dequant(f"layer{index}.down_dequant", layer_weights.mlp.down, ref_layer["down_weight"])
+
+        layer_input = ref_layer["input"].to(device).bfloat16().contiguous()
+        normed = ref_layer["input_normed"].to(device).bfloat16().contiguous()
+        qkv = layer.attention.qkv(normed)
+        compare(f"layer{index}.qkv_proj", qkv, ref_layer["qkv_proj"])
+        query_shape = layer.attention.query_shape
+        key_shape = layer.attention.key_shape
+        q_width = query_shape[1] * query_shape[2]
+        kv_width = key_shape[1] * key_shape[2]
+        q, k, v = qkv.split((q_width, kv_width, kv_width), dim=-1)
+        head_dim = layer.attention.head_dim
+        q = layer.attention.q_norm(q.contiguous().view(-1, head_dim)).view(query_shape)
+        k = layer.attention.k_norm(k.contiguous().view(-1, head_dim)).view(key_shape)
+        q = rotate_half(q, draft_metadata.positions, layer.attention.inverse)
+        k = rotate_half(k, draft_metadata.positions, layer.attention.inverse)
+        v = v.contiguous().view(key_shape)
+        compare(f"layer{index}.q", q, ref_layer["q"])
+        compare(f"layer{index}.k", k, ref_layer["k"])
+        compare(f"layer{index}.v", v, ref_layer["v"])
+        compare(f"layer{index}.attention", layer.attention(normed, draft_metadata), ref_layer["attn_out"])
+
+        mlp_in = ref_layer["mlp_in"].to(device).bfloat16().contiguous()
+        gate = layer.gate_proj(mlp_in)
+        up = layer.up_proj(mlp_in)
+        compare(f"layer{index}.gate_proj", gate, ref_layer["gate"])
+        compare(f"layer{index}.up_proj", up, ref_layer["up"])
+        mlp_out = layer.down_proj(torch.nn.functional.silu(gate) * up)
+        compare(f"layer{index}.mlp", layer.mlp_reduce(mlp_out), ref_layer["mlp_out"])
+        compare(f"layer{index}.output", layer(layer_input, draft_metadata), ref_layer["output"])
+    return errors
+
+
+def _dspark_reference_spread(ref_sdpa: dict, ref_eager: dict) -> float:
+    sdpa = ref_sdpa["base_logits"].float()
+    eager = ref_eager["base_logits"].float()
+    finite = torch.isfinite(sdpa) & torch.isfinite(eager)
+    assert bool(torch.isfinite(sdpa).equal(torch.isfinite(eager)))
+    return float((sdpa[finite] - eager[finite]).norm() / eager[finite].norm().clamp_min(1e-12))
 
 
 def test_prepared_ungated_mlp_relu2_overflow_matches_fp32_reference() -> None:
@@ -571,17 +926,36 @@ def test_ergo_exl3_end_to_end_prefill_decode_parity(core_storage, monkeypatch, t
     prepared = prepare(snapshot, config, core_storage=core_storage)
     try:
         prompt = torch.randint(12, 240, (134,), dtype=torch.int64)
-        ref_logits = _ergoq2_reference_forward(ref, prompt, _device()).cpu()
+        device = _device()
+        ref_eager = _ergoq2_reference_forward(ref, prompt, device)
+        ref_sdpa = _ergoq2_reference_forward(ref, prompt, device, attn_backend="sdpa")
+        spread = _relative_l2(ref_sdpa, ref_eager)
+        ref_logits = ref_eager.cpu()
 
         got_prefill, got_decode = _run_prefill_and_decode(prepared, prompt)
-        cos_prefill = F.cosine_similarity(got_prefill, ref_logits[127].float(), dim=0).item()
-        assert cos_prefill > 0.99, f"ergoq-2 prefill cosine {cos_prefill}"
+        stage_errors = _check_ergoq2_stages(prepared, ref, prompt)
+        prefill_relative = _relative_l2(got_prefill, ref_logits[127].float())
+        prefill_cos = F.cosine_similarity(got_prefill, ref_logits[127].float(), dim=0).item()
+        metrics = {
+            "canonical_backend_relative_l2": spread,
+            "maximum_stage_relative_l2": max(stage_errors.values()),
+            "prefill_relative_l2": prefill_relative,
+            "prefill_cosine": prefill_cos,
+            "stage_errors": stage_errors,
+        }
+        print(f"ergo_exl3_parity={json.dumps(metrics)}")
+        assert prefill_relative < spread + 0.03, metrics
+        assert prefill_cos > 0.99, metrics
 
         for offset in range(got_decode.shape[0]):
-            cos_step = F.cosine_similarity(
+            step_relative = _relative_l2(got_decode[offset], ref_logits[128 + offset].float())
+            step_cos = F.cosine_similarity(
                 got_decode[offset], ref_logits[128 + offset].float(), dim=0
             ).item()
-            assert cos_step > 0.985, f"ergoq-2 decode step {128 + offset} cosine {cos_step}"
+            metrics[f"decode{128 + offset}_relative_l2"] = step_relative
+            metrics[f"decode{128 + offset}_cosine"] = step_cos
+            assert step_relative < spread + 0.03, metrics
+            assert step_cos > 0.99, metrics
     finally:
         prepared.close()
 
@@ -668,15 +1042,34 @@ def test_ergo_exl3_dspark_parity(tmp_path, monkeypatch) -> None:
                 prepared, prompt, rounds=2
             )
             mask_token = 4
+            block_tokens = [first_token, mask_token, mask_token, mask_token]
             ref = dspark_reference_forward(
                 snapshot,
                 draft_snapshot,
                 prompt,
-                [first_token, mask_token, mask_token, mask_token],
+                block_tokens,
                 device="cuda",
+            )
+            ref_eager = dspark_reference_forward(
+                snapshot,
+                draft_snapshot,
+                prompt,
+                block_tokens,
+                device="cuda",
+                attn_backend="eager",
+            )
+            spread = _dspark_reference_spread(ref, ref_eager)
+            stage_errors = _check_dspark_stages(
+                prepared, snapshot, draft_snapshot, prompt, first_token
             )
             ref_logits = ref["base_logits"].float().cpu()
             assert local_draft_logits.shape == ref_logits.shape
+            metrics = {
+                "variant": label,
+                "canonical_backend_relative_l2": spread,
+                "maximum_stage_relative_l2": max(stage_errors.values()),
+                "stage_errors": stage_errors,
+            }
             for pos in range(4):
                 got = local_draft_logits[pos]
                 expected = ref_logits[pos]
@@ -685,8 +1078,13 @@ def test_ergo_exl3_dspark_parity(tmp_path, monkeypatch) -> None:
                 if pruned:
                     assert bool(torch.isneginf(got[~finite]).all())
                     assert int(finite.sum()) == 512
+                relative = _relative_l2(got[finite], expected[finite])
                 cosine = F.cosine_similarity(got[finite], expected[finite], dim=0).item()
-                assert cosine > 0.99, f"EXL3 DSpark {label} pos {pos} cosine {cosine}"
+                metrics[f"pos{pos}_relative_l2"] = relative
+                metrics[f"pos{pos}_cosine"] = cosine
+                assert relative < spread + 0.03, metrics
+                assert cosine > 0.99, metrics
+            print(f"ergo_exl3_dspark={json.dumps(metrics)}")
         finally:
             prepared.close()
 
@@ -746,17 +1144,35 @@ def test_ergo_exl3_compiled_forwards_end_to_end_parity(tmp_path) -> None:
             prepared = prepare(snapshot, config, core_storage=storage)
             try:
                 prompt = torch.randint(12, 240, (134,), dtype=torch.int64)
-                ref_logits = _ergoq2_reference_forward(ref, prompt, device).cpu()
+                ref_eager = _ergoq2_reference_forward(ref, prompt, device)
+                ref_sdpa = _ergoq2_reference_forward(ref, prompt, device, attn_backend="sdpa")
+                spread = _relative_l2(ref_sdpa, ref_eager)
+                ref_logits = ref_eager.cpu()
 
                 got_prefill, got_decode = _run_prefill_and_decode(prepared, prompt)
-                cos_prefill = F.cosine_similarity(got_prefill, ref_logits[127].float(), dim=0).item()
-                assert cos_prefill > 0.99, f"ergoq-2 AOT prefill cosine {cos_prefill}"
+                stage_errors = _check_ergoq2_stages(prepared, ref, prompt)
+                prefill_relative = _relative_l2(got_prefill, ref_logits[127].float())
+                prefill_cos = F.cosine_similarity(got_prefill, ref_logits[127].float(), dim=0).item()
+                metrics = {
+                    "canonical_backend_relative_l2": spread,
+                    "maximum_stage_relative_l2": max(stage_errors.values()),
+                    "prefill_relative_l2": prefill_relative,
+                    "prefill_cosine": prefill_cos,
+                    "stage_errors": stage_errors,
+                }
+                print(f"ergo_exl3_aot_parity={json.dumps(metrics)}")
+                assert prefill_relative < spread + 0.03, metrics
+                assert prefill_cos > 0.99, metrics
 
                 for offset in range(got_decode.shape[0]):
-                    cos_step = F.cosine_similarity(
+                    step_relative = _relative_l2(got_decode[offset], ref_logits[128 + offset].float())
+                    step_cos = F.cosine_similarity(
                         got_decode[offset], ref_logits[128 + offset].float(), dim=0
                     ).item()
-                    assert cos_step > 0.985, f"ergoq-2 AOT decode step {128 + offset} cosine {cos_step}"
+                    metrics[f"decode{128 + offset}_relative_l2"] = step_relative
+                    metrics[f"decode{128 + offset}_cosine"] = step_cos
+                    assert step_relative < spread + 0.03, metrics
+                    assert step_cos > 0.99, metrics
             finally:
                 prepared.close()
     finally:
@@ -852,14 +1268,32 @@ def test_ergo_exl3_dspark_pruned_compiled_with_core_storage(tmp_path) -> None:
                 first_token, local_draft_logits, _ = _run_dspark_draft_and_greedy_rounds(
                     prepared, prompt, rounds=2
                 )
+                block_tokens = [first_token, 4, 4, 4]
                 ref = dspark_reference_forward(
                     snapshot,
                     draft_snapshot,
                     prompt,
-                    [first_token, 4, 4, 4],
+                    block_tokens,
                     device="cuda",
                 )
+                ref_eager = dspark_reference_forward(
+                    snapshot,
+                    draft_snapshot,
+                    prompt,
+                    block_tokens,
+                    device="cuda",
+                    attn_backend="eager",
+                )
+                spread = _dspark_reference_spread(ref, ref_eager)
+                stage_errors = _check_dspark_stages(
+                    prepared, snapshot, draft_snapshot, prompt, first_token
+                )
                 ref_logits = ref["base_logits"].float().cpu()
+                metrics = {
+                    "canonical_backend_relative_l2": spread,
+                    "maximum_stage_relative_l2": max(stage_errors.values()),
+                    "stage_errors": stage_errors,
+                }
                 for pos in range(4):
                     got = local_draft_logits[pos]
                     expected = ref_logits[pos]
@@ -867,8 +1301,13 @@ def test_ergo_exl3_dspark_pruned_compiled_with_core_storage(tmp_path) -> None:
                     assert bool(torch.isfinite(got).equal(finite))
                     assert bool(torch.isneginf(got[~finite]).all())
                     assert int(finite.sum()) == 512
+                    relative = _relative_l2(got[finite], expected[finite])
                     cosine = F.cosine_similarity(got[finite], expected[finite], dim=0).item()
-                    assert cosine > 0.99, f"AOT pruned EXL3 DSpark pos {pos} cosine {cosine}"
+                    metrics[f"pos{pos}_relative_l2"] = relative
+                    metrics[f"pos{pos}_cosine"] = cosine
+                    assert relative < spread + 0.03, metrics
+                    assert cosine > 0.99, metrics
+                print(f"ergo_exl3_dspark_aot={json.dumps(metrics)}")
             finally:
                 prepared.close()
     finally:
