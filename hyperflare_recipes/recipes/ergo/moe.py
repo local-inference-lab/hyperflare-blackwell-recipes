@@ -150,11 +150,9 @@ MOE_REDUCE_CHUNK_TOKENS = 512
 
 
 def _moe_chunk_sizes(tokens: int) -> tuple[int, int]:
-    """Return (expert_chunk, reduce_chunk) token counts dividing ``tokens``."""
-    expert_chunk = tokens if tokens <= MOE_EXPERT_CHUNK_TOKENS else math.gcd(tokens, MOE_EXPERT_CHUNK_TOKENS)
-    reduce_chunk = (
-        expert_chunk if expert_chunk <= MOE_REDUCE_CHUNK_TOKENS else math.gcd(expert_chunk, MOE_REDUCE_CHUNK_TOKENS)
-    )
+    """Return (expert_chunk, reduce_chunk) caps, supporting a masked final partial chunk."""
+    expert_chunk = min(tokens, MOE_EXPERT_CHUNK_TOKENS)
+    reduce_chunk = min(expert_chunk, MOE_REDUCE_CHUNK_TOKENS)
     return expert_chunk, reduce_chunk
 
 
@@ -368,8 +366,8 @@ class PreparedMoE(torch.nn.Module):
 
         route_width = top_k * hidden
         raw_reduce_2d = raw_routes_ex[:reduce_chunk].view(reduce_chunk, route_width)
-        self.routed = example("routed_out", (tokens, hidden))
-        routed_slice_ex = self.routed[:reduce_chunk]
+        routed_ex = example("routed_out", (tokens, hidden))
+        routed_slice_ex = routed_ex[:reduce_chunk]
         use_rs = False
         if shard.world_size > 1 and reduce_chunk >= 64 and reduce_chunk % shard.world_size == 0:
             local_reduce_chunk = reduce_chunk // shard.world_size
@@ -665,10 +663,10 @@ class PreparedMoE(torch.nn.Module):
         routes_weights: torch.Tensor,
         routes_ids: torch.Tensor,
         chunk_live: torch.Tensor,
-        routed: torch.Tensor,
+        routed: torch.Tensor | None = None,
     ) -> torch.Tensor:
         route_width = self.top_k * self.hidden
-        if (
+        if routed is not None and (
             tuple(routed.shape) != (self.expert_chunk, self.hidden)
             or routed.dtype != partial_routes.dtype
             or routed.device != partial_routes.device
@@ -691,14 +689,32 @@ class PreparedMoE(torch.nn.Module):
                 return self.route_gather(routed_local, output=routed)
             reduced = self.route_reduce(r_partial).view(self.reduce_chunk, self.top_k, self.hidden)
             return self.finalize.run(reduced, routes_weights, routes_ids, chunk_live, output=routed)
+        if routed is None:
+            routed = torch.empty(
+                (self.expert_chunk, self.hidden),
+                dtype=partial_routes.dtype,
+                device=partial_routes.device,
+            )
         for r_start in range(0, self.expert_chunk, self.reduce_chunk):
-            r_end = r_start + self.reduce_chunk
-            r_partial = partial_routes[r_start:r_end].contiguous().view(self.reduce_chunk, route_width)
+            r_len = min(self.reduce_chunk, self.expert_chunk - r_start)
+            r_end = r_start + r_len
+            if r_len == self.reduce_chunk:
+                r_partial = partial_routes[r_start:r_end].contiguous().view(self.reduce_chunk, route_width)
+                r_weights = routes_weights[r_start:r_end]
+                r_ids = routes_ids[r_start:r_end]
+                r_out = routed[r_start:r_end]
+            else:
+                pad = self.reduce_chunk - r_len
+                r_partial = torch.nn.functional.pad(
+                    partial_routes[r_start:r_end].contiguous(), (0, 0, 0, 0, 0, pad)
+                ).view(self.reduce_chunk, route_width)
+                r_weights = torch.nn.functional.pad(routes_weights[r_start:r_end], (0, 0, 0, pad))
+                r_ids = torch.nn.functional.pad(routes_ids[r_start:r_end], (0, 0, 0, pad))
+                r_out = torch.empty((self.reduce_chunk, self.hidden), dtype=routed.dtype, device=routed.device)
             if self.use_reduce_scatter:
                 reduced_local = self.route_reduce_scatter(r_partial).view(
                     self.local_reduce_chunk, self.top_k, self.hidden
                 )
-                indices = self.local_row_indices + r_start
                 l_live = (
                     (chunk_live - (self.local_row_offset + r_start))
                     .clamp(0, self.local_reduce_chunk)
@@ -706,21 +722,23 @@ class PreparedMoE(torch.nn.Module):
                 )
                 routed_local = self.finalize.run(
                     reduced_local,
-                    routes_weights.index_select(0, indices),
-                    routes_ids.index_select(0, indices),
+                    r_weights.index_select(0, self.local_row_indices),
+                    r_ids.index_select(0, self.local_row_indices),
                     l_live,
                 )
-                self.route_gather(routed_local, output=routed[r_start:r_end])
+                self.route_gather(routed_local, output=r_out)
             else:
                 reduced = self.route_reduce(r_partial).view(self.reduce_chunk, self.top_k, self.hidden)
-                r_live = (chunk_live - r_start).clamp(0, self.reduce_chunk).to(chunk_live.dtype)
+                r_live = (chunk_live - r_start).clamp(0, r_len).to(chunk_live.dtype)
                 self.finalize.run(
                     reduced,
-                    routes_weights[r_start:r_end],
-                    routes_ids[r_start:r_end],
+                    r_weights,
+                    r_ids,
                     r_live,
-                    output=routed[r_start:r_end],
+                    output=r_out,
                 )
+            if r_len < self.reduce_chunk:
+                routed[r_start:r_end].copy_(r_out[:r_len])
         return routed
 
     def _forward_routed_chunk(
@@ -737,15 +755,27 @@ class PreparedMoE(torch.nn.Module):
             routes, partial_routes, shared_partial = self._run_local(
                 hidden, overlap=self.concurrent_shared, launch_order=None, live=live
             )
-            routed = self._reduce_and_finalize(partial_routes, routes.weights, routes.ids, live, self.routed)
+            routed = self._reduce_and_finalize(partial_routes, routes.weights, routes.ids, live, None)
             shared = self.shared_reduce(shared_partial)
             return routed, shared
+        routed = torch.empty((self.tokens, self.hidden), dtype=hidden.dtype, device=hidden.device)
         for start in range(0, self.tokens, self.expert_chunk):
-            slice_live = (live - start).clamp(0, self.expert_chunk).to(live.dtype)
-            self._forward_routed_chunk(
-                hidden[start : start + self.expert_chunk],
-                slice_live,
-                self.routed[start : start + self.expert_chunk],
-            )
+            chunk_len = min(self.expert_chunk, self.tokens - start)
+            slice_live = (live - start).clamp(0, chunk_len).to(live.dtype)
+            if chunk_len == self.expert_chunk:
+                self._forward_routed_chunk(
+                    hidden[start : start + chunk_len],
+                    slice_live,
+                    routed[start : start + chunk_len],
+                )
+            else:
+                padded_hidden = torch.nn.functional.pad(
+                    hidden[start : start + chunk_len], (0, 0, 0, self.expert_chunk - chunk_len)
+                )
+                padded_out = torch.empty(
+                    (self.expert_chunk, self.hidden), dtype=hidden.dtype, device=hidden.device
+                )
+                self._forward_routed_chunk(padded_hidden, slice_live, padded_out)
+                routed[start : start + chunk_len].copy_(padded_out[:chunk_len])
         shared = self.shared_reduce(self.shared_mlp(hidden))
-        return self.routed, shared
+        return routed, shared

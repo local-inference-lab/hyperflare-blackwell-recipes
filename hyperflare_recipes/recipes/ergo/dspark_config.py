@@ -10,7 +10,7 @@ from dataclasses import dataclass
 import json
 from pathlib import Path
 
-from hyperflare_recipes.components.exl3_mul1 import EXL3_DENSE_BITS, _normalize_exl3_bits
+from hyperflare_recipes.components.exl3_mul1 import EXL3_NATIVE_BITS, _normalize_exl3_bits
 from hyperflare_recipes.components.parallel import TensorParallelShard
 
 PAGE_TOKENS = 128
@@ -66,12 +66,17 @@ class DSparkConfig:
                 )
             for cls_name, bits in exl3_meta.items():
                 try:
-                    _normalize_exl3_bits(bits, allowed=EXL3_DENSE_BITS)
+                    _normalize_exl3_bits(bits, allowed=EXL3_NATIVE_BITS)
                 except ValueError as exc:
                     raise ValueError(f"Ergo DSpark invalid exl3.{cls_name}={bits!r}") from exc
+            # exl3_input_shift is an informational quantization record already folded into suh/svh;
+            # no runtime shifting is applied during preparation or execution.
             input_shift = raw.get("exl3_input_shift")
-            if input_shift is not None and not isinstance(input_shift, dict):
-                raise ValueError("Ergo DSpark 'exl3_input_shift' metadata must be a JSON object")
+            if input_shift is not None:
+                if not isinstance(input_shift, dict) or not all(
+                    isinstance(k, str) and type(v) is int for k, v in input_shift.items()
+                ):
+                    raise ValueError("Ergo DSpark 'exl3_input_shift' metadata must map layer names to integers")
         if raw.get("dtype") not in (None, "bfloat16") or raw.get("torch_dtype") not in (None, "bfloat16"):
             raise ValueError("Ergo DSpark requires BF16 checkpoint dtype")
 
@@ -252,7 +257,7 @@ class DSparkConfig:
         meta = self.raw.get("exl3")
         if meta is None:
             return None
-        return {k: _normalize_exl3_bits(v, allowed=EXL3_DENSE_BITS) for k, v in meta.items()}
+        return {k: _normalize_exl3_bits(v, allowed=EXL3_NATIVE_BITS) for k, v in meta.items()}
 
     @property
     def draft_vocab_size(self) -> int:

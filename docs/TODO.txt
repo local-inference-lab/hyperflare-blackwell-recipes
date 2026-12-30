@@ -503,12 +503,12 @@
     prefill chunks >= 512 tokens), and native `flare run` serving on SM120 and
     SM121, plus EXL3 DSpark MTP acceptance with per-class bitrates including
     pruned draft vocabularies, optional-head full-vocabulary target-head
-    fallback, and `d2t` logit expansion. Present qualification covers
-    single-rank synthetic `ergoq-2` CPU tests and SM120 CUDA parity reported at
-    `88f5f705`; `tests/models/ergo/test_ergo_exl3_cuda.py` including
-    `test_ergo_exl3_dspark_parity` requires a rerun covering the EXL3 loader
-    paths. Update `docs/models/ergo.md` once exported cores pass the service
-    suite and close when those checks pass.
+    fallback, and `d2t` logit expansion. Single-rank synthetic `ergoq-2` CPU
+    and SM120 CUDA parity (including AOT-compiled `ergoq-2` and EXL3 DSpark
+    full/pruned/optional-head variants with `CoreStorage`) are verified;
+    multi-rank TP4+ export, RoCE ring reductions, and native `flare run`
+    serving remain unqualified. Update `docs/models/ergo.md` once exported cores
+    pass the service suite and close when those checks pass.
 
 [ ] Complete remaining schema-v2 `post_o_proj` steering qualification on
     GLM-5.3. Independent SM120 qualification by `@k3wio` on `f80dadc9` passed

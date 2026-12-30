@@ -552,7 +552,7 @@ class PreparedDraft:
         self.d2t = draft.d2t
         if vocabulary_parallel and self.d2t is not None:
             raise ValueError("Ergo pruned-vocab DSpark draft requires vocabulary_parallel_sampling=False")
-        self.full_logits = scratch.logits if self.d2t is not None else None
+        self.vocab_size = int(weights.config.vocabulary)
         head_output = (
             scratch.local_logits
             if vocabulary_parallel
@@ -581,9 +581,14 @@ class PreparedDraft:
         head_hidden = self.norm(hidden[metadata.sample_indices].contiguous())
         logits = self.head(head_hidden)
         if self.d2t is not None:
-            self.full_logits.fill_(float("-inf"))
-            self.full_logits.index_copy_(1, self.d2t, logits)
-            logits = self.full_logits
+            full_logits = torch.full(
+                (logits.shape[0], self.vocab_size),
+                float("-inf"),
+                dtype=logits.dtype,
+                device=logits.device,
+            )
+            full_logits.index_copy_(1, self.d2t, logits)
+            logits = full_logits
         return logits, None, {"head_hidden": head_hidden.view(self.batch, -1, self.hidden_size)}
 
 

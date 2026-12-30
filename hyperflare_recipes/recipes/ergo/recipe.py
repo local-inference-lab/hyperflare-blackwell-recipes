@@ -63,7 +63,8 @@ class ErgoParameters(RecipeParameters):
         metavar="PATH",
         value_type=str,
         group="advanced options",
-        scope=ParameterScope.COMBINE,
+        scope=ParameterScope.DRAFT_WEIGHT,
+        requires_speculation=True,
         help="path to a local DSpark draft checkpoint directory (BF16 or EXL3)",
         status_label=lambda v: f"draft ({Path(v).name})" if v else None,
     )
@@ -83,6 +84,8 @@ class ErgoParameters(RecipeParameters):
         if self.steering_sidecar is not None and not Path(self.steering_sidecar).expanduser().is_file():
             raise UsageError(f"--steering-sidecar file does not exist: {self.steering_sidecar}")
         if self.draft_checkpoint is not None:
+            if self.speculation is None:
+                raise UsageError("--draft-checkpoint requires enabled speculation")
             from hyperflare_recipes.components.draft_snapshot import has_draft_checkpoint_files
 
             draft_dir = Path(self.draft_checkpoint).expanduser()
@@ -119,6 +122,7 @@ def prepare(
 
     draft_checkpoint = None
     draft_is_embedded = False
+    draft_allow_hub_fallback = True
     if plan.speculation is not None:
         from hyperflare_recipes.components.draft_snapshot import has_draft_checkpoint_files
 
@@ -127,9 +131,11 @@ def prepare(
         if override is not None:
             draft_checkpoint = str(Path(override).expanduser().resolve())
             draft_is_embedded = False
+            draft_allow_hub_fallback = False
         elif has_draft_checkpoint_files(local_draft, allow_sharded=True):
             draft_checkpoint = str(local_draft)
             draft_is_embedded = True
+            draft_allow_hub_fallback = False
         else:
             from huggingface_hub import snapshot_download
 
@@ -152,6 +158,7 @@ def prepare(
         minimum_pages=plan.minimum_pages,
         draft_checkpoint=draft_checkpoint,
         draft_is_embedded=draft_is_embedded,
+        draft_allow_hub_fallback=draft_allow_hub_fallback,
     )
     if plan.world_size == 1:
         return prepare_model(snapshot, config, progress=progress, core_storage=core_storage)

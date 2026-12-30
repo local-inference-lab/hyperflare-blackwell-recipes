@@ -20,12 +20,13 @@
       Unindexed snapshots use `top.safetensors` and `layer-NNN.safetensors`
       shards discovered through `Recipe.shard_names`. Every rank's local Q, KV,
       hidden, shared, dense, and routed-expert partitions must align to
-      128-channel EXL3 Hadamard blocks at TP4, TP8, and TP16. Present
-      qualification covers synthetic single-rank `ergoq-2` CPU tests and SM120
-      CUDA parity reported at `88f5f705`; CUDA reruns covering the EXL3 loader
-      paths and EXL3 DSpark parity are pending, and multi-rank TP4/TP8/TP16
-      export, native `flare run` serving, and EXL3 DSpark acceptance remain
-      unqualified and are tracked in [docs/TODO.txt](../TODO.txt).
+      128-channel EXL3 Hadamard blocks at TP4, TP8, and TP16. Single-rank
+      synthetic `ergoq-2` CPU tests and SM120 CUDA parity (including AOT-compiled
+      `ergoq-2`, `TrellisLinearProjection` call-time `c_tmp`, and EXL3 DSpark
+      with full/pruned/optional-head variants and `CoreStorage`) are verified;
+      multi-rank TP4/TP8/TP16 export, RoCE ring reductions, and native
+      `flare run` serving remain unqualified and are tracked in
+      [docs/TODO.txt](../TODO.txt).
   - `ergo_parallax` (`ergo-parallax`): Single-GPU TP1 SM103 GB300 Parallax
     preparation for `Amazon-FMR/Ergo@5700ec7d` with HBM/Grace split-tier MoE
     placement, 1,048,576-token context, 128-token global pages, text-only,

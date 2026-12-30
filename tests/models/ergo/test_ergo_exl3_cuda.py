@@ -129,10 +129,24 @@ def test_trellis_linear_projection_parity_compile_cudagraph_and_transient(
         numerical_policy="fp16",
         autotune_effort="off",
     ) as session:
+        # Plan a larger prefill projection first to prove decode does not inherit its c_tmp size.
+        x_large = torch.zeros((max(m * 8, 128), k), dtype=torch.bfloat16, device=device)
+        out_large = torch.empty((x_large.shape[0], n), dtype=torch.bfloat16, device=device)
+        proj_large = TrellisLinearProjection(
+            x_large, weight, out_large, session=session, name=f"tlp_large_{k}_{n}_{bits}_{m}"
+        ).functional(session=session)
         proj = TrellisLinearProjection(
             x, weight, out_ex, session=session, name=f"tlp_{k}_{n}_{bits}_{m}"
         ).functional(session=session)
         session.tune()
+
+        from b12x.preparation.types import require_prepared
+
+        state = require_prepared(proj.plan, "gemm.trellis_linear", device)
+        assert proj.plan.query.c_tmp_mode == "call"
+        assert state.launch.c_tmp is None
+        assert proj.c_tmp_elements == state.c_tmp_elements
+        assert proj.c_tmp_elements < proj_large.c_tmp_elements
 
         # Eager functional execution
         y_eager = proj(x)
@@ -642,6 +656,14 @@ def test_ergo_exl3_dspark_parity(tmp_path, monkeypatch) -> None:
         )
         prepared = prepare(snapshot, config)
         try:
+            for fwd in prepared.resources:
+                if isinstance(fwd, dict):
+                    for item in fwd.values():
+                        for attr in ("layers",):
+                            for layer in getattr(item, attr, ()):
+                                moe_mod = getattr(layer, "mlp", None)
+                                if moe_mod is not None:
+                                    assert not hasattr(moe_mod, "routed")
             first_token, local_draft_logits, _ = _run_dspark_draft_and_greedy_rounds(
                 prepared, prompt, rounds=2
             )
@@ -735,6 +757,118 @@ def test_ergo_exl3_compiled_forwards_end_to_end_parity(tmp_path) -> None:
                         got_decode[offset], ref_logits[128 + offset].float(), dim=0
                     ).item()
                     assert cos_step > 0.985, f"ergoq-2 AOT decode step {128 + offset} cosine {cos_step}"
+            finally:
+                prepared.close()
+    finally:
+        monkeypatch.undo()
+
+
+def test_ergo_exl3_dspark_pruned_compiled_with_core_storage(tmp_path) -> None:
+    if os.environ.get("_ERGO_EXL3_DSPARK_AOT_SUBPROC") != "1":
+        import subprocess
+        import sys
+
+        env = dict(os.environ, _ERGO_EXL3_DSPARK_AOT_SUBPROC="1")
+        result = subprocess.run(
+            [
+                sys.executable,
+                "-m",
+                "pytest",
+                "-q",
+                "-k",
+                "test_ergo_exl3_dspark_pruned_compiled_with_core_storage",
+                __file__,
+            ],
+            env=env,
+            capture_output=True,
+            text=True,
+        )
+        assert result.returncode == 0, result.stdout + "\n" + result.stderr
+        return
+
+    from _pytest.monkeypatch import MonkeyPatch
+
+    from hyperflare_recipes.recipes.ergo.bootstrap import PreparationConfig, prepare
+    from hyperflare_recipes.recipes.ergo.dspark import PreparedDraft
+    from hyperflare_recipes.recipes.ergo.moe import PreparedMoE
+    from hyperflare_recipes.recipes.ergo.recipe import ErgoParameters
+    from hyperflare_recipes.reference.ergo import (
+        create_synthetic_exl3_dspark_checkpoint,
+        dspark_reference_forward,
+    )
+    from ignition import runtime_patches
+    from ignition.parameters import SpeculationParameters
+    from ignition.preparation.core_storage import CoreStorage
+
+    monkeypatch = MonkeyPatch()
+    try:
+        runtime_patches.apply()
+        _stub_frontend(monkeypatch)
+        snapshot = tmp_path / "ergo-dspark-target-aot"
+        _build_parity_checkpoint(snapshot, "mxfp4")
+        draft_snapshot = create_synthetic_exl3_dspark_checkpoint(
+            tmp_path / "ergo-dspark-exl3-pruned-aot",
+            snapshot,
+            pruned_vocab_size=512,
+            include_head=True,
+            seed=333,
+        )
+        prompt = torch.randint(12, 1000, (128,), dtype=torch.int64, generator=torch.Generator().manual_seed(29))
+        params = ErgoParameters(
+            max_concurrency=2,
+            max_concurrency_limit=2,
+            prefill_chunk=128,
+            speculation=SpeculationParameters(
+                draft_tokens=4,
+                max_draft_tokens=4,
+                token_capacity=32,
+                packed_verification=True,
+                graph_budget=16,
+                mtp_only=False,
+            ),
+            compiled_forwards=True,
+            autotune_effort="off",
+        )
+        config = PreparationConfig(
+            parameters=params,
+            device=0,
+            context=512,
+            snapshot_budget_bytes=16 << 20,
+            draft_checkpoint=str(draft_snapshot),
+            draft_allow_hub_fallback=False,
+        )
+        device = _device()
+        with CoreStorage(rank=0, world=1, device=device.index) as storage:
+            prepared = prepare(snapshot, config, core_storage=storage)
+            try:
+                for res in prepared.resources:
+                    if isinstance(res, dict):
+                        for fwd in res.values():
+                            if isinstance(fwd, PreparedDraft):
+                                assert not hasattr(fwd, "full_logits")
+                            for layer in getattr(fwd, "layers", ()):
+                                if isinstance(getattr(layer, "mlp", None), PreparedMoE):
+                                    assert not hasattr(layer.mlp, "routed")
+                first_token, local_draft_logits, _ = _run_dspark_draft_and_greedy_rounds(
+                    prepared, prompt, rounds=2
+                )
+                ref = dspark_reference_forward(
+                    snapshot,
+                    draft_snapshot,
+                    prompt,
+                    [first_token, 4, 4, 4],
+                    device="cuda",
+                )
+                ref_logits = ref["base_logits"].float().cpu()
+                for pos in range(4):
+                    got = local_draft_logits[pos]
+                    expected = ref_logits[pos]
+                    finite = torch.isfinite(expected)
+                    assert bool(torch.isfinite(got).equal(finite))
+                    assert bool(torch.isneginf(got[~finite]).all())
+                    assert int(finite.sum()) == 512
+                    cosine = F.cosine_similarity(got[finite], expected[finite], dim=0).item()
+                    assert cosine > 0.99, f"AOT pruned EXL3 DSpark pos {pos} cosine {cosine}"
             finally:
                 prepared.close()
     finally:

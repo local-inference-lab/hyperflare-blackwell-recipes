@@ -395,18 +395,23 @@ def test_moe_chunk_sizes_and_tight_integrated_preparation(monkeypatch) -> None:
     assert _moe_chunk_sizes(1) == (1, 1)
     assert _moe_chunk_sizes(128) == (128, 128)
     assert _moe_chunk_sizes(512) == (512, 512)
+    assert _moe_chunk_sizes(576) == (576, 512)
     assert _moe_chunk_sizes(1024) == (1024, 512)
     assert _moe_chunk_sizes(2048) == (2048, 512)
     assert _moe_chunk_sizes(3072) == (3072, 512)
     assert _moe_chunk_sizes(4096) == (4096, 512)
+    assert _moe_chunk_sizes(4160) == (4096, 512)
+    assert _moe_chunk_sizes(8192) == (4096, 512)
 
     assert _TIGHT_INTEGRATED_HEADROOM_BYTES == 1 << 30
     monkeypatch.setattr(torch.cuda, "get_device_properties", lambda _d: SimpleNamespace(is_integrated=True))
-    assert _is_tight_integrated_preparation(torch.device("cpu"), is_exl3=True) is True
-    assert _is_tight_integrated_preparation(torch.device("cpu"), is_exl3=False) is False
+    assert _is_tight_integrated_preparation(torch.device("cpu"), allocated_bytes=80, total_memory=100) is True
+    assert _is_tight_integrated_preparation(torch.device("cpu"), allocated_bytes=75, total_memory=100) is True
+    assert _is_tight_integrated_preparation(torch.device("cpu"), allocated_bytes=74, total_memory=100) is False
+    assert _is_tight_integrated_preparation(torch.device("cpu"), allocated_bytes=80, total_memory=0) is False
 
     monkeypatch.setattr(torch.cuda, "get_device_properties", lambda _d: SimpleNamespace(is_integrated=False))
-    assert _is_tight_integrated_preparation(torch.device("cpu"), is_exl3=True) is False
+    assert _is_tight_integrated_preparation(torch.device("cpu"), allocated_bytes=95, total_memory=100) is False
 
 
 @pytest.mark.parametrize(
@@ -716,3 +721,195 @@ def test_ergoq2_shard_names_and_recipe_hook(tmp_path: Path) -> None:
         "layer-001.safetensors",
     ]
     assert set(manifest.tensors) == {"top_w", "l0_w", "l1_w"}
+
+
+def test_resolve_draft_snapshot_refuses_hub_fallback_when_explicit(tmp_path: Path, monkeypatch) -> None:
+    from hyperflare_recipes.components.draft_snapshot import resolve_draft_snapshot
+
+    downloads: list[str] = []
+    monkeypatch.setattr(
+        "huggingface_hub.snapshot_download",
+        lambda repo, **_kw: downloads.append(repo) or str(tmp_path / "hub"),
+    )
+    missing = tmp_path / "missing-local-draft"
+    with pytest.raises(FileNotFoundError, match="refusing to fall back"):
+        resolve_draft_snapshot(
+            missing,
+            repository="Amazon-FMR/Ergo-dspark",
+            revision="deadbeef",
+            rank=1,
+            hosts=("spark-0", "spark-1"),
+            allow_sharded=True,
+            expect_local_subdir=False,
+            allow_hub_fallback=False,
+        )
+    assert downloads == []
+
+
+def test_ergo_parameters_reject_draft_checkpoint_without_speculation(tmp_path: Path) -> None:
+    from ignition.parameters import ParameterContext, UsageError
+
+    from hyperflare_recipes.recipes.ergo.recipe import ErgoParameters
+
+    draft_dir = tmp_path / "draft"
+    draft_dir.mkdir()
+    (draft_dir / "config.json").write_text("{}")
+    (draft_dir / "model.safetensors").write_bytes(b"")
+
+    params = ErgoParameters(speculation=None, draft_checkpoint=str(draft_dir))
+    spec = ErgoParameters.__dataclass_fields__["draft_checkpoint"].metadata["ignition_param_spec"]
+    assert spec.requires_speculation is True
+    assert spec.scope.name == "DRAFT_WEIGHT"
+    with pytest.raises(UsageError, match="requires enabled speculation"):
+        params.validate(ParameterContext(world_size=4))
+
+
+def test_ergo_native_bits_rejects_7_and_8_bpw_and_bad_input_shift(tmp_path: Path) -> None:
+    from types import SimpleNamespace
+
+    from hyperflare_recipes.recipes.ergo.dspark_config import DSparkConfig
+    from hyperflare_recipes.recipes.ergo.exl3 import validate_ergoq2_quantization
+
+    target = SimpleNamespace(hidden=128, vocabulary=256, layers=4)
+    for bad_bits in (1, 7, 8):
+        raw = _real_ergo_exl3_config_dict()
+        raw["quantization_config"]["widths"]["dense"][0] = bad_bits
+        with pytest.raises(ValueError, match="widths.dense\\[0\\]"):
+            validate_ergoq2_quantization(raw)
+
+        draft_raw = {
+            "architectures": ["DSparkDraftModel"],
+            "model_type": "qwen3",
+            "hidden_act": "silu",
+            "attention_bias": False,
+            "tie_word_embeddings": False,
+            "hidden_size": 128,
+            "intermediate_size": 256,
+            "num_hidden_layers": 5,
+            "num_attention_heads": 2,
+            "num_key_value_heads": 1,
+            "head_dim": 64,
+            "vocab_size": 256,
+            "draft_vocab_size": 256,
+            "num_target_layers": 4,
+            "block_size": 4,
+            "sliding_window": 128,
+            "use_sliding_window": True,
+            "layer_types": ["sliding_attention"] * 5,
+            "markov_rank": 32,
+            "markov_head_type": "vanilla",
+            "rms_norm_eps": 1e-12,
+            "rope_theta": 1000000,
+            "rope_parameters": {"rope_type": "default", "rope_theta": 1000000},
+            "dflash_config": {
+                "attention_mode": "gqa",
+                "projector_type": "dspark",
+                "markov_head_type": "vanilla",
+                "markov_rank": 32,
+                "mask_token_id": 4,
+                "target_layer_ids": [0, 1, 2, 3, 3],
+            },
+            "exl3": {
+                "qkv": bad_bits,
+                "o": 3,
+                "gate": 3,
+                "up": 3,
+                "down": 3,
+                "fc": 3,
+            },
+        }
+        with pytest.raises(ValueError, match="exl3.qkv"):
+            DSparkConfig.from_dict(draft_raw, target)
+
+    # Non-integer exl3_input_shift entry is rejected.
+    bad_shift = {
+        "architectures": ["DSparkDraftModel"],
+        "model_type": "qwen3",
+        "hidden_act": "silu",
+        "attention_bias": False,
+        "tie_word_embeddings": False,
+        "hidden_size": 128,
+        "intermediate_size": 256,
+        "num_hidden_layers": 5,
+        "num_attention_heads": 2,
+        "num_key_value_heads": 1,
+        "head_dim": 64,
+        "vocab_size": 256,
+        "draft_vocab_size": 256,
+        "num_target_layers": 4,
+        "block_size": 4,
+        "sliding_window": 128,
+        "use_sliding_window": True,
+        "layer_types": ["sliding_attention"] * 5,
+        "markov_rank": 32,
+        "markov_head_type": "vanilla",
+        "rms_norm_eps": 1e-12,
+        "rope_theta": 1000000,
+        "rope_parameters": {"rope_type": "default", "rope_theta": 1000000},
+        "dflash_config": {
+            "attention_mode": "gqa",
+            "projector_type": "dspark",
+            "markov_head_type": "vanilla",
+            "markov_rank": 32,
+            "mask_token_id": 4,
+            "target_layer_ids": [0, 1, 2, 3, 3],
+        },
+        "exl3": {"qkv": 3, "o": 3, "gate": 3, "up": 3, "down": 3, "fc": 3},
+        "exl3_input_shift": {"layers.0.mlp.down_proj": True},
+    }
+    with pytest.raises(ValueError, match="exl3_input_shift"):
+        DSparkConfig.from_dict(bad_shift, target)
+
+
+def test_load_ergo_exl3_experts_validates_mul1_sentinel_dtype_and_shape() -> None:
+    from types import SimpleNamespace
+
+    from hyperflare_recipes.recipes.ergo.exl3 import load_ergo_exl3_experts
+
+    def _make_loader(bad_mul1: torch.Tensor):
+        sources: dict[str, torch.Tensor] = {}
+        for e in range(2):
+            for proj, h_in, h_out in (("up_proj", 128, 128), ("down_proj", 128, 128)):
+                name = f"layers.0.feed_forward.{proj}.{e}"
+                sources[f"{name}.trellis"] = torch.zeros((h_in // 16, h_out // 16, 48), dtype=torch.int16)
+                sources[f"{name}.suh"] = torch.ones((h_in,), dtype=torch.float16)
+                sources[f"{name}.svh"] = torch.ones((h_out,), dtype=torch.float16)
+                sources[f"{name}.mul1"] = (
+                    bad_mul1
+                    if e == 1 and proj == "down_proj"
+                    else torch.tensor(0x83DCD12D - (1 << 32), dtype=torch.int32)
+                )
+        session = SimpleNamespace(flush=lambda: None)
+        return SimpleNamespace(
+            device=torch.device("cpu"),
+            _sources=sources,
+            _session=session,
+            _copy=lambda dst, src, numeric=False: dst.copy_(src),
+        )
+
+    for bad, match in (
+        (torch.tensor(1, dtype=torch.float32), "expected sentinel dtype"),
+        (torch.tensor(0x83DCD12D, dtype=torch.int64), "expected sentinel dtype"),
+        (torch.zeros((2,), dtype=torch.int32), "scalar sentinel"),
+    ):
+        with pytest.raises(ValueError, match=match):
+            load_ergo_exl3_experts(
+                _make_loader(bad),
+                layer=0,
+                hidden=128,
+                inter=128,
+                num_experts=2,
+                first=0,
+                last=128,
+                up_bits_list=[3, 3],
+                down_bits_list=[3, 3],
+            )
+
+
+def test_ergo_roce_gather_bytes_guards_pruned_vocab() -> None:
+    import inspect
+
+    from hyperflare_recipes.recipes.ergo import bootstrap
+
+    src = inspect.getsource(bootstrap.prepare_rank)
+    assert "config.drafting and weights.config.draft.has_pruned_vocab" in src

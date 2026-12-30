@@ -79,9 +79,13 @@ _TIGHT_INTEGRATED_COMPILE_WORKER_DEVICE_BYTES = 256 << 20
 _TIGHT_INTEGRATED_HEADROOM_BYTES = 1 << 30
 
 
-def _is_tight_integrated_preparation(device, *, is_exl3: bool) -> bool:
-    """True on unified-memory GPUs whose resident Ergo EXL3 shards need tight preparation budgets."""
-    return bool(torch.cuda.get_device_properties(device).is_integrated and is_exl3)
+def _is_tight_integrated_preparation(device, *, allocated_bytes: int, total_memory: int) -> bool:
+    """True on unified-memory GPUs whose resident weights consume >=75% of device memory."""
+    return bool(
+        torch.cuda.get_device_properties(device).is_integrated
+        and total_memory > 0
+        and allocated_bytes * 4 >= total_memory * 3
+    )
 
 
 def _default_parameters() -> ErgoParameters:
@@ -97,6 +101,7 @@ class PreparationConfig(BasePreparationConfig):
     minimum_pages: int = 8
     draft_checkpoint: str | None = None
     draft_is_embedded: bool = False
+    draft_allow_hub_fallback: bool = True
 
     @property
     def kv_cache_dtype(self) -> str:
@@ -267,6 +272,7 @@ def prepare_rank(snapshot, config: PreparationConfig, *, rank=0, group=None, pro
             allow_sharded=True,
             local_subdir=snapshot / DRAFT_DIRECTORY,
             expect_local_subdir=config.draft_is_embedded,
+            allow_hub_fallback=(config.draft_allow_hub_fallback and config.parameters.draft_checkpoint is None),
         ).resolve()
     weights = ModelWeights.load(
         manifest,
@@ -344,10 +350,11 @@ def prepare_rank(snapshot, config: PreparationConfig, *, rank=0, group=None, pro
         draft_block = weights.config.draft.block_size if config.drafting else 0
 
         if coordinator is not None and coordinator.spans_hosts:
-            draft_vocab = (
-                weights.config.draft.draft_vocab_size if config.drafting else local_vocab * shard.world_size
+            local_draft_vocab = (
+                weights.config.draft.draft_vocab_size // shard.world_size
+                if (config.drafting and weights.config.draft.has_pruned_vocab)
+                else local_vocab
             )
-            local_draft_vocab = draft_vocab // shard.world_size
             # FP32 logits occupy 4 bytes per element (2x BF16 lanes); FP32 embeddings occupy 2x BF16 columns.
             gather_bytes = max(
                 vocabulary_rows * local_vocab * 4,
@@ -407,7 +414,9 @@ def prepare_rank(snapshot, config: PreparationConfig, *, rank=0, group=None, pro
         kv_dtype_label = "nvfp4_4o6k" if config.kv_cache_dtype == "nvfp4" else "float8_e4m3fn"
         identity = _checkpoint_identity(weights, headers, kv_dtype_label)
         tight_integrated = _is_tight_integrated_preparation(
-            device, is_exl3=weights.config.expert_quantization == "exl3"
+            device,
+            allocated_bytes=weights.allocated_bytes,
+            total_memory=total_memory,
         )
         session_headroom_bytes = (
             min(config.headroom_bytes, _TIGHT_INTEGRATED_HEADROOM_BYTES)

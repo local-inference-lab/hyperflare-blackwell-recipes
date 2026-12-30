@@ -1368,12 +1368,9 @@ def _trellis_linear_out(
     c_tmp: torch.Tensor,
     handle: int,
 ) -> None:
-    from b12x.moe._shared.kernels.w4a16.kernel.execution import run_trellis256_dense
-    from b12x.moe._shared.kernels.w4a16.kernel.types import _W4A16GemmLaunch
     from b12x.preparation.types import plan_from_handle, require_prepared
 
     state = require_prepared(plan_from_handle(handle), "gemm.trellis_linear", source.device)
-    launch = _W4A16GemmLaunch(kernel=state.launch.kernel, c_tmp=c_tmp)
     weight = replace(
         state.weight,
         trellis=trellis,
@@ -1383,16 +1380,13 @@ def _trellis_linear_out(
         global_scale=global_scale,
         workspace=barrier_ws,
     )
-    run_trellis256_dense(
+    state.run(
         source,
-        weight,
-        launch=launch,
-        execution_lut=state.execution_lut,
-        grid_cap=state.grid_cap,
         output=output,
         gemm_output=gemm_output,
         rotated_f16=rotated_f16,
-        hadamard_128=state.hadamard_128,
+        c_tmp=c_tmp,
+        weight=weight,
     )
 
 
@@ -1414,31 +1408,11 @@ def _fake_trellis_linear_out(
     pass
 
 
-_TRELLIS_SESSION_C_TMPS: dict[tuple[int, int], list[torch.Tensor]] = {}
-
-
-def _trellis_device_index(device: torch.device) -> int:
-    return device.index if device.index is not None else torch.cuda.current_device()
-
-
-def _acquire_trellis_c_tmp(session, device: torch.device, need_elements: int) -> torch.Tensor:
-    key = (id(session), _trellis_device_index(device))
-    pool = _TRELLIS_SESSION_C_TMPS.setdefault(key, [])
-    for existing in pool:
-        if existing.numel() >= need_elements:
-            return existing
-    allocated = torch.empty((need_elements,), dtype=torch.float32, device=device)
-    pool.append(allocated)
-    return allocated
-
-
 class TrellisLinearProjection:
     """Prepared native EXL3 dense linear projection using in-tree Hadamard-128 transforms."""
 
     def __init__(self, source, weight, output, *, session, name, workspace=None):
         from b12x.gemm import trellis_linear
-        from b12x.moe._shared.kernels.w4a16.host import packed_gemm_scratch_elements
-        from b12x.preparation.types import require_prepared
 
         packed = weight.packed
         if (
@@ -1471,34 +1445,22 @@ class TrellisLinearProjection:
         self._bound_scratch: tuple[torch.Tensor, ...] | None = None
         self._arena = workspace if isinstance(workspace, ScratchArena) else None
 
-        sm_count = torch.cuda.get_device_properties(self.device).multi_processor_count
-        need_c_tmp = max(
-            packed_gemm_scratch_elements(
-                size_n=self.out_features,
-                route_slots=((self.rows + br - 1) // br) * br,
-                moe_block_size=br,
-                sms=sm_count,
-            )
-            for br in (8, 16, 32, 64)
-        )
-        shared_c_tmp = _acquire_trellis_c_tmp(session, self.device, need_c_tmp)
-
         query = trellis_linear.query_from_weight(
             packed,
             max_rows=self.rows,
             input_dtype=torch.bfloat16,
             output_mode="provided",
-            c_tmp_mode="provided",
+            c_tmp_mode="call",
             hadamard_128=None,
             gemm_output_provided=True,
             input_f16_provided=False,
             rotated_f16_provided=True,
             output_f16_provided=False,
         )
-        self.plan = trellis_linear.plan(query, weight=packed, c_tmp=shared_c_tmp, hadamard_128=None)
+        self.plan = trellis_linear.plan(query, weight=packed, hadamard_128=None)
 
         rows, k, n, device = self.rows, self.in_features, self.out_features, self.device
-        dev_idx = _trellis_device_index(device)
+        dev_idx = device.index if device.index is not None else torch.cuda.current_device()
 
         def _make_call(state, *, random_inputs: bool):
             def _make_inputs():
@@ -1514,12 +1476,14 @@ class TrellisLinearProjection:
             out = torch.empty((rows, n), dtype=torch.bfloat16, device=device)
             gemm_out = torch.empty((rows, n), dtype=torch.bfloat16, device=device)
             rot_f16 = torch.empty((rows, k), dtype=torch.float16, device=device)
+            c_tmp = torch.empty((state.c_tmp_elements,), dtype=torch.float32, device=device)
             return PreparedCall(
                 run=lambda: state.run(
                     x,
                     output=out,
                     gemm_output=gemm_out,
                     rotated_f16=rot_f16,
+                    c_tmp=c_tmp,
                 ),
                 produce=lambda: None,
                 owners=(weight,),
@@ -1537,25 +1501,12 @@ class TrellisLinearProjection:
         )
 
         def _finalize():
-            from b12x.gemm.trellis_linear import _preparation as trellis_prep
-            from b12x.moe._shared.kernels.w4a16.kernel.types import _W4A16GemmLaunch
-
-            state = require_prepared(self.plan, "gemm.trellis_linear", device)
-            self.c_tmp_elements = int(
-                getattr(state, "c_tmp_elements", 0)
-                or (state.launch.c_tmp.numel() if state.launch.c_tmp is not None else 0)
+            c_tmp_nbytes = next(
+                spec.nbytes
+                for spec in self.plan.memory_requirements().scratch
+                if spec.name == "trellis_linear.c_tmp"
             )
-            if state.launch.c_tmp is not None:
-                object.__setattr__(state, "c_tmp_elements", self.c_tmp_elements)
-                object.__setattr__(
-                    state,
-                    "launch",
-                    _W4A16GemmLaunch(kernel=state.launch.kernel, c_tmp=None),
-                )
-            _TRELLIS_SESSION_C_TMPS.pop((id(session), dev_idx), None)
-            owner = getattr(state, "c_tmp_owner", None)
-            if owner is not None:
-                trellis_prep._INTERNAL_C_TMPS.pop(owner, None)
+            self.c_tmp_elements = int(c_tmp_nbytes) // 4
             if self.output is not None:
                 if self._arena is not None:
                     self._bound_scratch = self._arena.views(

@@ -16,6 +16,7 @@ __all__ = [
     "EXL3_EXPERT_BITS",
     "EXL3_HADAMARD_BLOCK_SIZE",
     "EXL3_MUL1_SENTINEL",
+    "EXL3_NATIVE_BITS",
     "EXL3_SLOT_CHANNELS",
     "Exl3DequantCache",
     "_apply_h128_and_scales",
@@ -36,6 +37,7 @@ EXL3_MUL1_SENTINEL = 0x83DCD12D
 EXL3_HADAMARD_BLOCK_SIZE = 128
 EXL3_SLOT_CHANNELS = 32
 EXL3_EXPERT_BITS: tuple[int | float, ...] = (1.5, 2, 2.5, 3, 3.5, 4, 5, 6)
+EXL3_NATIVE_BITS: tuple[int | float, ...] = EXL3_EXPERT_BITS
 EXL3_DENSE_BITS: tuple[int | float, ...] = (1, 1.5, 2, 2.5, 3, 3.5, 4, 5, 6, 7, 8)
 _DEFAULT_CHUNK_N = 4096
 _FP8_E4M3_MAX = 448.0

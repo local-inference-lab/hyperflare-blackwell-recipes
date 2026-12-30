@@ -14,9 +14,9 @@ from typing import Any
 import torch
 
 from hyperflare_recipes.components.exl3_mul1 import (
-    EXL3_DENSE_BITS,
     EXL3_EXPERT_BITS,
     EXL3_MUL1_SENTINEL,
+    EXL3_NATIVE_BITS,
     EXL3_SLOT_CHANNELS,
     _exl3_half_bits,
     _normalize_exl3_bits,
@@ -78,7 +78,7 @@ def _load_ergoq_w7_widths(
     norm_dense: list[int | float] = []
     for idx, b in enumerate(dense_widths):
         try:
-            norm_dense.append(_normalize_exl3_bits(b, allowed=EXL3_DENSE_BITS))
+            norm_dense.append(_normalize_exl3_bits(b, allowed=EXL3_NATIVE_BITS))
         except ValueError as exc:
             raise ValueError(f"Ergo ergoq-w7-1 invalid dense_bits_layer[{idx}]={b!r}") from exc
 
@@ -207,7 +207,7 @@ def validate_ergoq2_quantization(
     norm_dense: list[int | float] = []
     for idx, b in enumerate(dense_widths):
         try:
-            norm_dense.append(_normalize_exl3_bits(b, allowed=EXL3_DENSE_BITS))
+            norm_dense.append(_normalize_exl3_bits(b, allowed=EXL3_NATIVE_BITS))
         except ValueError as exc:
             raise ValueError(f"Ergo ergoq-2 invalid widths.dense[{idx}]={b!r}") from exc
 
@@ -790,7 +790,7 @@ def load_ergo_exl3_head(loader, device: torch.device, *, v0: int, v1: int, width
 
 
 def _validate_exl3_matrix_meta(loader, prefix: str, *, bits: int | float, in_features: int, out_features: int) -> int:
-    half_bits = _exl3_half_bits(bits, allowed=EXL3_DENSE_BITS)
+    half_bits = _exl3_half_bits(bits, allowed=EXL3_NATIVE_BITS)
     tile_words = 8 * half_bits
     trellis_src = loader._sources[f"{prefix}.trellis"]
     suh_src = loader._sources[f"{prefix}.suh"]
@@ -1032,6 +1032,10 @@ def load_ergo_exl3_experts(
         up_bufs: list[torch.Tensor] = []
         dn_bufs: list[torch.Tensor] = []
         mul1_dtype = loader._sources[f"{prefix}.up_proj.{start_e}.mul1"].dtype
+        if mul1_dtype not in (torch.int32, torch.uint32, torch.int64):
+            raise ValueError(
+                f"{prefix}.up_proj.{start_e}.mul1: unsupported sentinel dtype {mul1_dtype}"
+            )
         sent_buf = torch.empty((count, 2), dtype=mul1_dtype, device=loader.device)
 
         for off in range(count):
@@ -1046,6 +1050,11 @@ def load_ergo_exl3_experts(
             loader._copy(b_dn, loader._sources[f"{d_name}.trellis"][i0_tile:i1_tile, :, :], numeric=False)
             mu_src = loader._sources[f"{u_name}.mul1"]
             md_src = loader._sources[f"{d_name}.mul1"]
+            for s_name, s_src in ((f"{u_name}.mul1", mu_src), (f"{d_name}.mul1", md_src)):
+                if s_src.dtype not in (torch.int32, torch.uint32, torch.int64) or s_src.dtype != mul1_dtype:
+                    raise ValueError(f"{s_name}: expected sentinel dtype {mul1_dtype}, got {s_src.dtype}")
+                if s_src.numel() != 1:
+                    raise ValueError(f"{s_name}: expected scalar sentinel (numel==1), got shape {tuple(s_src.shape)}")
             loader._copy(sent_buf[off, 0:1].reshape(mu_src.shape), mu_src, numeric=False)
             loader._copy(sent_buf[off, 1:2].reshape(md_src.shape), md_src, numeric=False)
             loader._copy(input_scales[e], loader._sources[f"{u_name}.suh"], numeric=False)
@@ -1209,7 +1218,7 @@ def estimate_ergo_exl3_bytes(
 
     def _mat_bytes(k: int, n: int, bits: int | float) -> int:
         # [K/16, N/16, 16*b] int16 == K*N*b/8 bytes, plus FP16 suh/svh scales.
-        hb = _exl3_half_bits(bits, allowed=EXL3_DENSE_BITS)
+        hb = _exl3_half_bits(bits, allowed=EXL3_NATIVE_BITS)
         return (k * n * hb) // 16 + (k + n) * 2
 
     routed = 0
