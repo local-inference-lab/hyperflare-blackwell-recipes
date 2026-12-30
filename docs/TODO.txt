@@ -1,3 +1,8 @@
+[ ] Qualify `voxtral` (`voxtral-mini-3b-2507` and `voxtral-small-24b-2507`) on
+    multi-GPU TP2/TP4 topologies, `--kv-cache-dtype bf16` exported-core serving,
+    and SM121/SM103 GPUs (single-GPU SM120 TP1 export and live `flare run`
+    serving pass for both checkpoints with FP8 KV).
+
 [ ] Qualify `nemotron_parse` (`nvidia/Nemotron-3.5-Parse`) with Layer-3
     `ignition export` and live `flare run` on SM103 (non-FP8-TMA ViT fallback)
     and SM121 (including `--online-mxfp8` FP8-TMA ViT scopes; Layer-2 SM121
