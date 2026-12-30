@@ -157,7 +157,8 @@ def projection_activation_mode(weight) -> str:
 
 
 def prepare_projection(source, weight, output, *, session, name, workspace, activation_mode="auto", staging=None,
-                       bias=None, source_activation="identity", compute_sms: int | None = None, encoded=None):
+                       bias=None, source_activation="identity", compute_sms: int | None = None, encoded=None,
+                       activation_scale=None):
     """Bind a projection without changing its checkpoint weight representation."""
     from .block_fp8 import BlockFP8Projection, BlockFP8Weight
     from .tensor_fp8 import TensorFP8Projection, TensorFP8Weight
@@ -188,8 +189,8 @@ def prepare_projection(source, weight, output, *, session, name, workspace, acti
         return TrellisLinearProjection(source, weight, output, session=session, name=name, workspace=workspace)
     return QuantizedProjection(source, weight, output, session=session, name=name,
                                workspace=workspace, activation_mode=activation_mode,
-                               source_activation=source_activation, bias=bias,
-                               compute_sms=compute_sms, encoded=encoded)
+                               activation_scale=activation_scale, source_activation=source_activation,
+                               bias=bias, compute_sms=compute_sms, encoded=encoded)
 
 
 def _resolve_projection_output(
@@ -1462,21 +1463,30 @@ class TrellisLinearProjection:
         rows, k, n, device = self.rows, self.in_features, self.out_features, self.device
         dev_idx = device.index if device.index is not None else torch.cuda.current_device()
 
-        def _make_call(state, *, random_inputs: bool):
-            def _make_inputs():
-                if random_inputs:
-                    return benchmark_resource(
-                        session,
-                        ("trellis_linear.x", rows, k, dev_idx),
-                        lambda: torch.randn((rows, k), dtype=torch.bfloat16, device=device).mul_(0.25),
-                    )
-                return torch.zeros((rows, k), dtype=torch.bfloat16, device=device)
+        def _operands_fixture():
+            return (
+                torch.randn((rows, k), dtype=torch.bfloat16, device=device).mul_(0.25),
+                torch.empty((rows, n), dtype=torch.bfloat16, device=device),
+                torch.empty((rows, n), dtype=torch.bfloat16, device=device),
+                torch.empty((rows, k), dtype=torch.float16, device=device),
+            )
 
-            x = _make_inputs()
-            out = torch.empty((rows, n), dtype=torch.bfloat16, device=device)
-            gemm_out = torch.empty((rows, n), dtype=torch.bfloat16, device=device)
-            rot_f16 = torch.empty((rows, k), dtype=torch.float16, device=device)
-            c_tmp = torch.empty((state.c_tmp_elements,), dtype=torch.float32, device=device)
+        def _make_call(state, *, serving: bool):
+            operands = benchmark_resource(
+                session,
+                ("trellis_linear.operands", rows, k, n, dev_idx),
+                _operands_fixture,
+            )
+            c_tmp_elements = int(state.c_tmp_elements)
+            c_tmp = benchmark_resource(
+                session,
+                ("trellis_linear.c_tmp", rows, k, n, dev_idx, c_tmp_elements),
+                lambda: torch.empty((c_tmp_elements,), dtype=torch.float32, device=device),
+            )
+            x, out, gemm_out, rot_f16 = operands
+            if serving:
+                x, out = source, output
+            fixture = (operands, c_tmp)
             return PreparedCall(
                 run=lambda: state.run(
                     x,
@@ -1486,7 +1496,7 @@ class TrellisLinearProjection:
                     c_tmp=c_tmp,
                 ),
                 produce=lambda: None,
-                owners=(weight,),
+                owners=(weight,) if serving else (weight, fixture),
             )
 
         declare(
@@ -1494,8 +1504,8 @@ class TrellisLinearProjection:
             (
                 self.plan.request(
                     name=name,
-                    prepare_call=lambda state: _make_call(state, random_inputs=False),
-                    benchmark_call=lambda state: _make_call(state, random_inputs=True),
+                    prepare_call=lambda state: _make_call(state, serving=True),
+                    benchmark_call=lambda state: _make_call(state, serving=False),
                 ),
             ),
         )

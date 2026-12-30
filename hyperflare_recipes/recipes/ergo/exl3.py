@@ -585,6 +585,10 @@ def decode_exact_exponents_cuda(
     vocab, hidden, _ = (int(x) for x in raw.shape)
     stop_row = vocab if stop_row is None else int(stop_row)
     col_stop = hidden if col_stop is None else int(col_stop)
+    if not 0 <= start_row < stop_row <= vocab:
+        raise ValueError(f"invalid row range [{start_row}, {stop_row}) for vocab {vocab}")
+    if not 0 <= col_start < col_stop <= hidden:
+        raise ValueError(f"invalid col range [{col_start}, {col_stop}) for hidden {hidden}")
     out_dtype = torch.float32 if width == 4 else torch.bfloat16
     out_rows = stop_row - start_row
     out_cols = col_stop - col_start
@@ -651,8 +655,12 @@ def _load_top_table(
 ) -> torch.Tensor:
     width = 4 if name == "embedding" else 2
     out_dtype = torch.float32 if width == 4 else torch.bfloat16
-    if stop_row < start_row:
-        raise ValueError(f"{name}: invalid row range [{start_row}, {stop_row})")
+    vocab = int(loader.config.vocabulary)
+    hidden = int(loader.config.hidden)
+    if not 0 <= start_row <= stop_row <= vocab:
+        raise ValueError(f"{name}: invalid row range [{start_row}, {stop_row}) for vocab {vocab}")
+    if not 0 <= col_start < col_stop <= hidden:
+        raise ValueError(f"{name}: invalid col range [{col_start}, {col_stop}) for hidden {hidden}")
     rows = stop_row - start_row
     cols = col_stop - col_start
     total_rows = rows if pad_rows is None else int(pad_rows)
@@ -676,6 +684,10 @@ def _load_top_table(
         raw_src = loader._sources[f"{name}.raw"]
         stream_src = loader._sources[f"{name}.stream"]
         vocab, hidden = int(raw_src.shape[0]), int(raw_src.shape[1])
+        if not 0 <= start_row <= stop_row <= vocab:
+            raise ValueError(f"{name}: invalid row range [{start_row}, {stop_row}) for vocab {vocab}")
+        if not 0 <= col_start < col_stop <= hidden:
+            raise ValueError(f"{name}: invalid col range [{col_start}, {col_stop}) for hidden {hidden}")
         left, right, full_row_blocks = _validate_exact_exponents_metadata(
             width,
             vocab,
@@ -1091,7 +1103,7 @@ def load_ergo_exl3_experts(
             mu_src = loader._sources[f"{u_name}.mul1"]
             md_src = loader._sources[f"{d_name}.mul1"]
             for s_name, s_src in ((f"{u_name}.mul1", mu_src), (f"{d_name}.mul1", md_src)):
-                if s_src.dtype not in (torch.int32, torch.uint32, torch.int64) or s_src.dtype != mul1_dtype:
+                if s_src.dtype != mul1_dtype:
                     raise ValueError(f"{s_name}: expected sentinel dtype {mul1_dtype}, got {s_src.dtype}")
                 if s_src.numel() != 1:
                     raise ValueError(f"{s_name}: expected scalar sentinel (numel==1), got shape {tuple(s_src.shape)}")
@@ -1144,10 +1156,9 @@ def load_ergo_exl3_experts(
             batch_col += u_sec
             slot_stage[:, batch_col : batch_col + d_sec].copy_(d_slot)
             batch_col += d_sec
-        batch_cpu = slot_stage.cpu()
-        codes[:, cursor : cursor + batch_bytes].copy_(batch_cpu)
+        codes[:, cursor : cursor + batch_bytes].copy_(slot_stage)
         cursor += batch_bytes
-        del up_bufs, dn_bufs, sent_buf, slot_stage, batch_cpu
+        del up_bufs, dn_bufs, sent_buf, slot_stage
 
     assert cursor == row_bytes
 

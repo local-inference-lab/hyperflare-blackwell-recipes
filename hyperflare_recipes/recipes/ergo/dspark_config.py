@@ -110,11 +110,7 @@ class DSparkConfig:
             )
         if raw["draft_vocab_size"] != raw["vocab_size"] and exl3_meta is None:
             raise ValueError("Ergo DSpark pruned draft_vocab_size is supported only for EXL3 draft checkpoints")
-        if (
-            raw["draft_vocab_size"] != raw["vocab_size"]
-            and exl3_meta is not None
-            and "head" not in exl3_meta
-        ):
+        if raw["draft_vocab_size"] != raw["vocab_size"] and "head" not in exl3_meta:
             raise ValueError("Ergo DSpark pruned draft_vocab_size requires EXL3 'head' metadata")
         if raw["num_target_layers"] != target.layers:
             raise ValueError(

@@ -243,6 +243,23 @@ def test_exact_exponents_rejects_corrupt_stream() -> None:
         decode_exact_exponents_cpu(2, code, bad_len, offset, raw, stream)
 
 
+def test_exact_exponents_rejects_invalid_row_and_col_ranges() -> None:
+    gen = torch.Generator(device="cpu").manual_seed(11)
+    emb = (torch.randn((8, 256), generator=gen) * 0.25).float()
+    code, length, offset, raw, stream = _encode_exact_exponents(emb)
+    for kwargs, match in (
+        ({"start_row": -1, "stop_row": 4}, "invalid row range"),
+        ({"start_row": 0, "stop_row": 9}, "invalid row range"),
+        ({"start_row": 4, "stop_row": 4}, "invalid row range"),
+        ({"start_row": 5, "stop_row": 4}, "invalid row range"),
+        ({"col_start": -1, "col_stop": 64}, "invalid col range"),
+        ({"col_start": 0, "col_stop": 257}, "invalid col range"),
+        ({"col_start": 128, "col_stop": 128}, "invalid col range"),
+    ):
+        with pytest.raises(ValueError, match=match):
+            decode_exact_exponents_cpu(4, code, length, offset, raw, stream, **kwargs)
+
+
 def test_estimate_ergo_exl3_bytes_matches_tp4_budget() -> None:
     raw = _real_ergo_exl3_config_dict()
     est = estimate_ergo_exl3_bytes(raw, draft_bytes=6_476_228_114)
@@ -906,13 +923,34 @@ def test_load_ergo_exl3_experts_validates_mul1_sentinel_dtype_and_shape() -> Non
             )
 
 
-def test_ergo_roce_gather_bytes_guards_pruned_vocab() -> None:
-    import inspect
+def test_ergo_roce_gather_bytes_uses_pruned_draft_vocab() -> None:
+    from types import SimpleNamespace
 
-    from hyperflare_recipes.recipes.ergo import bootstrap
+    from hyperflare_recipes.recipes.ergo.bootstrap import _roce_gather_bytes
 
-    src = inspect.getsource(bootstrap.prepare_rank)
-    assert "config.drafting and weights.config.draft.has_pruned_vocab" in src
+    def _config(*, has_pruned_vocab: bool) -> SimpleNamespace:
+        return SimpleNamespace(
+            hidden=256,
+            draft=SimpleNamespace(has_pruned_vocab=has_pruned_vocab, draft_vocab_size=1024),
+        )
+
+    common = dict(
+        world_size=4,
+        drafting=True,
+        vocabulary_rows=1,
+        local_vocab=4096,
+        tokens=128,
+        slots=8,
+        draft_block=20,
+    )
+    # Pruned EXL3 drafts shard their draft vocabulary: 1024 // 4 = 256 local columns.
+    assert _roce_gather_bytes(_config(has_pruned_vocab=True), **common) == 8 * 20 * 256 * 2
+    # Unpruned drafts gather full local_vocab columns.
+    assert _roce_gather_bytes(_config(has_pruned_vocab=False), **common) == 8 * 20 * 4096 * 2
+    # Non-speculative preparation omits the draft-logit gather term.
+    assert _roce_gather_bytes(
+        _config(has_pruned_vocab=True), **{**common, "drafting": False}
+    ) == 128 * (256 // 4) * 4
 
 
 class _FakeHeadLoader:
@@ -975,10 +1013,16 @@ def test_load_ergo_exl3_padded_head_empty_and_partial_ranks() -> None:
         loader, "head", cpu, start_row=0, stop_row=0, col_start=0, col_stop=hidden, pad_rows=width
     )
     assert zero.shape == (width, hidden) and not zero.count_nonzero()
-    with pytest.raises(ValueError, match="invalid row range"):
-        _load_top_table(
-            loader, "head", cpu, start_row=100, stop_row=64, col_start=0, col_stop=hidden, pad_rows=width
-        )
+    for kwargs, match in (
+        (dict(start_row=100, stop_row=64, col_start=0, col_stop=hidden), "invalid row range"),
+        (dict(start_row=-1, stop_row=0, col_start=0, col_stop=hidden), "invalid row range"),
+        (dict(start_row=0, stop_row=vocab + 1, col_start=0, col_stop=hidden), "invalid row range"),
+        (dict(start_row=0, stop_row=vocab, col_start=0, col_stop=hidden + 1), "invalid col range"),
+        (dict(start_row=0, stop_row=vocab, col_start=hidden, col_stop=hidden), "invalid col range"),
+        (dict(start_row=0, stop_row=vocab, col_start=-1, col_stop=0), "invalid col range"),
+    ):
+        with pytest.raises(ValueError, match=match):
+            _load_top_table(loader, "head", cpu, pad_rows=width, **kwargs)
 
     # Non-EXL3 fallback and EXL3 fallback without head.raw share the same empty-rank behavior.
     bf16_loader = _FakeHeadLoader({"output.weight": head}, vocabulary=vocab, hidden=hidden)

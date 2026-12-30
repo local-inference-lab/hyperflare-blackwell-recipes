@@ -88,6 +88,31 @@ def _is_tight_integrated_preparation(device, *, allocated_bytes: int, total_memo
     )
 
 
+def _roce_gather_bytes(
+    config,
+    *,
+    world_size: int,
+    drafting: bool,
+    vocabulary_rows: int,
+    local_vocab: int,
+    tokens: int,
+    slots: int,
+    draft_block: int,
+) -> int:
+    """Size RoCE gather buffers for target logits, prefill embeddings, and draft logits."""
+    local_draft_vocab = (
+        config.draft.draft_vocab_size // world_size
+        if drafting and config.draft.has_pruned_vocab
+        else local_vocab
+    )
+    # FP32 logits occupy 4 bytes per element (2x BF16 lanes); FP32 embeddings occupy 2x BF16 columns.
+    return max(
+        vocabulary_rows * local_vocab * 4,
+        min(tokens, 128) * (config.hidden // world_size) * 4,
+        slots * draft_block * local_draft_vocab * 2 if drafting else 0,
+    )
+
+
 def _default_parameters() -> ErgoParameters:
     return replace(RECIPE.parameters, speculation=None)
 
@@ -264,10 +289,11 @@ def prepare_rank(snapshot, config: PreparationConfig, *, rank=0, group=None, pro
         from hyperflare_recipes.components.draft_snapshot import resolve_draft_snapshot
         from .dspark_config import DRAFT_DIRECTORY, DSPARK_ALLOW_PATTERNS, DSPARK_REPOSITORY, DSPARK_REVISION
 
-        if config.draft_allow_hub_fallback is not None:
-            allow_hub_fallback = config.draft_allow_hub_fallback
-        else:
-            allow_hub_fallback = config.draft_checkpoint is None or config.draft_is_embedded
+        allow_hub_fallback = (
+            config.draft_checkpoint is None
+            if config.draft_allow_hub_fallback is None
+            else config.draft_allow_hub_fallback
+        )
         draft_snapshot = resolve_draft_snapshot(
             config.draft_checkpoint,
             repository=DSPARK_REPOSITORY,
@@ -356,16 +382,15 @@ def prepare_rank(snapshot, config: PreparationConfig, *, rank=0, group=None, pro
         draft_block = weights.config.draft.block_size if config.drafting else 0
 
         if coordinator is not None and coordinator.spans_hosts:
-            local_draft_vocab = (
-                weights.config.draft.draft_vocab_size // shard.world_size
-                if (config.drafting and weights.config.draft.has_pruned_vocab)
-                else local_vocab
-            )
-            # FP32 logits occupy 4 bytes per element (2x BF16 lanes); FP32 embeddings occupy 2x BF16 columns.
-            gather_bytes = max(
-                vocabulary_rows * local_vocab * 4,
-                min(tokens, 128) * (weights.config.hidden // shard.world_size) * 4,
-                slots * draft_block * local_draft_vocab * 2 if config.drafting else 0,
+            gather_bytes = _roce_gather_bytes(
+                weights.config,
+                world_size=shard.world_size,
+                drafting=config.drafting,
+                vocabulary_rows=vocabulary_rows,
+                local_vocab=local_vocab,
+                tokens=tokens,
+                slots=slots,
+                draft_block=draft_block,
             )
             collective = prefill_collective = vocabulary_collective = embedding_collective = create_roce_runtime(
                 group,

@@ -277,6 +277,7 @@ def dequantize_mul1_tiles(
     half_bits = _exl3_half_bits(bits, allowed=EXL3_DENSE_BITS)
     device = trellis.device
     table = mul1_codebook_lut(device, cache=cache) if lut is None else lut
+    table_f32 = table.to(torch.float32)
     first_word, last_word, shift, k_local, n_local = _tile_index_tables(
         device, bits, cache=cache
     )
@@ -290,7 +291,7 @@ def dequantize_mul1_tiles(
     tile_u32 = words[..., 0] | (words[..., 1] << 16)
     merged = (tile_u32[:, :, first_word] << 32) | tile_u32[:, :, last_word]
     states = (merged >> shift) & 0xFFFF
-    vals = table[states].to(torch.float32)
+    vals = table_f32[states]
     blocks = torch.empty((k_tiles, n_tiles, 16, 16), dtype=torch.float32, device=device)
     blocks[:, :, k_local, n_local] = vals
     return blocks.permute(0, 2, 1, 3).reshape(k_tiles * 16, n_tiles * 16).contiguous()
@@ -348,7 +349,7 @@ def dequantize_mul1_linear(
         raise ValueError("chunk_n must be a positive multiple of 128")
 
     device = trellis.device
-    lut = mul1_codebook_lut(device, cache=cache)
+    lut = mul1_codebook_lut(device, cache=cache).to(torch.float32)
     h128 = hadamard_128_matrix(device, cache=cache)
     suh_dev = suh.to(device=device)
     svh_dev = svh.to(device=device)
@@ -359,7 +360,7 @@ def dequantize_mul1_linear(
             trellis[:, n0 // 16 : n1 // 16, :], lut=lut, cache=cache
         )
         w_nk = _apply_h128_and_scales(q_kn, suh_dev, svh_dev[n0:n1], h128)
-        out[n0:n1].copy_(w_nk.to(out_dtype))
+        out[n0:n1].copy_(w_nk)
         del q_kn, w_nk
     return out
 

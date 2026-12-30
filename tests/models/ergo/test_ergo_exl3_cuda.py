@@ -98,6 +98,25 @@ def test_exact_exponents_cuda_bit_exact_and_corrupt_detection() -> None:
         decode_exact_exponents_cuda(2, code, length, offset, raw, bad_stream, out_bad)
 
 
+def test_exact_exponents_cuda_rejects_invalid_ranges() -> None:
+    device = _device()
+    gen = torch.Generator(device="cpu").manual_seed(2028)
+    emb = (torch.randn((8, 256), generator=gen) * 0.25).float()
+    code, length, offset, raw, stream = _encode_exact_exponents(emb)
+    for kwargs, out_shape, match in (
+        ({"start_row": -1, "stop_row": 4}, (5, 256), "invalid row range"),
+        ({"start_row": 0, "stop_row": 9}, (9, 256), "invalid row range"),
+        ({"start_row": 4, "stop_row": 4}, (0, 256), "invalid row range"),
+        ({"start_row": 5, "stop_row": 4}, (0, 256), "invalid row range"),
+        ({"col_start": -1, "col_stop": 64}, (8, 65), "invalid col range"),
+        ({"col_start": 0, "col_stop": 257}, (8, 257), "invalid col range"),
+        ({"col_start": 128, "col_stop": 128}, (8, 0), "invalid col range"),
+    ):
+        out = torch.empty(out_shape, dtype=torch.float32, device=device)
+        with pytest.raises(ValueError, match=match):
+            decode_exact_exponents_cuda(4, code, length, offset, raw, stream, out, **kwargs)
+
+
 def test_ergo_exl3_padded_vocab_head_unaligned_cuda() -> None:
     from types import SimpleNamespace
 
@@ -145,6 +164,9 @@ def test_ergo_exl3_padded_vocab_head_unaligned_cuda() -> None:
         head[64:100].contiguous().view(torch.uint8),
     )
     assert not partial[36:].count_nonzero()
+
+    with pytest.raises(ValueError, match="invalid row range"):
+        load_ergo_exl3_head(loader, device, v0=100, v1=111, width=width)
 
 
 @pytest.mark.parametrize("k,n,bits,m", [(512, 256, 6, 16), (512, 512, 5, 32)])
