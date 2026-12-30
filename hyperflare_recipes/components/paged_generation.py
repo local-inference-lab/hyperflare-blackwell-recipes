@@ -15,6 +15,7 @@ from ignition.components.state import save_hidden
 class PreparedGeneration:
     bpe_shadow_guard = None
     _bpe_shadow_grammar_wait = None
+    completion_hook = None
 
     def __init__(
         self,
@@ -33,6 +34,7 @@ class PreparedGeneration:
         sample=True,
         absorb_context=None,
         bpe_shadow_guard=None,
+        completion_hook=None,
     ):
         self.decoder, self.batch = decoder, batch
         self.sequence = sequence
@@ -44,6 +46,7 @@ class PreparedGeneration:
             if (self.sample and bpe_shadow_guard is not None and bpe_shadow_guard.enabled)
             else None
         )
+        self.completion_hook = completion_hook
         self.validation = PreparedAllReduce(
             batch.validation_input,
             batch.validation_sum,
@@ -147,9 +150,23 @@ class PreparedGeneration:
                     sample_enabled=b.sample_enabled[: self._rows],
                     grammar_delivery=getattr(self.completion, "grammar_delivery", None),
                 )
+            if self.completion_hook is not None:
+                self.completion_hook.on_generation(
+                    metadata,
+                    logits[:self._rows],
+                    batch=self.batch,
+                    sample=True,
+                )
             self.completion.run(logits)
         else:
             self.batch.finish(metadata)
+            if self.completion_hook is not None:
+                self.completion_hook.on_generation(
+                    metadata,
+                    None,
+                    batch=self.batch,
+                    sample=False,
+                )
             self.completion.record_completion()
         if self.context is not None:
             self.context(auxiliary, metadata.lengths, metadata)

@@ -405,11 +405,13 @@ class PreparedParallelDraftRound:
     supports_early_engram_publish = False
     bpe_shadow_guard = None
     _bpe_shadow_grammar_wait = None
+    completion_hook = None
 
     def __init__(self, owner, batch, width, name, *, generate_proposals=True, proposal_only=False,
                  target_token_capacity=None, forwards=None, verification_dummy=None, draft_backbone=None,
                  reported_verification_width=None, point_mass_proposal=False,
-                 fuse_decode_prologue=None, deferred_vocab_norm=None, bpe_shadow_guard=None):
+                 fuse_decode_prologue=None, deferred_vocab_norm=None,
+                 bpe_shadow_guard=None, completion_hook=None):
         self.owner, self.batch, self.width = owner, batch, width
         self.vocabulary_parallel = getattr(owner, "vocabulary_parallel_sampling", False)
         policy = getattr(owner, "policy", None)
@@ -508,6 +510,11 @@ class PreparedParallelDraftRound:
         )
         self.use_compact_target_logits = bool(not proposal_only and getattr(self.decoder, "compact_logits", False))
         self.supports_early_engram_publish = _decoder_accepts_prepublished_raw_history(self.decoder)
+        if proposal_only or completion_hook is None:
+            self.completion_hook = None
+        else:
+            bind = getattr(completion_hook, "bind_parallel_draft", None)
+            self.completion_hook = completion_hook if bind is None else bind(self)
         self.context = None if proposal_only else forwards.context(
             o.weights,
             self.decoder.auxiliary,
@@ -1872,11 +1879,20 @@ class PreparedParallelDraftRound:
             hidden, logits, auxiliary, records = self.decoder(metadata, **decoder_kw)
         else:
             hidden, logits, auxiliary, records = self.decoder(metadata)
+        use_compact = self.use_compact_target_logits
+        if self.completion_hook is not None:
+            self.completion_hook.on_verify_logits(
+                logits,
+                metadata=metadata,
+                proposal=proposal,
+                inputs=o.inputs,
+                width=w,
+                compact=use_compact,
+            )
         start = None if self.context is None else getattr(self.context, "start", None)
         early = None if start is None else start(auxiliary)
         pending_context = None
         pending_context_main = None
-        use_compact = self.use_compact_target_logits
         if early is None:
             if getattr(self, "overlap_context", False):
                 pending_context = self.context.start_prepare(auxiliary, metadata, anchors=(logits,))
@@ -2043,6 +2059,13 @@ class PreparedParallelDraftRound:
             else:
                 committed = commit(logits.view(b, w, -1), acceptance=acceptance, inputs=proposal.candidates, **commit_kwargs)
             counts = committed.emitted_count
+            if self.completion_hook is not None:
+                self.completion_hook.on_speculative_commit(
+                    metadata=metadata,
+                    proposal=proposal,
+                    emitted_count=counts,
+                    width=w,
+                )
             pending_context_tail = None
             if (
                 self.context is not None

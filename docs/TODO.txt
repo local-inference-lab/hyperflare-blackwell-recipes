@@ -1655,3 +1655,11 @@ PreparedIsoIndexSelector component (`hyperflare_recipes/components/isoindex_inde
     2x SM121 RoCE are verified. Close once matched isolated unfused-vs-fused
     exported-core `flare run` parity and latency measurements pass on target
     topologies and are recorded in `docs/models/mistral.md`.
+
+[ ] Qualify `--think-close-guard` (`hyperflare_recipes/recipes/kimi3/think_close_guard.py`)
+    through Layer-3 `ignition export` (including `--reuse-weights`) and live
+    `flare run CORE` serving on Kimi K3 and Kimi K3.1 across SM120, SM121, and
+    SM103 topologies, covering both plain and DFlash2/DSpark speculative modes,
+    prefix snapshot/restore (`PreparedResume`), and default-off isolation. Close
+    once exported-core serving parity and latency checks pass on target
+    topologies.

@@ -195,6 +195,10 @@ class PreparationConfig(BasePreparationConfig):
         return self.parameters.tiered_moe_offload
 
     @property
+    def think_close_guard(self):
+        return self.parameters.think_close_guard
+
+    @property
     def context_parallel(self) -> bool:
         return self.parameters.context_parallel.enabled
 
@@ -344,7 +348,7 @@ def _benchmark_state(buffers, pool, requests, speculation):
     return state
 
 
-def _register_speculative_graphs(speculation, shapes, inputs, register):
+def _register_speculative_graphs(speculation, shapes, inputs, register, *, completion_hook=None):
     """Register every packed graph with its own draft vocabulary prefix."""
     from functools import partial
     import gc
@@ -359,7 +363,8 @@ def _register_speculative_graphs(speculation, shapes, inputs, register):
             round_forwards = replace(round_forwards, draft=partial(round_forwards.draft, gather_rows=packed - 1))
         operation = PreparedParallelDraftRound(speculation, batch, width, name, target_token_capacity=packed,
                                               forwards=round_forwards,
-                                              bpe_shadow_guard=speculation.weights.bpe_shadow_guard)
+                                              bpe_shadow_guard=speculation.weights.bpe_shadow_guard,
+                                              completion_hook=completion_hook)
         operation.prepare()
         register(name, operation, "speculative", batch, width, (*inputs.buffers(), "sampling_grammar_mask"),
                  enabled=True, packed_tokens=packed)
@@ -444,7 +449,8 @@ def prepare_rank(snapshot, config, *, rank, group, progress=None, core_storage):
                                     offload_packer=tiered.packer,
                                     share_expert_slabs=tiered.shares_resident_slabs,
                                     replicate_routers=replicate_routers,
-                                    bpe_shadow_guard=config.bpe_shadow_guard)
+                                    bpe_shadow_guard=config.bpe_shadow_guard,
+                                    think_close_guard=config.think_close_guard)
         del manifest
         release_unused()
     if tiered.enabled:
@@ -461,7 +467,9 @@ def prepare_rank(snapshot, config, *, rank, group, progress=None, core_storage):
             tiered.bind_routers((), router_biases=None, device=device, core_storage=core_storage)
     elif tiered.shares_resident_slabs:
         tiered.bind_weights(weights, device=device, core_storage=core_storage)
-    layout = continuation_layout(weights.config, shard.world_size, speculative_tokens=config.draft_tokens)
+    think_close_enabled = weights.think_close_guard is not None
+    layout = continuation_layout(weights.config, shard.world_size, speculative_tokens=config.draft_tokens,
+                                 think_close_guard=think_close_enabled)
     snapshots = layout.snapshot_capacity(config.snapshot_budget_bytes)
     if snapshots < 1:
         raise ValueError("snapshot budget must hold a complete Kimi K3 continuation")
@@ -474,10 +482,15 @@ def prepare_rank(snapshot, config, *, rank, group, progress=None, core_storage):
     total_memory = minimum_across_ranks(torch.cuda.mem_get_info(device)[1], group)
     with phase(progress, "Allocate model state"):
         pool = ContinuationPool.for_model(weights.config, shard.world_size, state_rows + 1, pages, device,
-            speculative_tokens=config.draft_tokens, storage=core_storage,
+            speculative_tokens=config.draft_tokens, think_close_guard=think_close_enabled, storage=core_storage,
             maximum_pages=total_memory // page_bytes(weights.config),
             maximum_rows=total_memory // layout.row_bytes,
             backed_slots=min(capture_state_rows, config.tuning_state_rows))
+        think_close_hook = None
+        if weights.think_close_guard is not None:
+            from hyperflare_recipes.recipes.kimi3.think_close_guard import KimiThinkCloseCompletionHook
+
+            think_close_hook = KimiThinkCloseCompletionHook(weights.think_close_guard, pool)
         vocabulary = weights.config.vocabulary
         requests = DeviceRequestState.allocate(device, vocab_size=vocabulary, capacity=slots)
         inputs = BatchInputs.allocate(max_tokens, blocks, device, capacity=slots)
@@ -634,6 +647,8 @@ def prepare_rank(snapshot, config, *, rank, group, progress=None, core_storage):
         forward_namespace.update(_draft_forward_fields(weights.config, drafting))
         if weights.bpe_shadow_guard is not None and weights.bpe_shadow_guard.enabled:
             forward_namespace["bpe_shadow_guard"] = weights.bpe_shadow_guard.identity_descriptor()
+        if weights.think_close_guard is not None:
+            forward_namespace["think_close_guard"] = weights.think_close_guard.identity_dict()
         identity = target_tuning_identity(weights.config, headers, shard.world_size,
             online_mxfp8_scope=config.online_mxfp8_scope, context_parallel_size=config.context_parallel_size,
             expert_scale_compression=tuning_scale_compression,
@@ -795,12 +810,14 @@ def prepare_rank(snapshot, config, *, rank, group, progress=None, core_storage):
                                 context_factory=(None if speculation is None or not enabled
                                                  else speculation.forwards.context),
                                 sample=sample, absorb_context=enabled,
-                                bpe_shadow_guard=mode_weights.bpe_shadow_guard)
+                                bpe_shadow_guard=mode_weights.bpe_shadow_guard,
+                                completion_hook=think_close_hook)
                             add(name, forward, graph_kind, rows, capacity if mode == "prefill" else 1,
                                 (*forward_inputs, *(vision_prefill.buffers() if mode == "prefill" and patches else ())),
                                 enabled=enabled)
             if speculation is not None:
-                _register_speculative_graphs(speculation, config.speculative_round_shapes, inputs, add)
+                _register_speculative_graphs(speculation, config.speculative_round_shapes, inputs, add,
+                                             completion_hook=think_close_hook)
 
             for capacity in reversed(patches):
                 name = f"vision{capacity}"
@@ -824,7 +841,8 @@ def prepare_rank(snapshot, config, *, rank, group, progress=None, core_storage):
                         forward = PreparedResume(mode_weights, requests, pool, inputs, completion, frame, sequence,
                             rows=capacity, runtime=collective, vocabulary_runtime=vocabulary_collective,
                             coordinator=coordinator, session=session, name=name, activation_mode="auto",
-                            bpe_shadow_guard=mode_weights.bpe_shadow_guard)
+                            bpe_shadow_guard=mode_weights.bpe_shadow_guard,
+                            completion_hook=think_close_hook)
                         add(name, forward, "resume", capacity, 1, (*row_inputs, "sampling_grammar_mask"), enabled=enabled)
                     for mode in (("init",) if config.benchmark_selection is not None else ("init", "restore", "snapshot")):
                         name = f"{mode}{capacity}" + suffix
@@ -969,10 +987,34 @@ def prepare_rank(snapshot, config, *, rank, group, progress=None, core_storage):
                       speculative_graph_budget=config.speculative_graph_budget)
     aliases = (("weights.draft.embedding", "weights.embedding"),) if (
         drafting and getattr(weights.draft, "embedding", None) is weights.embedding) else ()
-    state = None if config.benchmark_selection is None else _benchmark_state(buffers, pool, requests, speculation)
     weight_components = ('embedding', 'norm', 'head', 'output_res_score', 'vision', 'draft')
     if weights.bpe_shadow_guard is not None:
         weight_components = (*weight_components, 'bpe_shadow_guard')
+    if weights.think_close_guard is not None:
+        weight_components = (*weight_components, 'think_close_guard')
+    export_zero_ranges = (
+        *(() if scoring is None else scoring.zero_ranges()),
+        *storage_ranges([
+            *(() if context is None or getattr(context, "staging", None) is None
+              else (context.staging.tensor, context.index_staging.tensor)),
+            *(() if context is None or getattr(context, "published_candidates", None) is None
+              else (context.published_candidates.pages.tensor,)),
+            *(() if not patches else (vision_state.arena,))]),
+        *completion.zero_ranges(),
+        *tiered.zero_ranges(),
+    )
+    if weights.think_close_guard is not None:
+        tc_lut = weights.think_close_guard.lut
+        tc_start = int(tc_lut.data_ptr())
+        tc_end = tc_start + int(tc_lut.numel() * tc_lut.element_size())
+        for z_start, z_len in export_zero_ranges:
+            z_end = int(z_start) + int(z_len)
+            if tc_start < z_end and int(z_start) < tc_end:
+                raise RuntimeError(
+                    f"think_close_guard.lut [{tc_start:#x}, {tc_end:#x}) overlaps "
+                    f"export_zero_ranges [{int(z_start):#x}, {z_end:#x})"
+                )
+    state = None if config.benchmark_selection is None else _benchmark_state(buffers, pool, requests, speculation)
     return PreparedModel(rebuild_weights=declare_weights(weights,
         components=weight_components, aliases=aliases),
         device=config.devices[rank], graphs=graphs, buffers=buffers, signatures=signatures,
@@ -994,14 +1036,7 @@ def prepare_rank(snapshot, config, *, rank, group, progress=None, core_storage):
                         (() if context is None or getattr(context, "staging", None) is None
                          else (context.staging, context.index_staging)) +
                         tiered.close_resources(),
-        export_zero_ranges=(*(() if scoring is None else scoring.zero_ranges()),
-                           *storage_ranges([
-                               *(() if context is None or getattr(context, "staging", None) is None
-                                 else (context.staging.tensor, context.index_staging.tensor)),
-                               *(() if context is None or getattr(context, "published_candidates", None) is None
-                                 else (context.published_candidates.pages.tensor,)),
-                               *(() if not patches else (vision_state.arena,))]), *completion.zero_ranges(),
-                           *tiered.zero_ranges()),
+        export_zero_ranges=export_zero_ranges,
         resources=(scoring, weights, pool, requests, inputs, admission, commands, forwards, context,
                    compiled, stream, graph_pool, session, coordinator, collective, prefill_collective,
                    vocabulary_collective, embedding_collective, router_collective, route_collective,

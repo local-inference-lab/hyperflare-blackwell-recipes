@@ -251,6 +251,7 @@ jobs:
             tests/recipes/test_deepseek41_dspark.py \
             tests/recipes/test_kimi3_pointwise_ptx.py \
             tests/recipes/test_kimi3_dspark_stage_ptx.py \
+            tests/recipes/test_kimi3_think_close_guard.py \
             tests/recipes/test_minimax_m3_packed_speculation.py \
             tests/recipes/test_minimax_m3_shared_expert_schedule.py \
             tests/recipes/test_qwen38_bootstrap.py \
