@@ -386,8 +386,9 @@ class MiniCPMOParameters(RecipeParameters):
     def adjust_weights_bytes(self, weights_bytes: int, context: ParameterContext) -> int:
         weights_bytes = super().adjust_weights_bytes(weights_bytes, context)
         if self.expert_quantization == "nvfp4":
-            saved = getattr(context.checkpoint, "expert_nvfp4_saved_bytes", NVFP4_EXPERTS_SAVED_BYTES)
-            weights_bytes = max(1, weights_bytes - int(saved or NVFP4_EXPERTS_SAVED_BYTES))
+            saved = getattr(context.checkpoint, "expert_nvfp4_saved_bytes", None)
+            delta = NVFP4_EXPERTS_SAVED_BYTES if saved is None else int(saved)
+            weights_bytes = max(1, weights_bytes - delta)
         return weights_bytes
 
     def _for_context(self, context: ParameterContext | None) -> MiniCPMOParameters:

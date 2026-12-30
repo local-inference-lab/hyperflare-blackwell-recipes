@@ -44,7 +44,7 @@ from hyperflare_recipes.recipes.minicpmo.recipe import (
 from ignition import planning
 
 REPO_ROOT = Path(__file__).resolve().parents[2]
-FLARE_CACHE_HUB = Path("/home/jl_fs/flare-cache/hub")
+FLARE_CACHE_HUB = Path.home() / ".cache/huggingface/hub"
 
 
 def _snapshot_or_skip() -> Path:
@@ -344,7 +344,8 @@ def test_model_contract_passes_native_heliopause_validation(kv_cache_dtype):
         fields = [
             f
             for f in c.text_inputs(kind)
-            if f not in ("prefill_positions", "vision_token_indices", "vision_feature_slot", "vision_left", "vision_right", "language_indices", "audio_feature_slots")
+            if f in buffers
+            and f not in ("prefill_positions", "vision_token_indices", "vision_feature_slot", "vision_left", "vision_right", "language_indices", "audio_feature_slots")
         ]
         if kind == "decode":
             fields = [f for f in fields if f != "token_ids"]
@@ -353,7 +354,7 @@ def test_model_contract_passes_native_heliopause_validation(kv_cache_dtype):
             batch,
             width,
             tuple(fields),
-            speculation_enabled=False,
+            speculation_enabled=None,
         )
 
     for b in batch_capacities(prep_cfg.max_active):
@@ -536,3 +537,17 @@ def test_annotated_chat_template_merges_tool_turns_and_matches_helios_frontend(t
         )
         assert res.returncode == 0, res.stdout + res.stderr
         assert json.loads(res.stdout)["cases"] == len(cases)
+
+
+def test_minicpmo_adjust_weights_bytes_preserves_zero_nvfp4_savings():
+    from types import SimpleNamespace
+    from hyperflare_recipes.recipes.minicpmo.recipe import MiniCPMOParameters, RECIPE
+    from ignition.parameters import ParameterContext
+
+    params = MiniCPMOParameters(expert_quantization="nvfp4")
+    zero_ctx = ParameterContext(
+        recipe=RECIPE,
+        checkpoint=SimpleNamespace(expert_nvfp4_saved_bytes=0),
+    )
+    assert params.adjust_weights_bytes(10_000_000, zero_ctx) == 10_000_000
+

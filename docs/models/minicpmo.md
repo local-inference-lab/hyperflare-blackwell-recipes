@@ -70,7 +70,7 @@ OpenBMB's turn-based generation documentation linked from the
   `std=[0.5, 0.5, 0.5]`) and lays out `<image>...</image>` global thumbnails
   plus `<slice>...</slice>` high-resolution tiles with 3-axis `[T, H, W]`
   canvas halo coordinates via `SLICED_CANVAS_IMAGE_LAYOUT`. Captured `vision_*`
-  (`VISION`) CUDA graphs across patch capacities `(256, 1024, 4096, 16384)` run
+  (`VISION`) CUDA graphs across patch capacities `(1024, 4096, 8192, 16384)` run
   the 27-layer 1,152-dim `MiniCPMV4_7VisionModel` (`vpm.*`, GPU 2D bilinear
   position-embedding interpolation from the `70 × 70` base grid and `2 × 2`
   window `vit_merger` self-attention) followed by `BatchedMiniCPMOMerger`
@@ -140,12 +140,18 @@ OpenBMB's turn-based generation documentation linked from the
 - **1-second TDM `/v1/realtime` (`map.realtime`) full-duplex runtime:** The
   zero-VRAM WebSocket coordinator (`minicpmo-flare-realtime`) drives `:8010` and
   `:8011` across 1-second 16 kHz audio (+ optional `1..stack_frames` video
-  frame) units, scoring binary `<|listen|>` (`248102`) vs `<|speak|>` (`248103`)
-  log-probabilities via `logprob_token_ids: [248102, 248103]` (`speak_threshold`
-  default `0.3`), streaming cancellable 24 kHz speech with `< 500 ms` explicit
-  (`input.break`) and acoustic barge-in, and bracketing `OmniAgent-Flow`
-  (`fc_duplex=true`) `<think>` reasoning, tool calls, and streaming
-  `input.tool_result.delta`/`.done` events per unit.
+  frame) units by cascading rolling 12-second `/v1/audio/transcriptions`,
+  binary `<|listen|>` (`248102`) vs `<|speak|>` (`248103`) log-probability
+  scoring via `logprob_token_ids: [248102, 248103]` on `/v1/completions`
+  (`speak_threshold` default `0.3`), full `max_slice_nums=9` sliced-canvas
+  `/v1/chat/completions`, and cancellable 24 kHz `/v1/audio/speech` synthesis
+  (rather than persistent soft-audio KV state or hidden-state transfer between
+  Thinker and Talker). It enforces `< 500 ms` explicit (`input.break`) and
+  acoustic barge-in and brackets `OmniAgent-Flow` (`fc_duplex=true`) `<think>`
+  reasoning, tool calls, and streaming `input.tool_result.delta`/`.done` events
+  per unit. Because default recipe preparation sets `--max-concurrency 4`,
+  workloads driving 16 simultaneous GPU executions without admission queueing
+  should export the omni and speech cores with `--max-concurrency 16`.
 - **DuFlex full-duplex agent prompting guidance:** OpenBMB's DuFlex agent pattern
   separates three developer-controlled axes in the `system` prompt and session
   configuration:
@@ -175,31 +181,36 @@ OpenBMB's turn-based generation documentation linked from the
 
 ## Qualification and limitations
 
-- **Qualified on NVIDIA RTX PRO 6000 Blackwell Server Edition (`SM120`, 96 GB):**
+- **Qualified `minicpmo` cores exported by `hyperflare-recipes` on NVIDIA RTX PRO
+  6000 Blackwell Server Edition (`SM120`, 96 GB):**
   - Unified BF16 TP1 omni core (`gb202-tp1-202612300848`, `31` graphs,
-    `67.61 GiB` device storage, `0` external extents) verified via `flare run`
-    across factual chat, SSE streaming, `enable_thinking=True` reasoning,
-    `QWEN_CODER` tool calls, `7,771`-token multi-chunk prefill, GDN+KV prefix
-    cache reuse, Whisper-medium `/v1/audio/transcriptions` and
-    `/v1/audio/translations` (`cos >= 0.99988`), and `MiniCPMV4_7VisionModel`
-    single- and multi-image chat (`assets/fossil.png`, `assets/highway.png`,
-    feature `cos >= 0.99984`).
-  - Compact quantized `--online-mxfp8 --expert-quantization nvfp4` TP1 omni core
+    `67.61 GiB` device storage, `0` external extents) verified via `ignition export`
+    and standalone `flare run` across factual chat, SSE streaming,
+    `enable_thinking=True` reasoning, `QWEN_CODER` tool calls, `7,771`-token
+    multi-chunk prefill, GDN+KV prefix cache reuse, Whisper-medium
+    `/v1/audio/transcriptions` and `/v1/audio/translations` (`cos >= 0.99988`),
+    and `MiniCPMV4_7VisionModel` single- and multi-image chat (`assets/fossil.png`,
+    `assets/highway.png`, feature `cos >= 0.99984`).
+  - Quantized `--online-mxfp8 --expert-quantization nvfp4` TP1 omni core
     (`gb202-tp1-202612301056`, `31` graphs, `23.42 GiB` fixed device storage, `0`
-    external extents) qualified via `ignition export` and concurrent dual-core
-    `flare run` alongside `minicpm-o-5.5-speech` (`31,654 MiB` / `30.91 GiB`
-    combined steady-state VRAM within a 32 GiB GPU budget) across thinking chat,
-    `QWEN_CODER` tool calls, `assets/fossil.png` vision identification, Whisper
-    ASR, and round-trip 24 kHz voice-cloned speech synthesis (`0` failed
-    requests).
-  - Concurrent dual-core serving (`:8010` omni + `:8011` `minicpm-o-5.5-speech`
-    `gb202-tp1-202612301011`, `77,192 MiB` combined VRAM) and `/v1/realtime`
-    (`map.realtime`) full-duplex streaming verified across zero-shot English and
-    Chinese 24 kHz voice cloning (`RTF = 0.226`, `TTFT = 182.1 ms`), Mimick
-    speech reconstruction (`spk_cos_sim = 0.7940`), `< 500 ms` explicit and
-    acoustic barge-in, 5-frame screen-alert tool calling, the `OmniLiveAct`
-    `odb_PR_event_reminder_176` causal 1 s audio+video stream, and 16 concurrent
-    WebSocket sessions (`0` failed requests).
+    external extents) verified via `ignition export` and `flare run` across
+    thinking chat, `QWEN_CODER` tool calls, `assets/fossil.png` vision
+    identification, and Whisper ASR (`0` failed requests).
+- **External companion-stack validation (outside `hyperflare-recipes` and not
+  gated by `Depends-On`):**
+  - Concurrent dual-core serving (`:8010` `minicpmo` omni core paired with
+    `:8011` `minicpm-o-5.5-speech` `gb202-tp1-202612301011` from external
+    `hyperflare-audio-recipes`, `31,654 MiB` / `30.91 GiB` combined VRAM with
+    quantized omni or `77,192 MiB` with BF16 omni) and 1-second TDM
+    `/v1/realtime` (`map.realtime`) streaming via the external
+    `minicpmo-flare-realtime` coordinator were exercised on `SM120` across
+    zero-shot English and Chinese 24 kHz voice cloning (`RTF = 0.226`,
+    `TTFT = 182.1 ms`), Mimick speech reconstruction (`spk_cos_sim = 0.7940`),
+    `< 500 ms` explicit and acoustic barge-in, 5-frame screen-alert tool
+    calling, the `OmniLiveAct` `odb_PR_event_reminder_176` causal 1 s
+    audio+video stream, and 16 concurrent WebSocket sessions (`0` failed
+    requests). Those speech and `/v1/realtime` surfaces live in external
+    repositories rather than `hyperflare-recipes`.
 - **Not implemented or unqualified:** Multi-turn chat `input_audio` content
   parts on `/v1/chat/completions`, speculative decoding (`DSpark` VL-only
   external drafter), multi-GPU tensor parallelism, `TieredMoeOffloadParameters`

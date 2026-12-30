@@ -90,6 +90,7 @@ include = ["hyperflare_recipes*"]
 "hyperflare_recipes.recipes.ovis_ocr3" = ["assets/*"]
 "hyperflare_recipes.recipes.voxtral" = ["assets/*"]
 "hyperflare_recipes.recipes.minicpmo" = ["assets/*"]
+"hyperflare_recipes.recipes.minicpm5_moe" = ["assets/*"]
 
 [tool.pytest.ini_options]
 addopts = "--import-mode=importlib"

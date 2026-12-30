@@ -85,14 +85,16 @@ def _scan_experts_kernel(
     expert_tile_starts,
     expert_tile_counts,
     NUM_EXPERTS: tl.constexpr,
+    SCAN_BLOCK: tl.constexpr,
     TILE_M: tl.constexpr,
 ):
-    experts = tl.arange(0, NUM_EXPERTS)
-    counts = tl.load(expert_counts + experts).to(tl.int32)
+    experts = tl.arange(0, SCAN_BLOCK)
+    mask = experts < NUM_EXPERTS
+    counts = tl.load(expert_counts + experts, mask=mask, other=0).to(tl.int32)
     tiles = (counts + TILE_M - 1) // TILE_M
     starts = tl.cumsum(tiles, axis=0) - tiles
-    tl.store(expert_tile_starts + experts, starts)
-    tl.store(expert_tile_counts + experts, tiles)
+    tl.store(expert_tile_starts + experts, starts, mask=mask)
+    tl.store(expert_tile_counts + experts, tiles, mask=mask)
 
 
 @triton.jit
@@ -297,7 +299,7 @@ class PreparedBF16Experts:
                 or output.shape != (tokens, top_k, hidden) or output.dtype != source.dtype
                 or ids.dtype != torch.int32 or weights.dtype != torch.float32
                 or valid_tokens.dtype != torch.int32 or valid_tokens.numel() != 1
-                or count <= 0 or count & (count - 1) or twice_inter % 2
+                or count <= 0 or twice_inter % 2
                 or any(t.device != source.device or not t.is_contiguous()
                        for t in (source, gate_up, down, ids, weights, output, valid_tokens))):
             raise ValueError("BF16 experts require matched source, weights, routes, and raw output geometry")
@@ -343,12 +345,13 @@ class PreparedBF16Experts:
             )
         else:
             self.sorted_ids = None
+            scan_block = max(1, triton.next_power_of_2(count))
             self.bins = (
                 prepare_triton(_init_bins_kernel, (counts, tile_experts, sorted_ids, count, tiles, padded, 256),
                                (triton.cdiv(max(padded, tiles, count), 256), 1, 1)),
                 prepare_triton(_count_routes_kernel, (ids, valid_tokens, counts, ranks, top_k, pairs, 256, count),
                                (triton.cdiv(pairs, 256), 1, 1)),
-                prepare_triton(_scan_experts_kernel, (counts, starts, tile_counts, count, tile_m), (1, 1, 1)),
+                prepare_triton(_scan_experts_kernel, (counts, starts, tile_counts, count, scan_block, tile_m), (1, 1, 1)),
                 prepare_triton(_scatter_routes_kernel,
                                (ids, valid_tokens, ranks, starts, sorted_ids, tile_experts, top_k, pairs, tile_m, 256, count),
                                (triton.cdiv(pairs, 256), 1, 1)),

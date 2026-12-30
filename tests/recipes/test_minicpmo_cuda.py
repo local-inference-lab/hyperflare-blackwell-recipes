@@ -20,7 +20,7 @@ pytestmark = pytest.mark.skipif(
 )
 
 REPO_ROOT = Path(__file__).resolve().parents[2]
-FLARE_CACHE_HUB = Path("/home/jl_fs/flare-cache/hub")
+FLARE_CACHE_HUB = Path.home() / ".cache/huggingface/hub"
 
 
 def _tiny_minicpmo_raw_config(*, num_experts: int = 16, top_k: int = 4) -> dict:

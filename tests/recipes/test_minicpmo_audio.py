@@ -74,7 +74,7 @@ from ignition.preparation import runtime_core_pb2 as wire
 from ignition.preparation.execution import GraphSignature
 
 REPO_ROOT = Path(__file__).resolve().parents[2]
-FLARE_CACHE_HUB = Path("/home/jl_fs/flare-cache/hub")
+FLARE_CACHE_HUB = Path.home() / ".cache/huggingface/hub"
 
 
 def _audio_config_dict() -> dict:
@@ -242,13 +242,13 @@ def test_minicpmo_audio_contract_validates_protobuf_and_native_heliopause():
     }
     strip = ("prefill_positions", "vision_token_indices", "vision_feature_slot", "vision_left", "vision_right", "language_indices")
     for kind in ("init", "restore", "snapshot", "resume", "decode"):
-        fields = [f for f in c.text_inputs(kind) if f not in (*strip, "audio_feature_slots")]
+        fields = [f for f in c.text_inputs(kind) if f in buffers and f not in (*strip, "audio_feature_slots")]
         if kind == "decode":
             fields = [f for f in fields if f != "token_ids"]
-        signatures[f"{kind}1"] = GraphSignature(kind, 1, 1, tuple(fields), speculation_enabled=False)
-    prefill_fields = tuple(f for f in c.text_inputs("prefill") if f not in strip)
-    signatures["prefill512"] = GraphSignature("prefill", 1, 512, prefill_fields, speculation_enabled=False)
-    signatures["terminal_prefill512"] = GraphSignature("terminal_prefill", 1, 512, prefill_fields, speculation_enabled=False)
+        signatures[f"{kind}1"] = GraphSignature(kind, 1, 1, tuple(fields), speculation_enabled=None)
+    prefill_fields = tuple(f for f in c.text_inputs("prefill") if f in buffers and f not in strip)
+    signatures["prefill512"] = GraphSignature("prefill", 1, 512, prefill_fields, speculation_enabled=None)
+    signatures["terminal_prefill512"] = GraphSignature("terminal_prefill", 1, 512, prefill_fields, speculation_enabled=None)
 
     raw_contract = minicpmo_contract.prepare(
         signatures,
@@ -288,8 +288,16 @@ def test_minicpmo_audio_contract_validates_protobuf_and_native_heliopause():
             signatures=signatures,
             graphs=dict.fromkeys(signatures),
             max_active=capacity,
+            device=0,
+            estimated_durations_ns=dict.fromkeys(signatures, 1),
         )
-        validator(raw_contract, bundle.manifest())
+        bundle._validate_resources = lambda: (
+            1,
+            list(range(1, len(signatures) + 1)),
+            [(tensor.data_ptr(), tensor.nbytes) for tensor in buffers.values()],
+        )
+        manifest = PreparedExecution.manifest(bundle, all_variants=True)
+        validator(manifest, json.dumps(raw_contract))
 
     with pytest.raises(ValueError, match="audio_encode graph signature"):
         minicpmo_contract.prepare(

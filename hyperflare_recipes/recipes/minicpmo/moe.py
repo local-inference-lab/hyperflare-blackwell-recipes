@@ -253,6 +253,8 @@ class PreparedMiniCPMMoe(torch.nn.Module):
             self.routing(logits)
             if self._is_bf16_experts:
                 raw_routes = self.experts()
+                # Match Qwen3_5MoeSparseMoeBlock.forward, which casts normalized softmax
+                # routing weights to hidden_states.dtype (BF16) before expert reduction.
                 route_weights = self.scratch.router.weights.to(torch.bfloat16).float()
                 routed = (raw_routes.float() * route_weights.unsqueeze(-1)).sum(dim=1).to(torch.bfloat16)
             else:
@@ -270,6 +272,7 @@ class PreparedMiniCPMMoe(torch.nn.Module):
         if self._is_bf16_experts:
             valid = self._default_valid_tokens if num_valid_tokens is None else num_valid_tokens
             raw_routes = self.experts.run(source, routes.ids, routes.weights, valid)
+            # Match Qwen3_5MoeSparseMoeBlock.forward BF16 routing-weight rounding.
             route_weights = routes.weights.to(torch.bfloat16).float()
             routed = (raw_routes.float() * route_weights.unsqueeze(-1)).sum(dim=1).to(torch.bfloat16)
         else:

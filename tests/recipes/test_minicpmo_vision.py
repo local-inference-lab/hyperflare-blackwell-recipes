@@ -85,7 +85,7 @@ from ignition.preparation.frontend import prepare_frontend
 from ignition.preparation.scratch import ScratchArena
 from ignition.preparation.tuning import RecordedPreparationSession
 
-FLARE_CACHE_HUB = Path("/home/jl_fs/flare-cache/hub")
+FLARE_CACHE_HUB = Path.home() / ".cache/huggingface/hub"
 
 
 def _vision_config_dict() -> dict:
