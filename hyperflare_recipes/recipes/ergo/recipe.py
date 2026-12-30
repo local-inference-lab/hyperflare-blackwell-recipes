@@ -57,17 +57,37 @@ class ErgoParameters(RecipeParameters):
              "core_parameters.steering_scale in [0, 1]",
         status_label=lambda v: f"steering sidecar ({Path(v).name})" if v else None,
     )
+    draft_checkpoint: str | None = param(
+        None,
+        flag="--draft-checkpoint",
+        metavar="PATH",
+        value_type=str,
+        group="advanced options",
+        scope=ParameterScope.COMBINE,
+        help="path to a local DSpark draft checkpoint directory (BF16 or EXL3)",
+        status_label=lambda v: f"draft ({Path(v).name})" if v else None,
+    )
 
     def __post_init__(self):
         if self.steering_sidecar is not None and (
             not isinstance(self.steering_sidecar, str) or not self.steering_sidecar.strip()
         ):
             raise ValueError("steering_sidecar must be None or a non-empty path string")
+        if self.draft_checkpoint is not None and (
+            not isinstance(self.draft_checkpoint, str) or not self.draft_checkpoint.strip()
+        ):
+            raise ValueError("draft_checkpoint must be None or a non-empty path string")
 
     def validate(self, context: ParameterContext) -> None:
         super().validate(context)
         if self.steering_sidecar is not None and not Path(self.steering_sidecar).expanduser().is_file():
             raise UsageError(f"--steering-sidecar file does not exist: {self.steering_sidecar}")
+        if self.draft_checkpoint is not None:
+            from hyperflare_recipes.components.draft_snapshot import has_draft_checkpoint_files
+
+            draft_dir = Path(self.draft_checkpoint).expanduser()
+            if not has_draft_checkpoint_files(draft_dir, allow_sharded=True):
+                raise UsageError(f"--draft-checkpoint is missing config.json or safetensors in: {draft_dir}")
 
     def manifest_parameters(self, context: ParameterContext):
         entries = super().manifest_parameters(context)
@@ -102,8 +122,12 @@ def prepare(
     if plan.speculation is not None:
         from hyperflare_recipes.components.draft_snapshot import has_draft_checkpoint_files
 
+        override = getattr(plan.parameters, "draft_checkpoint", None)
         local_draft = Path(snapshot) / DRAFT_DIRECTORY
-        if has_draft_checkpoint_files(local_draft, allow_sharded=True):
+        if override is not None:
+            draft_checkpoint = str(Path(override).expanduser().resolve())
+            draft_is_embedded = False
+        elif has_draft_checkpoint_files(local_draft, allow_sharded=True):
             draft_checkpoint = str(local_draft)
             draft_is_embedded = True
         else:
@@ -140,6 +164,29 @@ def prepare(
         ranks=ranks,
         checkpoint=plan.checkpoint,
     )
+
+
+def _ergoq2_shard_names(snapshot: Path) -> tuple[str, ...] | None:
+    from .exl3 import ergoq2_shard_names
+
+    return ergoq2_shard_names(snapshot)
+
+
+def _inspect_exl3_replacement(metadata: Path, replacement: Checkpoint) -> Checkpoint | None:
+    from dataclasses import fields, replace
+
+    from .exl3 import estimate_ergo_exl3_bytes, load_ergo_exl3_config_dict
+
+    raw = load_ergo_exl3_config_dict(metadata)
+    if raw is None:
+        return None
+    estimate = estimate_ergo_exl3_bytes(raw, snapshot=metadata, draft_bytes=DSPARK_WEIGHT_BYTES)
+    base_fields = {item.name: getattr(replacement, item.name) for item in fields(Checkpoint)}
+    base_fields.update(
+        device_bytes=estimate.device_bytes,
+        draft_bytes=DSPARK_WEIGHT_BYTES,
+    )
+    return Checkpoint(**base_fields)
 
 
 def usage(prepared):
@@ -212,4 +259,6 @@ RECIPE = Recipe(
     ),
     ranks=_ERGO_DSPARK_RANKS,
     plain_ranks=_ERGO_PLAIN_RANKS,
+    inspect_replacement=_inspect_exl3_replacement,
+    shard_names=_ergoq2_shard_names,
 )

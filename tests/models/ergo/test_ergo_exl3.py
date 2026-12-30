@@ -1,0 +1,532 @@
+# SPDX-FileCopyrightText: Copyright (c) 2026 Flare community contributors
+# SPDX-License-Identifier: Apache-2.0
+
+"""Layer-1 CPU unit tests for Ergo ``ergoq-2`` EXL3 MUL1 configuration, exponent coding, and byte estimates."""
+
+from __future__ import annotations
+
+import json
+from pathlib import Path
+
+import pytest
+import torch
+
+from hyperflare_recipes.components.parallel import TensorParallelShard
+from hyperflare_recipes.recipes.ergo.config import ModelConfig
+from hyperflare_recipes.recipes.ergo.exl3 import (
+    decode_exact_exponents_cpu,
+    estimate_ergo_exl3_bytes,
+    validate_ergoq2_quantization,
+)
+
+
+def _encode_exact_exponents(values: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
+    """Reference encoder matching HawkBearPig ``exponent.cpp`` for roundtrip unit tests."""
+    assert values.ndim == 2 and values.shape[1] % 256 == 0
+    width = values.element_size()
+    assert width in (2, 4)
+    vocab, hidden = values.shape
+    raw_u8 = values.contiguous().view(torch.uint8).reshape(vocab, hidden, width)
+
+    # Extract exponent byte per element.
+    hi = raw_u8[..., width - 1].to(torch.int32)
+    lo = raw_u8[..., width - 2].to(torch.int32)
+    exps = ((hi << 1) | (lo >> 7)) & 0xFF
+
+    # Build a canonical LSB-first Huffman code from empirical frequencies (deterministic).
+    import heapq
+
+    freq: dict[int, int] = {}
+    for v in exps.flatten().tolist():
+        freq[v] = freq.get(v, 0) + 1
+    code = torch.zeros((256,), dtype=torch.int64)
+    length = torch.zeros((256,), dtype=torch.uint8)
+    if len(freq) == 1:
+        only = next(iter(freq))
+        code[only] = 0
+        length[only] = 1
+    else:
+        heap: list[tuple[int, int, object]] = []
+        uid = 0
+        for sym, cnt in sorted(freq.items()):
+            heapq.heappush(heap, (cnt, uid, sym))
+            uid += 1
+        while len(heap) > 1:
+            c0, _, n0 = heapq.heappop(heap)
+            c1, _, n1 = heapq.heappop(heap)
+            heapq.heappush(heap, (c0 + c1, uid, (n0, n1)))
+            uid += 1
+
+        def _walk(node, bits: int, depth: int) -> None:
+            if isinstance(node, int):
+                code[node] = bits
+                length[node] = depth
+            else:
+                _walk(node[0], bits, depth + 1)
+                _walk(node[1], bits | (1 << depth), depth + 1)
+
+        _walk(heap[0][2], 0, 0)
+
+    # Pack sign + fraction bytes.
+    raw = torch.empty((vocab, hidden, width - 1), dtype=torch.uint8)
+    if width == 4:
+        raw[..., 0] = raw_u8[..., 0]
+        raw[..., 1] = raw_u8[..., 1]
+    raw[..., width - 2] = (raw_u8[..., width - 2] & 0x7F) | (raw_u8[..., width - 1] & 0x80)
+
+    # Encode each 256-value block LSB-first.
+    row_blocks = hidden // 256
+    exps_list = exps.reshape(vocab * row_blocks, 256).tolist()
+    code_list = code.tolist()
+    len_list = length.tolist()
+    offsets = [0]
+    stream_buf = bytearray()
+    for blk in exps_list:
+        bits = 0
+        count = 0
+        for e in blk:
+            l = int(len_list[e])
+            bits |= int(code_list[e]) << count
+            count += l
+            while count >= 8:
+                stream_buf.append(bits & 0xFF)
+                bits >>= 8
+                count -= 8
+        if count:
+            stream_buf.append(bits & 0xFF)
+        offsets.append(len(stream_buf))
+
+    offset = torch.tensor(offsets, dtype=torch.int32)
+    stream = torch.frombuffer(stream_buf, dtype=torch.uint8).clone()
+    return code, length, offset, raw, stream
+
+
+def _real_ergo_exl3_config_dict() -> dict:
+    """Return a synthetic 64-layer ergoq-2 config matching Ergo geometry (no external scratch file)."""
+    layers = 64
+    num_experts = 256
+    return {
+        "architectures": ["ErgoForCausalLM"],
+        "bos_token_id": 2,
+        "eos_token_id": 1,
+        "first_dense_intermediate_size": 32768,
+        "global_attention_every_n_layers": 4,
+        "global_attention_scale": None,
+        "head_dim": 128,
+        "hidden_size": 8192,
+        "intermediate_size": 4096,
+        "local_attention_window": 512,
+        "max_position_embeddings": 1048576,
+        "model_flavor": "55b",
+        "model_type": "ergo",
+        "moe_expert_output_rms_norm": True,
+        "moe_intermediate_size": 4096,
+        "moe_latent_size": 0,
+        "moe_load_balance_strategy": "deepseek",
+        "moe_routed_scaling_factor": 2.8284271247461903,
+        "moe_routing_method": "sigmoid_topk",
+        "num_attention_heads": 64,
+        "num_dense_blocks": 1,
+        "num_experts": num_experts,
+        "num_experts_per_tok": 8,
+        "num_hidden_layers": layers,
+        "num_key_value_heads": 8,
+        "pad_token_id": 0,
+        "rms_norm_eps": 1e-12,
+        "rope_theta": 1000000.0,
+        "shared_intermediate_size": 8192,
+        "source_tp_size": 1,
+        "tie_word_embeddings": False,
+        "torch_dtype": "bfloat16",
+        "vocab_size": 262144,
+        "quantization_config": {
+            "quant_method": "exl3",
+            "codebook": "mul1",
+            "layout": "ergoq-2",
+            "bits_per_weight": 3.1158,
+            "head_bits": 16,
+            "head_format": "bf16_exact",
+            "top_layout": "exact_exponents_v1",
+            "embedding": "fp32_exact",
+            "widths": {
+                "dense": [4] * layers,
+                "head": 16,
+                "expert_up": [None] + [[3] * num_experts for _ in range(layers - 1)],
+                "expert_down": [None] + [[3] * num_experts for _ in range(layers - 1)],
+            },
+        },
+    }
+
+
+def test_ergoq2_model_config_accepts_real_config_and_validates_shards() -> None:
+    raw = _real_ergo_exl3_config_dict()
+    cfg = ModelConfig.from_dict(raw)
+    assert cfg.expert_quantization == "exl3"
+    assert cfg.layers == 64
+    assert cfg.hidden == 8192
+    for ws in (4, 8, 16):
+        for r in range(ws):
+            cfg.validate_shard(TensorParallelShard(r, ws))
+    bad_cfg = ModelConfig.from_dict(dict(raw, moe_intermediate_size=4096))
+    with pytest.raises(ValueError, match="128-channel"):
+        bad_cfg.validate_shard(TensorParallelShard(0, 64))
+
+
+def test_ergoq2_validation_rejects_bad_metadata() -> None:
+    raw = _real_ergo_exl3_config_dict()
+
+    bad = json.loads(json.dumps(raw))
+    bad["quantization_config"]["codebook"] = "mcg"
+    with pytest.raises(ValueError, match="mul1"):
+        validate_ergoq2_quantization(bad)
+
+    bad = json.loads(json.dumps(raw))
+    bad["quantization_config"]["layout"] = "ergoq-1"
+    with pytest.raises(ValueError, match="ergoq-2"):
+        validate_ergoq2_quantization(bad)
+
+    bad = json.loads(json.dumps(raw))
+    bad["quantization_config"]["head_bits"] = 6
+    with pytest.raises(ValueError, match="head_bits"):
+        validate_ergoq2_quantization(bad)
+
+    bad = json.loads(json.dumps(raw))
+    bad["quantization_config"]["widths"]["expert_up"][1][0] = 7
+    with pytest.raises(ValueError, match="invalid bitrate"):
+        validate_ergoq2_quantization(bad)
+
+    bad = json.loads(json.dumps(raw))
+    bad["quantization_config"]["widths"]["expert_up"][0] = [3] * 256
+    with pytest.raises(ValueError, match="None"):
+        validate_ergoq2_quantization(bad)
+
+
+def test_exact_exponents_cpu_roundtrip_fp32_col_shard_and_bf16_row_shard() -> None:
+    gen = torch.Generator(device="cpu").manual_seed(99)
+
+    emb = (torch.randn((32, 512), generator=gen) * 0.25).float()
+    emb[0, 0] = -0.0
+    emb[1, 7] = float("inf")
+    emb[2, 13] = float("nan")
+    code, length, offset, raw, stream = _encode_exact_exponents(emb)
+    for col_start, col_stop in ((0, 512), (0, 256), (128, 384), (256, 512)):
+        got = decode_exact_exponents_cpu(
+            4, code, length, offset, raw, stream, col_start=col_start, col_stop=col_stop
+        )
+        assert torch.equal(
+            got.view(torch.uint8), emb[:, col_start:col_stop].contiguous().view(torch.uint8)
+        )
+
+    head = (torch.randn((24, 512), generator=gen) * 0.5).bfloat16()
+    code, length, offset, raw, stream = _encode_exact_exponents(head)
+    for r0, r1 in ((0, 24), (5, 19)):
+        got = decode_exact_exponents_cpu(
+            2, code, length, offset, raw, stream, start_row=r0, stop_row=r1
+        )
+        assert torch.equal(
+            got.view(torch.uint8), head[r0:r1].contiguous().view(torch.uint8)
+        )
+
+
+def test_exact_exponents_rejects_corrupt_stream() -> None:
+    gen = torch.Generator(device="cpu").manual_seed(7)
+    head = torch.randn((4, 256), generator=gen).bfloat16()
+    code, length, offset, raw, stream = _encode_exact_exponents(head)
+    bad_offset = offset.clone()
+    bad_offset[-1] = bad_offset[-1] - 1
+    with pytest.raises(ValueError, match="endpoints"):
+        decode_exact_exponents_cpu(2, code, length, bad_offset, raw, stream)
+
+    bad_len = length.clone()
+    bad_len[0] = 56
+    with pytest.raises(ValueError, match="exceeds 55"):
+        decode_exact_exponents_cpu(2, code, bad_len, offset, raw, stream)
+
+
+def test_estimate_ergo_exl3_bytes_matches_tp4_budget() -> None:
+    raw = _real_ergo_exl3_config_dict()
+    est = estimate_ergo_exl3_bytes(raw, draft_bytes=6_476_228_114)
+    gib = float(1 << 30)
+    routed_per_rank = est.routed_bytes / 4 / gib
+    dense_per_rank = est.dense_bytes / 4 / gib
+    total_per_rank = est.device_bytes / 4 / gib
+    assert 94.0 < routed_per_rank < 99.0, f"routed/rank={routed_per_rank:.2f} GiB"
+    assert 2.0 < dense_per_rank < 4.0, f"dense/rank={dense_per_rank:.2f} GiB"
+    assert 100.0 < total_per_rank < 108.0, f"total/rank={total_per_rank:.2f} GiB"
+
+
+def _write_ergoq_w7_fixture(tmp_path: Path, *, u: list[list[int]] | None = None, d: list[list[int]] | None = None) -> dict:
+    import numpy as np
+
+    layers = 3
+    num_dense = 1
+    num_experts = 4
+    dense_bits = [6] * layers
+    u_arr = np.array(u if u is not None else [[2, 3, 4, 3], [3, 4, 4, 3]], dtype=np.uint8)
+    d_arr = np.array(d if d is not None else [[3, 3, 4, 2], [4, 3, 4, 4]], dtype=np.uint8)
+    np.savez(
+        tmp_path / "recipe_widths.npz",
+        u=u_arr,
+        d=d_arr,
+        dense_bits_layer=np.array(dense_bits, dtype=np.uint8),
+    )
+    cfg = {
+        "architectures": ["ErgoForCausalLM"],
+        "model_type": "ergo",
+        "hidden_size": 256,
+        "num_hidden_layers": layers,
+        "num_dense_blocks": num_dense,
+        "first_dense_intermediate_size": 512,
+        "moe_intermediate_size": 256,
+        "shared_intermediate_size": 256,
+        "num_attention_heads": 4,
+        "num_key_value_heads": 2,
+        "head_dim": 64,
+        "num_experts": num_experts,
+        "num_experts_per_tok": 2,
+        "global_attention_every_n_layers": 2,
+        "local_attention_window": 256,
+        "max_position_embeddings": 4096,
+        "vocab_size": 512,
+        "moe_routed_scaling_factor": 1.0,
+        "moe_routing_method": "sigmoid_topk",
+        "moe_expert_output_rms_norm": True,
+        "moe_latent_size": 0,
+        "tie_word_embeddings": False,
+        "rms_norm_eps": 1e-6,
+        "rope_theta": 10000.0,
+        "quantization_config": {
+            "quant_method": "exl3",
+            "codebook": "mul1",
+            "layout": "ergoq-w7-1",
+            "head_bits": 16,
+            "head_format": "bf16_exact",
+            "dense_bits_layer": dense_bits,
+            "per_expert_widths": True,
+            "widths_file": "recipe_widths.npz",
+        },
+    }
+    (tmp_path / "config.json").write_text(json.dumps(cfg), encoding="utf-8")
+    return cfg
+
+
+def test_ergoq_w7_validation_model_config_load_and_bytes(tmp_path: Path) -> None:
+    from hyperflare_recipes.recipes.ergo.exl3 import is_ergoq2_quantization
+
+    cfg = _write_ergoq_w7_fixture(tmp_path)
+    assert is_ergoq2_quantization(cfg["quantization_config"]) is True
+
+    widths = validate_ergoq2_quantization(cfg, snapshot=tmp_path)
+    assert widths["dense"] == [6, 6, 6]
+    assert widths["expert_up"] == [None, [2, 3, 4, 3], [3, 4, 4, 3]]
+    assert widths["expert_down"] == [None, [3, 3, 4, 2], [4, 3, 4, 4]]
+    assert widths["head"] == 16
+
+    loaded = ModelConfig.load(tmp_path)
+    assert loaded.expert_quantization == "exl3"
+    assert loaded.quantization is not None
+    assert loaded.quantization["widths"] == widths
+
+    est = estimate_ergo_exl3_bytes(cfg, snapshot=tmp_path, draft_bytes=1234)
+    assert est.draft_bytes == 1234
+    assert est.routed_bytes > 0
+    assert est.dense_bytes > 0
+    assert est.device_bytes == (
+        est.routed_bytes
+        + est.dense_bytes
+        + est.embedding_bytes
+        + est.head_bytes
+        + est.native_bytes
+        + est.draft_bytes
+    )
+
+
+def test_ergoq_w7_validation_fails_closed(tmp_path: Path) -> None:
+    import numpy as np
+
+    cfg = _write_ergoq_w7_fixture(tmp_path)
+
+    with pytest.raises(ValueError, match="requires snapshot path"):
+        validate_ergoq2_quantization(cfg)
+
+    empty_dir = tmp_path / "empty"
+    empty_dir.mkdir()
+    with pytest.raises(ValueError, match="missing widths file"):
+        validate_ergoq2_quantization(cfg, snapshot=empty_dir)
+
+    bad_path_cfg = json.loads(json.dumps(cfg))
+    bad_path_cfg["quantization_config"]["widths_file"] = "../recipe_widths.npz"
+    with pytest.raises(ValueError, match="invalid widths_file"):
+        validate_ergoq2_quantization(bad_path_cfg, snapshot=tmp_path)
+
+    bad_dense_cfg = json.loads(json.dumps(cfg))
+    bad_dense_cfg["quantization_config"]["dense_bits_layer"] = [5, 6, 6]
+    with pytest.raises(ValueError, match="does not match config.json"):
+        validate_ergoq2_quantization(bad_dense_cfg, snapshot=tmp_path)
+
+    bad_rate_dir = tmp_path / "bad_rate"
+    bad_rate_dir.mkdir()
+    np.savez(
+        bad_rate_dir / "recipe_widths.npz",
+        u=np.array([[2, 3, 7, 3], [3, 4, 4, 3]], dtype=np.uint8),
+        d=np.array([[3, 3, 4, 2], [4, 3, 4, 4]], dtype=np.uint8),
+    )
+    with pytest.raises(ValueError, match="invalid bitrate"):
+        validate_ergoq2_quantization(cfg, snapshot=bad_rate_dir)
+
+
+def test_moe_chunk_sizes_and_tight_integrated_preparation(monkeypatch) -> None:
+    from types import SimpleNamespace
+
+    import torch
+
+    from hyperflare_recipes.recipes.ergo.bootstrap import (
+        _TIGHT_INTEGRATED_HEADROOM_BYTES,
+        _is_tight_integrated_preparation,
+    )
+    from hyperflare_recipes.recipes.ergo.moe import (
+        MOE_EXPERT_CHUNK_TOKENS,
+        MOE_MAX_CHUNK_TOKENS,
+        MOE_REDUCE_CHUNK_TOKENS,
+        _moe_chunk_sizes,
+    )
+
+    assert MOE_EXPERT_CHUNK_TOKENS == 4096
+    assert MOE_REDUCE_CHUNK_TOKENS == 512
+    assert MOE_MAX_CHUNK_TOKENS == MOE_REDUCE_CHUNK_TOKENS
+    assert _moe_chunk_sizes(1) == (1, 1)
+    assert _moe_chunk_sizes(128) == (128, 128)
+    assert _moe_chunk_sizes(512) == (512, 512)
+    assert _moe_chunk_sizes(1024) == (1024, 512)
+    assert _moe_chunk_sizes(2048) == (2048, 512)
+    assert _moe_chunk_sizes(3072) == (3072, 512)
+    assert _moe_chunk_sizes(4096) == (4096, 512)
+
+    assert _TIGHT_INTEGRATED_HEADROOM_BYTES == 1 << 30
+    monkeypatch.setattr(torch.cuda, "get_device_properties", lambda _d: SimpleNamespace(is_integrated=True))
+    assert _is_tight_integrated_preparation(torch.device("cpu"), is_exl3=True) is True
+    assert _is_tight_integrated_preparation(torch.device("cpu"), is_exl3=False) is False
+
+    monkeypatch.setattr(torch.cuda, "get_device_properties", lambda _d: SimpleNamespace(is_integrated=False))
+    assert _is_tight_integrated_preparation(torch.device("cpu"), is_exl3=True) is False
+
+
+def test_dspark_config_accepts_exl3_pruned_vocab_and_validates_shards() -> None:
+    from types import SimpleNamespace
+
+    from hyperflare_recipes.recipes.ergo.dspark_config import DSparkConfig
+
+    target = SimpleNamespace(hidden=8192, vocabulary=262144, layers=64)
+    raw = {
+        "architectures": ["DSparkDraftModel"],
+        "model_type": "qwen3",
+        "hidden_act": "silu",
+        "attention_bias": False,
+        "tie_word_embeddings": False,
+        "hidden_size": 8192,
+        "intermediate_size": 16384,
+        "num_hidden_layers": 5,
+        "num_attention_heads": 64,
+        "num_key_value_heads": 8,
+        "head_dim": 128,
+        "vocab_size": 262144,
+        "draft_vocab_size": 152064,
+        "num_target_layers": 64,
+        "block_size": 8,
+        "sliding_window": 32768,
+        "use_sliding_window": True,
+        "layer_types": ["sliding_attention"] * 5,
+        "markov_rank": 256,
+        "markov_head_type": "vanilla",
+        "rms_norm_eps": 1e-12,
+        "rope_theta": 1000000,
+        "rope_parameters": {"rope_type": "default", "rope_theta": 1000000},
+        "enable_confidence_head": True,
+        "confidence_head_with_markov": True,
+        "dflash_config": {
+            "attention_mode": "gqa",
+            "projector_type": "dspark",
+            "markov_head_type": "vanilla",
+            "markov_rank": 256,
+            "mask_token_id": 4,
+            "target_layer_ids": [1, 16, 31, 46, 61],
+        },
+        "exl3": {"qkv": 4, "o": 4, "gate": 4, "up": 4, "down": 4, "fc": 6, "head": 4},
+        "exl3_input_shift": {"layers.4.mlp.down_proj": 13},
+    }
+    cfg = DSparkConfig.from_dict(raw, target)
+    assert cfg.has_pruned_vocab is True
+    assert cfg.draft_vocab_size == 152064
+    assert cfg.exl3_bits == {"qkv": 4, "o": 4, "gate": 4, "up": 4, "down": 4, "fc": 6, "head": 4}
+    for r in range(4):
+        cfg.validate_shard(TensorParallelShard(r, 4))
+
+    bf16_pruned = dict(raw)
+    bf16_pruned.pop("exl3")
+    with pytest.raises(ValueError, match="only for EXL3"):
+        DSparkConfig.from_dict(bf16_pruned, target)
+
+    bad_exl3 = dict(raw, exl3={"qkv": 4, "o": 4})
+    with pytest.raises(ValueError, match="missing"):
+        DSparkConfig.from_dict(bad_exl3, target)
+
+
+def test_ergoq2_shard_names_and_recipe_hook(tmp_path: Path) -> None:
+    from ignition.preparation.checkpoint import inspect_indexed_checkpoint
+    from safetensors.torch import save_file
+
+    from hyperflare_recipes.recipes.ergo.exl3 import ergoq2_shard_names
+    from hyperflare_recipes.recipes.ergo.recipe import RECIPE
+
+    # Missing config.json returns None.
+    empty_dir = tmp_path / "empty"
+    empty_dir.mkdir()
+    assert ergoq2_shard_names(empty_dir) is None
+    assert RECIPE.shard_names is not None
+    assert RECIPE.shard_names(empty_dir) is None
+
+    # Non-EXL3 config returns None.
+    bf16_dir = tmp_path / "bf16"
+    bf16_dir.mkdir()
+    (bf16_dir / "config.json").write_text(json.dumps({"model_type": "ergo", "num_hidden_layers": 2}))
+    assert ergoq2_shard_names(bf16_dir) is None
+    assert RECIPE.shard_names(bf16_dir) is None
+
+    # Valid ergoq-2 and ergoq-w7-1 layouts return ("top.safetensors", "layer-000.safetensors", ...).
+    for layout in ("ergoq-2", "ergoq-w7-1"):
+        ckpt_dir = tmp_path / layout
+        ckpt_dir.mkdir()
+        raw = _real_ergo_exl3_config_dict()
+        raw["num_hidden_layers"] = 2
+        raw["quantization_config"]["layout"] = layout
+        (ckpt_dir / "config.json").write_text(json.dumps(raw))
+        expected = ("top.safetensors", "layer-000.safetensors", "layer-001.safetensors")
+        assert ergoq2_shard_names(ckpt_dir) == expected
+        assert RECIPE.shard_names(ckpt_dir) == expected
+
+    # Invalid num_hidden_layers raises ValueError.
+    for bad_layers in (0, -1, True, 4096, "2"):
+        bad_dir = tmp_path / f"bad_{type(bad_layers).__name__}_{bad_layers}"
+        bad_dir.mkdir()
+        raw = _real_ergo_exl3_config_dict()
+        raw["num_hidden_layers"] = bad_layers
+        (bad_dir / "config.json").write_text(json.dumps(raw))
+        with pytest.raises(ValueError, match="num_hidden_layers"):
+            ergoq2_shard_names(bad_dir)
+
+    # Integration with core inspect_indexed_checkpoint(..., shard_names=...).
+    integ_dir = tmp_path / "integ"
+    integ_dir.mkdir()
+    raw = _real_ergo_exl3_config_dict()
+    raw["num_hidden_layers"] = 2
+    (integ_dir / "config.json").write_text(json.dumps(raw))
+    save_file({"top_w": torch.zeros((4,), dtype=torch.float32)}, str(integ_dir / "top.safetensors"))
+    save_file({"l0_w": torch.zeros((4,), dtype=torch.float32)}, str(integ_dir / "layer-000.safetensors"))
+    save_file({"l1_w": torch.zeros((4,), dtype=torch.float32)}, str(integ_dir / "layer-001.safetensors"))
+    manifest = inspect_indexed_checkpoint(integ_dir, shard_names=RECIPE.shard_names(integ_dir))
+    assert [s.path for s in manifest.shards] == [
+        "top.safetensors",
+        "layer-000.safetensors",
+        "layer-001.safetensors",
+    ]
+    assert set(manifest.tensors) == {"top_w", "l0_w", "l1_w"}

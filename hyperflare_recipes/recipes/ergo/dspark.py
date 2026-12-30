@@ -14,7 +14,7 @@ import torch
 from hyperflare_recipes.components.collectives import PreparedChunkedAllReduce
 from hyperflare_recipes.components.dspark import _prepare_context_gather
 from hyperflare_recipes.components.embedding import PreparedEmbedding, PreparedShardedEmbedding
-from hyperflare_recipes.components.linear import UnquantizedProjection
+from hyperflare_recipes.components.linear import UnquantizedProjection, prepare_projection
 from hyperflare_recipes.components.mlp import MLPScratch, PreparedMLP
 from hyperflare_recipes.components.paged_attention import PreparedPagedAttention, PreparedPagedKVWriter
 from hyperflare_recipes.components.rms_norm import PreparedRMSNorm
@@ -24,6 +24,7 @@ from ignition.preparation.examples import declaration_tensor
 from ignition.preparation.persistent import persistent_copy, persistent_zeros
 from ignition.preparation.tensor_metadata import record_numeric_tensor
 
+from .dspark_weights import SplitMLPWeights
 from .pool import DRAFT_KV_DTYPE, PAGE_TOKENS
 
 
@@ -100,7 +101,7 @@ class PreparedContext:
         coordinator,
         examples=None,
     ):
-        del metadata, workspace
+        del metadata
         config, draft = weights.config, weights.draft
         d = config.draft
         eps = d.eps
@@ -114,7 +115,6 @@ class PreparedContext:
 
         projected = example("projected", hidden)
         normalized = example("normalized", hidden)
-        kv = example("kv", 2 * d.layers * kv_heads * d.head_dim)
         key = example("key", kv_heads, d.head_dim)
         value = example("value", kv_heads, d.head_dim)
         slots = example("slots", dtype=torch.int64)
@@ -123,9 +123,26 @@ class PreparedContext:
             auxiliary, projected, runtime=runtime, coordinator=coordinator, session=session, name=name + ".gather"
         )
         self.hidden_norm = _norm(projected, draft.hidden_norm, normalized, eps=eps, session=session, name=name + ".hidden_norm")
-        self.project_kv = UnquantizedProjection(
-            normalized, draft.context_kv, kv, session=session, name=name + ".kv"
-        ).functional(session=session)
+        if isinstance(draft.context_kv, tuple):
+            layer_kv = example("layer_kv", 2 * kv_heads * d.head_dim)
+            self.project_kv = None
+            self.project_kv_layers = [
+                prepare_projection(
+                    normalized,
+                    kv_weight,
+                    layer_kv,
+                    session=session,
+                    name=f"{name}.{index}.kv",
+                    workspace=workspace,
+                ).functional(session=session)
+                for index, kv_weight in enumerate(draft.context_kv)
+            ]
+        else:
+            kv = example("kv", 2 * d.layers * kv_heads * d.head_dim)
+            self.project_kv = UnquantizedProjection(
+                normalized, draft.context_kv, kv, session=session, name=name + ".kv"
+            ).functional(session=session)
+            self.project_kv_layers = None
         self.inverse = inverse_frequencies(d, device)
         self.head_dim = d.head_dim
         self.key_shape = (tokens, kv_heads, d.head_dim)
@@ -157,8 +174,16 @@ class PreparedContext:
     def __call__(self, auxiliary: torch.Tensor, counts: torch.Tensor, metadata) -> None:
         projected = self.gather(auxiliary)
         normalized = self.hidden_norm(projected)
-        kv = self.project_kv(normalized)
         slots = context_slots(metadata, counts, page_tokens=PAGE_TOKENS)
+        if self.project_kv_layers is not None:
+            for proj, (key_norm, writer) in zip(self.project_kv_layers, self.stages):
+                kv_i = proj(normalized).view(normalized.shape[0], 2, -1)
+                key = key_norm(kv_i[:, 0].contiguous().view(-1, self.head_dim)).view(self.key_shape)
+                key = rotate_half(key, metadata.positions, self.inverse)
+                value = kv_i[:, 1].contiguous().view(self.key_shape)
+                writer(key, value, slots)
+            return
+        kv = self.project_kv(normalized)
         chunks = kv.view(kv.shape[0], len(self.stages), 2, -1)
         for index, (key_norm, writer) in enumerate(self.stages):
             key = key_norm(chunks[:, index, 0].contiguous().view(-1, self.head_dim)).view(self.key_shape)
@@ -185,6 +210,7 @@ class DraftScratch:
     mlp: MLPScratch
     local_logits: torch.Tensor
     logits: torch.Tensor
+    pruned_logits: torch.Tensor | None = None
 
     @classmethod
     def allocate(cls, config, shard, tokens: int, block: int, device) -> DraftScratch:
@@ -194,7 +220,12 @@ class DraftScratch:
         hidden = config.hidden
         local_hidden = hidden // shard.world_size
         local_inter = d.intermediate // shard.world_size
-        local_vocab = config.vocabulary_partition(shard)[2]
+        if d.has_pruned_vocab:
+            local_vocab = d.draft_vocab_size // shard.world_size
+            pruned_shape = (tokens, d.draft_vocab_size)
+        else:
+            local_vocab = config.vocabulary_partition(shard)[2]
+            pruned_shape = None
 
         def empty(*shape: int, dtype=torch.bfloat16) -> torch.Tensor:
             return torch.empty(shape, dtype=dtype, device=device)
@@ -213,6 +244,7 @@ class DraftScratch:
             mlp=MLPScratch.allocate(tokens, hidden, local_inter, device),
             local_logits=empty(tokens, local_vocab),
             logits=empty(tokens, config.vocabulary),
+            pruned_logits=None if pruned_shape is None else empty(*pruned_shape),
         )
 
     def rows(self, tokens: int, samples: int) -> DraftScratch:
@@ -220,7 +252,9 @@ class DraftScratch:
             raise ValueError("Ergo DSpark projects every block position")
         return type(self)(
             *(
-                self.mlp.rows(tokens) if name == "mlp" else getattr(self, name)[:tokens]
+                self.mlp.rows(tokens)
+                if name == "mlp"
+                else (None if (val := getattr(self, name)) is None else val[:tokens])
                 for name in self.__dataclass_fields__
             )
         )
@@ -251,8 +285,8 @@ class DraftAttention:
         self.key_shape = tuple(scratch.key.shape)
         self.head_dim = d.head_dim
         self.inverse = inverse_frequencies(d, scratch.hidden.device)
-        self.qkv = UnquantizedProjection(
-            scratch.hidden, weights.qkv, scratch.qkv, session=session, name=name + ".qkv"
+        self.qkv = prepare_projection(
+            scratch.hidden, weights.qkv, scratch.qkv, session=session, name=name + ".qkv", workspace=workspace
         ).functional(session=session)
         self.q_norm = _norm(
             scratch.query.flatten(0, 1),
@@ -306,12 +340,13 @@ class DraftAttention:
             tail_key=None,
             tail_value=None,
         )
-        self.output = UnquantizedProjection(
+        self.output = prepare_projection(
             scratch.attended.flatten(1),
             weights.output,
             scratch.partial,
             session=session,
             name=name + ".output",
+            workspace=workspace,
         ).functional(session=session)
         self.reduce = PreparedChunkedAllReduce(
             scratch.partial,
@@ -390,17 +425,45 @@ class DraftLayer:
             name=name + ".post_norm",
         )
         s = scratch.mlp
-        self.mlp = PreparedMLP(
-            scratch.hidden,
-            weights.mlp,
-            s.gate_up,
-            s.intermediate,
-            s.output,
-            session=session,
-            workspace=workspace,
-            name=name + ".mlp",
-            activation_mode="a16",
-        ).functional(session=session)
+        if isinstance(weights.mlp, SplitMLPWeights):
+            self.mlp = None
+            self.gate_proj = prepare_projection(
+                scratch.hidden,
+                weights.mlp.gate,
+                s.intermediate,
+                session=session,
+                name=name + ".mlp.gate",
+                workspace=workspace,
+            ).functional(session=session)
+            self.up_proj = prepare_projection(
+                scratch.hidden,
+                weights.mlp.up,
+                s.intermediate,
+                session=session,
+                name=name + ".mlp.up",
+                workspace=workspace,
+            ).functional(session=session)
+            self.down_proj = prepare_projection(
+                s.intermediate,
+                weights.mlp.down,
+                s.output,
+                session=session,
+                name=name + ".mlp.down",
+                workspace=workspace,
+            ).functional(session=session)
+        else:
+            self.gate_proj = self.up_proj = self.down_proj = None
+            self.mlp = PreparedMLP(
+                scratch.hidden,
+                weights.mlp,
+                s.gate_up,
+                s.intermediate,
+                s.output,
+                session=session,
+                workspace=workspace,
+                name=name + ".mlp",
+                activation_mode="a16",
+            ).functional(session=session)
         self.mlp_reduce = PreparedChunkedAllReduce(
             s.output,
             scratch.output,
@@ -412,7 +475,12 @@ class DraftLayer:
 
     def __call__(self, hidden: torch.Tensor, metadata) -> torch.Tensor:
         hidden = hidden + self.attention(self.input_norm(hidden), metadata)
-        return hidden + self.mlp_reduce(self.mlp(self.post_norm(hidden)))
+        normed = self.post_norm(hidden)
+        if self.mlp is None:
+            mlp_out = self.down_proj(torch.nn.functional.silu(self.gate_proj(normed)) * self.up_proj(normed))
+        else:
+            mlp_out = self.mlp(normed)
+        return hidden + self.mlp_reduce(mlp_out)
 
 
 class PreparedDraft:
@@ -481,11 +549,18 @@ class PreparedDraft:
         )
         head_weight = weights.head if draft.draft_head is None else draft.draft_head
         gather_runtime = vocabulary_runtime if draft_vocabulary_runtime is None else draft_vocabulary_runtime
+        self.d2t = draft.d2t
+        self.full_vocab = config.vocabulary
+        head_output = (
+            scratch.local_logits
+            if vocabulary_parallel
+            else (scratch.pruned_logits if self.d2t is not None else scratch.logits)
+        )
         self.head = PreparedVocabularyProjection(
             scratch.hidden,
             head_weight,
             scratch.local_logits,
-            scratch.local_logits if vocabulary_parallel else scratch.logits,
+            head_output,
             runtime=gather_runtime,
             coordinator=coordinator,
             session=session,
@@ -503,6 +578,10 @@ class PreparedDraft:
             hidden = layer(hidden, metadata)
         head_hidden = self.norm(hidden[metadata.sample_indices].contiguous())
         logits = self.head(head_hidden)
+        if self.d2t is not None:
+            logits = torch.full(
+                (logits.shape[0], self.full_vocab), float("-inf"), dtype=logits.dtype, device=logits.device
+            ).index_copy(1, self.d2t, logits)
         return logits, None, {"head_hidden": head_hidden.view(self.batch, -1, self.hidden_size)}
 
 
