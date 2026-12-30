@@ -1472,21 +1472,23 @@ class TrellisLinearProjection:
             )
 
         def _make_call(state, *, serving: bool):
-            operands = benchmark_resource(
-                session,
-                ("trellis_linear.operands", rows, k, n, dev_idx),
-                _operands_fixture,
-            )
             c_tmp_elements = int(state.c_tmp_elements)
-            c_tmp = benchmark_resource(
+
+            def _fixture():
+                return (
+                    _operands_fixture(),
+                    torch.empty((c_tmp_elements,), dtype=torch.float32, device=device),
+                )
+
+            fixture = benchmark_resource(
                 session,
-                ("trellis_linear.c_tmp", rows, k, n, dev_idx, c_tmp_elements),
-                lambda: torch.empty((c_tmp_elements,), dtype=torch.float32, device=device),
+                ("trellis_linear.fixture", rows, k, n, dev_idx, c_tmp_elements),
+                _fixture,
             )
+            operands, c_tmp = fixture
             x, out, gemm_out, rot_f16 = operands
             if serving:
                 x, out = source, output
-            fixture = (operands, c_tmp)
             return PreparedCall(
                 run=lambda: state.run(
                     x,

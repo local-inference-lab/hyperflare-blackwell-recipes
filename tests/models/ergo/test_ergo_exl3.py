@@ -1271,3 +1271,94 @@ def test_trellis_linear_projection_unfinalized_and_c_tmp_spec_validation(monkeyp
         _build(f"proj_{label}", specs)
         with pytest.raises(ValueError, match=f"proj_{label}:.*trellis_linear\\.c_tmp"):
             finalizers[-1]()
+
+
+def test_trellis_linear_projection_shares_single_benchmark_fixture(monkeypatch) -> None:
+    from types import SimpleNamespace
+
+    from hyperflare_recipes.components import linear as linear_mod
+
+    requests: list = []
+    cache: dict = {}
+    lookups: list = []
+
+    def _benchmark_resource(session, key, factory):
+        del session
+        lookups.append(key)
+        if key not in cache:
+            # Mirror RecordedPreparationSession.benchmark_resource: a key miss retires the
+            # active fixture, so separate operand and scratch keys evict each other.
+            cache.clear()
+            cache[key] = factory()
+        return cache[key]
+
+    class _FakePlan:
+        def request(self, **kwargs):
+            return kwargs
+
+        def memory_requirements(self):
+            return SimpleNamespace(scratch=(SimpleNamespace(name="trellis_linear.c_tmp", nbytes=64),))
+
+    class _FakeTrellisLinear:
+        @staticmethod
+        def query_from_weight(*args, **kwargs):
+            del args, kwargs
+            return SimpleNamespace()
+
+        def plan(self, *args, **kwargs):
+            del args, kwargs
+            return _FakePlan()
+
+    monkeypatch.setattr(linear_mod, "benchmark_resource", _benchmark_resource)
+    monkeypatch.setattr(linear_mod, "declare", lambda session, reqs: requests.extend(reqs))
+    monkeypatch.setattr(linear_mod, "register_finalizer", lambda session, fn, workspace=None: None)
+    monkeypatch.setattr(torch.cuda, "current_device", lambda: 0)
+    import b12x.gemm
+
+    monkeypatch.setattr(b12x.gemm, "trellis_linear", _FakeTrellisLinear())
+
+    packed = SimpleNamespace(
+        in_features=128,
+        out_features=128,
+        params_dtype=torch.float16,
+        suh=torch.ones((128,), dtype=torch.float16),
+        svh=torch.ones((128,), dtype=torch.float16),
+        scale=torch.ones((1,), dtype=torch.uint8),
+        global_scale=torch.ones((1,), dtype=torch.float32),
+    )
+    weight = SimpleNamespace(packed=packed)
+    source = torch.zeros((16, 128), dtype=torch.bfloat16)
+    output = torch.zeros((16, 128), dtype=torch.bfloat16)
+    linear_mod.TrellisLinearProjection(
+        session=SimpleNamespace(),
+        name="trellis_shared_fixture",
+        weight=weight,
+        source=source,
+        output=output,
+    )
+    request, = requests
+    runs: list = []
+
+    def _run(*args, **kwargs):
+        runs.append((args, kwargs))
+
+    state = SimpleNamespace(c_tmp_elements=16, run=_run)
+    first = request["benchmark_call"](state)
+    second = request["benchmark_call"](state)
+    assert first.owners[0] is weight and second.owners[0] is weight
+    assert first.owners[1] is second.owners[1]
+    assert len(cache) == 1
+    assert {key[0] for key in lookups} == {"trellis_linear.fixture"}
+
+    serve = request["prepare_call"](state)
+    assert serve.owners == (weight,)
+    first.run()
+    second.run()
+    serve.run()
+    assert runs[0][0][0] is runs[1][0][0]
+    assert runs[0][0][0].untyped_storage().data_ptr() != source.untyped_storage().data_ptr()
+    for name in ("gemm_output", "rotated_f16", "c_tmp"):
+        assert runs[0][1][name] is runs[1][1][name]
+        assert runs[2][1][name] is runs[0][1][name]
+    assert runs[2][0][0] is source
+    assert runs[2][1]["output"] is output
