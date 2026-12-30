@@ -1679,3 +1679,12 @@ PreparedIsoIndexSelector component (`hyperflare_recipes/components/isoindex_inde
     numerical-parity + clamped-SM capture tests for `persistent_{gdp,routed,finish}.py`.
     Close once isolated A/B serving benchmarks, Flash-422B C2 KLD parity, and
     CUDA parity tests pass and are recorded in `docs/models/mistral.md`.
+
+[ ] Complete Layer-3 live `flare run` serving qualification, compiled replay
+    (`qualify/gpu_replay.py`), and SM103 GPU verification for ModelOpt
+    `W4A16_NVFP4` `qwen38` / `qwen4-35b-a3b` checkpoints whose target routed
+    experts carry calibrated `.input_scale` tensors (default W4A16 decode and
+    prefill, plus opt-in SM120/SM121 calibrated A4 prefill via
+    `--force-moe-decode-a16`). Close once compiled replay, live `flare run`
+    serving parity for both default W4A16 and `--force-moe-decode-a16`, and
+    SM103 default W4A16 verification pass.
