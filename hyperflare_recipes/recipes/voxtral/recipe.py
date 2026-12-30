@@ -39,6 +39,7 @@ from .config import (
 
 _MINI_HIDDEN = 3_072
 _SMALL_HIDDEN = 5_120
+_DEFAULT_VOCAB_SIZE = 131_072
 _GRAPH_BYTES = 2 << 30
 
 # Exact FP8 E4M3 paged KV and continuation row bytes (StateLayout 256-byte aligned).
@@ -62,14 +63,20 @@ _SMALL_RANKS = MappingProxyType(
 
 @dataclass(frozen=True)
 class VoxtralCheckpoint(Checkpoint):
-    """Voxtral checkpoint carrying its text hidden width for pickle-safe audio cost planning."""
+    """Voxtral checkpoint carrying its text geometry for pickle-safe audio and TP weight planning."""
 
     text_hidden: int = _MINI_HIDDEN
+    vocab_size: int = _DEFAULT_VOCAB_SIZE
 
 
 def _checkpoint_text_hidden(checkpoint: Any) -> int:
     hidden = getattr(checkpoint, "text_hidden", None)
     return int(hidden) if type(hidden) is int and hidden > 0 else _MINI_HIDDEN
+
+
+def _checkpoint_vocab_size(checkpoint: Any) -> int:
+    vocab = getattr(checkpoint, "vocab_size", None)
+    return int(vocab) if type(vocab) is int and vocab > 0 else _DEFAULT_VOCAB_SIZE
 
 
 def _voxtral_bf16_rank_costs(costs: RankCosts, context: ParameterContext) -> tuple[int, int]:
@@ -121,7 +128,10 @@ def _inspect_replacement(metadata: Path, replacement: Checkpoint) -> Checkpoint 
     if not isinstance(raw.get("text_config"), dict):
         from .config import validate_modeling_overrides
 
-        validate_modeling_overrides(raw)
+        try:
+            validate_modeling_overrides(raw)
+        except ValueError as exc:
+            raise UsageError(str(exc)) from exc
         return None
     try:
         config = VoxtralConfig.from_dict(raw)
@@ -146,6 +156,7 @@ def _inspect_replacement(metadata: Path, replacement: Checkpoint) -> Checkpoint 
             plain_ranks=ranks,
             context=context,
             text_hidden=config.hidden,
+            vocab_size=config.vocabulary,
         )
     else:
         base_kwargs = {f.name: getattr(replacement, f.name) for f in fields(Checkpoint)}
@@ -155,6 +166,7 @@ def _inspect_replacement(metadata: Path, replacement: Checkpoint) -> Checkpoint 
             plain_ranks=ranks,
             context=context,
             text_hidden=config.hidden,
+            vocab_size=config.vocabulary,
         )
         updated = VoxtralCheckpoint(**base_kwargs)
     return None if updated == replacement else updated
@@ -218,6 +230,18 @@ class VoxtralParameters(RecipeParameters):
                 f"{context.alias}: --prefill-chunk-size {self.prefill_chunk} must be at least "
                 f"{max_audio_toks} for --max-audio-chunks {self.max_audio_chunks}"
             )
+
+    def adjust_weights_bytes(self, weights_bytes: int, context: ParameterContext) -> int:
+        weights_bytes = super().adjust_weights_bytes(weights_bytes, context)
+        if context.world_size is not None and context.world_size > 1:
+            # The base estimate divides one BF16 token embedding across ranks, but each rank loads it whole.
+            embedding_bytes = (
+                _checkpoint_vocab_size(context.checkpoint)
+                * _checkpoint_text_hidden(context.checkpoint)
+                * 2
+            )
+            weights_bytes += embedding_bytes - embedding_bytes // context.world_size
+        return weights_bytes
 
     def adjust_rank_costs(self, costs: RankCosts, context: ParameterContext) -> RankCosts:
         costs = super().adjust_rank_costs(costs, context)
@@ -301,6 +325,7 @@ RECIPE = Recipe(
             ranks=_MINI_RANKS,
             plain_ranks=_MINI_RANKS,
             text_hidden=_MINI_HIDDEN,
+            vocab_size=_DEFAULT_VOCAB_SIZE,
         ),
         VoxtralCheckpoint(
             alias="voxtral-small-24b-2507",
@@ -312,6 +337,7 @@ RECIPE = Recipe(
             ranks=_SMALL_RANKS,
             plain_ranks=_SMALL_RANKS,
             text_hidden=_SMALL_HIDDEN,
+            vocab_size=_DEFAULT_VOCAB_SIZE,
         ),
     ),
     context=DEFAULT_CONTEXT,

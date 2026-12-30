@@ -625,6 +625,7 @@ def prepare_rank(
                     fields = row_inputs if mode == "snapshot" else ("request_state_rows", *admission.__dataclass_fields__)
                     add(mname, fwd, mode, capacity, 1, (*fields, "page_tables", *commands.buffers()), enabled=False)
 
+        del m, scratch
         prefill_storage = decode_storage = None
         with phase(progress, "Prepare and tune kernels") as stage, transient_storage_context(core_storage):
             tuning = session.tune(show_progress=progress is not None and rank == 0, console=stage.console)

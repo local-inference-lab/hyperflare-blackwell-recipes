@@ -377,7 +377,45 @@ def test_voxtral_parameters_planning_max_audio_chunks_and_replacement(tmp_path):
             params = preparation.resolve_parameters(mini_model, args)
             planning.fit(mini_model.recipe, mini_model.checkpoint, (gpu,), parameters=params, reserve_bytes=0)
 
-    # Replacement checkpoint inspection preserves inspected hidden width across pickle.
+    # Official RECIPE checkpoints round-trip across pickle with geometry preserved.
+    for ckpt in voxtral_recipe.RECIPE.checkpoints:
+        rt = pickle.loads(pickle.dumps(ckpt))
+        assert isinstance(rt, voxtral_recipe.VoxtralCheckpoint)
+        assert rt.alias == ckpt.alias
+        assert rt.text_hidden == ckpt.text_hidden
+        assert rt.vocab_size == ckpt.vocab_size
+
+    # TP1 keeps sharded weights unchanged; TP2/TP4 budget one full BF16 embed_tokens per rank.
+    for alias, hidden in (("voxtral-mini-3b-2507", 3072), ("voxtral-small-24b-2507", 5120)):
+        resolved_model = resolve(alias)
+        embedding_bytes = 131_072 * hidden * 2
+        tp1_plan = planning.fit(
+            resolved_model.recipe,
+            resolved_model.checkpoint,
+            (planning.Gpu(0, "NVIDIA RTX PRO 6000 Blackwell", "GPU-0", 96 << 30, 95 << 30, (12, 0)),),
+            parameters=resolved_model.recipe.parameters,
+            reserve_bytes=0,
+        )
+        assert tp1_plan.weights_bytes == resolved_model.checkpoint.device_bytes
+        for world_size in (2, 4):
+            gpus = tuple(
+                planning.Gpu(i, "NVIDIA RTX PRO 6000 Blackwell", f"GPU-{i}", 96 << 30, 95 << 30, (12, 0))
+                for i in range(world_size)
+            )
+            tp_plan = planning.fit(
+                resolved_model.recipe,
+                resolved_model.checkpoint,
+                gpus,
+                parameters=resolved_model.recipe.parameters,
+                reserve_bytes=0,
+            )
+            assert tp_plan.fits
+            assert (
+                world_size * tp_plan.weights_bytes
+                == resolved_model.checkpoint.device_bytes + (world_size - 1) * embedding_bytes
+            )
+
+    # Replacement checkpoint inspection preserves inspected hidden/vocab width across pickle.
     local_small = tmp_path / "local_small"
     local_small.mkdir()
     (local_small / "config.json").write_text(json.dumps(_small_raw_config()))
@@ -388,9 +426,18 @@ def test_voxtral_parameters_planning_max_audio_chunks_and_replacement(tmp_path):
     assert resolved_local.recipe is voxtral_recipe.RECIPE
     assert isinstance(resolved_local.checkpoint, voxtral_recipe.VoxtralCheckpoint)
     assert resolved_local.checkpoint.text_hidden == 5120
+    assert resolved_local.checkpoint.vocab_size == 131_072
     assert resolved_local.checkpoint.device_bytes == 48_527_441_920 - audio_tower_bytes(5120)
     unpickled = pickle.loads(pickle.dumps(resolved_local.checkpoint))
     assert unpickled.text_hidden == 5120
+    assert unpickled.vocab_size == 131_072
+
+    # Direct _inspect_replacement wraps invalid overrides in UsageError even without text_config.
+    minimal_bad = tmp_path / "minimal_bad"
+    minimal_bad.mkdir()
+    (minimal_bad / "config.json").write_text(json.dumps({"baseten_modeling_overrides": {"x": 1}}))
+    with pytest.raises(UsageError, match="baseten_modeling_overrides"):
+        voxtral_recipe._inspect_replacement(minimal_bad, mini_model.checkpoint)
 
 
 def test_voxtral_templates_and_protobuf_contract():
@@ -513,6 +560,44 @@ def test_voxtral_templates_and_protobuf_contract():
     }
     assert {inp.buffer: inp.source for inp in by_name["prefill128"].inputs}["audio_feature_slots"] == (
         wire.AUDIO_FEATURE_SLOT
+    )
+
+    # Lossless KV checkpoint_encoding and Selene codec_layout invariants across FP8 and BF16.
+    assert (
+        voxtral_contract.checkpoint_encoding("cache.layer0.key", torch.uint8, (131_072,), kv_dtype="fp8")
+        == voxtral_contract.c.CodecEncoding.BYTES
+    )
+    assert (
+        voxtral_contract.checkpoint_encoding("cache.layer0.key", torch.uint8, (262_144,), kv_dtype="bf16")
+        == voxtral_contract.c.CodecEncoding.BFLOAT16
+    )
+    assert parsed.cache.HasField("codec_layout")
+    fp8_kv_fields = [f for f in parsed.cache.codec_layout.fields if f.buffer.startswith("cache.")]
+    assert len(fp8_kv_fields) == len(pages)
+    assert all(
+        f.encoding == int(voxtral_contract.c.CodecEncoding.BYTES) and f.offset == 0 and f.length > 0
+        for f in fp8_kv_fields
+    )
+
+    bf16_layout = voxtral_pool.continuation_layout(cfg, kv_dtype="bf16")
+    bf16_pages = {
+        name: torch.zeros((2, shape[0]), dtype=torch.uint8)
+        for name, shape in voxtral_pool.page_specs(cfg, kv_dtype="bf16")
+    }
+    bf16_pool = SimpleNamespace(layout=bf16_layout, pages=bf16_pages, kv_dtype=torch.bfloat16)
+    bf16_contract = voxtral_contract.prepare(
+        signatures, {}, bf16_pool, vocabulary=131_072, audio_slots=8, max_audio_chunks=2
+    )
+    bf16_parsed = ParseDict(bf16_contract, wire.ModelContract())
+    assert bf16_parsed.cache.HasField("codec_layout")
+    bf16_kv_fields = [f for f in bf16_parsed.cache.codec_layout.fields if f.buffer.startswith("cache.")]
+    assert len(bf16_kv_fields) == len(bf16_pages)
+    assert all(
+        f.encoding == int(voxtral_contract.c.CodecEncoding.BFLOAT16)
+        and f.offset == 0
+        and f.length > 0
+        and f.length % 2 == 0
+        for f in bf16_kv_fields
     )
 
 
