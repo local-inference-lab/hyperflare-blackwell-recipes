@@ -11,7 +11,7 @@ from dataclasses import dataclass
 import torch
 
 from hyperflare_recipes.components.embedding import PreparedShardedEmbedding
-from hyperflare_recipes.components.linear import UnquantizedProjection, prepare_projection
+from hyperflare_recipes.components.linear import prepare_projection
 from hyperflare_recipes.components.vocabulary import PreparedVocabularyProjection
 from ignition.preparation.examples import declaration_tensor
 from ignition.preparation.persistent import persistent_empty

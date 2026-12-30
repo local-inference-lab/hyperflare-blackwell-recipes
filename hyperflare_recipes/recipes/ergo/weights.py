@@ -16,7 +16,6 @@ from ignition.preparation.persistent import (
     allocated_tensor_bytes,
     persistent_copy,
     persistent_empty,
-    persistent_zeros,
 )
 from ignition.preparation.rebuild_manifest import weight_container
 from ignition.preparation.tensor_metadata import record_numeric_tensor
@@ -123,9 +122,10 @@ class ModelWeights:
                 head_src = loader._sources["output.weight"]
                 if head_src.dtype != torch.bfloat16 or head_src.shape != (config.vocabulary, config.hidden):
                     raise ValueError("Ergo output.weight must be BF16 [vocab_size, hidden_size]")
-                head = persistent_zeros((width, config.hidden), dtype=torch.bfloat16, device=device)
+                head = persistent_empty((width, config.hidden), dtype=torch.bfloat16, device=device)
                 loader._copy(head[: v1 - v0], head_src[v0:v1])
                 loader._session.flush()
+                head[v1 - v0 :].zero_()
             layers = tuple(loader.load_layer(i) for i in range(config.layers))
         draft = None
         if draft_snapshot is not None:

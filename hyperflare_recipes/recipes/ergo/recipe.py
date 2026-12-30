@@ -4,7 +4,7 @@
 
 """Amazon-FMR/Ergo checkpoint declarations and Pure-TP preparation entry points."""
 
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from hashlib import file_digest
 from pathlib import Path
 from types import MappingProxyType
@@ -173,20 +173,17 @@ def _ergoq2_shard_names(snapshot: Path) -> tuple[str, ...] | None:
 
 
 def _inspect_exl3_replacement(metadata: Path, replacement: Checkpoint) -> Checkpoint | None:
-    from dataclasses import fields, replace
-
     from .exl3 import estimate_ergo_exl3_bytes, load_ergo_exl3_config_dict
 
     raw = load_ergo_exl3_config_dict(metadata)
     if raw is None:
         return None
     estimate = estimate_ergo_exl3_bytes(raw, snapshot=metadata, draft_bytes=DSPARK_WEIGHT_BYTES)
-    base_fields = {item.name: getattr(replacement, item.name) for item in fields(Checkpoint)}
-    base_fields.update(
+    return replace(
+        replacement,
         device_bytes=estimate.device_bytes,
         draft_bytes=DSPARK_WEIGHT_BYTES,
     )
-    return Checkpoint(**base_fields)
 
 
 def usage(prepared):

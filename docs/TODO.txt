@@ -498,6 +498,16 @@
     reference, and replacing sidecar contents prevents stale weight and
     forward reuse across export and prefix restore.
 
+[ ] Qualify Ergo `ergoq-2`/`ergoq-w7-1` EXL3 `mul1` preparation, multi-rank
+    TP4/TP8/TP16 ring reductions (`prepare_ring_or_chunked_all_reduce` for
+    prefill chunks >= 512 tokens), and native `flare run` serving on SM120 and
+    SM121, plus 4-bit EXL3 DSpark MTP acceptance including pruned draft
+    vocabularies and `d2t` logit expansion. Present qualification covers
+    single-rank synthetic `ergoq-2` CPU tests and SM120 CUDA parity
+    (`tests/models/ergo/test_ergo_exl3.py`, `test_ergo_exl3_cuda.py`). Update
+    `docs/models/ergo.md` once exported cores pass the service suite and close
+    when those checks pass.
+
 [ ] Complete remaining schema-v2 `post_o_proj` steering qualification on
     GLM-5.3. Independent SM120 qualification by `@k3wio` on `f80dadc9` passed
     TP1 and TP2 `ignition export` and TP1 `--enable-offload` native `flare run`;

@@ -74,11 +74,15 @@ class _Finalizer(_Functional):
     def __init__(self, routes, *args, **kwargs):
         self.shape = routes.shape
 
-    def run(self, routes, weights, ids, live):
+    def run(self, routes, weights, ids, live, output=None):
         assert routes.shape == self.shape
         assert weights.dtype == torch.float32 and ids.dtype == torch.int32
         assert torch.equal(ids[:, 0] >= 0, torch.arange(len(routes)) < live)
-        return (routes.float() * weights[..., None]).sum(1).bfloat16()
+        computed = (routes.float() * weights[..., None]).sum(1).bfloat16()
+        if output is not None:
+            output.copy_(computed)
+            return output
+        return computed
 
 
 class _Shared(_Functional):
@@ -161,7 +165,7 @@ def _check_branches(pair, source, live):
     assert torch.equal(shared, source * 2)
 
 
-@pytest.mark.parametrize("tokens,overlap", [(4, False), (257, True), (1024, True)])
+@pytest.mark.parametrize("tokens,overlap", [(4, False), (257, True), (8192, True)])
 def test_serial_sites_preserve_chunked_routing(session, tokens, overlap):
     args = _site(session, tokens=tokens, overlap=overlap)
     layer = moe.PreparedMoE(**args)
@@ -171,7 +175,7 @@ def test_serial_sites_preserve_chunked_routing(session, tokens, overlap):
     source, metadata = args["source"], args["metadata"]
     metadata.live_counts[0] = tokens - 1
     _check_branches(layer(source, metadata), source, tokens - 1)
-    if tokens == 1024:
+    if tokens == 8192:
         assert layer.chunk < layer.tokens
         with pytest.raises(ValueError, match="requires an unchunked MoE site"):
             layer._run_schedule(source, schedule="serial", num_valid_tokens=metadata.live_counts[:1])
@@ -253,9 +257,9 @@ def test_forward_reduces_raw_routes_and_shared_output_in_bound_order(session):
         assert routes.shape == (layer.tokens, layer.top_k * layer.hidden)
         return route_reduce(routes) * 4
 
-    def finalize_routes(*operands):
+    def finalize_routes(*operands, **kwargs):
         session.events.append("finalize")
-        return finalize(*operands)
+        return finalize(*operands, **kwargs)
 
     def reduce_shared(shared):
         session.events.append("shared_reduce")

@@ -363,10 +363,15 @@ def dequantize_mul1_linear(
 
 
 def _quantize_fp32_to_mxfp8_blocks(
-    chunk_f32: torch.Tensor, *, name: str = "EXL3 dense weight"
+    chunk_f32: torch.Tensor, *, name: str = "EXL3 dense weight", check_finite: bool = True
 ) -> tuple[torch.Tensor, torch.Tensor]:
-    """Quantize a 2D FP32 ``[rows, cols]`` chunk (``cols % 32 == 0``) directly to ``(1, 32)`` MXFP8."""
-    if not bool(torch.isfinite(chunk_f32).all()):
+    """Quantize a 2D FP32 ``[rows, cols]`` chunk (``cols % 32 == 0``) directly to ``(1, 32)`` MXFP8.
+
+    Uses the same UE8M0 power-of-two scale law as ``b12x.quantization.mxfp8.quantize_mxfp8_rows_torch``
+    while avoiding intermediate BF16 double-rounding for FP16/FP32 inputs and supporting any
+    32-column-aligned width.
+    """
+    if check_finite and not bool(torch.isfinite(chunk_f32).all()):
         raise ValueError(
             f"{name}: floating-point weight contains non-finite (NaN or Inf) values"
         )

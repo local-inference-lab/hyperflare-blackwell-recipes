@@ -27,7 +27,12 @@ from hyperflare_recipes.recipes.ergo.exl3 import (
 )
 
 from .test_ergo_exl3 import _encode_exact_exponents
-from .test_parity_cuda import _run_prefill_and_decode, _stub_frontend
+from .test_parity_cuda import (
+    _build_parity_checkpoint,
+    _run_dspark_draft_and_greedy_rounds,
+    _run_prefill_and_decode,
+    _stub_frontend,
+)
 
 pytestmark = pytest.mark.skipif(
     os.environ.get("FLARE_RUN_CUDA_TESTS") != "1",
@@ -373,10 +378,24 @@ def _ergoq2_reference_forward(ref: dict, ids: torch.Tensor, device: torch.device
             mat["trellis"].to(device), mat["suh"].to(device), mat["svh"].to(device)
         ).bfloat16().float()
 
+    dq_layers = []
+    for i, lref in enumerate(ref["layers"]):
+        dq = {"wqkv": _dq(lref["wqkv"]), "wo": _dq(lref["wo"])}
+        if i == 0:
+            dq["up"] = _dq(lref["up"])
+            dq["down"] = _dq(lref["down"])
+        else:
+            dq["sup"] = _dq(lref["sup"])
+            dq["sdn"] = _dq(lref["sdn"])
+            dq["ups"] = [_dq(mat) for mat in lref["ups"]]
+            dq["dns"] = [_dq(mat) for mat in lref["dns"]]
+        dq_layers.append(dq)
+
     h = _rms_norm(x, ref["layers"][0]["attn_norm"].to(device), eps).bfloat16().float()
     for i, lref in enumerate(ref["layers"]):
+        layer_dq = dq_layers[i]
         is_local = (i + 1) % cfg["global_attention_every_n_layers"] != 0
-        qkv = h @ _dq(lref["wqkv"]).T
+        qkv = h @ layer_dq["wqkv"].T
         q, k, v = qkv.split((qh * hd, kvh * hd, kvh * hd), dim=-1)
         q = _rms_norm(q.view(t_len, qh, hd), lref["q_norm"].to(device), eps).bfloat16().float()
         k = _rms_norm(k.view(t_len, kvh, hd), lref["k_norm"].to(device), eps).bfloat16().float()
@@ -399,15 +418,15 @@ def _ergoq2_reference_forward(ref: dict, ids: torch.Tensor, device: torch.device
         scores = scores.masked_fill(mask[None], float("-inf"))
         attn = torch.softmax(scores, dim=-1)
         ctx = torch.einsum("hts,shd->thd", attn, v_exp).reshape(t_len, qh * hd).bfloat16().float()
-        ao = (ctx @ _dq(lref["wo"]).T).bfloat16().float()
+        ao = (ctx @ layer_dq["wo"].T).bfloat16().float()
 
         bc, rc = residual_coefficients(lref["post_attn_res"].to(device))
         x = bc * _rms_norm(ao, lref["post_attn_norm"].to(device), eps) + rc * x
         b = _rms_norm(x, lref["ffn_norm"].to(device), eps).bfloat16().float()
 
         if i == 0:
-            z = F.relu(b @ _dq(lref["up"]).T).bfloat16().float()
-            fo = ((z * z) @ _dq(lref["down"]).T).bfloat16().float()
+            z = F.relu(b @ layer_dq["up"].T).bfloat16().float()
+            fo = ((z * z) @ layer_dq["down"].T).bfloat16().float()
         else:
             logits = b @ lref["gate"].to(device).float()
             probs = torch.sigmoid(logits)
@@ -420,12 +439,12 @@ def _ergoq2_reference_forward(ref: dict, ids: torch.Tensor, device: torch.device
             for tok in range(t_len):
                 for r in range(cfg["num_experts_per_tok"]):
                     e = int(top_idx[tok, r].item())
-                    z = F.relu(b[tok] @ _dq(lref["ups"][e]).T)
-                    y = (z * z) @ _dq(lref["dns"][e]).T
+                    z = F.relu(b[tok] @ layer_dq["ups"][e].T)
+                    y = (z * z) @ layer_dq["dns"][e].T
                     y = _rms_norm(y, eon[e], eps).bfloat16().float()
                     routed[tok] += y * top_w[tok, r]
-            sz = F.relu(b @ _dq(lref["sup"]).T).bfloat16().float()
-            so = ((sz * sz) @ _dq(lref["sdn"]).T).bfloat16().float()
+            sz = F.relu(b @ layer_dq["sup"].T).bfloat16().float()
+            so = ((sz * sz) @ layer_dq["sdn"].T).bfloat16().float()
             so = _rms_norm(so, lref["son"].to(device), eps).bfloat16().float()
             fo = (routed.bfloat16().float() + so).bfloat16().float()
 
@@ -551,6 +570,101 @@ def test_ergo_exl3_end_to_end_prefill_decode_parity(core_storage, monkeypatch, t
             assert cos_step > 0.985, f"ergoq-2 decode step {128 + offset} cosine {cos_step}"
     finally:
         prepared.close()
+
+
+def test_ergo_exl3_dspark_parity(tmp_path, monkeypatch) -> None:
+    if os.environ.get("_ERGO_EXL3_DSPARK_SUBPROC") != "1":
+        import subprocess
+        import sys
+
+        env = dict(os.environ, _ERGO_EXL3_DSPARK_SUBPROC="1")
+        result = subprocess.run(
+            [
+                sys.executable,
+                "-m",
+                "pytest",
+                "-q",
+                "-k",
+                "test_ergo_exl3_dspark_parity",
+                __file__,
+            ],
+            env=env,
+            capture_output=True,
+            text=True,
+        )
+        assert result.returncode == 0, result.stdout + "\n" + result.stderr
+        return
+
+    from hyperflare_recipes.recipes.ergo.bootstrap import PreparationConfig, prepare
+    from hyperflare_recipes.recipes.ergo.recipe import ErgoParameters
+    from hyperflare_recipes.reference.ergo import (
+        create_synthetic_exl3_dspark_checkpoint,
+        dspark_reference_forward,
+    )
+    from ignition import runtime_patches
+    from ignition.parameters import SpeculationParameters
+
+    runtime_patches.apply()
+    _stub_frontend(monkeypatch)
+    snapshot = tmp_path / "ergo-dspark-target"
+    _build_parity_checkpoint(snapshot, "mxfp4")
+    prompt = torch.randint(12, 1000, (128,), dtype=torch.int64, generator=torch.Generator().manual_seed(17))
+    params = ErgoParameters(
+        max_concurrency=2,
+        max_concurrency_limit=2,
+        prefill_chunk=128,
+        speculation=SpeculationParameters(
+            draft_tokens=4,
+            max_draft_tokens=4,
+            token_capacity=32,
+            packed_verification=True,
+            graph_budget=16,
+            mtp_only=False,
+        ),
+        compiled_forwards=False,
+        autotune_effort="off",
+    )
+    for pruned in (False, True):
+        draft_snapshot = create_synthetic_exl3_dspark_checkpoint(
+            tmp_path / ("ergo-dspark-exl3-pruned" if pruned else "ergo-dspark-exl3"),
+            snapshot,
+            pruned_vocab_size=512 if pruned else None,
+            seed=310 + int(pruned),
+        )
+        config = PreparationConfig(
+            parameters=params,
+            device=0,
+            context=512,
+            snapshot_budget_bytes=16 << 20,
+            draft_checkpoint=str(draft_snapshot),
+        )
+        prepared = prepare(snapshot, config)
+        try:
+            first_token, local_draft_logits, _ = _run_dspark_draft_and_greedy_rounds(
+                prepared, prompt, rounds=2
+            )
+            mask_token = 4
+            ref = dspark_reference_forward(
+                snapshot,
+                draft_snapshot,
+                prompt,
+                [first_token, mask_token, mask_token, mask_token],
+                device="cuda",
+            )
+            ref_logits = ref["base_logits"].float().cpu()
+            assert local_draft_logits.shape == ref_logits.shape
+            for pos in range(4):
+                got = local_draft_logits[pos]
+                expected = ref_logits[pos]
+                finite = torch.isfinite(expected)
+                if pruned:
+                    assert bool(torch.isfinite(got).equal(finite))
+                    assert bool(torch.isneginf(got[~finite]).all())
+                    assert int(finite.sum()) == 512
+                cosine = F.cosine_similarity(got[finite], expected[finite], dim=0).item()
+                assert cosine > 0.99, f"EXL3 DSpark pruned={pruned} pos {pos} cosine {cosine}"
+        finally:
+            prepared.close()
 
 
 def test_ergo_exl3_compiled_forwards_end_to_end_parity(tmp_path) -> None:

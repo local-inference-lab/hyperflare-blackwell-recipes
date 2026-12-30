@@ -386,14 +386,12 @@ def test_moe_chunk_sizes_and_tight_integrated_preparation(monkeypatch) -> None:
     )
     from hyperflare_recipes.recipes.ergo.moe import (
         MOE_EXPERT_CHUNK_TOKENS,
-        MOE_MAX_CHUNK_TOKENS,
         MOE_REDUCE_CHUNK_TOKENS,
         _moe_chunk_sizes,
     )
 
     assert MOE_EXPERT_CHUNK_TOKENS == 4096
     assert MOE_REDUCE_CHUNK_TOKENS == 512
-    assert MOE_MAX_CHUNK_TOKENS == MOE_REDUCE_CHUNK_TOKENS
     assert _moe_chunk_sizes(1) == (1, 1)
     assert _moe_chunk_sizes(128) == (128, 128)
     assert _moe_chunk_sizes(512) == (512, 512)
@@ -409,6 +407,115 @@ def test_moe_chunk_sizes_and_tight_integrated_preparation(monkeypatch) -> None:
 
     monkeypatch.setattr(torch.cuda, "get_device_properties", lambda _d: SimpleNamespace(is_integrated=False))
     assert _is_tight_integrated_preparation(torch.device("cpu"), is_exl3=True) is False
+
+
+@pytest.mark.parametrize(
+    "world_size, rows, rs_fits, ag_fits, ring",
+    [
+        (4, 512, True, True, True),
+        (2, 512, True, True, True),
+        (4, 128, True, True, False),
+        (4, 512, False, True, False),
+        (4, 512, True, False, False),
+        (4, 513, True, True, False),
+        (1, 512, True, True, False),
+    ],
+)
+def test_prepare_ring_or_chunked_all_reduce_selection_contract(
+    monkeypatch, world_size: int, rows: int, rs_fits: bool, ag_fits: bool, ring: bool
+) -> None:
+    from types import SimpleNamespace
+
+    from hyperflare_recipes.recipes.ergo import moe
+
+    constructed = []
+    forward_calls = []
+
+    class _FakeReduceScatter:
+        def __init__(self, source, output, *, runtime, coordinator, session, name):
+            self.output = output
+            constructed.append(("rs", source, output, name))
+
+        @staticmethod
+        def fits(runtime, source, output):
+            return rs_fits
+
+        def functional(self, *, session):
+            return self
+
+        def __call__(self, source):
+            forward_calls.append("rs")
+            return self.output
+
+    class _FakeGatherShards:
+        def __init__(self, source, output, *, runtime, coordinator, session, name):
+            self.source = source
+            self.output = output
+            self.name = name
+            constructed.append(("ag", source, output, name))
+
+        @staticmethod
+        def fits(runtime, source, output):
+            return ag_fits
+
+        def functional(self, *, session):
+            return self
+
+        def __call__(self, source, output=None):
+            forward_calls.append("ag")
+            target = self.output if output is None else output
+            repeats = target.shape[0] // source.shape[0]
+            target.copy_(source.repeat(repeats, 1))
+            return target
+
+    class _FakeChunkedAllReduce:
+        def __init__(self, source, output, *, runtime, coordinator, session, name):
+            self.source = source
+            self.output = output
+            self.name = name
+            constructed.append(("chunked", source, output, name))
+
+        def functional(self, *, session):
+            return self
+
+        def __call__(self, source):
+            forward_calls.append("chunked")
+            self.output.copy_(source)
+            return self.output
+
+    monkeypatch.setattr(moe, "PreparedReduceScatter", _FakeReduceScatter)
+    monkeypatch.setattr(moe, "PreparedGatherShards", _FakeGatherShards)
+    monkeypatch.setattr(moe, "PreparedChunkedAllReduce", _FakeChunkedAllReduce)
+
+    columns = 64
+    source = torch.full((rows, columns), 1.0, dtype=torch.bfloat16)
+    output = torch.zeros((rows, columns), dtype=torch.bfloat16)
+    op = moe.prepare_ring_or_chunked_all_reduce(
+        source,
+        output,
+        shard=SimpleNamespace(world_size=world_size),
+        runtime=object(),
+        coordinator=None,
+        session=None,
+        name="ergo.test.reduce",
+        examples={},
+        role="ergo.test.reduce",
+    )
+    if ring:
+        assert isinstance(op, moe._RingAllReduce)
+        assert [entry[0] for entry in constructed] == ["rs", "ag"]
+        local_rows = rows // world_size
+        assert constructed[0][1] is source
+        assert constructed[0][2].shape == (local_rows, columns)
+        assert constructed[1][1] is constructed[0][2]
+        assert constructed[1][2] is output
+        assert op(source) is output
+        assert forward_calls == ["rs", "ag"]
+    else:
+        assert isinstance(op, _FakeChunkedAllReduce)
+        assert [entry[0] for entry in constructed] == ["chunked"]
+        assert op(source) is output
+        assert forward_calls == ["chunked"]
 
 
 def test_dspark_config_accepts_exl3_pruned_vocab_and_validates_shards() -> None:
@@ -469,6 +576,14 @@ def test_dspark_config_accepts_exl3_pruned_vocab_and_validates_shards() -> None:
     bad_exl3 = dict(raw, exl3={"qkv": 4, "o": 4})
     with pytest.raises(ValueError, match="missing"):
         DSparkConfig.from_dict(bad_exl3, target)
+
+    missing_head = dict(raw)
+    missing_head["exl3"] = {k: v for k, v in raw["exl3"].items() if k != "head"}
+    with pytest.raises(ValueError, match="pruned draft_vocab_size requires EXL3 'head'"):
+        DSparkConfig.from_dict(missing_head, target)
+
+    full_vocab_no_head = dict(missing_head, draft_vocab_size=262144)
+    assert DSparkConfig.from_dict(full_vocab_no_head, target).exl3_bits is not None
 
 
 def test_ergoq2_shard_names_and_recipe_hook(tmp_path: Path) -> None:

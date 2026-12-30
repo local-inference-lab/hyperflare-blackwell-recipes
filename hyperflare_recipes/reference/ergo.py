@@ -603,6 +603,35 @@ def _qwen3_rotate_half(values: torch.Tensor, positions: torch.Tensor, theta: flo
     return values * cos + torch.cat((-right, left), dim=-1) * sin
 
 
+def _draft_matrix_weight(draft_tensors: dict[str, torch.Tensor], draft_cfg, prefix: str) -> torch.Tensor:
+    if draft_cfg.exl3_bits is None:
+        return draft_tensors[f"{prefix}.weight"]
+    from hyperflare_recipes.components.exl3_mul1 import dequantize_mul1_linear
+
+    return dequantize_mul1_linear(
+        draft_tensors[f"{prefix}.trellis"],
+        draft_tensors[f"{prefix}.suh"],
+        draft_tensors[f"{prefix}.svh"],
+        mul1=draft_tensors[f"{prefix}.mul1"],
+        name=prefix,
+    )
+
+
+def _draft_attention_weights(
+    draft_tensors: dict[str, torch.Tensor], draft_cfg, prefix: str
+) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+    if draft_cfg.exl3_bits is None:
+        return (
+            draft_tensors[f"{prefix}.self_attn.q_proj.weight"],
+            draft_tensors[f"{prefix}.self_attn.k_proj.weight"],
+            draft_tensors[f"{prefix}.self_attn.v_proj.weight"],
+        )
+    q_width = draft_cfg.heads * draft_cfg.head_dim
+    kv_width = draft_cfg.kv_heads * draft_cfg.head_dim
+    qkv = _draft_matrix_weight(draft_tensors, draft_cfg, f"{prefix}.self_attn.qkv_proj")
+    return tuple(segment.contiguous() for segment in qkv.split((q_width, kv_width, kv_width), dim=0))
+
+
 @torch.no_grad()
 def dspark_reference_forward(
     target_snapshot,
@@ -639,7 +668,7 @@ def dspark_reference_forward(
     ctx_positions = torch.arange(ctx_len, dtype=torch.long, device=device)
     blk_positions = torch.arange(ctx_len, ctx_len + blk_len, dtype=torch.long, device=device)
 
-    projected = F.linear(auxiliary, draft_tensors["fc.weight"])
+    projected = F.linear(auxiliary, _draft_matrix_weight(draft_tensors, draft_cfg, "fc"))
     context_hidden = _rms_norm(projected, draft_tensors["hidden_norm.weight"], draft_cfg.eps, out_dtype=torch.bfloat16)
 
     unique, inverse = blk_ids.unique(sorted=True, return_inverse=True)
@@ -660,15 +689,16 @@ def dspark_reference_forward(
     for layer in range(draft_cfg.layers):
         prefix = f"layers.{layer}"
         normed = _rms_norm(hidden, draft_tensors[f"{prefix}.input_layernorm.weight"], draft_cfg.eps, out_dtype=torch.bfloat16)
+        wq, wk, wv = _draft_attention_weights(draft_tensors, draft_cfg, prefix)
 
-        ctx_k = F.linear(context_hidden, draft_tensors[f"{prefix}.self_attn.k_proj.weight"]).view(ctx_len, kv_heads, head_dim)
-        ctx_v = F.linear(context_hidden, draft_tensors[f"{prefix}.self_attn.v_proj.weight"]).view(ctx_len, kv_heads, head_dim)
+        ctx_k = F.linear(context_hidden, wk).view(ctx_len, kv_heads, head_dim)
+        ctx_v = F.linear(context_hidden, wv).view(ctx_len, kv_heads, head_dim)
         ctx_k = _rms_norm(ctx_k, draft_tensors[f"{prefix}.self_attn.k_norm.weight"], draft_cfg.eps, out_dtype=torch.bfloat16)
         ctx_k = _qwen3_rotate_half(ctx_k, ctx_positions, draft_cfg.theta)
 
-        q = F.linear(normed, draft_tensors[f"{prefix}.self_attn.q_proj.weight"]).view(blk_len, q_heads, head_dim)
-        k = F.linear(normed, draft_tensors[f"{prefix}.self_attn.k_proj.weight"]).view(blk_len, kv_heads, head_dim)
-        v = F.linear(normed, draft_tensors[f"{prefix}.self_attn.v_proj.weight"]).view(blk_len, kv_heads, head_dim)
+        q = F.linear(normed, wq).view(blk_len, q_heads, head_dim)
+        k = F.linear(normed, wk).view(blk_len, kv_heads, head_dim)
+        v = F.linear(normed, wv).view(blk_len, kv_heads, head_dim)
         q = _rms_norm(q, draft_tensors[f"{prefix}.self_attn.q_norm.weight"], draft_cfg.eps, out_dtype=torch.bfloat16)
         k = _rms_norm(k, draft_tensors[f"{prefix}.self_attn.k_norm.weight"], draft_cfg.eps, out_dtype=torch.bfloat16)
         q = _qwen3_rotate_half(q, blk_positions, draft_cfg.theta)
@@ -686,18 +716,31 @@ def dspark_reference_forward(
             all_v.transpose(0, 1).unsqueeze(0),
             attn_mask=attn_mask,
         ).squeeze(0).transpose(0, 1).reshape(blk_len, q_heads * head_dim)
-        attn_out = F.linear(attended, draft_tensors[f"{prefix}.self_attn.o_proj.weight"])
+        attn_out = F.linear(attended, _draft_matrix_weight(draft_tensors, draft_cfg, f"{prefix}.self_attn.o_proj"))
         hidden = hidden + attn_out
 
         mlp_in = _rms_norm(hidden, draft_tensors[f"{prefix}.post_attention_layernorm.weight"], draft_cfg.eps, out_dtype=torch.bfloat16)
-        gate = F.linear(mlp_in, draft_tensors[f"{prefix}.mlp.gate_proj.weight"])
-        up = F.linear(mlp_in, draft_tensors[f"{prefix}.mlp.up_proj.weight"])
-        mlp_out = F.linear((F.silu(gate.float()) * up.float()).to(torch.bfloat16), draft_tensors[f"{prefix}.mlp.down_proj.weight"])
+        gate = F.linear(mlp_in, _draft_matrix_weight(draft_tensors, draft_cfg, f"{prefix}.mlp.gate_proj"))
+        up = F.linear(mlp_in, _draft_matrix_weight(draft_tensors, draft_cfg, f"{prefix}.mlp.up_proj"))
+        mlp_out = F.linear((F.silu(gate.float()) * up.float()).to(torch.bfloat16), _draft_matrix_weight(draft_tensors, draft_cfg, f"{prefix}.mlp.down_proj"))
         hidden = hidden + mlp_out
 
     head_hidden = _rms_norm(hidden, draft_tensors["norm.weight"], draft_cfg.eps, out_dtype=torch.bfloat16)
-    lm_head = target_reader.read("output.weight").to(torch.bfloat16)
-    base_logits = F.linear(head_hidden, lm_head)
+    if draft_cfg.exl3_bits is not None and "head" in draft_cfg.exl3_bits:
+        head_weight = _draft_matrix_weight(draft_tensors, draft_cfg, "draft_head")
+    else:
+        head_weight = target_reader.read("output.weight").to(torch.bfloat16)
+    draft_logits = F.linear(head_hidden, head_weight)
+    if draft_cfg.has_pruned_vocab:
+        d2t = draft_tensors["d2t"].to(device).long()
+        if d2t.ndim != 1 or d2t.numel() != draft_cfg.draft_vocab_size:
+            raise ValueError(f"Ergo DSpark d2t must be 1D int32[{draft_cfg.draft_vocab_size}]")
+        base_logits = torch.full(
+            (blk_len, draft_cfg.text["vocab_size"]), float("-inf"), dtype=draft_logits.dtype, device=device
+        )
+        base_logits[:, d2t] = draft_logits
+    else:
+        base_logits = draft_logits
     return {"base_logits": base_logits, "head_hidden": head_hidden}
 
 
@@ -810,6 +853,139 @@ def create_synthetic_dspark_checkpoint(
         tensors[f"{prefix}.mlp.gate_proj.weight"] = randn((intermediate, hidden))
         tensors[f"{prefix}.mlp.up_proj.weight"] = randn((intermediate, hidden))
         tensors[f"{prefix}.mlp.down_proj.weight"] = randn((hidden, intermediate))
+
+    save_file(tensors, str(directory / "model.safetensors"), metadata={"format": "pt"})
+    (directory / "config.json").write_text(json.dumps(raw, indent=2) + "\n")
+    return directory
+
+
+def create_synthetic_exl3_dspark_checkpoint(
+    directory,
+    target_snapshot,
+    *,
+    layers: int = 2,
+    intermediate: int = 512,
+    heads: int = 4,
+    kv_heads: int = 2,
+    head_dim: int = 128,
+    sliding_window: int = 256,
+    block_size: int = 4,
+    markov_rank: int = 64,
+    target_layer_ids: tuple[int, ...] = (0, 2, 3),
+    mask_token_id: int = 4,
+    enable_confidence_head: bool = True,
+    confidence_head_with_markov: bool = True,
+    pruned_vocab_size: int | None = None,
+    seed: int = 200,
+) -> Path:
+    """Write a synthetic 4-bit EXL3 MUL1 Ergo DSpark draft checkpoint with optional pruned vocabulary."""
+    from hyperflare_recipes.components.exl3_mul1 import EXL3_MUL1_SENTINEL, _exl3_half_bits
+    from hyperflare_recipes.recipes.ergo.dspark_config import DSparkConfig
+
+    directory = Path(directory)
+    directory.mkdir(parents=True, exist_ok=True)
+    target = ModelConfig.load(target_snapshot)
+    draft_vocab = target.vocabulary if pruned_vocab_size is None else int(pruned_vocab_size)
+
+    raw = {
+        "architectures": ["DSparkDraftModel"],
+        "attention_bias": False,
+        "attention_dropout": 0.0,
+        "block_size": block_size,
+        "bos_token_id": 2,
+        "confidence_head_with_markov": confidence_head_with_markov,
+        "dflash_config": {
+            "attention_mode": "gqa",
+            "confidence_head_alpha": 1.0,
+            "confidence_head_with_markov": confidence_head_with_markov,
+            "enable_confidence_head": enable_confidence_head,
+            "markov_head_type": "vanilla",
+            "markov_rank": markov_rank,
+            "mask_token_id": mask_token_id,
+            "projector_type": "dspark",
+            "target_layer_ids": list(target_layer_ids),
+        },
+        "draft_vocab_size": draft_vocab,
+        "dtype": "bfloat16",
+        "enable_confidence_head": enable_confidence_head,
+        "eos_token_id": 1,
+        "head_dim": head_dim,
+        "hidden_act": "silu",
+        "hidden_size": target.hidden,
+        "intermediate_size": intermediate,
+        "layer_types": ["sliding_attention"] * layers,
+        "markov_head_type": "vanilla",
+        "markov_rank": markov_rank,
+        "max_position_embeddings": target.max_position_embeddings,
+        "max_window_layers": layers,
+        "model_type": "qwen3",
+        "num_attention_heads": heads,
+        "num_hidden_layers": layers,
+        "num_key_value_heads": kv_heads,
+        "num_target_layers": target.layers,
+        "pad_token_id": 0,
+        "rms_norm_eps": 1e-12,
+        "rope_parameters": {"rope_theta": 1_000_000, "rope_type": "default"},
+        "rope_theta": 1_000_000,
+        "sliding_window": sliding_window,
+        "tie_word_embeddings": False,
+        "use_cache": True,
+        "use_sliding_window": True,
+        "vocab_size": target.vocabulary,
+        "exl3": {"qkv": 4, "o": 4, "gate": 4, "up": 4, "down": 4, "fc": 6, "head": 4},
+    }
+    DSparkConfig.from_dict(raw, target)
+
+    gen = torch.Generator(device="cpu").manual_seed(seed)
+
+    def randn(shape, std=0.02):
+        return (torch.randn(shape, generator=gen, dtype=torch.float32) * std).to(torch.bfloat16)
+
+    def norm_vec(shape):
+        return (1.0 + 0.05 * torch.randn(shape, generator=gen, dtype=torch.float32)).to(torch.bfloat16)
+
+    def exl3_matrix(prefix: str, in_features: int, out_features: int, bits: int, scale: float) -> None:
+        if in_features % 128 or out_features % 128:
+            raise ValueError(f"{prefix}: synthetic EXL3 shape must align to 128 channels")
+        tile_words = 8 * _exl3_half_bits(bits)
+        tensors[f"{prefix}.trellis"] = torch.randint(
+            -32768, 32767, (in_features // 16, out_features // 16, tile_words),
+            generator=gen, dtype=torch.int16,
+        )
+        tensors[f"{prefix}.suh"] = (torch.randn((in_features,), generator=gen, dtype=torch.float32) * (scale * 0.25) + scale).half()
+        tensors[f"{prefix}.svh"] = (torch.randn((out_features,), generator=gen, dtype=torch.float32) * (scale * 0.25) + scale).half()
+        tensors[f"{prefix}.mul1"] = torch.tensor(EXL3_MUL1_SENTINEL - (1 << 32), dtype=torch.int32)
+
+    hidden = target.hidden
+    q_width = heads * head_dim
+    kv_width = kv_heads * head_dim
+    tensors: dict[str, torch.Tensor] = {
+        "hidden_norm.weight": norm_vec((hidden,)),
+        "norm.weight": norm_vec((hidden,)),
+        "markov_head.markov_w1.weight": randn((target.vocabulary, markov_rank)),
+        "markov_head.markov_w2.weight": randn((draft_vocab, markov_rank)),
+    }
+    exl3_matrix("fc", len(target_layer_ids) * hidden, hidden, 6, 0.06)
+    exl3_matrix("draft_head", hidden, draft_vocab, 4, 0.08)
+    if draft_vocab != target.vocabulary:
+        step = max(1, target.vocabulary // draft_vocab)
+        tensors["d2t"] = torch.arange(0, draft_vocab * step, step, dtype=torch.int32)
+    if enable_confidence_head:
+        conf_in = hidden + (markov_rank if confidence_head_with_markov else 0)
+        tensors["confidence_head.proj.weight"] = randn((1, conf_in))
+        tensors["confidence_head.proj.bias"] = randn((1,))
+
+    for i in range(layers):
+        prefix = f"layers.{i}"
+        exl3_matrix(f"{prefix}.self_attn.qkv_proj", hidden, q_width + 2 * kv_width, 4, 0.12)
+        exl3_matrix(f"{prefix}.self_attn.o_proj", q_width, hidden, 4, 0.12)
+        tensors[f"{prefix}.self_attn.q_norm.weight"] = norm_vec((head_dim,))
+        tensors[f"{prefix}.self_attn.k_norm.weight"] = norm_vec((head_dim,))
+        tensors[f"{prefix}.input_layernorm.weight"] = norm_vec((hidden,))
+        tensors[f"{prefix}.post_attention_layernorm.weight"] = norm_vec((hidden,))
+        exl3_matrix(f"{prefix}.mlp.gate_proj", hidden, intermediate, 4, 0.08)
+        exl3_matrix(f"{prefix}.mlp.up_proj", hidden, intermediate, 4, 0.08)
+        exl3_matrix(f"{prefix}.mlp.down_proj", intermediate, hidden, 4, 0.08)
 
     save_file(tensors, str(directory / "model.safetensors"), metadata={"format": "pt"})
     (directory / "config.json").write_text(json.dumps(raw, indent=2) + "\n")

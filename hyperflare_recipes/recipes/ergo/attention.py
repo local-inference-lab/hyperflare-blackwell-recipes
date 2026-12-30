@@ -13,7 +13,6 @@ import triton
 import triton.language as tl
 from triton.language.extra.cuda import libdevice
 
-from hyperflare_recipes.components.collectives import PreparedChunkedAllReduce
 from hyperflare_recipes.components.linear import prepare_projection
 from hyperflare_recipes.components.paged_attention import PreparedPagedAttention, PreparedPagedKVWriter
 from hyperflare_recipes.components.window_attention import commit_window, stage_windows

@@ -147,7 +147,6 @@ class PreparedDenseMLP(torch.nn.Module):
 # while keeping RoCE route collectives bounded to 512-token (64 MiB) slices.
 MOE_EXPERT_CHUNK_TOKENS = 4096
 MOE_REDUCE_CHUNK_TOKENS = 512
-MOE_MAX_CHUNK_TOKENS = MOE_REDUCE_CHUNK_TOKENS
 
 
 def _moe_chunk_sizes(tokens: int) -> tuple[int, int]:
@@ -667,6 +666,9 @@ class PreparedMoE(torch.nn.Module):
         chunk_live: torch.Tensor,
     ) -> torch.Tensor:
         route_width = self.top_k * self.hidden
+        routed = torch.empty(
+            (self.expert_chunk, self.hidden), dtype=partial_routes.dtype, device=partial_routes.device
+        )
         if self.reduce_chunk == self.expert_chunk:
             r_partial = partial_routes.view(self.reduce_chunk, route_width)
             if self.use_reduce_scatter:
@@ -680,10 +682,9 @@ class PreparedMoE(torch.nn.Module):
                     routes_ids.index_select(0, self.local_row_indices),
                     l_live,
                 )
-                return self.route_gather(routed_local)
+                return self.route_gather(routed_local, output=routed)
             reduced = self.route_reduce(r_partial).view(self.reduce_chunk, self.top_k, self.hidden)
-            return self.finalize.run(reduced, routes_weights, routes_ids, chunk_live)
-        parts = []
+            return self.finalize.run(reduced, routes_weights, routes_ids, chunk_live, output=routed)
         for r_start in range(0, self.expert_chunk, self.reduce_chunk):
             r_end = r_start + self.reduce_chunk
             r_partial = partial_routes[r_start:r_end].contiguous().view(self.reduce_chunk, route_width)
@@ -703,19 +704,18 @@ class PreparedMoE(torch.nn.Module):
                     routes_ids.index_select(0, indices),
                     l_live,
                 )
-                parts.append(self.route_gather(routed_local))
+                self.route_gather(routed_local, output=routed[r_start:r_end])
             else:
                 reduced = self.route_reduce(r_partial).view(self.reduce_chunk, self.top_k, self.hidden)
                 r_live = (chunk_live - r_start).clamp(0, self.reduce_chunk).to(chunk_live.dtype)
-                parts.append(
-                    self.finalize.run(
-                        reduced,
-                        routes_weights[r_start:r_end].contiguous(),
-                        routes_ids[r_start:r_end].contiguous(),
-                        r_live,
-                    )
+                self.finalize.run(
+                    reduced,
+                    routes_weights[r_start:r_end],
+                    routes_ids[r_start:r_end],
+                    r_live,
+                    output=routed[r_start:r_end],
                 )
-        return torch.cat(parts, dim=0)
+        return routed
 
     def _forward_routed_chunk(self, hidden: torch.Tensor, live_count: torch.Tensor) -> torch.Tensor:
         router_logits = self.router_proj(hidden)

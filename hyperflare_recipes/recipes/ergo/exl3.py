@@ -27,11 +27,7 @@ from hyperflare_recipes.components.weights import (
     prepare_experts_weights,
     prepare_trellis_linear_weight,
 )
-from ignition.preparation.persistent import (
-    persistent_copy,
-    persistent_empty,
-    persistent_zeros,
-)
+from ignition.preparation.persistent import persistent_empty
 from ignition.preparation.tensor_metadata import record_numeric_tensor
 
 __all__ = [
@@ -62,11 +58,7 @@ _EXPERT_LOAD_BATCH = 64
 
 def is_ergoq2_quantization(quant: object) -> bool:
     """Return True when ``quantization_config`` declares Ergo EXL3 MUL1 (``ergoq-2`` or ``ergoq-w7-1``)."""
-    return (
-        is_exl3_quantization(quant)
-        and isinstance(quant, Mapping)
-        and str(quant.get("layout", "")).strip() in ERGO_EXL3_LAYOUTS
-    )
+    return is_exl3_quantization(quant) and str(quant.get("layout", "")).strip() in ERGO_EXL3_LAYOUTS
 
 
 def _load_ergoq_w7_widths(
@@ -298,15 +290,18 @@ def build_exact_exponents_tree(
     return left, right
 
 
-def _validate_exact_exponents_tensors(
+def _validate_exact_exponents_metadata(
     width: int,
     vocab: int,
     hidden: int,
     code: torch.Tensor,
     length: torch.Tensor,
     offset: torch.Tensor,
-    raw: torch.Tensor,
-    stream: torch.Tensor,
+    *,
+    raw_shape: tuple[int, ...],
+    raw_dtype: torch.dtype,
+    stream_shape: tuple[int, ...],
+    stream_dtype: torch.dtype,
 ) -> tuple[list[int], list[int], int]:
     if width not in (2, 4):
         raise ValueError(f"exact_exponents_v1 width must be 2 or 4, got {width}")
@@ -318,17 +313,97 @@ def _validate_exact_exponents_tensors(
     total_blocks = vocab * row_blocks
     if offset.dtype != torch.int32 or tuple(offset.shape) != (total_blocks + 1,) or not offset.is_contiguous():
         raise ValueError(f"exact_exponents_v1 offset must be contiguous int32[{total_blocks + 1}]")
-    if raw.dtype != torch.uint8 or tuple(raw.shape) != (vocab, hidden, width - 1) or not raw.is_contiguous():
-        raise ValueError(f"exact_exponents_v1 raw must be contiguous uint8[{vocab}, {hidden}, {width - 1}]")
-    if stream.dtype != torch.uint8 or stream.ndim != 1 or not stream.is_contiguous():
-        raise ValueError("exact_exponents_v1 stream must be contiguous 1D uint8")
+    if raw_dtype != torch.uint8 or tuple(raw_shape) != (vocab, hidden, width - 1):
+        raise ValueError(f"exact_exponents_v1 raw must be uint8[{vocab}, {hidden}, {width - 1}]")
+    if stream_dtype != torch.uint8 or len(stream_shape) != 1:
+        raise ValueError("exact_exponents_v1 stream must be 1D uint8")
     end_off = int(offset[-1].item())
-    if int(offset[0].item()) != 0 or end_off != int(stream.numel()):
+    if int(offset[0].item()) != 0 or end_off != int(stream_shape[0]):
         raise ValueError("exact_exponents_v1 offset endpoints do not match stream length")
     if bool((offset[1:] < offset[:-1]).any().item()):
         raise ValueError("exact_exponents_v1 offsets are not monotonically non-decreasing")
     left, right = build_exact_exponents_tree(code, length)
     return left, right, row_blocks
+
+
+def _validate_exact_exponents_tensors(
+    width: int,
+    vocab: int,
+    hidden: int,
+    code: torch.Tensor,
+    length: torch.Tensor,
+    offset: torch.Tensor,
+    raw: torch.Tensor,
+    stream: torch.Tensor,
+) -> tuple[list[int], list[int], int]:
+    if raw.dtype != torch.uint8 or not raw.is_contiguous():
+        raise ValueError(f"exact_exponents_v1 raw must be a contiguous uint8 tensor, got {raw.dtype} {tuple(raw.shape)}")
+    if stream.dtype != torch.uint8 or not stream.is_contiguous():
+        raise ValueError("exact_exponents_v1 stream must be contiguous 1D uint8")
+    return _validate_exact_exponents_metadata(
+        width,
+        vocab,
+        hidden,
+        code,
+        length,
+        offset,
+        raw_shape=tuple(raw.shape),
+        raw_dtype=raw.dtype,
+        stream_shape=tuple(stream.shape),
+        stream_dtype=stream.dtype,
+    )
+
+
+def _exact_exponents_block_range(col_start: int, col_stop: int) -> tuple[int, int, int, int, int, int]:
+    b0 = col_start // EXACT_EXPONENTS_BLOCK
+    b1 = (col_stop + EXACT_EXPONENTS_BLOCK - 1) // EXACT_EXPONENTS_BLOCK
+    row_blocks = b1 - b0
+    col_off_in_block = col_start - b0 * EXACT_EXPONENTS_BLOCK
+    raw_c0 = b0 * EXACT_EXPONENTS_BLOCK
+    raw_c1 = b1 * EXACT_EXPONENTS_BLOCK
+    return b0, b1, row_blocks, col_off_in_block, raw_c0, raw_c1
+
+
+def _launch_exact_exponents_chunk(
+    kernel,
+    out_slice: torch.Tensor,
+    tree_left: torch.Tensor,
+    tree_right: torch.Tensor,
+    off_chunk: torch.Tensor,
+    raw_chunk: torch.Tensor,
+    stream_chunk: torch.Tensor,
+    bad_flag: torch.Tensor,
+    *,
+    num_blocks: int,
+    row_blocks: int,
+    full_row_blocks: int,
+    b0: int,
+    col_off_in_block: int,
+    out_cols: int,
+    width: int,
+    block_p: int = 128,
+) -> None:
+    import triton
+
+    grid = (triton.cdiv(num_blocks, block_p),)
+    kernel[grid](
+        out_slice,
+        tree_left,
+        tree_right,
+        off_chunk,
+        raw_chunk,
+        stream_chunk,
+        bad_flag,
+        num_blocks,
+        row_blocks,
+        full_row_blocks,
+        b0,
+        col_off_in_block,
+        out_cols,
+        BYTES=width,
+        BLOCK_P=block_p,
+        num_warps=4,
+    )
 
 
 def decode_exact_exponents_cpu(
@@ -505,8 +580,6 @@ def decode_exact_exponents_cuda(
     chunk_rows: int = _CUDA_DECODE_CHUNK_ROWS,
 ) -> torch.Tensor:
     """Decode ``exact_exponents_v1`` into preallocated CUDA tensor ``out`` in row chunks."""
-    import triton
-
     vocab, hidden, _ = (int(x) for x in raw.shape)
     stop_row = vocab if stop_row is None else int(stop_row)
     col_stop = hidden if col_stop is None else int(col_stop)
@@ -527,46 +600,34 @@ def decode_exact_exponents_cuda(
     bad_flag = torch.zeros((1,), dtype=torch.int32, device=device)
     out_words = out.view(torch.uint32 if width == 4 else torch.uint16)
 
-    b0 = col_start // EXACT_EXPONENTS_BLOCK
-    b1 = (col_stop + EXACT_EXPONENTS_BLOCK - 1) // EXACT_EXPONENTS_BLOCK
-    row_blocks = b1 - b0
-    col_off_in_block = col_start - b0 * EXACT_EXPONENTS_BLOCK
-    raw_c0 = b0 * EXACT_EXPONENTS_BLOCK
-    raw_c1 = b1 * EXACT_EXPONENTS_BLOCK
-
+    b0, _, row_blocks, col_off_in_block, raw_c0, raw_c1 = _exact_exponents_block_range(col_start, col_stop)
     kernel = _get_triton_decode_kernel()
-    block_p = 128
 
     for r0 in range(start_row, stop_row, chunk_rows):
         r1 = min(r0 + chunk_rows, stop_row)
-        c_rows = r1 - r0
-        num_blocks = c_rows * row_blocks
+        num_blocks = (r1 - r0) * row_blocks
         raw_chunk = raw[r0:r1, raw_c0:raw_c1].contiguous().view(-1).to(device)
         off_slice = offset[r0 * full_row_blocks : r1 * full_row_blocks + 1]
         s_start = int(off_slice[0].item())
         s_end = int(off_slice[-1].item())
         off_chunk = (off_slice - s_start).contiguous().to(device)
         stream_chunk = stream[s_start:s_end].contiguous().to(device)
-
-        grid = (triton.cdiv(num_blocks, block_p),)
-        out_slice = out_words[r0 - start_row : r1 - start_row]
-        kernel[grid](
-            out_slice,
+        _launch_exact_exponents_chunk(
+            kernel,
+            out_words[r0 - start_row : r1 - start_row],
             tree_left,
             tree_right,
             off_chunk,
             raw_chunk,
             stream_chunk,
             bad_flag,
-            num_blocks,
-            row_blocks,
-            full_row_blocks,
-            b0,
-            col_off_in_block,
-            out_cols,
-            BYTES=width,
-            BLOCK_P=block_p,
-            num_warps=4,
+            num_blocks=num_blocks,
+            row_blocks=row_blocks,
+            full_row_blocks=full_row_blocks,
+            b0=b0,
+            col_off_in_block=col_off_in_block,
+            out_cols=out_cols,
+            width=width,
         )
         del raw_chunk, off_chunk, stream_chunk
 
@@ -593,102 +654,90 @@ def _load_top_table(
     total_rows = rows if pad_rows is None else int(pad_rows)
     if total_rows < rows:
         raise ValueError(f"{name}: padded rows {total_rows} < active rows {rows}")
-    out = (
-        persistent_zeros((total_rows, cols), dtype=out_dtype, device=device)
-        if total_rows > rows
-        else persistent_empty((rows, cols), dtype=out_dtype, device=device)
+    out = persistent_empty((total_rows, cols), dtype=out_dtype, device=device)
+    if total_rows > rows:
+        out[rows:].zero_()
+    target = out[:rows]
+    code, length, offset = (
+        tensor.cpu()
+        for tensor in loader.load_tensors(
+            (f"{name}.code", f"{name}.length", f"{name}.offset"), temporary=True
+        )
     )
-    target = out[:rows] if total_rows > rows else out
-    code = loader.load_tensor(f"{name}.code", temporary=True).cpu()
-    length = loader.load_tensor(f"{name}.length", temporary=True).cpu()
-    offset = loader.load_tensor(f"{name}.offset", temporary=True).cpu()
     if device.type == "cuda":
-        import triton
-
-        vocab, hidden, raw_w = (int(x) for x in loader._sources[f"{name}.raw"].shape)
-        stream_len = int(loader._sources[f"{name}.stream"].shape[0])
-        if raw_w != width - 1:
-            raise ValueError(f"{name}.raw: expected trailing width {width - 1}, got {raw_w}")
-        if hidden <= 0 or hidden % EXACT_EXPONENTS_BLOCK != 0:
-            raise ValueError(
-                f"exact_exponents_v1 hidden must be a positive multiple of {EXACT_EXPONENTS_BLOCK}, got {hidden}"
-            )
-        full_row_blocks = hidden // EXACT_EXPONENTS_BLOCK
-        total_blocks = vocab * full_row_blocks
-        if offset.dtype != torch.int32 or tuple(offset.shape) != (total_blocks + 1,) or not offset.is_contiguous():
-            raise ValueError(f"exact_exponents_v1 offset must be contiguous int32[{total_blocks + 1}]")
-        if int(offset[0].item()) != 0 or int(offset[-1].item()) != stream_len:
-            raise ValueError("exact_exponents_v1 offset endpoints do not match stream length")
-        if bool((offset[1:] < offset[:-1]).any().item()):
-            raise ValueError("exact_exponents_v1 offsets are not monotonically non-decreasing")
-
-        left, right = build_exact_exponents_tree(code, length)
+        raw_src = loader._sources[f"{name}.raw"]
+        stream_src = loader._sources[f"{name}.stream"]
+        vocab, hidden = int(raw_src.shape[0]), int(raw_src.shape[1])
+        left, right, full_row_blocks = _validate_exact_exponents_metadata(
+            width,
+            vocab,
+            hidden,
+            code,
+            length,
+            offset,
+            raw_shape=tuple(raw_src.shape),
+            raw_dtype=raw_src.dtype,
+            stream_shape=tuple(stream_src.shape),
+            stream_dtype=stream_src.dtype,
+        )
         tree_left = torch.tensor(left, dtype=torch.int32, device=device)
         tree_right = torch.tensor(right, dtype=torch.int32, device=device)
         bad_flag = torch.zeros((1,), dtype=torch.int32, device=device)
         out_words = target.view(torch.uint32 if width == 4 else torch.uint16)
 
-        b0 = col_start // EXACT_EXPONENTS_BLOCK
-        b1 = (col_stop + EXACT_EXPONENTS_BLOCK - 1) // EXACT_EXPONENTS_BLOCK
-        row_blocks = b1 - b0
-        col_off_in_block = col_start - b0 * EXACT_EXPONENTS_BLOCK
-        raw_c0 = b0 * EXACT_EXPONENTS_BLOCK
-        raw_c1 = b1 * EXACT_EXPONENTS_BLOCK
-
+        b0, _, row_blocks, col_off_in_block, raw_c0, raw_c1 = _exact_exponents_block_range(
+            col_start, col_stop
+        )
         kernel = _get_triton_decode_kernel()
-        block_p = 128
 
         for r0 in range(start_row, stop_row, _CUDA_DECODE_CHUNK_ROWS):
             r1 = min(r0 + _CUDA_DECODE_CHUNK_ROWS, stop_row)
             num_blocks = (r1 - r0) * row_blocks
-            raw_chunk = loader.load_tensor(
-                f"{name}.raw",
-                extent=(slice(r0, r1), slice(raw_c0, raw_c1), slice(None)),
-                temporary=True,
-            ).reshape(-1)
             off_slice = offset[r0 * full_row_blocks : r1 * full_row_blocks + 1]
             s_start = int(off_slice[0].item())
             s_end = int(off_slice[-1].item())
-            off_chunk = (off_slice - s_start).contiguous().to(device)
-            stream_chunk = loader.load_tensor(
-                f"{name}.stream",
-                extent=(slice(s_start, s_end),),
+            raw_chunk, stream_chunk = loader.load_tensors(
+                (f"{name}.raw", f"{name}.stream"),
+                extents=(
+                    (slice(r0, r1), slice(raw_c0, raw_c1), slice(None)),
+                    (slice(s_start, s_end),),
+                ),
                 temporary=True,
             )
-            grid = (triton.cdiv(num_blocks, block_p),)
-            out_slice = out_words[r0 - start_row : r1 - start_row]
-            kernel[grid](
-                out_slice,
+            raw_chunk = raw_chunk.reshape(-1)
+            off_chunk = (off_slice - s_start).contiguous().to(device)
+            _launch_exact_exponents_chunk(
+                kernel,
+                out_words[r0 - start_row : r1 - start_row],
                 tree_left,
                 tree_right,
                 off_chunk,
                 raw_chunk,
                 stream_chunk,
                 bad_flag,
-                num_blocks,
-                row_blocks,
-                full_row_blocks,
-                b0,
-                col_off_in_block,
-                cols,
-                BYTES=width,
-                BLOCK_P=block_p,
-                num_warps=4,
+                num_blocks=num_blocks,
+                row_blocks=row_blocks,
+                full_row_blocks=full_row_blocks,
+                b0=b0,
+                col_off_in_block=col_off_in_block,
+                out_cols=cols,
+                width=width,
             )
             del raw_chunk, off_chunk, stream_chunk
 
         if int(bad_flag.item()) != 0:
             raise ValueError("exact_exponents_v1 CUDA decoder detected a corrupt stream or codebook")
     else:
-        raw = loader.load_tensor(f"{name}.raw", temporary=True).cpu()
-        stream = loader.load_tensor(f"{name}.stream", temporary=True).cpu()
+        raw, stream = loader.load_tensors(
+            (f"{name}.raw", f"{name}.stream"), temporary=True
+        )
         decoded = decode_exact_exponents_cpu(
             width,
             code,
             length,
             offset,
-            raw,
-            stream,
+            raw.cpu(),
+            stream.cpu(),
             start_row=start_row,
             stop_row=stop_row,
             col_start=col_start,
@@ -733,9 +782,10 @@ def load_ergo_exl3_head(loader, device: torch.device, *, v0: int, v1: int, width
     head_src = loader._sources["output.weight"]
     if head_src.dtype != torch.bfloat16 or head_src.shape != (loader.config.vocabulary, loader.config.hidden):
         raise ValueError("Ergo output.weight must be BF16 [vocab_size, hidden_size]")
-    head = persistent_zeros((width, loader.config.hidden), dtype=torch.bfloat16, device=device)
+    head = persistent_empty((width, loader.config.hidden), dtype=torch.bfloat16, device=device)
     loader._copy(head[: v1 - v0], head_src[v0:v1])
     loader._session.flush()
+    head[v1 - v0 :].zero_()
     return head
 
 
@@ -856,30 +906,34 @@ def load_ergo_exl3_linear(
     out_slice: tuple[int, int] | None = None,
 ):
     """Load an optionally TP-sliced dense EXL3 linear natively with zero transpose or dequantization."""
-    tile_words = _validate_exl3_matrix_meta(
+    _validate_exl3_matrix_meta(
         loader, prefix, bits=bits, in_features=in_features, out_features=out_features
     )
-    trellis_src = loader._sources[f"{prefix}.trellis"]
-    k_slice = slice(None)
-    n_slice = slice(None)
+    k_extent = None
+    n_extent = None
     if in_slice is not None:
         k0, k1 = in_slice
         if k0 % 128 or k1 % 128 or not 0 <= k0 < k1 <= in_features:
             raise ValueError(f"{prefix}: unaligned input slice ({k0}, {k1}) for K={in_features}")
-        k_slice = slice(k0 // 16, k1 // 16)
-        suh = loader.load_tensor(f"{prefix}.suh", extent=(slice(k0, k1),))
-    else:
-        suh = loader.load_tensor(f"{prefix}.suh")
+        k_extent = (slice(k0, k1),)
     if out_slice is not None:
         n0, n1 = out_slice
         if n0 % 128 or n1 % 128 or not 0 <= n0 < n1 <= out_features:
             raise ValueError(f"{prefix}: unaligned output slice ({n0}, {n1}) for N={out_features}")
-        n_slice = slice(n0 // 16, n1 // 16)
-        svh = loader.load_tensor(f"{prefix}.svh", extent=(slice(n0, n1),))
-    else:
-        svh = loader.load_tensor(f"{prefix}.svh")
-    trellis = loader.load_tensor(f"{prefix}.trellis", extent=(k_slice, n_slice, slice(None)))
-    del trellis_src, tile_words
+        n_extent = (slice(n0, n1),)
+    trellis_extent = (
+        None
+        if k_extent is None and n_extent is None
+        else (
+            slice(None) if in_slice is None else slice(in_slice[0] // 16, in_slice[1] // 16),
+            slice(None) if out_slice is None else slice(out_slice[0] // 16, out_slice[1] // 16),
+            slice(None),
+        )
+    )
+    suh, svh, trellis = loader.load_tensors(
+        (f"{prefix}.suh", f"{prefix}.svh", f"{prefix}.trellis"),
+        extents=(k_extent, n_extent, trellis_extent),
+    )
     return prepare_trellis_linear_weight(trellis, suh, svh, codebook="mul1", params_dtype=torch.float16)
 
 
@@ -1013,6 +1067,12 @@ def load_ergo_exl3_experts(
                 f"sentinel {EXL3_MUL1_SENTINEL:#010x}, got {bad_val:#010x}"
             )
 
+        batch_bytes = sum(
+            section_bytes[start_e + off][0] + section_bytes[start_e + off][1]
+            for off in range(count)
+        )
+        slot_stage = torch.empty((slots, batch_bytes), dtype=torch.uint8, device=loader.device)
+        batch_col = 0
         for off in range(count):
             e = start_e + off
             u_sec, d_sec = section_bytes[e]
@@ -1031,11 +1091,14 @@ def load_ergo_exl3_experts(
                 .view(torch.uint8)
                 .reshape(slots, d_sec)
             )
-            codes[:, cursor : cursor + u_sec].copy_(u_slot.cpu())
-            cursor += u_sec
-            codes[:, cursor : cursor + d_sec].copy_(d_slot.cpu())
-            cursor += d_sec
-        del up_bufs, dn_bufs, sent_buf
+            slot_stage[:, batch_col : batch_col + u_sec].copy_(u_slot)
+            batch_col += u_sec
+            slot_stage[:, batch_col : batch_col + d_sec].copy_(d_slot)
+            batch_col += d_sec
+        batch_cpu = slot_stage.cpu()
+        codes[:, cursor : cursor + batch_bytes].copy_(batch_cpu)
+        cursor += batch_bytes
+        del up_bufs, dn_bufs, sent_buf, slot_stage, batch_cpu
 
     assert cursor == row_bytes
 
@@ -1102,9 +1165,6 @@ def load_ergo_exl3_experts(
         device=loader.device,
         allocate=persistent_empty,
     )
-    for tensor in (input_scales, inter_scales, output_scales):
-        del tensor
-    del codes, rate
     return prepared
 
 

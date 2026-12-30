@@ -150,8 +150,16 @@ class PreparedPerExpertRouteFinalizer:
                                  for index, value in enumerate(self.kernel.args))
         return self
 
-    def run(self, routes, weights, ids, valid_tokens):
-        output = torch.empty(self.output_shape, dtype=routes.dtype, device=routes.device)
+    def run(self, routes, weights, ids, valid_tokens, output=None):
+        if output is None:
+            output = torch.empty(self.output_shape, dtype=routes.dtype, device=routes.device)
+        elif (
+            tuple(output.shape) != self.output_shape
+            or output.dtype != routes.dtype
+            or output.device != routes.device
+            or not output.is_contiguous()
+        ):
+            raise ValueError("route finalizer output must match the declared contiguous BF16 output")
         args = list(self.kernel.args)
         args[0], args[2], args[3], args[4], args[5] = routes, weights, ids, valid_tokens, output
         operation = self.kernel
