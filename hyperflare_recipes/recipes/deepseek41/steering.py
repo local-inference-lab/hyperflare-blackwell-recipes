@@ -236,7 +236,7 @@ def steer_shared_expert(
 ) -> torch.Tensor:
     """Apply sidecar steering to shared-expert partials; GLP's site has no shared-expert writer."""
     if isinstance(steering, GlpLayer):
-        return output
+        return output if addend is None else output + addend
     return project_subspace_steering(
         output,
         steering.direction,

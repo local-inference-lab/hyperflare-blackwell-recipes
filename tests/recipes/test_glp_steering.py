@@ -114,6 +114,10 @@ def test_glp_fold_and_writer_use_mean_coefficients_and_preserve_zero_scale() -> 
     torch.testing.assert_close(writer, expected_writer.to(output.dtype))
     assert steer_shared_expert(output, layer, torch.ones((1, 1))) is output
 
+    routed = torch.tensor([[3.0, 5.0, 7.0], [11.0, 13.0, 17.0]], dtype=output.dtype)
+    combined = steer_shared_expert(output, layer, scales, addend=routed)
+    torch.testing.assert_close(combined, output + routed, rtol=0, atol=0)
+
 
 @pytest.mark.skipif(os.environ.get("FLARE_RUN_CUDA_TESTS") != "1", reason="requires FLARE_RUN_CUDA_TESTS=1")
 @torch.no_grad()
