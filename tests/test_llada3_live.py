@@ -1,0 +1,1577 @@
+# SPDX-FileCopyrightText: Copyright (c) 2026 Flare community contributors
+# SPDX-License-Identifier: Apache-2.0
+
+"""Offline CPU declaration checks and <4 GiB SM120 GPU CoreStorage / parity tests for LLaDA3.0-Live.
+
+Covers both dual-core recipes:
+- ``hyperflare_recipes.recipes.llada3_live`` (``llada3.0-live``, Thinker)
+- ``hyperflare_recipes.recipes.llada3_live_talker`` (``llada3.0-live-talker``, Talker)
+"""
+
+from __future__ import annotations
+
+import gc
+import importlib
+import json
+import os
+from pathlib import Path
+import subprocess
+import sys
+import types
+
+import numpy as np
+import pytest
+
+from hyperflare_recipes.recipes import resolve
+from hyperflare_recipes.recipes.llada3_live.config import (
+    AUDIO_TOKENS_PER_CHUNK,
+    LLaDA3LiveConfig,
+    audio_tokens_for_samples,
+)
+from hyperflare_recipes.recipes.llada3_live.recipe import (
+    RECIPE as THINKER_RECIPE,
+    continuation_row_bytes_for_geometry,
+)
+from hyperflare_recipes.recipes.llada3_live_talker.config import (
+    LANGUAGES as TALKER_LANGUAGES,
+    LLaDA3LiveTalkerConfig,
+    SAMPLES_PER_STEP,
+)
+from hyperflare_recipes.recipes.llada3_live_talker.recipe import RECIPE as TALKER_RECIPE
+
+REPO_ROOT = Path(__file__).resolve().parents[1]
+HUB_CACHE = Path("/home/jl_fs/flare-cache/hub")
+SNAPSHOT = (
+    HUB_CACHE
+    / "models--inclusionAI--LLaDA3.0-Live"
+    / "snapshots"
+    / "b7a2ee167b7ef057a8708a5daf357c5baaa76d3f"
+)
+
+_MAX_TEST_VRAM_BYTES = 4 * (1 << 30)  # Strict < 4 GiB ceiling across all pytest runs
+
+
+def _cuda_enabled() -> bool:
+    if os.environ.get("FLARE_RUN_CUDA_TESTS") != "1":
+        return False
+    import torch
+
+    return torch.cuda.is_available()
+
+
+requires_cuda = pytest.mark.skipif(
+    not _cuda_enabled(),
+    reason="GPU tests require FLARE_RUN_CUDA_TESTS=1 on a CUDA device",
+)
+
+requires_snapshot = pytest.mark.skipif(
+    not SNAPSHOT.is_dir(),
+    reason="Cached inclusionAI/LLaDA3.0-Live snapshot is required",
+)
+
+
+def _load_snapshot_package_module(pkg_name: str, pkg_dir: Path, mod_stem: str):
+    """Import a snapshot Python module inside a synthetic package so relative imports succeed."""
+    if pkg_name not in sys.modules:
+        pkg = types.ModuleType(pkg_name)
+        pkg.__path__ = [str(pkg_dir)]  # type: ignore[attr-defined]
+        sys.modules[pkg_name] = pkg
+    return importlib.import_module(f"{pkg_name}.{mod_stem}")
+
+
+def _run_isolated_cuda_subprocess(script: str, *extra_args: str) -> None:
+    """Execute a CoreStorage test in a fresh process (native CoreStorage allocator is process-singleton)."""
+    env = dict(os.environ)
+    existing = env.get("PYTHONPATH", "")
+    env["PYTHONPATH"] = f"{REPO_ROOT}:{existing}" if existing else str(REPO_ROOT)
+    res = subprocess.run(
+        [sys.executable, "-c", script, *extra_args],
+        cwd=REPO_ROOT,
+        env=env,
+        check=False,
+        capture_output=True,
+        text=True,
+    )
+    assert res.returncode == 0, f"STDOUT:\n{res.stdout}\nSTDERR:\n{res.stderr}"
+
+
+# =============================================================================
+# 1. Offline CPU Declaration, Resolution, Tokenizer & Contract Tests
+# =============================================================================
+
+
+def test_offline_declarations_import_without_heavy_dependencies() -> None:
+    snippet = (
+        "import sys; "
+        "from hyperflare_recipes.recipes.llada3_live import config as tc, recipe as tr; "
+        "from hyperflare_recipes.recipes.llada3_live_talker import config as sc, recipe as sr; "
+        "assert tc.DEFAULT_AUDIO_TOKEN_ID == 157168 and sc.SAMPLES_PER_STEP == 1920; "
+        "forbidden = {'torch', 'transformers', 'b12x', 'triton', 'flare_heliopause', 'safetensors'}; "
+        "assert not (forbidden & set(sys.modules)), forbidden & set(sys.modules); "
+        "from hyperflare_recipes.recipes import aliases, resolve, recipes; "
+        "assert 'llada3.0-live' in aliases() and 'llada3.0-live-talker' in aliases(); "
+        "m1 = resolve('llada3.0-live'); m2 = resolve('llada3.0-live-talker'); "
+        "assert m1.recipe is tr.RECIPE and m2.recipe is sr.RECIPE; "
+        "from ignition.cli import parse_args; "
+        "parse_args(['export', 'llada3.0-live', '--quantization', 'mxfp8', '--max-audio-chunks', '4'], recipes=recipes()); "
+        "parse_args(['export', 'llada3.0-live-talker', '--quantization', 'mxfp8'], recipes=recipes()); "
+        "assert not ({'torch', 'transformers', 'b12x', 'flare_heliopause', 'safetensors'} & set(sys.modules))"
+    )
+    res = subprocess.run(
+        [sys.executable, "-c", snippet],
+        cwd=REPO_ROOT,
+        check=False,
+        capture_output=True,
+        text=True,
+    )
+    assert res.returncode == 0, res.stderr
+
+
+@requires_snapshot
+def test_cached_snapshot_resolution_and_geometry() -> None:
+    thinker = resolve("llada3.0-live", HUB_CACHE)
+    talker = resolve("llada3.0-live-talker", HUB_CACHE)
+    assert thinker.cached(HUB_CACHE)
+    assert talker.cached(HUB_CACHE)
+    thinker.verify(HUB_CACHE)
+    talker.verify(HUB_CACHE)
+
+    assert resolve(str(SNAPSHOT / "thinker")).recipe is THINKER_RECIPE
+    assert resolve(str(SNAPSHOT / "talker")).recipe is TALKER_RECIPE
+
+    t_mx = thinker.checkpoint.online_quantized_device_bytes["mxfp8"]
+    s_mx = talker.checkpoint.online_quantized_device_bytes["mxfp8"]
+    assert t_mx + s_mx < 12 * (1 << 30)
+
+    assert audio_tokens_for_samples(0) == 0
+    assert audio_tokens_for_samples(6_400) == 5
+    assert audio_tokens_for_samples(480_000) == AUDIO_TOKENS_PER_CHUNK == 390
+
+    t_cfg = LLaDA3LiveConfig.load(SNAPSHOT)
+    assert len(t_cfg.kda_layer_indices) == 18
+    assert len(t_cfg.mla_layer_indices) == 6
+    assert t_cfg.mla_layer_indices == (3, 7, 11, 15, 19, 23)
+    assert t_cfg.audio_token_id == 157_168
+
+    s_cfg = LLaDA3LiveTalkerConfig.from_snapshot(SNAPSHOT)
+    assert s_cfg.talker.num_hidden_layers == 28
+    assert s_cfg.mtp.shared_layers == 4
+    assert s_cfg.mtp.num_residual == 15
+    assert s_cfg.samples_per_frame == SAMPLES_PER_STEP == 1_920
+    assert s_cfg.default_speaker_id == 3011
+
+
+@requires_snapshot
+def test_thinker_and_talker_frontend_contracts_and_isolated_newline_tokenizer() -> None:
+    from tokenizers import Tokenizer
+
+    from hyperflare_recipes.recipes.llada3_live.contract import (
+        checkpoint_encoding,
+        frontend_contract,
+        transcription_frontend,
+    )
+    from hyperflare_recipes.recipes.llada3_live.pool import continuation_layout
+    from hyperflare_recipes.recipes.llada3_live_talker.bootstrap import (
+        build_isolated_newline_tokenizer_json,
+    )
+    from ignition.preparation.contract import CodecEncoding
+
+    t_cfg = LLaDA3LiveConfig.load(SNAPSHOT)
+    layout = continuation_layout(
+        t_cfg.layer_types,
+        num_heads=t_cfg.num_attention_heads,
+        head_dim=t_cfg.head_dim,
+        conv_kernel=t_cfg.short_conv_kernel_size,
+        hidden_size=t_cfg.hidden_size,
+    )
+    assert layout.row_bytes == continuation_row_bytes_for_geometry()
+
+    assert checkpoint_encoding("cache.layer3.latent", "torch.uint8", (73_728,)) == CodecEncoding.LATENT_576
+    assert (
+        checkpoint_encoding("layer0.recurrent", "torch.float32", (16, 128, 128))
+        == CodecEncoding.FLOAT32_MATRIX_128
+    )
+
+    tf = transcription_frontend()
+    assert "<|audio_start|>{{ '<|audio_pad|>' * n }}<|audio_end|>" in tf["prompt_template"]
+    assert "English" in tf["translation_prompt_template"]
+    fc = frontend_contract(rejected_tokens=[157166])
+    assert fc["transcription"] == tf
+    assert fc["reasoning"]["open"] == "<think>"
+    assert fc["tools"] is not None
+
+    orig_tok = Tokenizer.from_file(str(SNAPSHOT / "talker" / "tokenizer.json"))
+    mod_tok = Tokenizer.from_str(build_isolated_newline_tokenizer_json(SNAPSHOT / "talker" / "tokenizer.json"))
+    for ins, body in (
+        ("语速非常快。", "你好，我是 Live Talker！"),
+        ("Speak cheerfully.", "Hello! Welcome to LLaDA Live."),
+        ("喜悦，语调高", "今天天气真不错。"),
+    ):
+        assert mod_tok.encode(ins, add_special_tokens=True).ids == orig_tok.encode(ins, add_special_tokens=True).ids
+        assert mod_tok.encode(body, add_special_tokens=True).ids == orig_tok.encode(body, add_special_tokens=True).ids
+        joined = mod_tok.encode(f"{ins}\n{body}", add_special_tokens=True).ids
+        expected = (
+            orig_tok.encode(ins, add_special_tokens=True).ids
+            + [198]
+            + orig_tok.encode(body, add_special_tokens=True).ids
+        )
+        assert joined == expected
+
+    assert len(TALKER_LANGUAGES) == 10
+    assert set(TALKER_LANGUAGES) == {
+        "chinese",
+        "english",
+        "french",
+        "german",
+        "italian",
+        "japanese",
+        "korean",
+        "portuguese",
+        "russian",
+        "spanish",
+    }
+
+
+# =============================================================================
+# 2. Miniature Synthetic Checkpoint Builders (Real Tokenizers, < 400 MiB Weights)
+# =============================================================================
+
+
+def write_miniature_thinker_checkpoint(dst: Path) -> Path:
+    import torch
+    from safetensors.torch import save_file
+
+    dst.mkdir(parents=True, exist_ok=True)
+    for asset in ("tokenizer.json", "tokenizer_config.json", "chat_template.jinja"):
+        src = SNAPSHOT / "thinker" / asset
+        if src.is_file():
+            (dst / asset).symlink_to(src)
+
+    raw_cfg = json.loads((SNAPSHOT / "thinker" / "config.json").read_text(encoding="utf-8"))
+    ac = raw_cfg["thinker_config"]["audio_config"]
+    ac.update(
+        d_model=256,
+        encoder_layers=2,
+        encoder_attention_heads=4,
+        encoder_ffn_dim=512,
+        downsample_hidden_size=128,
+        adapter_hidden_dim=256,
+        adapter_output_dim=256,
+        output_dim=256,
+    )
+    tc = raw_cfg["thinker_config"]["text_config"]
+    tc.update(
+        hidden_size=256,
+        intermediate_size=512,
+        moe_intermediate_size=128,
+        num_hidden_layers=4,
+        num_attention_heads=2,
+        num_key_value_heads=2,
+        head_dim=128,
+        num_experts=8,
+        num_experts_per_tok=2,
+        n_group=2,
+        topk_group=1,
+        num_shared_experts=1,
+        first_k_dense_replace=1,
+        q_lora_rank=128,
+        kv_lora_rank=512,
+        qk_nope_head_dim=128,
+        qk_rope_head_dim=64,
+        v_head_dim=128,
+        max_position_embeddings=2048,
+    )
+    (dst / "config.json").write_text(json.dumps(raw_cfg), encoding="utf-8")
+
+    gen = torch.Generator(device="cpu").manual_seed(1234)
+
+    def r_bf16(shape, scale: float = 0.02):
+        return (torch.randn(shape, generator=gen) * scale).to(torch.bfloat16)
+
+    tensors: dict[str, torch.Tensor] = {}
+    tensors["thinker.audio_encoder.conv1.weight"] = r_bf16((128, 1, 3, 3))
+    tensors["thinker.audio_encoder.conv1.bias"] = torch.zeros(128, dtype=torch.bfloat16)
+    tensors["thinker.audio_encoder.conv2.weight"] = r_bf16((128, 128, 3, 3))
+    tensors["thinker.audio_encoder.conv2.bias"] = torch.zeros(128, dtype=torch.bfloat16)
+    tensors["thinker.audio_encoder.conv3.weight"] = r_bf16((128, 128, 3, 3))
+    tensors["thinker.audio_encoder.conv3.bias"] = torch.zeros(128, dtype=torch.bfloat16)
+    tensors["thinker.audio_encoder.conv_out.weight"] = r_bf16((256, 2048))
+    tensors["thinker.audio_encoder.layer_norm.weight"] = torch.ones(256, dtype=torch.bfloat16)
+    tensors["thinker.audio_encoder.layer_norm.bias"] = torch.zeros(256, dtype=torch.bfloat16)
+    for i in range(2):
+        p = f"thinker.audio_encoder.layers.{i}"
+        tensors[f"{p}.self_attn_layer_norm.weight"] = torch.ones(256, dtype=torch.bfloat16)
+        tensors[f"{p}.self_attn_layer_norm.bias"] = torch.zeros(256, dtype=torch.bfloat16)
+        for proj in ("q_proj", "k_proj", "v_proj", "out_proj"):
+            tensors[f"{p}.self_attn.{proj}.weight"] = r_bf16((256, 256))
+            tensors[f"{p}.self_attn.{proj}.bias"] = torch.zeros(256, dtype=torch.bfloat16)
+        tensors[f"{p}.final_layer_norm.weight"] = torch.ones(256, dtype=torch.bfloat16)
+        tensors[f"{p}.final_layer_norm.bias"] = torch.zeros(256, dtype=torch.bfloat16)
+        tensors[f"{p}.fc1.weight"] = r_bf16((512, 256))
+        tensors[f"{p}.fc1.bias"] = torch.zeros(512, dtype=torch.bfloat16)
+        tensors[f"{p}.fc2.weight"] = r_bf16((256, 512))
+        tensors[f"{p}.fc2.bias"] = torch.zeros(256, dtype=torch.bfloat16)
+
+    tensors["thinker.multi_modal_projector.projector.0.weight"] = r_bf16((256, 256))
+    tensors["thinker.multi_modal_projector.projector.0.bias"] = torch.zeros(256, dtype=torch.bfloat16)
+    tensors["thinker.multi_modal_projector.projector.2.weight"] = r_bf16((256, 256))
+    tensors["thinker.multi_modal_projector.projector.2.bias"] = torch.zeros(256, dtype=torch.bfloat16)
+
+    vocab_size = int(tc["vocab_size"])
+    tensors["thinker.language_model.model.word_embeddings.weight"] = r_bf16((vocab_size, 256))
+    tensors["thinker.language_model.model.norm.weight"] = torch.ones(256, dtype=torch.bfloat16)
+    tensors["thinker.language_model.lm_head.weight"] = r_bf16((vocab_size, 256))
+
+    for idx in range(4):
+        lp = f"thinker.language_model.model.layers.{idx}"
+        tensors[f"{lp}.input_layernorm.weight"] = torch.ones(256, dtype=torch.bfloat16)
+        tensors[f"{lp}.post_attention_layernorm.weight"] = torch.ones(256, dtype=torch.bfloat16)
+        ap = f"{lp}.attention"
+        if idx % 4 != 3:
+            for name in ("q_proj", "k_proj", "v_proj", "o_proj", "f_proj", "g_proj"):
+                tensors[f"{ap}.{name}.weight"] = r_bf16((256, 256))
+            for cname in ("q_conv1d", "k_conv1d", "v_conv1d"):
+                tensors[f"{ap}.{cname}.weight"] = r_bf16((256, 1, 4))
+            tensors[f"{ap}.b_proj.weight"] = r_bf16((2, 256))
+            tensors[f"{ap}.A_log"] = torch.zeros(2, dtype=torch.float32)
+            tensors[f"{ap}.dt_bias"] = torch.zeros(256, dtype=torch.float32)
+            tensors[f"{ap}.o_norm.weight"] = torch.ones(128, dtype=torch.bfloat16)
+        else:
+            tensors[f"{ap}.q_a_proj.weight"] = r_bf16((128, 256))
+            tensors[f"{ap}.q_a_layernorm.weight"] = torch.ones(128, dtype=torch.bfloat16)
+            tensors[f"{ap}.q_b_proj.weight"] = r_bf16((2 * (128 + 64), 128))
+            tensors[f"{ap}.kv_a_proj_with_mqa.weight"] = r_bf16((576, 256))
+            tensors[f"{ap}.kv_a_layernorm.weight"] = torch.ones(512, dtype=torch.bfloat16)
+            tensors[f"{ap}.kv_b_proj.weight"] = r_bf16((2 * (128 + 128), 512))
+            tensors[f"{ap}.g_proj.weight"] = r_bf16((2, 256))
+            tensors[f"{ap}.dense.weight"] = r_bf16((256, 256))
+
+        mp = f"{lp}.mlp"
+        if idx == 0:
+            tensors[f"{mp}.gate_proj.weight"] = r_bf16((512, 256))
+            tensors[f"{mp}.up_proj.weight"] = r_bf16((512, 256))
+            tensors[f"{mp}.down_proj.weight"] = r_bf16((256, 512))
+        else:
+            tensors[f"{mp}.gate.weight"] = torch.randn((8, 256), generator=gen, dtype=torch.float32) * 0.02
+            tensors[f"{mp}.gate.expert_bias"] = torch.zeros(8, dtype=torch.float32)
+            tensors[f"{mp}.shared_experts.gate_proj.weight"] = r_bf16((128, 256))
+            tensors[f"{mp}.shared_experts.up_proj.weight"] = r_bf16((128, 256))
+            tensors[f"{mp}.shared_experts.down_proj.weight"] = r_bf16((256, 128))
+            for e in range(8):
+                tensors[f"{mp}.experts.{e}.gate_proj.weight"] = r_bf16((128, 256))
+                tensors[f"{mp}.experts.{e}.up_proj.weight"] = r_bf16((128, 256))
+                tensors[f"{mp}.experts.{e}.down_proj.weight"] = r_bf16((256, 128))
+
+    save_file(tensors, str(dst / "model.safetensors"))
+    return dst
+
+
+def write_miniature_talker_checkpoint(dst: Path) -> Path:
+    import torch
+    from safetensors.torch import save_file
+
+    from hyperflare_recipes.recipes.llada3_live_talker.config import LLaDA3LiveTalkerConfig
+    from hyperflare_recipes.recipes.llada3_live_talker.model import PreparedLLaDA3LiveTalker
+
+    dst.mkdir(parents=True, exist_ok=True)
+    for asset in ("tokenizer.json", "tokenizer_config.json"):
+        src = SNAPSHOT / "talker" / asset
+        if src.is_file():
+            (dst / asset).symlink_to(src)
+
+    raw_cfg = json.loads((SNAPSHOT / "talker" / "config.json").read_text(encoding="utf-8"))
+    raw_cfg["default_mtp_keep_recent_frames"] = 4
+    raw_cfg["default_sliding_seen"] = 8
+    tc = raw_cfg["talker_config"]
+    tc.update(
+        hidden_size=256,
+        text_hidden_size=256,
+        intermediate_size=512,
+        num_hidden_layers=2,
+        num_attention_heads=2,
+        num_key_value_heads=2,
+        head_dim=128,
+    )
+    mc = raw_cfg["mtp_config"]
+    mc.update(
+        backbone_dim=256,
+        dim=128,
+        intermediate_size=256,
+        num_heads=2,
+        num_kv_heads=1,
+        head_dim=64,
+        shared_layers=2,
+    )
+    dc = raw_cfg["decoder_config"]
+    dc.update(
+        codebook_dim=128,
+        latent_dim=128,
+        hidden_size=128,
+        intermediate_size=256,
+        num_hidden_layers=2,
+        num_attention_heads=2,
+        num_key_value_heads=2,
+        head_dim=64,
+        sliding_window=8,
+        decoder_dim=256,
+    )
+    (dst / "config.json").write_text(json.dumps(raw_cfg), encoding="utf-8")
+
+    cfg = LLaDA3LiveTalkerConfig.from_dict(raw_cfg)
+    torch.manual_seed(4321)
+    cpu_model = PreparedLLaDA3LiveTalker(cfg)
+    tensors: dict[str, torch.Tensor] = {}
+    for name, param in cpu_model.named_parameters():
+        if name.startswith("speech_decoder.rvq_"):
+            continue
+        dt = torch.float32 if name.startswith("speech_decoder.") else torch.bfloat16
+        t = (torch.randn_like(param.data, dtype=torch.float32) * 0.02).to(dt)
+        if "norm.weight" in name or "layernorm.weight" in name:
+            t = torch.ones_like(param.data, dtype=dt)
+        tensors[name] = t
+
+    vq_dim = cfg.decoder.codebook_dim // 2
+    tensors["speech_decoder.quantizer.rvq_first.vq.layers.0._codebook.cluster_usage"] = torch.ones(
+        cfg.decoder.codebook_size, dtype=torch.float32
+    )
+    tensors["speech_decoder.quantizer.rvq_first.vq.layers.0._codebook.embedding_sum"] = (
+        torch.randn((cfg.decoder.codebook_size, vq_dim), dtype=torch.float32) * 0.02
+    )
+    tensors["speech_decoder.quantizer.rvq_first.output_proj.weight"] = (
+        torch.randn((cfg.decoder.codebook_dim, vq_dim, 1), dtype=torch.float32) * 0.02
+    )
+    tensors["speech_decoder.quantizer.rvq_rest.output_proj.weight"] = (
+        torch.randn((cfg.decoder.codebook_dim, vq_dim, 1), dtype=torch.float32) * 0.02
+    )
+    for q_idx in range(cfg.decoder.num_quantizers - 1):
+        tensors[f"speech_decoder.quantizer.rvq_rest.vq.layers.{q_idx}._codebook.cluster_usage"] = torch.ones(
+            cfg.decoder.codebook_size, dtype=torch.float32
+        )
+        tensors[f"speech_decoder.quantizer.rvq_rest.vq.layers.{q_idx}._codebook.embedding_sum"] = (
+            torch.randn((cfg.decoder.codebook_size, vq_dim), dtype=torch.float32) * 0.02
+        )
+
+    save_file(tensors, str(dst / "model.safetensors"))
+    return dst
+
+
+def _assert_under_4gib_and_cleanup() -> None:
+    import torch
+
+    peak = torch.cuda.max_memory_allocated(0)
+    assert peak < _MAX_TEST_VRAM_BYTES, (
+        f"Peak CUDA memory {peak / (1 << 30):.3f} GiB exceeded strict 4.000 GiB limit"
+    )
+    gc.collect()
+    torch.cuda.empty_cache()
+    torch.cuda.reset_peak_memory_stats(0)
+
+
+# =============================================================================
+# 3. < 4 GiB GPU CoreStorage, Export, Graph Replay & Inactive-Row Tests
+# =============================================================================
+
+
+@requires_cuda
+@requires_snapshot
+@pytest.mark.parametrize("quantization", ["bf16", "mxfp8"])
+def test_miniature_thinker_core_storage_graphs_inactive_rows_and_export(
+    tmp_path: Path,
+    quantization: str,
+) -> None:
+    mini_dir = write_miniature_thinker_checkpoint(tmp_path / f"mini_thinker_{quantization}")
+    script = """
+import sys
+from pathlib import Path
+from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
+import numpy as np
+import torch
+
+from hyperflare_recipes.recipes.llada3_live.bootstrap import PreparationConfig, prepare
+from hyperflare_recipes.recipes.llada3_live.recipe import LLaDA3LiveParameters
+from ignition.preparation.core_snapshot import export_options
+from ignition.preparation.core_storage import CoreStorage
+from ignition.preparation.model_core import export_core
+from ignition.preparation.module_images import ModuleImages
+from ignition.preparation.protection import Publisher
+from ignition.preparation.rebuild_manifest import rebuild_weights_metadata
+
+mini_dir = Path(sys.argv[1])
+work_dir = Path(sys.argv[2])
+quantization = sys.argv[3]
+
+torch.cuda.set_device(0)
+torch.cuda.reset_peak_memory_stats(0)
+
+params = LLaDA3LiveParameters(
+    quantization=quantization,
+    max_audio_chunks=1,
+    max_concurrency=2,
+    prefill_chunk=512,
+    autotune_effort="off",
+    compile_workers=2,
+    compiled_forwards=False,
+)
+prep_cfg = PreparationConfig(
+    parameters=params,
+    device=0,
+    context=1024,
+    minimum_pages=16,
+    snapshot_budget_bytes=16 << 20,
+    headroom_bytes=128 << 20,
+    retain_graphs=True,
+    kernel_cache=work_dir / "kcache",
+)
+
+pub = Publisher(
+    Ed25519PrivateKey.from_private_bytes(bytes([17]) * 32),
+    "local-development",
+    "local-development",
+    development=True,
+)
+cache_dir = work_dir / "export_cache"
+core_dir = work_dir / "exported_core"
+staging_dir = work_dir / "staging"
+staging_dir.mkdir(parents=True, exist_ok=True)
+
+recorder = ModuleImages()
+with export_options(cache_dir), recorder:
+    storage = CoreStorage(world=1)
+    with storage:
+        prepared = prepare(mini_dir, prep_cfg, core_storage=storage)
+
+    with prepared:
+        assert prepared.rebuild_weights is not None
+        wmeta = rebuild_weights_metadata(prepared.rebuild_weights)
+        assert wmeta["unavailable"] == [], wmeta["unavailable"]
+        assert len(wmeta["tensors"]) > 0
+        assert "audio_encode" in prepared.graphs
+
+        b = prepared.buffers
+        b["request_state_rows"].zero_()
+        b["request_state_rows"][0, 0] = 1
+        b["request_state_rows"][1, 0] = 2
+        b["state_source_slots"].fill_(-1)
+        b["state_destination_slots"].fill_(-1)
+        b["state_destination_slots"][0] = 1
+        b["state_request_slots"].fill_(-1)
+        b["state_request_slots"][0] = 0
+        b["state_operation"].zero_()
+        b["state_operation"][0] = 1
+        b["state_expected_consumed"].fill_(-1)
+        b["state_expected_consumed"][0] = 0
+        b["state_num_ops"].fill_(1)
+
+        b["admission_count"].fill_(1)
+        b["admission_slots"].fill_(-1)
+        b["admission_slots"][0] = 0
+        b["admission_generations"].zero_()
+        b["admission_generations"][0] = 1
+        b["admission_seed_bits"].zero_()
+        b["admission_parameters"].zero_()
+        b["admission_parameters"][0, 0] = 0.3
+        b["admission_parameters"][0, 1] = 0.9
+        b["admission_parameters"][0, 3] = 1.05
+        b["admission_top_k"].fill_(10)
+        b["admission_max_new_tokens"].fill_(16)
+        b["admission_eos_token_ids"].fill_(-1)
+        b["admission_eos_token_ids"][0, 0] = 157198
+        b["admission_eos_count"].zero_()
+        b["admission_eos_count"][0] = 1
+        b["admission_histogram"].zero_()
+        b["admission_grammar_mask"].fill_(-1)
+        b["admission_grammar_enabled"].zero_()
+        b["frame_index"].fill_(0)
+        b["submission_sequence"].fill_(1)
+
+        init_graph = next(g for name, g in prepared.graphs.items() if name.startswith("init"))
+        init_graph.replay()
+        torch.cuda.synchronize()
+        assert int(b["completion_records"][0, 0, 5].item()) == 1, b["completion_records"][0, 0].tolist()
+        assert int(b["completion_records"][0, 0, 6].item()) == 0, b["completion_records"][0, 0].tolist()
+
+        inactive_row_before = b["state_pool"][2].cpu().clone()
+
+        t_axis = np.arange(6_400, dtype=np.float32) / 16_000.0
+        sine = torch.from_numpy(0.25 * np.sin(2.0 * np.pi * 440.0 * t_axis))
+        b["audio_slot"].fill_(0)
+        b["audio_generation"].fill_(1)
+        b["audio_feature_slot"].fill_(0)
+        b["audio_length"].fill_(6_400)
+        b["audio_tensor"].zero_()
+        b["audio_tensor"].view(-1)[:6_400].copy_(sine)
+        b["frame_index"].fill_(1)
+        b["submission_sequence"].fill_(2)
+        prepared.graphs["audio_encode"].replay()
+        torch.cuda.synchronize()
+        assert int(b["completion_records"][1, 0, 5].item()) == 1, b["completion_records"][1, 0].tolist()
+        assert int(b["completion_records"][1, 0, 6].item()) == 0, b["completion_records"][1, 0].tolist()
+
+        prompt = [157197, 872, 198, 157169, *([157168] * 5), 157170, 157198, 198, 157197, 77091, 198]
+        b["row_slot_ids"].fill_(-1)
+        b["row_slot_ids"][0] = 0
+        b["row_generations"].zero_()
+        b["row_generations"][0] = 1
+        b["live_rows"].fill_(1)
+        b["query_lengths"].zero_()
+        b["query_lengths"][0] = len(prompt)
+        b["sample_enabled"].zero_()
+        b["sample_enabled"][0] = 1
+        b["token_ids"].zero_()
+        b["token_ids"][: len(prompt)].copy_(torch.tensor(prompt, dtype=torch.int64))
+        b["page_tables"].zero_()
+        b["page_tables"][0, 0] = 1
+        b["audio_feature_slots"].fill_(-1)
+        b["audio_feature_slots"][0] = 0
+        b["frame_index"].fill_(0)
+        b["submission_sequence"].fill_(3)
+
+        sigs = prepared.signatures
+        prefill_name = min(
+            (name for name in prepared.graphs if name.startswith("prefill")),
+            key=lambda n: sigs[n].token_capacity,
+        )
+        prepared.graphs[prefill_name].replay()
+        torch.cuda.synchronize()
+
+        sampled_0 = int(b["request_pending_token"][0].item())
+        assert 0 <= sampled_0 < 157248, (sampled_0, b["completion_records"][0, 0].tolist())
+
+        b["query_lengths"].zero_()
+        b["query_lengths"][0] = 1
+        b["frame_index"].fill_(1)
+        b["submission_sequence"].fill_(4)
+        decode_name = max(
+            (name for name in prepared.graphs if name.startswith("decode")),
+            key=lambda n: sigs[n].batch_capacity,
+        )
+        prepared.graphs[decode_name].replay()
+        torch.cuda.synchronize()
+
+        sampled_1 = int(b["request_pending_token"][0].item())
+        assert 0 <= sampled_1 < 157248
+        assert torch.equal(b["state_pool"][2].cpu(), inactive_row_before)
+
+        export_core(
+            prepared,
+            recorder,
+            storage,
+            core_dir,
+            options={
+                "model_id": "mini-llada3-live-thinker",
+                "served_names": ["LLaDA3.0-Live"],
+                "reserve_bytes": 0,
+                "queue_capacity": 8,
+                "frontend_workers": 1,
+                "max_body_bytes": 16 << 20,
+                "context_hint": "miniature Thinker test core",
+                "capacity_hint": "--max-concurrency sets the request limit",
+            },
+            publisher=pub,
+            staging=staging_dir,
+        )
+        assert (core_dir / "model.safetensors").is_file()
+
+peak = torch.cuda.max_memory_allocated(0)
+assert peak < 4 * (1 << 30), f"Peak VRAM {peak / (1 << 30):.3f} GiB >= 4 GiB"
+"""
+    _run_isolated_cuda_subprocess(script, str(mini_dir), str(tmp_path / f"work_thinker_{quantization}"), quantization)
+
+
+@requires_cuda
+@requires_snapshot
+@pytest.mark.parametrize("quantization", ["bf16", "mxfp8"])
+def test_miniature_talker_core_storage_graphs_instructions_inactive_rows_and_export(
+    tmp_path: Path,
+    quantization: str,
+) -> None:
+    mini_dir = write_miniature_talker_checkpoint(tmp_path / f"mini_talker_{quantization}")
+    script = """
+import sys
+from pathlib import Path
+from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
+import torch
+
+from hyperflare_recipes.recipes.llada3_live_talker.bootstrap import PreparationConfig, prepare
+from hyperflare_recipes.recipes.llada3_live_talker.config import LANGUAGES, SAMPLES_PER_STEP
+from hyperflare_recipes.recipes.llada3_live_talker.recipe import LLaDA3LiveTalkerParameters
+from ignition.preparation.core_snapshot import export_options
+from ignition.preparation.core_storage import CoreStorage
+from ignition.preparation.model_core import export_core
+from ignition.preparation.module_images import ModuleImages
+from ignition.preparation.protection import Publisher
+from ignition.preparation.rebuild_manifest import rebuild_weights_metadata
+
+mini_dir = Path(sys.argv[1])
+work_dir = Path(sys.argv[2])
+quantization = sys.argv[3]
+
+torch.cuda.set_device(0)
+torch.cuda.reset_peak_memory_stats(0)
+
+params = LLaDA3LiveTalkerParameters(
+    quantization=quantization,
+    max_concurrency=1,
+    prefill_chunk=64,
+    autotune_effort="off",
+    compile_workers=2,
+)
+prep_cfg = PreparationConfig(
+    parameters=params,
+    device=0,
+    context=256,
+    retain_graphs=True,
+    kernel_cache=work_dir / "kcache",
+)
+
+pub = Publisher(
+    Ed25519PrivateKey.from_private_bytes(bytes([29]) * 32),
+    "local-development",
+    "local-development",
+    development=True,
+)
+cache_dir = work_dir / "export_cache"
+core_dir = work_dir / "exported_core"
+staging_dir = work_dir / "staging"
+staging_dir.mkdir(parents=True, exist_ok=True)
+
+recorder = ModuleImages()
+with export_options(cache_dir), recorder:
+    storage = CoreStorage(world=1)
+    with storage:
+        prepared = prepare(mini_dir, prep_cfg, core_storage=storage)
+
+    with prepared:
+        assert prepared.rebuild_weights is not None
+        wmeta = rebuild_weights_metadata(prepared.rebuild_weights)
+        assert wmeta["unavailable"] == [], wmeta["unavailable"]
+        assert len(wmeta["tensors"]) > 0
+        contract = prepared.server_config["model_contract"]
+        assert contract.get("core_parameters", []) == []
+        speech_contract = contract["frontend"]["speech"]
+        assert speech_contract["supports_instructions"] is True
+        assert tuple(speech_contract["languages"]) == LANGUAGES
+
+        b = prepared.buffers
+        b["row_slot_ids"].fill_(0)
+        b["row_generations"].fill_(1)
+        b["live_rows"].fill_(1)
+        b["admission_count"].fill_(1)
+        b["admission_slots"].fill_(0)
+        b["admission_generations"].fill_(1)
+        b["admission_seed_bits"].fill_(43)
+        b["admission_parameters"].zero_()
+        b["admission_parameters"][0, 0] = 0.7
+        b["admission_parameters"][0, 1] = 0.9
+        b["admission_parameters"][0, 3] = 1.05
+        b["admission_top_k"].fill_(30)
+        b["admission_max_new_tokens"].fill_(32)
+        b["admission_eos_token_ids"].fill_(-1)
+        b["admission_eos_token_ids"][0, 0] = 2150
+        b["admission_eos_count"].fill_(1)
+        b["admission_histogram"].zero_()
+        b["admission_grammar_mask"].fill_(-1)
+        b["admission_grammar_enabled"].zero_()
+        prepared.graphs["init"].replay()
+        torch.cuda.synchronize()
+
+        conditioned_ids = [108386, 198, 108386, 3837, 104139, 99487, 101042]
+        b["query_lengths"].fill_(len(conditioned_ids))
+        b["sample_enabled"].fill_(1)
+        b["language_indices"].fill_(-1)
+        b["token_ids"].zero_()
+        b["token_ids"][: len(conditioned_ids)].copy_(torch.tensor(conditioned_ids, dtype=torch.int32))
+        b["frame_index"].fill_(1)
+        b["submission_sequence"].fill_(1)
+        prepared.graphs["prefill_64"].replay()
+        torch.cuda.synchronize()
+
+        pcm_0 = b["audio_pcm"].cpu()
+        assert pcm_0.shape == (1, 1, SAMPLES_PER_STEP)
+        assert torch.isfinite(pcm_0).all()
+        assert int(b["completion_records"][1, 0, 7].item()) == SAMPLES_PER_STEP
+
+        b["query_lengths"].fill_(1)
+        for step in range(6):
+            b["frame_index"].fill_(step + 2)
+            b["submission_sequence"].fill_(step + 2)
+            prepared.graphs["decode_1"].replay()
+            torch.cuda.synchronize()
+            rec_status = int(b["completion_records"][(step + 2) & 1, 0, 5].item())
+            rec_samples = int(b["completion_records"][(step + 2) & 1, 0, 7].item())
+            assert torch.isfinite(b["audio_pcm"].cpu()).all()
+            if rec_status == 1:
+                assert rec_samples == SAMPLES_PER_STEP
+            else:
+                assert rec_samples == 0
+                break
+
+        b["live_rows"].fill_(0)
+        b["frame_index"].fill_(0)
+        b["submission_sequence"].fill_(99)
+        prepared.graphs["decode_1"].replay()
+        torch.cuda.synchronize()
+        assert int(b["completion_records"][0, 0, 7].item()) == 0
+        assert float(b["audio_pcm"].cpu().abs().max().item()) == 0.0
+
+        export_core(
+            prepared,
+            recorder,
+            storage,
+            core_dir,
+            options={
+                "model_id": "mini-llada3-live-talker",
+                "served_names": ["LLaDA3.0-Live-Talker"],
+                "reserve_bytes": 0,
+                "queue_capacity": 8,
+                "frontend_workers": 1,
+                "max_body_bytes": 16 << 20,
+                "context_hint": "miniature Talker test core",
+                "capacity_hint": "--max-concurrency sets the request limit",
+            },
+            publisher=pub,
+            staging=staging_dir,
+        )
+        assert (core_dir / "model.safetensors").is_file()
+
+peak = torch.cuda.max_memory_allocated(0)
+assert peak < 4 * (1 << 30), f"Peak VRAM {peak / (1 << 30):.3f} GiB >= 4 GiB"
+"""
+    _run_isolated_cuda_subprocess(script, str(mini_dir), str(tmp_path / f"work_talker_{quantization}"), quantization)
+
+
+# =============================================================================
+# 4. Real Cached Snapshot Numerical Parity Checks (One Component at a Time, < 3 GiB)
+# =============================================================================
+
+
+@requires_cuda
+@requires_snapshot
+def test_real_thinker_audio_encoder_and_projector_parity_under_4gib() -> None:
+    from safetensors import safe_open
+    import torch
+    from transformers import WhisperFeatureExtractor
+
+    from hyperflare_recipes.recipes.llada3_live.audio import PreparedLLaDA3LiveAudioEncoder
+    from hyperflare_recipes.recipes.llada3_live.config import LLaDA3LiveConfig
+    from hyperflare_recipes.recipes.llada3_live.weights import (
+        AudioEncoderLayerWeights,
+        AudioEncoderWeights,
+    )
+
+    torch.cuda.set_device(0)
+    torch.cuda.empty_cache()
+    torch.cuda.reset_peak_memory_stats(0)
+    device = torch.device("cuda:0")
+
+    ref_mod = _load_snapshot_package_module(
+        "_llada_thinker_pkg",
+        SNAPSHOT / "thinker",
+        "modeling_llada_live",
+    )
+    cfg_mod = _load_snapshot_package_module(
+        "_llada_thinker_pkg",
+        SNAPSHOT / "thinker",
+        "configuration_llada_live",
+    )
+    raw_cfg = json.loads((SNAPSHOT / "thinker" / "config.json").read_text(encoding="utf-8"))
+    cfg = LLaDA3LiveConfig.from_dict(raw_cfg)
+
+    thinker_hf_cfg = cfg_mod.LLaDA3LiveThinkerConfig(**raw_cfg["thinker_config"])
+    ref_enc = ref_mod.LLaDA3LiveAudioEncoder(thinker_hf_cfg.audio_config).to(device=device, dtype=torch.bfloat16).eval()
+    ref_proj = ref_mod.LLaDA3LiveMultiModalProjector(thinker_hf_cfg.audio_config).to(device=device, dtype=torch.bfloat16).eval()
+
+    enc_sd: dict[str, torch.Tensor] = {}
+    proj_sd: dict[str, torch.Tensor] = {}
+    with safe_open(str(SNAPSHOT / "thinker" / "model.safetensors"), framework="pt", device="cpu") as f:
+        for k in f.keys():
+            if k.startswith("thinker.audio_encoder."):
+                enc_sd[k.removeprefix("thinker.audio_encoder.")] = f.get_tensor(k).to(torch.bfloat16)
+            elif k.startswith("thinker.multi_modal_projector."):
+                proj_sd[k.removeprefix("thinker.multi_modal_projector.")] = f.get_tensor(k).to(torch.bfloat16)
+
+    ref_enc.load_state_dict(enc_sd, strict=True)
+    ref_proj.load_state_dict(proj_sd, strict=True)
+
+    layers = tuple(
+        AudioEncoderLayerWeights(
+            self_attn_layer_norm_weight=enc_sd[f"layers.{i}.self_attn_layer_norm.weight"].to(device),
+            self_attn_layer_norm_bias=enc_sd[f"layers.{i}.self_attn_layer_norm.bias"].to(device),
+            q_proj_weight=enc_sd[f"layers.{i}.self_attn.q_proj.weight"].to(device),
+            q_proj_bias=enc_sd[f"layers.{i}.self_attn.q_proj.bias"].to(device),
+            k_proj_weight=enc_sd[f"layers.{i}.self_attn.k_proj.weight"].to(device),
+            k_proj_bias=enc_sd[f"layers.{i}.self_attn.k_proj.bias"].to(device),
+            v_proj_weight=enc_sd[f"layers.{i}.self_attn.v_proj.weight"].to(device),
+            v_proj_bias=enc_sd[f"layers.{i}.self_attn.v_proj.bias"].to(device),
+            out_proj_weight=enc_sd[f"layers.{i}.self_attn.out_proj.weight"].to(device),
+            out_proj_bias=enc_sd[f"layers.{i}.self_attn.out_proj.bias"].to(device),
+            final_layer_norm_weight=enc_sd[f"layers.{i}.final_layer_norm.weight"].to(device),
+            final_layer_norm_bias=enc_sd[f"layers.{i}.final_layer_norm.bias"].to(device),
+            fc1_weight=enc_sd[f"layers.{i}.fc1.weight"].to(device),
+            fc1_bias=enc_sd[f"layers.{i}.fc1.bias"].to(device),
+            fc2_weight=enc_sd[f"layers.{i}.fc2.weight"].to(device),
+            fc2_bias=enc_sd[f"layers.{i}.fc2.bias"].to(device),
+        )
+        for i in range(cfg.audio.encoder_layers)
+    )
+    aw = AudioEncoderWeights(
+        conv1_weight=enc_sd["conv1.weight"].to(device),
+        conv1_bias=enc_sd["conv1.bias"].to(device),
+        conv2_weight=enc_sd["conv2.weight"].to(device),
+        conv2_bias=enc_sd["conv2.bias"].to(device),
+        conv3_weight=enc_sd["conv3.weight"].to(device),
+        conv3_bias=enc_sd["conv3.bias"].to(device),
+        conv_out_weight=enc_sd["conv_out.weight"].to(device),
+        layers=layers,
+        layer_norm_weight=enc_sd["layer_norm.weight"].to(device),
+        layer_norm_bias=enc_sd["layer_norm.bias"].to(device),
+        projector_0_weight=proj_sd["projector.0.weight"].to(device),
+        projector_0_bias=proj_sd["projector.0.bias"].to(device),
+        projector_2_weight=proj_sd["projector.2.weight"].to(device),
+        projector_2_bias=proj_sd["projector.2.bias"].to(device),
+    )
+    del enc_sd, proj_sd
+
+    prepared_enc = PreparedLLaDA3LiveAudioEncoder(aw, cfg, max_chunks=1, device=device)
+    extractor = WhisperFeatureExtractor.from_dict(dict(raw_cfg["duplex"]["feature_extractor"]))
+
+    rng = np.random.default_rng(2026)
+    for n_samples, expected_tokens in ((6_400, 5), (19_200, 16)):
+        wave = (
+            0.2 * np.sin(np.linspace(0.0, 40.0, n_samples, dtype=np.float32))
+            + 0.05 * rng.standard_normal(n_samples)
+        ).astype(np.float32)
+        mel_ref = extractor(
+            wave,
+            sampling_rate=16_000,
+            padding=False,
+            truncation=False,
+            return_tensors="pt",
+        ).input_features.to(device=device, dtype=torch.bfloat16)
+
+        with torch.no_grad():
+            ref_hidden = ref_enc(mel_ref[0], int(mel_ref.shape[-1]))
+            ref_out = ref_proj(ref_hidden)
+
+            buf = torch.zeros(480_000, device=device, dtype=torch.float32)
+            buf[:n_samples].copy_(torch.from_numpy(wave))
+            length_t = torch.tensor([n_samples], device=device, dtype=torch.int32)
+            got_full, got_valid = prepared_enc(buf, length_t)
+            got_out = got_full[: int(got_valid.item())]
+
+        assert int(got_valid.item()) == expected_tokens == ref_out.shape[0]
+        cos = torch.nn.functional.cosine_similarity(
+            ref_out.float().flatten(),
+            got_out.float().flatten(),
+            dim=0,
+        ).item()
+        assert cos > 0.9995, f"Audio encoder cosine similarity {cos} < 0.9995 for {n_samples} samples"
+
+    del prepared_enc, aw, layers, ref_enc, ref_proj
+    _assert_under_4gib_and_cleanup()
+
+
+@requires_cuda
+@requires_snapshot
+def test_real_talker_code2wav_and_layer_parity_under_4gib() -> None:
+    from safetensors import safe_open
+    import torch
+
+    from hyperflare_recipes.recipes.llada3_live_talker.config import LLaDA3LiveTalkerConfig
+    from hyperflare_recipes.recipes.llada3_live_talker.model import (
+        PreparedCode2WavDecoder,
+        TalkerDecoderLayer,
+        _materialize_tensor,
+    )
+
+    torch.cuda.set_device(0)
+    torch.cuda.empty_cache()
+    torch.cuda.reset_peak_memory_stats(0)
+    device = torch.device("cuda:0")
+
+    c2w_mod = _load_snapshot_package_module(
+        "_llada_talker_pkg",
+        SNAPSHOT / "talker",
+        "modeling_code2wav_decoder",
+    )
+    talker_mod = _load_snapshot_package_module(
+        "_llada_talker_pkg",
+        SNAPSHOT / "talker",
+        "modeling_llada3_live_talker",
+    )
+    raw_cfg = json.loads((SNAPSHOT / "talker" / "config.json").read_text(encoding="utf-8"))
+    cfg = LLaDA3LiveTalkerConfig.from_dict(raw_cfg)
+
+    # 1. Exact FP32 1-frame causal Code2Wav streaming parity across 5 consecutive 80 ms frames (~430 MiB FP32).
+    ref_c2w_cfg = c2w_mod.LLaDA3LiveCode2WavDecoderConfig(**raw_cfg["decoder_config"])
+    ref_c2w = c2w_mod.LLaDA3LiveCode2WavDecoder(ref_c2w_cfg).to(device=device, dtype=torch.float32).eval()
+    our_c2w = PreparedCode2WavDecoder(cfg.decoder).to(device=device, dtype=torch.float32).eval()
+
+    with safe_open(str(SNAPSHOT / "talker" / "model.safetensors"), framework="pt", device="cpu") as f:
+        c2w_sd = {
+            k.removeprefix("speech_decoder."): f.get_tensor(k).float()
+            for k in f.keys()
+            if k.startswith("speech_decoder.")
+        }
+        talker_l0_sd = {
+            k.removeprefix("talker.model.layers.0."): f.get_tensor(k).to(torch.bfloat16)
+            for k in f.keys()
+            if k.startswith("talker.model.layers.0.")
+        }
+
+    ref_c2w.load_state_dict(c2w_sd, strict=True)
+
+    u0 = c2w_sd["quantizer.rvq_first.vq.layers.0._codebook.cluster_usage"].clamp(min=1e-5)
+    e0 = c2w_sd["quantizer.rvq_first.vq.layers.0._codebook.embedding_sum"]
+    our_c2w.rvq_first_codebook.data.copy_(
+        _materialize_tensor(e0 / u0[:, None], dtype=torch.float32, device=device, allocate=None)
+    )
+    our_c2w.rvq_first_out.weight.data.copy_(c2w_sd["quantizer.rvq_first.output_proj.weight"].to(device))
+    rest = []
+    for q_idx in range(cfg.decoder.num_quantizers - 1):
+        ui = c2w_sd[f"quantizer.rvq_rest.vq.layers.{q_idx}._codebook.cluster_usage"].clamp(min=1e-5)
+        ei = c2w_sd[f"quantizer.rvq_rest.vq.layers.{q_idx}._codebook.embedding_sum"]
+        rest.append(ei / ui[:, None])
+    our_c2w.rvq_rest_codebooks.data.copy_(torch.stack(rest, dim=0).to(device))
+    our_c2w.rvq_rest_out.weight.data.copy_(c2w_sd["quantizer.rvq_rest.output_proj.weight"].to(device))
+    non_q_sd = {k: v for k, v in c2w_sd.items() if not k.startswith("quantizer.")}
+    missing, unexpected = our_c2w.load_state_dict(non_q_sd, strict=False)
+    assert not [m for m in missing if not m.startswith("rvq_")] and not unexpected
+    del c2w_sd, non_q_sd
+
+    ref_state = c2w_mod.init_code2wav_stream_state(ref_c2w, device, torch.float32, batch_size=1)
+    our_state = our_c2w.allocate_state(device)
+    c2w_inv_freq = 1.0 / (
+        cfg.decoder.rope_theta
+        ** (torch.arange(0, cfg.decoder.head_dim, 2, device=device, dtype=torch.float32) / cfg.decoder.head_dim)
+    )
+    commit_true = torch.ones(1, device=device, dtype=torch.bool)
+
+    gen = torch.Generator(device="cpu").manual_seed(99)
+    test_codes = torch.randint(0, cfg.decoder.codebook_size, (5, 1, 16), generator=gen).to(device)
+    with torch.no_grad(), torch.backends.cudnn.flags(enabled=False):
+        for frame_idx in range(5):
+            step_codes = test_codes[frame_idx]
+            ref_wav, ref_state = c2w_mod.decode_code2wav_step(
+                ref_c2w,
+                step_codes.unsqueeze(-1),
+                ref_state,
+            )
+            our_wav = our_c2w.decode_frame(step_codes, our_state, c2w_inv_freq, commit_true)
+            max_diff = (ref_wav.view(-1) - our_wav.view(-1)).abs().max().item()
+            assert max_diff < 1e-5, f"Code2Wav frame {frame_idx} ATen FP32 max_diff={max_diff} >= 1e-5"
+
+    del ref_c2w, our_c2w, ref_state, our_state
+    torch.cuda.empty_cache()
+
+    # 2. Real Talker Layer 0 prefill + 1-step decode parity against upstream TalkerDecoderLayer.
+    ref_l0 = talker_mod.TalkerDecoderLayer(raw_cfg["talker_config"]).to(device=device, dtype=torch.bfloat16).eval()
+    our_l0 = TalkerDecoderLayer(cfg.talker).to(device=device, dtype=torch.bfloat16).eval()
+    ref_l0.load_state_dict(talker_l0_sd, strict=True)
+    our_l0.load_state_dict(talker_l0_sd, strict=True)
+    del talker_l0_sd
+
+    t_inv = 1.0 / (
+        cfg.talker.rope_theta
+        ** (torch.arange(0, cfg.talker.head_dim, 2, device=device, dtype=torch.float32) / cfg.talker.head_dim)
+    )
+    x_pre = torch.randn((1, 9, cfg.talker.hidden_size), device=device, dtype=torch.bfloat16) * 0.1
+    pos_pre = torch.arange(9, device=device, dtype=torch.long).unsqueeze(0)
+    idx9 = torch.arange(9, device=device)
+    causal9 = (idx9.unsqueeze(0) <= idx9.unsqueeze(1)).view(1, 1, 9, 9)
+
+    with torch.no_grad():
+        ref_out_pre, ref_kv = ref_l0(x_pre, pos_pre, None)
+        attn_pre, k_pre, v_pre = our_l0.self_attn.prefill(
+            our_l0.input_layernorm(x_pre),
+            pos_pre,
+            t_inv,
+            causal9,
+        )
+        our_out_pre = x_pre + attn_pre
+        our_out_pre = our_out_pre + our_l0.mlp(our_l0.post_attention_layernorm(our_out_pre))
+        assert (ref_out_pre - our_out_pre).abs().max().item() <= 1e-2
+
+        k_cache = torch.zeros(
+            (1, cfg.talker.num_key_value_heads, 16, cfg.talker.head_dim),
+            device=device,
+            dtype=torch.bfloat16,
+        )
+        v_cache = torch.zeros_like(k_cache)
+        k_cache[:, :, :9, :].copy_(k_pre)
+        v_cache[:, :, :9, :].copy_(v_pre)
+        x_dec = torch.randn((1, 1, cfg.talker.hidden_size), device=device, dtype=torch.bfloat16) * 0.1
+        pos_dec = torch.tensor([9], device=device, dtype=torch.long)
+        ref_out_dec, _ = ref_l0(x_dec, pos_dec.view(1, 1), ref_kv)
+        mask16 = (torch.arange(16, device=device) <= 9).view(1, 1, 1, 16)
+        attn_dec = our_l0.self_attn.decode_one(
+            our_l0.input_layernorm(x_dec),
+            pos_dec,
+            t_inv,
+            k_cache,
+            v_cache,
+            mask16,
+            commit_true,
+        )
+        our_out_dec = x_dec + attn_dec
+        our_out_dec = our_out_dec + our_l0.mlp(our_l0.post_attention_layernorm(our_out_dec))
+        assert (ref_out_dec - our_out_dec).abs().max().item() <= 1e-2
+
+    del ref_l0, our_l0
+    _assert_under_4gib_and_cleanup()
+
+
+@requires_cuda
+@requires_snapshot
+def test_real_thinker_moe_bf16_and_mxfp8_parity_under_4gib() -> None:
+    from b12x.moe import fused_moe as b12x_moe
+    from b12x.quantization.mxfp8 import quantize_mxfp8_rows_torch
+    from safetensors import safe_open
+    import torch
+
+    from hyperflare_recipes.components.weights import prepare_experts_weights
+    from hyperflare_recipes.recipes.llada3_live.config import LLaDA3LiveConfig
+    from hyperflare_recipes.recipes.llada3_live.moe import (
+        BF16RoutedExpertsWeights,
+        DenseMLPWeights,
+        MoELayerWeights,
+        PreparedLLaDA3LiveMoE,
+    )
+    from ignition.preparation.scratch import ScratchArena
+    from ignition.preparation.tuning import RecordedPreparationSession
+
+    torch.cuda.set_device(0)
+    torch.cuda.empty_cache()
+    torch.cuda.reset_peak_memory_stats(0)
+    device = torch.device("cuda:0")
+
+    ref_mod = _load_snapshot_package_module(
+        "_llada_thinker_pkg",
+        SNAPSHOT / "thinker",
+        "modeling_llada_live",
+    )
+    cfg_mod = _load_snapshot_package_module(
+        "_llada_thinker_pkg",
+        SNAPSHOT / "thinker",
+        "configuration_llada_live",
+    )
+    raw_cfg = json.loads((SNAPSHOT / "thinker" / "config.json").read_text(encoding="utf-8"))
+    cfg = LLaDA3LiveConfig.from_dict(raw_cfg)
+    thinker_hf_cfg = cfg_mod.LLaDA3LiveThinkerConfig(**raw_cfg["thinker_config"])
+
+    # Load real Thinker Layer 1 MoE (~600 MiB BF16) and verify grouped sigmoid routing + BF16 & MXFP8 experts.
+    ref_moe = ref_mod.LLaDA3LiveMoE(thinker_hf_cfg.text_config).to(device=device, dtype=torch.bfloat16).eval()
+    prefix = "thinker.language_model.model.layers.1.mlp."
+    moe_sd: dict[str, torch.Tensor] = {}
+    with safe_open(str(SNAPSHOT / "thinker" / "model.safetensors"), framework="pt", device="cpu") as f:
+        for k in f.keys():
+            if k.startswith(prefix):
+                sub = k.removeprefix(prefix)
+                dt = torch.float32 if sub in ("gate.weight", "gate.expert_bias") else torch.bfloat16
+                moe_sd[sub] = f.get_tensor(k).to(dt)
+    ref_moe.load_state_dict(moe_sd, strict=True)
+    ref_moe.gate.weight.data = moe_sd["gate.weight"].to(device=device, dtype=torch.float32)
+    ref_moe.gate.expert_bias.data = moe_sd["gate.expert_bias"].to(device=device, dtype=torch.float32)
+
+    num_e = cfg.num_experts
+    hidden = cfg.hidden_size
+    inter = cfg.moe_intermediate_size
+    w13_bf16 = torch.empty((num_e, 2 * inter, hidden), device=device, dtype=torch.bfloat16)
+    w2_bf16 = torch.empty((num_e, hidden, inter), device=device, dtype=torch.bfloat16)
+    for e in range(num_e):
+        g_w = moe_sd[f"experts.{e}.gate_proj.weight"].to(device)
+        u_w = moe_sd[f"experts.{e}.up_proj.weight"].to(device)
+        w13_bf16[e] = torch.cat((g_w, u_w), dim=0)
+        w2_bf16[e] = moe_sd[f"experts.{e}.down_proj.weight"].to(device)
+
+    gate_w = moe_sd["gate.weight"].to(device=device, dtype=torch.float32)
+    gate_bias = moe_sd["gate.expert_bias"].to(device=device, dtype=torch.float32)
+    sh_gu = torch.cat(
+        (
+            moe_sd["shared_experts.gate_proj.weight"].to(device),
+            moe_sd["shared_experts.up_proj.weight"].to(device),
+        ),
+        dim=0,
+    )
+    sh_down = moe_sd["shared_experts.down_proj.weight"].to(device)
+    del moe_sd
+
+    x = (torch.randn((6, hidden), device=device, dtype=torch.float32) * 0.1).to(torch.bfloat16)
+    live_tokens = torch.tensor([6], device=device, dtype=torch.int32)
+    with torch.no_grad():
+        ref_out = ref_moe(x, verify=True)
+
+        shared_w = DenseMLPWeights(gate_up_proj=sh_gu, down_proj=sh_down)
+        bf16_moe_w = MoELayerWeights(
+            router_weight=gate_w,
+            expert_bias=gate_bias,
+            experts=BF16RoutedExpertsWeights(gate_up_proj=w13_bf16, down_proj=w2_bf16),
+            shared_expert=shared_w,
+        )
+        with RecordedPreparationSession(
+            compile_workers=1,
+            autotune_effort="off",
+            device=device,
+            checkpoint="test-llada3-l1-bf16",
+            workload_schema="llada3_live_test",
+            numerical_policy="default",
+        ) as sess:
+            arena = ScratchArena(device)
+            sess.register_scratch(arena)
+            prepared_bf16 = PreparedLLaDA3LiveMoE(
+                bf16_moe_w,
+                x,
+                live_tokens,
+                num_experts_per_tok=cfg.num_experts_per_tok,
+                n_group=cfg.n_group,
+                topk_group=cfg.topk_group,
+                routed_scaling_factor=cfg.routed_scaling_factor,
+                norm_topk_prob=cfg.norm_topk_prob,
+                session=sess,
+                name="l1_moe_bf16",
+                workspace=arena,
+            )
+            sess.tune(show_progress=False)
+            got_bf16 = prepared_bf16(x, live_tokens)
+        assert (ref_out - got_bf16).abs().max().item() < 1e-2
+        del prepared_bf16, bf16_moe_w
+
+        # Online b12x MXFP8 MoE parity
+        w13_fp8 = torch.empty((num_e, 2 * inter, hidden), device=device, dtype=torch.float8_e4m3fn)
+        w2_fp8 = torch.empty((num_e, hidden, inter), device=device, dtype=torch.float8_e4m3fn)
+        s13 = torch.empty((num_e, 2 * inter, hidden // 32), device=device, dtype=torch.uint8)
+        s2 = torch.empty((num_e, hidden, inter // 32), device=device, dtype=torch.uint8)
+        for e in range(num_e):
+            g_half, u_half = w13_bf16[e].chunk(2, dim=0)
+            q13 = quantize_mxfp8_rows_torch(torch.cat((u_half, g_half), dim=0), retain_scale_rows=True)
+            w13_fp8[e].copy_(q13.values)
+            s13[e].copy_(q13.scale_rows.view(torch.uint8).reshape(2 * inter, -1))
+            q2 = quantize_mxfp8_rows_torch(w2_bf16[e], retain_scale_rows=True)
+            w2_fp8[e].copy_(q2.values)
+            s2[e].copy_(q2.scale_rows.view(torch.uint8).reshape(hidden, -1))
+        del w13_bf16, w2_bf16
+
+        ones = torch.ones(num_e, dtype=torch.float32, device=device)
+        plan = b12x_moe.plan_weights(
+            source=b12x_moe.PackedSource(format="mxfp8_e8m0_k32", w13_layout="w13"),
+            activation=b12x_moe.ActivationSpec(mode="a8", nonlinearity="silu", io_dtype=torch.bfloat16),
+            geometry=b12x_moe.MoEGeometry(num_experts=num_e, hidden_size=hidden, intermediate_size=inter),
+        )
+        packed = prepare_experts_weights(
+            plan=plan,
+            weights=b12x_moe.PackedWeights(
+                w13=w13_fp8,
+                w2=w2_fp8,
+                w13_block_scales=s13,
+                w2_block_scales=s2,
+                w13_global_scales=ones,
+                w2_global_scales=ones,
+            ),
+        )
+        del s13, s2
+        mx_moe_w = MoELayerWeights(
+            router_weight=gate_w,
+            expert_bias=gate_bias,
+            experts=packed,
+            shared_expert=shared_w,
+        )
+        with RecordedPreparationSession(
+            compile_workers=1,
+            autotune_effort="off",
+            device=device,
+            checkpoint="test-llada3-l1-mxfp8",
+            workload_schema="llada3_live_test",
+            numerical_policy="default",
+        ) as sess_mx:
+            arena_mx = ScratchArena(device)
+            sess_mx.register_scratch(arena_mx)
+            prepared_mx = PreparedLLaDA3LiveMoE(
+                mx_moe_w,
+                x,
+                live_tokens,
+                num_experts_per_tok=cfg.num_experts_per_tok,
+                n_group=cfg.n_group,
+                topk_group=cfg.topk_group,
+                routed_scaling_factor=cfg.routed_scaling_factor,
+                norm_topk_prob=cfg.norm_topk_prob,
+                session=sess_mx,
+                name="l1_moe_mxfp8",
+                workspace=arena_mx,
+            )
+            sess_mx.tune(show_progress=False)
+            got_mx = prepared_mx(x, live_tokens)
+        cos_mx = torch.nn.functional.cosine_similarity(ref_out.float().flatten(), got_mx.float().flatten(), dim=0).item()
+        assert cos_mx > 0.995, f"MXFP8 MoE cosine similarity {cos_mx} <= 0.995"
+
+    del ref_moe, prepared_mx, mx_moe_w, packed, w13_fp8, w2_fp8
+    _assert_under_4gib_and_cleanup()
+
+
+@requires_cuda
+@requires_snapshot
+def test_real_thinker_kda_and_mla_prefill_and_decode_parity_under_4gib() -> None:
+    from safetensors import safe_open
+    import torch
+
+    from hyperflare_recipes.components.recurrent import DeltaState
+    from hyperflare_recipes.recipes.llada3_live.config import LATENT_DIM, PAGE_TOKENS, LLaDA3LiveConfig
+    from hyperflare_recipes.recipes.llada3_live.kda import (
+        KDALayerWeights,
+        KDAMetadata,
+        PreparedLLaDA3LiveKDA,
+    )
+    from hyperflare_recipes.recipes.llada3_live.mla import (
+        MLALayerWeights,
+        PreparedLLaDA3LiveMLA,
+    )
+    from hyperflare_recipes.recipes.llada3_live.rotary import LLaDA3LiveRotary
+    from hyperflare_recipes.recipes.llada3_live.state import MLAState, StepMetadata
+    from ignition.preparation.scratch import ScratchArena
+    from ignition.preparation.tuning import RecordedPreparationSession
+
+    torch.cuda.set_device(0)
+    torch.cuda.empty_cache()
+    torch.cuda.reset_peak_memory_stats(0)
+    device = torch.device("cuda:0")
+
+    ref_mod = _load_snapshot_package_module(
+        "_llada_thinker_pkg",
+        SNAPSHOT / "thinker",
+        "modeling_llada_live",
+    )
+    cfg_mod = _load_snapshot_package_module(
+        "_llada_thinker_pkg",
+        SNAPSHOT / "thinker",
+        "configuration_llada_live",
+    )
+    raw_cfg = json.loads((SNAPSHOT / "thinker" / "config.json").read_text(encoding="utf-8"))
+    cfg = LLaDA3LiveConfig.from_dict(raw_cfg)
+    thinker_hf_cfg = cfg_mod.LLaDA3LiveThinkerConfig(**raw_cfg["thinker_config"])
+
+    kda_prefix = "thinker.language_model.model.layers.0.attention."
+    mla_prefix = "thinker.language_model.model.layers.3.attention."
+    kda_sd: dict[str, torch.Tensor] = {}
+    mla_sd: dict[str, torch.Tensor] = {}
+    with safe_open(str(SNAPSHOT / "thinker" / "model.safetensors"), framework="pt", device="cpu") as f:
+        for k in f.keys():
+            if k.startswith(kda_prefix):
+                sub = k.removeprefix(kda_prefix)
+                dt = torch.float32 if sub in ("A_log", "dt_bias") else torch.bfloat16
+                kda_sd[sub] = f.get_tensor(k).to(dt)
+            elif k.startswith(mla_prefix):
+                sub = k.removeprefix(mla_prefix)
+                mla_sd[sub] = f.get_tensor(k).to(torch.bfloat16)
+
+    # 1. Real Layer 0 KDA prefill (12 tokens) + 1-step decode continuation parity.
+    ref_kda = ref_mod.LLaDA3LiveKDA(thinker_hf_cfg.text_config).to(device=device, dtype=torch.bfloat16).eval()
+    ref_kda.load_state_dict(kda_sd, strict=True)
+    ref_kda.A_log.data = kda_sd["A_log"].to(device=device, dtype=torch.float32)
+    ref_kda.dt_bias.data = kda_sd["dt_bias"].to(device=device, dtype=torch.float32)
+
+    qkv_w = torch.cat(
+        (
+            kda_sd["q_proj.weight"].to(device),
+            kda_sd["k_proj.weight"].to(device),
+            kda_sd["v_proj.weight"].to(device),
+        ),
+        dim=0,
+    )
+    conv_w = torch.cat(
+        (
+            kda_sd["q_conv1d.weight"].squeeze(1).to(device),
+            kda_sd["k_conv1d.weight"].squeeze(1).to(device),
+            kda_sd["v_conv1d.weight"].squeeze(1).to(device),
+        ),
+        dim=0,
+    )
+    kda_weights = KDALayerWeights(
+        qkv_proj=qkv_w,
+        f_proj=kda_sd["f_proj.weight"].to(device),
+        g_proj=kda_sd["g_proj.weight"].to(device),
+        b_proj=kda_sd["b_proj.weight"].to(device),
+        o_proj=kda_sd["o_proj.weight"].to(device),
+        convolution=conv_w,
+        A_log=kda_sd["A_log"].to(device=device, dtype=torch.float32),
+        dt_bias=kda_sd["dt_bias"].to(device=device, dtype=torch.float32),
+        o_norm=kda_sd["o_norm.weight"].to(device),
+    )
+    del kda_sd
+
+    width = cfg.num_attention_heads * cfg.head_dim
+    delta_state = DeltaState(
+        convolution=torch.zeros((2, 3 * width, 3), dtype=torch.bfloat16, device=device),
+        recurrent=torch.zeros((2, cfg.num_attention_heads, cfg.head_dim, cfg.head_dim), dtype=torch.float32, device=device),
+    )
+    kda_pre_meta = KDAMetadata.allocate(1, device)
+    kda_pre_meta.query_start_loc.copy_(torch.tensor([0, 12], dtype=torch.int32, device=device))
+    kda_pre_meta.convolution_slots.fill_(1)
+    kda_pre_meta.fresh.fill_(True)
+    kda_pre_meta.initial_state_indices.fill_(0)
+    kda_pre_meta.final_state_indices.fill_(1)
+    kda_pre_meta.num_seqs.fill_(1)
+    kda_pre_meta.num_tokens.fill_(12)
+
+    kda_dec_meta = KDAMetadata.allocate(1, device)
+    kda_dec_meta.query_start_loc.copy_(torch.tensor([0, 1], dtype=torch.int32, device=device))
+    kda_dec_meta.convolution_slots.fill_(1)
+    kda_dec_meta.fresh.fill_(False)
+    kda_dec_meta.state_indices.fill_(1)
+    kda_dec_meta.num_seqs.fill_(1)
+    kda_dec_meta.num_tokens.fill_(1)
+
+    x_pre = (torch.randn((12, cfg.hidden_size), device=device, dtype=torch.float32) * 0.1).to(torch.bfloat16)
+    x_dec = (torch.randn((1, cfg.hidden_size), device=device, dtype=torch.float32) * 0.1).to(torch.bfloat16)
+
+    with torch.no_grad():
+        ref_pre, ref_snaps = ref_kda(x_pre, torch.arange(12, device=device), None, False, False)
+        ref_dec, _ = ref_kda(x_dec, torch.tensor([12], device=device), ref_snaps[-1], False, False)
+
+        with RecordedPreparationSession(
+            compile_workers=1,
+            autotune_effort="off",
+            device=device,
+            checkpoint="test-llada3-l0-kda",
+            workload_schema="llada3_live_test",
+            numerical_policy="default",
+        ) as sess_kda:
+            arena_kda = ScratchArena(device)
+            sess_kda.register_scratch(arena_kda)
+            prep_kda_pre = PreparedLLaDA3LiveKDA(
+                kda_weights,
+                x_pre,
+                delta_state,
+                kda_pre_meta,
+                mode="prefill",
+                eps=cfg.rms_norm_eps,
+                lower_bound=cfg.kda_lower_bound,
+                session=sess_kda,
+                name="l0_kda_pre",
+                workspace=arena_kda,
+            )
+            prep_kda_dec = PreparedLLaDA3LiveKDA(
+                kda_weights,
+                x_dec,
+                delta_state,
+                kda_dec_meta,
+                mode="decode",
+                eps=cfg.rms_norm_eps,
+                lower_bound=cfg.kda_lower_bound,
+                session=sess_kda,
+                name="l0_kda_dec",
+                workspace=arena_kda,
+            )
+            sess_kda.tune(show_progress=False)
+            delta_state.convolution.zero_()
+            delta_state.recurrent.zero_()
+            got_pre = prep_kda_pre(x_pre, kda_pre_meta)
+            got_dec = prep_kda_dec(x_dec, kda_dec_meta)
+
+        cos_kda_pre = torch.nn.functional.cosine_similarity(ref_pre.float().flatten(), got_pre.float().flatten(), dim=0).item()
+        cos_kda_dec = torch.nn.functional.cosine_similarity(ref_dec.float().flatten(), got_dec.float().flatten(), dim=0).item()
+        assert cos_kda_pre > 0.9995, f"KDA prefill cosine similarity {cos_kda_pre} <= 0.9995"
+        assert cos_kda_dec > 0.9995, f"KDA decode cosine similarity {cos_kda_dec} <= 0.9995"
+
+    del ref_kda, prep_kda_pre, prep_kda_dec, kda_weights, delta_state
+
+    # 2. Real Layer 3 MLA prefill (12 tokens) + 1-step decode continuation parity over LATENT_576 paged KV.
+    ref_mla = ref_mod.LLaDA3LiveMLA(thinker_hf_cfg.text_config).to(device=device, dtype=torch.bfloat16).eval()
+    ref_mla.load_state_dict(mla_sd, strict=True)
+
+    kv_b = mla_sd["kv_b_proj.weight"].to(device).view(
+        cfg.num_attention_heads,
+        cfg.qk_nope_head_dim + cfg.v_head_dim,
+        cfg.kv_lora_rank,
+    )
+    w_kc, w_vc_t = kv_b.split((cfg.qk_nope_head_dim, cfg.v_head_dim), dim=1)
+    mla_weights = MLALayerWeights(
+        q_a_proj=mla_sd["q_a_proj.weight"].to(device),
+        q_a_layernorm=mla_sd["q_a_layernorm.weight"].to(device),
+        q_b_proj=mla_sd["q_b_proj.weight"].to(device),
+        kv_a_proj=mla_sd["kv_a_proj_with_mqa.weight"].to(device),
+        kv_a_layernorm=mla_sd["kv_a_layernorm.weight"].to(device),
+        w_kc=w_kc.contiguous(),
+        w_vc=w_vc_t.transpose(1, 2).contiguous(),
+        g_proj=mla_sd["g_proj.weight"].to(device),
+        dense=mla_sd["dense.weight"].to(device),
+    )
+    del mla_sd
+
+    mla_state = MLAState(cache=torch.zeros((4, PAGE_TOKENS, LATENT_DIM), dtype=torch.bfloat16, device=device))
+    rotary = LLaDA3LiveRotary(cfg.qk_rope_head_dim, cfg.rope_theta, device)
+
+    mla_pre_meta = StepMetadata.allocate(12, 1, 2, device)
+    mla_pre_meta.positions.copy_(torch.arange(12, dtype=torch.int64, device=device))
+    mla_pre_meta.lengths.fill_(12)
+    mla_pre_meta.query_start_loc.copy_(torch.tensor([0, 12], dtype=torch.int32, device=device))
+    mla_pre_meta.page_table[0, 0] = 1
+    mla_pre_meta.token_page_table[:, 0] = 1
+    mla_pre_meta.live_tokens.fill_(12)
+    mla_pre_meta.live_sequences.fill_(1)
+
+    mla_dec_meta = StepMetadata.allocate(1, 1, 2, device)
+    mla_dec_meta.positions.fill_(12)
+    mla_dec_meta.lengths.fill_(13)
+    mla_dec_meta.query_start_loc.copy_(torch.tensor([0, 1], dtype=torch.int32, device=device))
+    mla_dec_meta.page_table[0, 0] = 1
+    mla_dec_meta.token_page_table[:, 0] = 1
+    mla_dec_meta.live_tokens.fill_(1)
+    mla_dec_meta.live_sequences.fill_(1)
+
+    with torch.no_grad():
+        ref_mla_pre, ref_mla_snaps = ref_mla(x_pre, torch.arange(12, device=device), None, False, False)
+        ref_mla_dec, _ = ref_mla(x_dec, torch.tensor([12], device=device), ref_mla_snaps[-1], False, False)
+
+        with RecordedPreparationSession(
+            compile_workers=1,
+            autotune_effort="off",
+            device=device,
+            checkpoint="test-llada3-l3-mla",
+            workload_schema="llada3_live_test",
+            numerical_policy="default",
+        ) as sess_mla:
+            arena_mla = ScratchArena(device)
+            sess_mla.register_scratch(arena_mla)
+            prep_mla_pre = PreparedLLaDA3LiveMLA(
+                mla_weights,
+                x_pre,
+                mla_state,
+                mla_pre_meta,
+                rotary,
+                mode="prefill",
+                qk_nope_head_dim=cfg.qk_nope_head_dim,
+                qk_rope_head_dim=cfg.qk_rope_head_dim,
+                v_head_dim=cfg.v_head_dim,
+                kv_lora_rank=cfg.kv_lora_rank,
+                eps=cfg.rms_norm_eps,
+                session=sess_mla,
+                name="l3_mla_pre",
+                workspace=arena_mla,
+            )
+            prep_mla_dec = PreparedLLaDA3LiveMLA(
+                mla_weights,
+                x_dec,
+                mla_state,
+                mla_dec_meta,
+                rotary,
+                mode="decode",
+                qk_nope_head_dim=cfg.qk_nope_head_dim,
+                qk_rope_head_dim=cfg.qk_rope_head_dim,
+                v_head_dim=cfg.v_head_dim,
+                kv_lora_rank=cfg.kv_lora_rank,
+                eps=cfg.rms_norm_eps,
+                session=sess_mla,
+                name="l3_mla_dec",
+                workspace=arena_mla,
+            )
+            sess_mla.tune(show_progress=False)
+            mla_state.cache.zero_()
+            got_mla_pre = prep_mla_pre(x_pre, mla_pre_meta)
+            got_mla_dec = prep_mla_dec(x_dec, mla_dec_meta)
+
+        cos_mla_pre = torch.nn.functional.cosine_similarity(ref_mla_pre.float().flatten(), got_mla_pre.float().flatten(), dim=0).item()
+        cos_mla_dec = torch.nn.functional.cosine_similarity(ref_mla_dec.float().flatten(), got_mla_dec.float().flatten(), dim=0).item()
+        assert cos_mla_pre > 0.9995, f"MLA prefill cosine similarity {cos_mla_pre} <= 0.9995"
+        assert cos_mla_dec > 0.9995, f"MLA decode cosine similarity {cos_mla_dec} <= 0.9995"
+
+    del ref_mla, prep_mla_pre, prep_mla_dec, mla_weights, mla_state, rotary
+    _assert_under_4gib_and_cleanup()
