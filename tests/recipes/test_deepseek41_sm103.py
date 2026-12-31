@@ -1408,3 +1408,277 @@ def test_restore_reference_process_globals_ignores_non_int_compute_sm_count(monk
     model_valid = ReferenceModel.__new__(ReferenceModel)
     model_valid.__setstate__({"_compute_sm_count": 132})
     assert sms_calls == [132]
+
+def test_reference_shadow_lookahead_binding_and_forward_cpu(monkeypatch, tmp_path):
+    from types import SimpleNamespace
+    import torch
+    import hyperflare_recipes.components.sm103_shadow_lookahead as sla
+    from hyperflare_recipes.recipes.deepseek41.reference_experts import ReferenceExperts
+    from hyperflare_recipes.recipes.deepseek41.reference_model import ReferenceModel
+
+    class _FakeWorkspace:
+        def __init__(self, *, max_rows, max_experts, device, workspace_bytes=4096):
+            self.out_logits = torch.zeros((max_rows, max_experts), dtype=torch.bfloat16)
+            self.workspace_buffer = torch.zeros((workspace_bytes,), dtype=torch.uint8)
+
+    monkeypatch.setattr(sla, "ShadowLookaheadWorkspace", _FakeWorkspace)
+    monkeypatch.setattr(torch.cuda, "is_current_stream_capturing", lambda: True)
+
+    def _make_mlp(experts, hidden, top_k, *, host_tier=None):
+        ws = SimpleNamespace(
+            buffer=torch.zeros((1,), dtype=torch.uint8),
+            geometry=SimpleNamespace(experts=experts, hidden=hidden, top_k=top_k, shared_experts=0),
+        )
+        ops = {}
+        for rows in (1, 4, 16):
+            ids = torch.zeros((rows, top_k), dtype=torch.int32)
+            probs = torch.zeros((rows, top_k), dtype=torch.float32)
+
+            class _Op:
+                def __init__(self, r, ids_t, probs_t):
+                    self.workspace = ws
+                    self.matrices = ()
+                    self.host_tier = host_tier
+                    self.plan = SimpleNamespace(query=SimpleNamespace(rows=r, indirection=False), handle=r)
+                    self._ids = ids_t
+                    self._probs = probs_t
+
+                def encoded_inputs(self):
+                    return (None, None, self._ids, self._probs, None, 0)
+
+                def encoded(self, x_bf16, x_out, *, staged=None, layer_entered=False):
+                    events.append(("megamoe", int(x_bf16.shape[0]), staged is not None))
+                    return x_out
+
+            ops[rows] = _Op(rows, ids, probs)
+        w = torch.arange(experts * hidden, dtype=torch.bfloat16).view(experts, hidden).contiguous()
+        b = torch.arange(experts, dtype=torch.float32).contiguous()
+        p = torch.arange(experts, dtype=torch.int32).view(experts, 1).contiguous()
+        mlp = ReferenceExperts(ops, weight=w, bias=b, image_bias=None, placement=p, scaling=1.0, scoring_func="sqrtsoftplus")
+        mlp._run_gate = lambda *a, **kw: events.append(("gate", int(a[0].shape[0])))
+        return mlp
+
+    events = []
+    # L0: full-HBM; L1: dynamic (identity internal_order); L2: dynamic (non-identity internal_order: host=(2,3), pinned=(0,1)).
+    tier1 = SimpleNamespace(rows=4, live_slot_map=torch.tensor([0, 1, -1, -1], dtype=torch.int32))
+    tier2 = SimpleNamespace(rows=2, live_slot_map=torch.tensor([-1, -1, 0, 1], dtype=torch.int32))
+    mlps = [
+        _make_mlp(4, 8, 2, host_tier=None),
+        _make_mlp(4, 8, 2, host_tier=tier1),
+        _make_mlp(4, 8, 2, host_tier=tier2),
+    ]
+    queue_header = torch.zeros((64,), dtype=torch.uint8)
+    fake_model = SimpleNamespace(
+        model=SimpleNamespace(
+            embed_tokens=SimpleNamespace(weight=torch.zeros((1,), dtype=torch.bfloat16)),
+            layers=[SimpleNamespace(mlp=m) for m in mlps],
+        ),
+        experts=SimpleNamespace(
+            weights={
+                "layers.0.ffn": SimpleNamespace(host_tier=None, host_experts=(), hbm_experts=(0, 1, 2, 3)),
+                "layers.1.ffn": SimpleNamespace(host_tier=tier1, host_experts=(0, 1, 2, 3), hbm_experts=(0, 1)),
+                "layers.2.ffn": SimpleNamespace(host_tier=tier2, host_experts=(2, 3), hbm_experts=(0, 1)),
+            },
+            # mover.layers contains ONLY dynamic layers [tier1 (idx 0), tier2 (idx 1)], skipping full-HBM L0.
+            mover=SimpleNamespace(layers=[(tier1, None), (tier2, None)], queue_header=queue_header),
+        ),
+    )
+
+    # Distance 1: L0 -> L1 (mover_idx=0, identity -> zero-copy alias), L1 -> L2 (mover_idx=1, permuted [2,3,0,1]).
+    res = ReferenceModel.bind_sm103_shadow_lookahead(
+        fake_model, distance=1, max_prefetch=2, max_rows=4, kernel_cache=tmp_path,
+    )
+    assert len(res) == 1
+    b0 = mlps[0]._sm103_shadow_lookahead
+    b1 = mlps[1]._sm103_shadow_lookahead
+    assert b0 is not None and b1 is not None and mlps[2]._sm103_shadow_lookahead is None
+
+    # L0 targets L1 -> mover index 0, sqrtsoftplus, zero-copy weight & bias aliasing.
+    assert b0[0].target_layer_idx == 0
+    assert b0[0].router_kind == "sqrtsoftplus"
+    assert b0[0].num_host_experts == 4
+    assert b0[1] is mlps[1].weight
+    assert b0[3] is mlps[1].bias
+
+    # L1 targets L2 -> mover index 1, internal_order = (2, 3, 0, 1), num_host_experts = 2.
+    assert b1[0].target_layer_idx == 1
+    assert b1[0].num_host_experts == 2
+    assert torch.equal(b1[1], mlps[2].weight[torch.tensor([2, 3, 0, 1])])
+    assert torch.equal(b1[3], mlps[2].bias[torch.tensor([2, 3, 0, 1])])
+
+    # Forward runs shadow before MegaMoE and joins aux_stream after MegaMoE for rows <= max_rows (4), skipping rows=16 and staged.
+    monkeypatch.setattr(
+        sla,
+        "run_sm103_shadow_lookahead",
+        lambda h, **kw: events.append(("shadow", int(h.shape[0]), kw["config"].target_layer_idx, kw["aux_stream"])),
+    )
+    monkeypatch.setattr(
+        sla,
+        "join_sm103_shadow_lookahead",
+        lambda anchor, h, vm, aux: events.append(("join", int(h.shape[0]), aux)),
+    )
+    mlps[0].bind_sm103_aux_stream(0xABCD)
+    meta4 = SimpleNamespace(valid_token_mask=torch.tensor([True, True, False, False]), images_seq_mask=None)
+    mlps[0](torch.zeros((4, 8), dtype=torch.bfloat16), torch.zeros((4, 8), dtype=torch.bfloat16), meta4)
+    assert events == [("gate", 4), ("shadow", 4, 0, 0xABCD), ("megamoe", 4, False), ("join", 4, 0xABCD)]
+
+    events.clear()
+    meta16 = SimpleNamespace(valid_token_mask=torch.ones((16,), dtype=torch.bool), images_seq_mask=None)
+    mlps[0](torch.zeros((16, 8), dtype=torch.bfloat16), torch.zeros((16, 8), dtype=torch.bfloat16), meta16)
+    assert events == [("gate", 16), ("megamoe", 16, False)]
+
+    events.clear()
+    mlps[0](torch.zeros((4, 8), dtype=torch.bfloat16), torch.zeros((4, 8), dtype=torch.bfloat16), meta4, expert_stage=object())
+    assert events == [("gate", 4), ("megamoe", 4, True)]
+
+
+def test_sm103_inline_csf_supports_csf32_and_native_ue8m0_bit_exact():
+    import numpy as np
+    from b12x.loader._csf_blocks import export_csf_blocks
+    from hyperflare_recipes.components.megamoe_weights import (
+        pack_mxfp4_csf_layer_from_csf32_numpy,
+        pack_mxfp4_csf_layer_from_native_numpy,
+    )
+
+    rng = np.random.default_rng(1214)
+    hidden, inter, experts = 256, 128, 2
+    l1_cols, l2_cols = hidden // 32, inter // 32
+    l1_bb, l2_bb = (l1_cols + 7) // 8, (l2_cols + 7) // 8
+
+    def synth_pair(rows, cols, bb):
+        bases = rng.integers(100, 140, size=(rows // 16, 16), dtype=np.uint8)
+        bits_v = rng.integers(0, 256, size=(rows // 16, 16, bb), dtype=np.uint8)
+        if cols % 8:
+            bits_v[:, :, -1] &= np.uint8((1 << (cols % 8)) - 1)
+        bits = bits_v.reshape(rows // 16, 16 * bb)
+        fixed = np.concatenate([bases, bits], axis=1)
+        exc_pos = np.array([r * cols + (r % cols) for r in range(min(72, rows))], dtype=np.uint32)
+        # Include edge value 255 to prove optimal base search never overflows base+1.
+        exc_val = np.array([255 if i == 0 else (180 + (i % 50)) for i in range(len(exc_pos))], dtype=np.uint32)
+        exc = (exc_val << 24) | exc_pos
+        plane = export_csf_blocks(fixed, exc, rows=rows, columns=cols, quantization="mxfp4")
+        expanded = np.empty((rows, cols), dtype=np.uint8)
+        bview = bits.reshape(rows // 16, 16, bb)
+        for s in range(rows // 16):
+            for r in range(16):
+                for c in range(cols):
+                    expanded[s * 16 + r, c] = bases[s, r] + ((int(bview[s, r, c // 8]) >> (c & 7)) & 1)
+        for p, v in zip(exc_pos, exc_val):
+            expanded[int(p) // cols, int(p) % cols] = int(v)
+        return plane, expanded
+
+    w1_p, w3_p, w2_p = [], [], []
+    w1_n, w3_n, w2_n = [], [], []
+    for _ in range(experts):
+        p1, n1 = synth_pair(inter, l1_cols, l1_bb)
+        p3, n3 = synth_pair(inter, l1_cols, l1_bb)
+        p2, n2 = synth_pair(hidden, l2_cols, l2_bb)
+        w1_p.append(p1); w3_p.append(p3); w2_p.append(p2)
+        w1_n.append(n1); w3_n.append(n3); w2_n.append(n2)
+
+    def decode_all(pkts, ovf, shape_n, shape_k):
+        n_tiles, k_tiles = shape_n // 128, shape_k // 128
+        hdr_off = 128 + k_tiles * 64
+        out = np.zeros((experts, shape_n, k_tiles), dtype=np.uint32)
+        for e in range(experts):
+            for nb in range(n_tiles):
+                nt = e * n_tiles + nb
+                pkt = pkts[nt]
+                bases_u32 = pkt[:128].view(np.uint32)
+                bits_u16 = pkt[128:hdr_off].view(np.uint16).reshape(k_tiles, 32)
+                hdr = pkt[hdr_off:hdr_off + 16].view(np.uint32)
+                mask64 = int(hdr[0]) | (int(hdr[1]) << 32)
+                exc_cnt = int(hdr[2])
+                ovf_off = int(hdr[3])
+                inline_exc = pkt[hdr_off + 16:hdr_off + 16 + 64 * 4].view(np.uint32)
+                exc_pos = 0
+                for kb in range(k_tiles):
+                    tile_u32 = np.zeros(128, dtype=np.uint32)
+                    for lane in range(32):
+                        base4 = int(bases_u32[lane])
+                        b16 = int(bits_u16[kb, lane])
+                        for i in range(4):
+                            base = (base4 >> (i * 8)) & 0xFF
+                            nib = (b16 >> (i * 4)) & 0xF
+                            val = (base * 0x01010101 + ((nib * 0x00204081) & 0x01010101)) & 0xFFFFFFFF
+                            tile_u32[lane * 4 + i] = np.uint32(val)
+                    if (mask64 >> kb) & 1:
+                        tile_u8 = tile_u32.view(np.uint8)
+                        while exc_pos < exc_cnt:
+                            rec = int(inline_exc[exc_pos]) if exc_pos < 64 else int(ovf[ovf_off + exc_pos - 64])
+                            if (rec >> 24) != kb:
+                                break
+                            tile_u8[rec & 0x1FF] = np.uint8((rec >> 16) & 0xFF)
+                            exc_pos += 1
+                    out[e, nb * 128:(nb + 1) * 128, kb] = tile_u32
+                assert exc_pos == exc_cnt
+        return out
+
+    def utccp(u8):
+        n, cols = u8.shape
+        u32 = u8.reshape(n, cols // 4, 4).view(np.uint32).squeeze(-1)
+        return u32.reshape(n // 128, 4, 32, cols // 4).transpose(0, 2, 1, 3).reshape(n, cols // 4)
+
+    for label, packed in (
+        ("csf32", pack_mxfp4_csf_layer_from_csf32_numpy(w1_p, w3_p, w2_p, hidden_size=hidden, intermediate_size=inter)),
+        ("native", pack_mxfp4_csf_layer_from_native_numpy(w1_n, w3_n, w2_n, hidden_size=hidden, intermediate_size=inter)),
+    ):
+        l1_pkt, l1_ovf, l2_pkt, l2_ovf = packed
+        got_l1 = decode_all(l1_pkt, l1_ovf, 2 * inter, hidden)
+        got_l2 = decode_all(l2_pkt, l2_ovf, hidden, inter)
+        for e in range(experts):
+            interleaved = np.stack(
+                [w1_n[e].reshape(inter // 8, 8, l1_cols), w3_n[e].reshape(inter // 8, 8, l1_cols)], axis=1
+            ).reshape(2 * inter, l1_cols)
+            assert np.array_equal(got_l1[e], utccp(interleaved)), f"{label} L1 mismatch on expert {e}"
+            assert np.array_equal(got_l2[e], utccp(w2_n[e])), f"{label} L2 mismatch on expert {e}"
+
+
+def test_declare_reference_weights_omits_routed_for_zero_trimmed_layers():
+    from types import SimpleNamespace
+    import torch
+    from ignition.preparation.rebuild_manifest import declared_views
+    from hyperflare_recipes.components import weights as _registered_containers
+    from hyperflare_recipes.components.megamoe_tiers import MegaMoeDynamicHostTier, MegaMoeLayerWeights
+    from hyperflare_recipes.components.megamoe_weights import MegaMoeWeights
+    from hyperflare_recipes.recipes.deepseek41.reference_model import declare_reference_weights
+
+    del _registered_containers
+
+    def _make_layer_w(val: int):
+        routed = MegaMoeWeights(
+            (torch.full((2, 4), val, dtype=torch.int8), torch.empty((0,), dtype=torch.int32)),
+            (torch.full((2, 4), val + 1, dtype=torch.int8), torch.empty((0,), dtype=torch.int32)),
+        )
+        shared = MegaMoeWeights(
+            (torch.full((4, 4), val + 2, dtype=torch.int8), torch.ones((4, 1), dtype=torch.int32)),
+            (torch.full((4, 4), val + 3, dtype=torch.int8), torch.ones((4, 1), dtype=torch.int32)),
+        )
+        host_tier = object.__new__(MegaMoeDynamicHostTier)
+        host_tier.weights = MegaMoeWeights(
+            (torch.full((4, 4), val + 4, dtype=torch.int8), torch.empty((0,), dtype=torch.int32)),
+            (torch.full((4, 4), val + 5, dtype=torch.int8), torch.empty((0,), dtype=torch.int32)),
+        )
+        return MegaMoeLayerWeights(routed, shared, None, host_tier, torch.arange(4, dtype=torch.int32))
+
+    w0 = _make_layer_w(1)
+    w1 = _make_layer_w(10)
+    fake_model = SimpleNamespace(
+        model=SimpleNamespace(layers=[object(), object()]),
+        draft=None,
+        parameters=lambda: (),
+        named_parameters=lambda **kw: (),
+        named_buffers=lambda **kw: (),
+        named_modules=lambda: (),
+        experts=SimpleNamespace(weights={"layers.0.ffn": w0, "layers.1.ffn": w1}),
+    )
+
+    decl = declare_reference_weights(fake_model, zero_trim_layers=("layers.1.ffn",))
+    view_names = {name for name, *_ in declared_views(decl)}
+    # Layer 0 (not zero-trimmed) declares routed + shared + host_tier; Layer 1 omits routed HBM cache!
+    assert any(n.startswith("weights.layers[0].routed.") for n in view_names)
+    assert any(n.startswith("weights.layers[0].shared.") for n in view_names)
+    assert any(n.startswith("weights.layers[0].host_tier.") for n in view_names)
+    assert not any(n.startswith("weights.layers[1].routed.") for n in view_names)
+    assert any(n.startswith("weights.layers[1].shared.") for n in view_names)
+    assert any(n.startswith("weights.layers[1].host_tier.") for n in view_names)

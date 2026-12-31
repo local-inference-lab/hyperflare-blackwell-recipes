@@ -54,10 +54,13 @@ class ReferenceDeclaredWeights:
     scales: tuple
 
 
-def declare_reference_weights(model):
+def declare_reference_weights(model, *, zero_trim_layers=()):
     """Build the prepared-weight declaration matching target expert row bindings."""
+    from hyperflare_recipes.components.megamoe_tiers import MegaMoeZeroTrimmedLayerWeights
+
     target_count = len(model.model.layers)
     draft_count = 0 if model.draft is None else len(model.draft.layers)
+    trimmed = frozenset(zero_trim_layers)
     scales, seen_scales = [], set()
     for parameter in model.parameters():
         for extra in (getattr(parameter, "sf", None), *getattr(parameter, "ue8m0_sf", ())):
@@ -74,8 +77,16 @@ def declare_reference_weights(model):
             seen_heads.add(id(head))
             derived_heads.append(head)
     derived_heads = tuple(derived_heads)
+    declared_layers = []
+    for i in range(target_count):
+        key = f"layers.{i}.ffn"
+        w = model.experts.weights[key]
+        if key in trimmed:
+            declared_layers.append(MegaMoeZeroTrimmedLayerWeights(shared=w.shared, host_tier=w.host_tier))
+        else:
+            declared_layers.append(w)
     roots = ReferenceDeclaredWeights(
-        layers=tuple(model.experts.weights[f"layers.{i}.ffn"] for i in range(target_count)),
+        layers=tuple(declared_layers),
         draft_experts=tuple(model.experts.weights[f"mtp.{i}.ffn"] for i in range(draft_count)),
         draft_heads=derived_heads,
         model=model,
@@ -136,6 +147,7 @@ class ReferenceExpertPreparation:
         device = torch.device("cuda", storage.device)
         workspaces, modules, owners = {}, {}, {}
         dynamic_layers = []
+        dynamic_warm_orders = []
         for name in required:
             draft = name.startswith("mtp.")
             rows = tuple(draft_rows if draft else target_rows)
@@ -152,14 +164,14 @@ class ReferenceExpertPreparation:
                 workspaces[geometry] = MegaMoeWorkspace(geometry, device=device, kernel_cache=kernel_cache)
             ws = workspaces[geometry]
             with DirectWeightLoader(checkpoint.source, device, prefixes=(name + ".",)) as loader:
-                layer_use_csf = (
-                    bool(inline_csf)
-                    and not draft
-                    and has_mxfp4_csf_scales(
-                        loader, (f"{name}.experts.{e}" for e in range(experts)),
-                        projection_names=("w1", "w3", "w2"), scale_name="scale",
+                layer_use_csf = bool(inline_csf) and not draft
+                if layer_use_csf and not has_mxfp4_csf_scales(
+                    loader, (f"{name}.experts.{e}" for e in range(experts)),
+                    projection_names=("w1", "w3", "w2"), scale_name="scale",
+                ):
+                    raise ValueError(
+                        f"{name}: inline_csf=True requires a uniform MXFP4 scale encoding across all {experts} experts"
                     )
-                )
                 if use_dynamic:
                     from hyperflare_recipes.components.megamoe_weights import MegaMoeWeights
 
@@ -255,6 +267,14 @@ class ReferenceExpertPreparation:
                         csf_scales=csf_scales, csf_handle=csf_handle,
                     )
                     dynamic_layers.append((tier, routed))
+                    # Calibrated warm-fill order over movable internal IDs 0..len(host_experts)-1:
+                    # initially resident movable experts first, followed by remaining cold host experts.
+                    warm_hot = [canonical_to_internal[e] for e in overlapped_hbm]
+                    warm_hot_set = set(warm_hot)
+                    warm_seq = warm_hot + [i for i in range(len(host_experts)) if i not in warm_hot_set]
+                    warm_tensor = persistent_copy(torch.tensor(warm_seq, dtype=torch.int32, device=device))
+                    record_numeric_tensor(warm_tensor)
+                    dynamic_warm_orders.append(warm_tensor)
                 elif layer_use_csf and not placement.host:
                     # All-HBM target layer (e.g. L0) with inline 1-bit CSF scales.
                     csf_scales, csf_desc = load_mxfp4_csf_scales(
@@ -314,6 +334,8 @@ class ReferenceExpertPreparation:
                 kernel_cache=kernel_cache,
                 worker_sm_count=dynamic_mover.worker_sm_count,
                 queue_capacity=dynamic_mover.queue_capacity,
+                warm_orders=dynamic_warm_orders,
+                elastic_reserved_spares=dynamic_mover.spare_slots,
             )
             mover.attach_predictors(dynamic_mover.predictor_config())
         return cls(modules, owners, mover=mover, extra_host_regions=[])
@@ -730,7 +752,8 @@ class ReferenceModel(nn.Module):
                     )
 
     def bind_sm103_decode_optimizations(self, *, target_rows, draft_rows=(), kernel_cache,
-                                        session, stream_overlap: bool = True, compute_sm_count: int = 0):
+                                        session, stream_overlap: bool = True, compute_sm_count: int = 0,
+                                        dynamic_mover=None, shadow_weights=None):
         """Bind SM103 direct F8_128x4 norms, fused decode attention, and overlapped mHC seams.
 
         Returns non-picklable lifetime owners (auxiliary CUDA streams and shared workspaces)
@@ -913,7 +936,166 @@ class ReferenceModel(nn.Module):
                     bind_swa_kv_overlap(layer.self_attn, small_draft, aux_stream=aux_swa_stream, is_draft=True)
                     if hasattr(layer.mlp, "bind_sm103_aux_stream"):
                         layer.mlp.bind_sm103_aux_stream(aux_stream.cuda_stream)
+        if (
+            dynamic_mover is not None
+            and getattr(dynamic_mover, "shadow_lookahead_distance", 0) > 0
+            and kernel_cache is not None
+            and small_target
+        ):
+            resources.extend(
+                self.bind_sm103_shadow_lookahead(
+                    distance=dynamic_mover.shadow_lookahead_distance,
+                    max_prefetch=dynamic_mover.shadow_lookahead_max_prefetch,
+                    max_rows=min(max(small_target), dynamic_mover.shadow_lookahead_max_rows),
+                    kernel_cache=kernel_cache,
+                    shadow_weights=shadow_weights,
+                )
+            )
         return tuple(resources)
+
+    def bind_sm103_shadow_lookahead(
+        self,
+        *,
+        distance: int,
+        max_prefetch: int = 2,
+        max_rows: int = 64,
+        kernel_cache,
+        shadow_weights=None,
+    ):
+        """Bind sqrtsoftplus cross-layer shadow lookahead publishers targeting dynamic MoE layers.
+
+        Target router weights and biases are permuted into the target tier's internal expert
+        ordering (``host_experts + pinned_experts``) at preparation time so published cold IDs
+        address ``target_live_slot_map`` directly without runtime indirection. When a layer's
+        internal order is identity and no calibrated override is supplied, the target router's
+        existing weight and bias buffers are aliased with zero additional HBM allocation.
+        """
+        from pathlib import Path
+        from hyperflare_recipes.components.sm103_shadow_lookahead import (
+            ShadowLookaheadConfig,
+            ShadowLookaheadWorkspace,
+        )
+        from ignition.preparation.persistent import persistent_copy
+
+        if type(distance) is not int or distance < 1:
+            raise ValueError("shadow lookahead distance must be a positive integer")
+        if self.experts is None or self.experts.mover is None:
+            return ()
+
+        mover = self.experts.mover
+        mover_layer_indices = {id(tier): idx for idx, (tier, _) in enumerate(mover.layers)}
+        num_layers = len(self.model.layers)
+        pairs = []
+        for src_idx in range(num_layers - distance):
+            dst_idx = src_idx + distance
+            src_mlp = self.model.layers[src_idx].mlp
+            dst_mlp = self.model.layers[dst_idx].mlp
+            dst_weights = self.experts.weights.get(f"layers.{dst_idx}.ffn")
+            if (
+                dst_weights is None
+                or dst_weights.host_tier is None
+                or id(dst_weights.host_tier) not in mover_layer_indices
+                or not hasattr(src_mlp, "bind_sm103_shadow_lookahead")
+            ):
+                continue
+            pairs.append((src_idx, dst_idx, src_mlp, dst_mlp, dst_weights))
+        if not pairs:
+            return ()
+
+        device = self.model.embed_tokens.weight.device
+        max_experts = max(int(dst_mlp.weight.shape[0]) for _, _, _, dst_mlp, _ in pairs)
+        ws = ShadowLookaheadWorkspace(max_rows=max_rows, max_experts=max_experts, device=device)
+        cache_path = Path(kernel_cache).resolve()
+        override_map = {} if shadow_weights is None else dict(shadow_weights)
+        warm_weight = None
+
+        for src_idx, dst_idx, src_mlp, dst_mlp, dst_weights in pairs:
+            dst_tier = dst_weights.host_tier
+            experts = int(dst_mlp.weight.shape[0])
+            host_experts = tuple(dst_weights.host_experts)
+            host_set = set(host_experts)
+            pinned_experts = tuple(e for e in dst_weights.hbm_experts if e not in host_set)
+            internal_order = host_experts + pinned_experts
+            if len(internal_order) != experts:
+                raise ValueError(
+                    f"layers.{dst_idx}.ffn internal order length {len(internal_order)} != {experts}"
+                )
+            is_identity = internal_order == tuple(range(experts))
+            override = override_map.get(src_idx)
+
+            if override is not None:
+                raw_w, raw_b = override
+                raw_w = raw_w.to(device=device, dtype=torch.bfloat16)
+                raw_b = None if raw_b is None else raw_b.to(device=device, dtype=torch.bfloat16)
+                if not is_identity:
+                    perm = torch.tensor(internal_order, dtype=torch.long, device=device)
+                    w_eff = persistent_copy(raw_w.index_select(0, perm).contiguous())
+                    b_eff = None if raw_b is None else persistent_copy(raw_b.index_select(0, perm).contiguous())
+                else:
+                    w_eff = persistent_copy(raw_w.contiguous())
+                    b_eff = None if raw_b is None else persistent_copy(raw_b.contiguous())
+                record_numeric_tensor(w_eff)
+                if b_eff is not None:
+                    record_numeric_tensor(b_eff)
+            elif is_identity:
+                w_eff = dst_mlp.weight
+                b_eff = None
+            else:
+                perm = torch.tensor(internal_order, dtype=torch.long, device=device)
+                w_eff = persistent_copy(dst_mlp.weight.index_select(0, perm).contiguous())
+                record_numeric_tensor(w_eff)
+                b_eff = None
+
+            if is_identity:
+                corr_bias = dst_mlp.bias
+            else:
+                perm = torch.tensor(internal_order, dtype=torch.long, device=device)
+                corr_bias = persistent_copy(dst_mlp.bias.index_select(0, perm).contiguous())
+                record_numeric_tensor(corr_bias)
+
+            dst_first_op = next(iter(dst_mlp.operations.values()))
+            cfg = ShadowLookaheadConfig(
+                target_layer_idx=mover_layer_indices[id(dst_tier)],
+                num_host_experts=int(dst_tier.rows),
+                top_k=int(dst_first_op.workspace.geometry.top_k),
+                max_prefetch=int(max_prefetch),
+                router_kind="sqrtsoftplus",
+                shadow_admit=True,
+            )
+            src_mlp.bind_sm103_shadow_lookahead(
+                config=cfg,
+                weight=w_eff,
+                logit_bias=b_eff,
+                correction_bias=corr_bias,
+                target_live_slot_map=dst_tier.live_slot_map,
+                queue_header=mover.queue_header,
+                out_logits=ws.out_logits,
+                workspace_buffer=ws.workspace_buffer,
+                kernel_cache=cache_path,
+                max_rows=max_rows,
+            )
+            if warm_weight is None:
+                warm_weight = w_eff
+
+        # Seed cuBLASLt BF16 GEMM on aux_stream (or default stream) before CUDA graph capture.
+        if warm_weight is not None and warm_weight.is_cuda and not torch.cuda.is_current_stream_capturing():
+            from flashinfer.gemm import mm_bf16
+
+            seed_stream = getattr(self, "_sm103_aux_stream", None)
+            seed_ctx = torch.cuda.stream(seed_stream) if seed_stream is not None else torch.cuda.stream(torch.cuda.current_stream(device))
+            with seed_ctx:
+                x_warm = torch.zeros((1, int(warm_weight.shape[1])), dtype=torch.bfloat16, device=device)
+                mm_bf16(
+                    x_warm,
+                    warm_weight.T,
+                    out=ws.out_logits[:1, :int(warm_weight.shape[0])],
+                    out_dtype=torch.bfloat16,
+                    backend="cublaslt",
+                    workspace_buffer=ws.workspace_buffer,
+                )
+            if seed_stream is not None:
+                seed_stream.synchronize()
+        return (ws,)
 
     def __setstate__(self, state):
         super().__setstate__(state)

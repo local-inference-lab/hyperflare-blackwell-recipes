@@ -56,6 +56,14 @@ class MegaMoeLayerWeights:
     split_down: SplitTierDownWeights | None = None
 
 
+@dataclass(frozen=True)
+class MegaMoeZeroTrimmedLayerWeights:
+    """Weight declaration view omitting cache-only HBM routed slots warm-filled from host_tier at boot."""
+
+    shared: MegaMoeWeights | None
+    host_tier: object | None
+
+
 def make_hbm_csf_control(experts: int, csf_desc: torch.Tensor, *, device) -> torch.Tensor:
     """Create a MegaMoE control block for all-HBM experts using inline 1-bit CSF scales."""
     header = torch.zeros(16 + experts, dtype=torch.int32)
