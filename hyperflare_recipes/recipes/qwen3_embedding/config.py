@@ -179,6 +179,15 @@ def _extract_post_processor_suffix_token(tokenizer_json_path: Path) -> int | Non
     return None
 
 
+def _optional_config_int(raw: Mapping[str, Any], key: str) -> int | None:
+    val = raw.get(key)
+    if val is None:
+        return None
+    if type(val) is not int:
+        raise ValueError(f"invalid {key} {val!r}; expected integer or null")
+    return val
+
+
 @dataclass(frozen=True)
 class Qwen3EmbeddingConfig:
     """Validated structural configuration for a Qwen3-Embedding-4B checkpoint."""
@@ -235,8 +244,15 @@ class Qwen3EmbeddingConfig:
                 )
 
         # Qwen3-Embedding-4B sets bos_token_id=151643 (<|endoftext|>) in config.json and appends
-        # <|endoftext|> (151643) via tokenizer.json TemplateProcessing.
-        pad_id = int(raw.get("pad_token_id", raw.get("bos_token_id", ENDOFTEXT_TOKEN_ID)))
+        # <|endoftext|> (151643) via tokenizer.json TemplateProcessing. Explicit JSON null values
+        # fall back cleanly rather than passing None to int(...).
+        raw_pad = _optional_config_int(raw, "pad_token_id")
+        raw_bos = _optional_config_int(raw, "bos_token_id")
+        pad_id = (
+            raw_pad
+            if raw_pad is not None
+            else (raw_bos if raw_bos is not None else ENDOFTEXT_TOKEN_ID)
+        )
         resolved_suffix = pad_id if suffix_token_id is None else int(suffix_token_id)
         if not 0 <= pad_id < vocab_size or not 0 <= resolved_suffix < vocab_size:
             raise ValueError("pad_token_id and suffix_token_id must lie within [0, vocab_size)")
@@ -267,10 +283,12 @@ class Qwen3EmbeddingConfig:
             else None
         )
         suffix_id = _extract_post_processor_suffix_token(snapshot / "tokenizer.json")
-        if suffix_id is not None and suffix_id != int(raw.get("bos_token_id", ENDOFTEXT_TOKEN_ID)):
+        raw_bos = _optional_config_int(raw, "bos_token_id")
+        expected_suffix = raw_bos if raw_bos is not None else ENDOFTEXT_TOKEN_ID
+        if suffix_id is not None and suffix_id != expected_suffix:
             raise ValueError(
                 f"tokenizer.json post_processor suffix token ({suffix_id}) disagrees with "
-                f"checkpoint <|endoftext|> token ({raw.get('bos_token_id', ENDOFTEXT_TOKEN_ID)})"
+                f"checkpoint <|endoftext|> token ({expected_suffix})"
             )
         return cls.from_dict(raw, pooling_config=pooling, suffix_token_id=suffix_id)
 

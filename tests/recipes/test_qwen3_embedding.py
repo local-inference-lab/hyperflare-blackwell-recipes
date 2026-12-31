@@ -245,33 +245,80 @@ def test_config_validation_and_post_processor_suffix_detection(tmp_path):
     with pytest.raises(ValueError, match="post_processor suffix token"):
         Qwen3EmbeddingConfig.load(mismatch)
 
+    null_ids = _write_qwen3_embedding_fixture(
+        tmp_path / "null_ids",
+        config_overrides={"pad_token_id": None, "bos_token_id": None},
+    )
+    null_cfg = Qwen3EmbeddingConfig.load(null_ids)
+    assert null_cfg.pad_token_id == ENDOFTEXT_TOKEN_ID
+    assert null_cfg.suffix_token_id == ENDOFTEXT_TOKEN_ID
 
-def test_parameters_cli_manifest_and_stateless_memory_planning():
+
+def test_parameters_cli_manifest_and_stateless_memory_planning(tmp_path):
     checkpoint = RECIPE.checkpoints[0]
     ctx = ParameterContext(
         recipe=RECIPE,
         checkpoint=checkpoint,
         defaults=RECIPE.parameters,
     )
-    sm120_24gb = (planning.Gpu(0, "NVIDIA RTX 5090", "GPU-0000", 24 << 30, 23 << 30, (12, 0)),)
+    sm120_32gb = (planning.Gpu(0, "NVIDIA RTX 5090", "GPU-0000", 32 << 30, 31 << 30, (12, 0)),)
 
     default_params = _parse_params()
     assert default_params.quantization == "bf16"
-    assert default_params.max_sequence_tokens == 8192
+    assert default_params.max_sequence_tokens is None
     manifest_map = {k: v for k, _scope, v in default_params.manifest_parameters(ctx)}
     assert manifest_map["quantization"] == "bf16"
-    assert manifest_map["max_sequence_tokens"] == 8192
     default_repro = default_params.reproduction_args(ctx)
     assert "--quantization" not in default_repro
     assert "--max-sequence-tokens" not in default_repro
 
-    bf16_plan = planning.fit(RECIPE, checkpoint, sm120_24gb, parameters=default_params, reserve_bytes=0)
+    bf16_plan = planning.fit(RECIPE, checkpoint, sm120_32gb, parameters=default_params, reserve_bytes=0)
     assert bf16_plan.world_size == 1
     assert bf16_plan.pages == 0
     assert bf16_plan.tokens == 0
     assert bf16_plan.cache_states == 0
     assert bf16_plan.context == 8192
     assert bf16_plan.weights_bytes == BF16_DEVICE_BYTES
+    assert bf16_plan.graph_bytes == 5 << 30
+
+    # Short-context replacement checkpoint (max_position_embeddings=2048) fits cleanly with default CLI args.
+    short_dir = _write_qwen3_embedding_fixture(
+        tmp_path / "short_2048",
+        config_overrides={"max_position_embeddings": 2048},
+    )
+    short_resolved = resolve(str(short_dir))
+    assert short_resolved.checkpoint.context == 2048
+    short_plan = planning.fit(
+        RECIPE,
+        short_resolved.checkpoint,
+        sm120_32gb,
+        parameters=default_params,
+        reserve_bytes=0,
+    )
+    assert short_plan.context == 2048
+
+    # Mid-context replacement checkpoint (max_position_embeddings=16384) records 16384 cap and
+    # rejects explicit --max-sequence-tokens 32768 during planning.fit.
+    mid_dir = _write_qwen3_embedding_fixture(
+        tmp_path / "mid_16384",
+        config_overrides={"max_position_embeddings": 16384},
+    )
+    mid_resolved = resolve(str(mid_dir))
+    assert mid_resolved.checkpoint.context == 16384
+    too_long_for_mid = _parse_params("--max-sequence-tokens", "32768")
+    with pytest.raises(UsageError, match="exceeds"):
+        planning.fit(
+            RECIPE,
+            mid_resolved.checkpoint,
+            sm120_32gb,
+            parameters=too_long_for_mid,
+            reserve_bytes=0,
+        )
+
+    # 16K context at concurrency 16 expands max_packed_tokens to 32,768 and increases graph_bytes.
+    params_16k = _parse_params("--max-sequence-tokens", "16384")
+    plan_16k = planning.fit(RECIPE, checkpoint, sm120_32gb, parameters=params_16k, reserve_bytes=0)
+    assert plan_16k.graph_bytes > bf16_plan.graph_bytes
 
     mxfp8_params = _parse_params(
         "--quantization",
@@ -294,11 +341,15 @@ def test_parameters_cli_manifest_and_stateless_memory_planning():
     assert hydrated.max_sequence_tokens == 32768
     assert mxfp8_params.to_dict(ctx)["max_sequence_tokens"] == 32768
 
-    mxfp8_plan = planning.fit(RECIPE, checkpoint, sm120_24gb, parameters=mxfp8_params, reserve_bytes=0)
+    mxfp8_plan = planning.fit(RECIPE, checkpoint, sm120_32gb, parameters=mxfp8_params, reserve_bytes=0)
     assert mxfp8_plan.weights_bytes == MXFP8_DEVICE_BYTES
     assert mxfp8_plan.weights_bytes < bf16_plan.weights_bytes
     assert mxfp8_plan.context == 32768
-    assert mxfp8_plan.graph_bytes > bf16_plan.graph_bytes
+    assert mxfp8_plan.graph_bytes == plan_16k.graph_bytes > bf16_plan.graph_bytes
+
+    params_40k = _parse_params("--quantization", "mxfp8", "--max-sequence-tokens", "40960")
+    plan_40k = planning.fit(RECIPE, checkpoint, sm120_32gb, parameters=params_40k, reserve_bytes=0)
+    assert plan_40k.graph_bytes > mxfp8_plan.graph_bytes
 
     for bad_args in (
         ("--max-sequence-tokens", "100"),
@@ -457,6 +508,8 @@ def test_helios_model_contract_and_native_protobuf_round_trip(tmp_path):
     assert list(restored.contract.model_contract.frontend.encode.single_suffix_tokens) == [ENDOFTEXT_TOKEN_ID]
     assert restored.contract.model_contract.frontend.encode.allow_pretokenized is True
     assert len(restored.contract.model_contract.graphs) == len(buckets)
+    default_variants = [graph.outputs[0].default_variant for graph in restored.contract.model_contract.graphs]
+    assert default_variants == [True] + [False] * (len(buckets) - 1)
     for graph in restored.contract.model_contract.graphs:
         assert graph.kind == pb.ENCODE
         assert len(graph.outputs) == 1
@@ -808,10 +861,114 @@ def test_miniature_qwen3_numerical_parity_zero_leakage_matryoshka_and_completion
     assert torch.all(emb_b[3] == 0.0)
 
 
-def test_varlen_attention_component_defaults_to_bidirectional_and_accepts_causal():
+def test_varlen_attention_component_defaults_to_bidirectional_and_accepts_causal(monkeypatch):
+    import hyperflare_recipes.components.varlen_attention as va_mod
+
     sig = inspect.signature(PreparedVarlenAttention.__init__)
     assert "causal" in sig.parameters
     assert sig.parameters["causal"].default is False
+
+    q = torch.zeros((16, 4, 32), dtype=torch.bfloat16)
+    k = torch.zeros((16, 2, 32), dtype=torch.bfloat16)
+    v = torch.zeros((16, 2, 32), dtype=torch.bfloat16)
+    cu = torch.tensor([0, 16], dtype=torch.int32)
+    out = torch.zeros_like(q)
+
+    with pytest.raises(TypeError, match="causal flag must be a bool"):
+        PreparedVarlenAttention(
+            q, k, v, cu, out, session=None, workspace=None, name="bad", causal=1  # type: ignore[arg-type]
+        )
+
+    recorded: dict[str, object] = {}
+
+    class _FakePlan:
+        def request(self, **kwargs):
+            recorded["request_name"] = kwargs["name"]
+            return "fake-req"
+
+        @staticmethod
+        def scratch_specs():
+            return ()
+
+    def _fake_plan(*args, **kwargs):
+        recorded["plan_causal"] = kwargs["causal"]
+        recorded["max_seqlen_q"] = kwargs["max_seqlen_q"]
+        return _FakePlan()
+
+    monkeypatch.setattr(va_mod.varlen, "plan", _fake_plan)
+    monkeypatch.setattr(va_mod, "declare", lambda session, reqs: recorded.setdefault("declared", reqs))
+    monkeypatch.setattr(va_mod, "register_finalizer", lambda *a, **kw: None)
+
+    PreparedVarlenAttention(
+        q, k, v, cu, out, session="sess", workspace="ws", name="qwen3_emb.attn", max_seqlen=16, causal=True
+    )
+    assert recorded["plan_causal"] is True
+    assert recorded["max_seqlen_q"] == 16
+    assert recorded["request_name"] == "qwen3_emb.attn"
+
+
+def test_encode_scratch_aliases_attention_and_mlp_slabs_and_bootstrap_scopes_transient(monkeypatch, tmp_path):
+    from contextlib import contextmanager
+    from types import SimpleNamespace
+
+    from hyperflare_recipes.recipes.qwen3_embedding import bootstrap
+    from hyperflare_recipes.recipes.qwen3_embedding.model import EncodeScratch
+
+    cfg = Qwen3EmbeddingConfig()
+    scratch = EncodeScratch.allocate(cfg, 64, torch.device("cpu"))
+    assert len(scratch.all_tensors()) == 3
+    assert scratch.qkv.data_ptr() == scratch.gate_up.data_ptr()
+    assert scratch.q_attn.data_ptr() != scratch.k_attn.data_ptr()
+    assert scratch.gate_up.data_ptr() != scratch.intermediate.data_ptr()
+
+    snap = _write_qwen3_embedding_fixture(tmp_path / "transient_snap")
+    events: list[tuple[str, object]] = []
+
+    class _RecordingStorage:
+        def __init__(self):
+            self.depth = 0
+
+        @contextmanager
+        def transient(self, *, allow_pinned: bool = False):
+            self.depth += 1
+            events.append(("enter_transient", allow_pinned))
+            try:
+                yield
+            finally:
+                self.depth -= 1
+                events.append(("exit_transient", allow_pinned))
+
+    storage = _RecordingStorage()
+    cpu_dev = torch.device("cpu")
+    monkeypatch.setattr(torch.cuda, "set_device", lambda dev: None)
+    monkeypatch.setattr(bootstrap.torch, "device", lambda *a, **kw: cpu_dev)
+    monkeypatch.setattr(bootstrap, "allocated_tensor_bytes", lambda dev: 0)
+
+    def _fake_load_weights(*args, **kwargs):
+        events.append(("load_weights", storage.depth))
+        return SimpleNamespace(layers=(SimpleNamespace(),), embed_tokens=None, norm=None)
+
+    def _stop_at_io(*args, **kwargs):
+        events.append(("allocate_io_outside_transient", storage.depth))
+        raise RuntimeError("stop after weight load")
+
+    monkeypatch.setattr(bootstrap, "load_weights", _fake_load_weights)
+    monkeypatch.setattr(bootstrap, "EncodeIOBuffers", _stop_at_io)
+
+    with pytest.raises(RuntimeError, match="stop after weight load"):
+        bootstrap.prepare(
+            snap,
+            bootstrap.PreparationConfig(device=0),
+            core_storage=storage,
+        )
+
+    assert storage.depth == 0
+    assert events == [
+        ("enter_transient", False),
+        ("load_weights", 1),
+        ("exit_transient", False),
+        ("allocate_io_outside_transient", 0),
+    ]
 
 
 def test_build_cu_seqlens_and_publish_encode_completion_edge_cases():

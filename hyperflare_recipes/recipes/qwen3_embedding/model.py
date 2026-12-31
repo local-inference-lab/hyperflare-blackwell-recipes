@@ -290,6 +290,21 @@ def compute_inv_freq(
     return inv
 
 
+def precompute_rope_cos_sin(
+    positions: torch.Tensor,
+    inv_freq: torch.Tensor,
+    *,
+    tokens: int,
+    dtype: torch.dtype,
+) -> tuple[torch.Tensor, torch.Tensor]:
+    """Compute rotary cosine and sine tables once per packed step across all 36 layers."""
+    freqs = positions[:tokens].clamp_min(0).to(torch.float32)[:, None] * inv_freq[None, :]
+    emb = torch.cat((freqs, freqs), dim=-1)
+    cos = emb.cos().to(dtype)[:, None, :]
+    sin = emb.sin().to(dtype)[:, None, :]
+    return cos, sin
+
+
 def apply_qwen3_qk_norm_rope(
     qkv: torch.Tensor,
     positions: torch.Tensor,
@@ -301,6 +316,7 @@ def apply_qwen3_qk_norm_rope(
     num_kv_heads: int,
     head_dim: int,
     eps: float,
+    cos_sin: tuple[torch.Tensor, torch.Tensor] | None = None,
     q_out: torch.Tensor | None = None,
     k_out: torch.Tensor | None = None,
     v_out: torch.Tensor | None = None,
@@ -317,10 +333,10 @@ def apply_qwen3_qk_norm_rope(
     q_normed = qwen3_rms_norm(q_raw, q_norm_weight, eps)
     k_normed = qwen3_rms_norm(k_raw, k_norm_weight, eps)
 
-    freqs = positions[:tokens].clamp_min(0).to(torch.float32)[:, None] * inv_freq[None, :]
-    emb = torch.cat((freqs, freqs), dim=-1)
-    cos = emb.cos().to(qkv.dtype)[:, None, :]
-    sin = emb.sin().to(qkv.dtype)[:, None, :]
+    if cos_sin is None:
+        cos, sin = precompute_rope_cos_sin(positions, inv_freq, tokens=tokens, dtype=qkv.dtype)
+    else:
+        cos, sin = cos_sin
 
     half = head_dim // 2
     q_rot = q_normed * cos + torch.cat((-q_normed[..., half:], q_normed[..., :half]), dim=-1) * sin
@@ -641,10 +657,17 @@ class EncodeIOBuffers:
 
 @dataclass(frozen=True)
 class EncodeScratch:
-    """Shared BF16 activation buffers reused across all 36 layers and all ENCODE buckets."""
+    """Shared BF16 activation buffers reused across all 36 layers and all ENCODE buckets.
+
+    Attention intermediates (`qkv`, `q_attn`, `k_attn`, `v_attn`, `att_out`, `o_out`) and MLP
+    intermediates (`gate_up`, `intermediate`, `mlp_out`) have strictly disjoint lifetimes around
+    residual additions into `hidden`, so both sub-blocks alias non-overlapping contiguous row-major
+    sub-buffers inside one shared `work_slab` allocation.
+    """
 
     hidden: torch.Tensor
     normed: torch.Tensor
+    work_slab: torch.Tensor
     qkv: torch.Tensor
     q_attn: torch.Tensor
     k_attn: torch.Tensor
@@ -660,33 +683,50 @@ class EncodeScratch:
         q_dim = cfg.num_attention_heads * cfg.head_dim
         kv_dim = cfg.num_key_value_heads * cfg.head_dim
         qkv_dim = q_dim + 2 * kv_dim
+        attn_elems = max_packed_tokens * (qkv_dim + 2 * q_dim + 2 * kv_dim + cfg.hidden_size)
+        mlp_elems = max_packed_tokens * (3 * cfg.intermediate_size + cfg.hidden_size)
+        slab_elems = max(attn_elems, mlp_elems)
+        work_slab = torch.zeros((slab_elems,), dtype=torch.bfloat16, device=device)
+
+        def _carve(offset: int, shape: tuple[int, ...]) -> tuple[torch.Tensor, int]:
+            n = 1
+            for d in shape:
+                n *= d
+            return work_slab[offset : offset + n].view(shape), offset + n
+
+        off = 0
+        qkv, off = _carve(off, (max_packed_tokens, qkv_dim))
+        q_attn, off = _carve(off, (max_packed_tokens, cfg.num_attention_heads, cfg.head_dim))
+        k_attn, off = _carve(off, (max_packed_tokens, cfg.num_key_value_heads, cfg.head_dim))
+        v_attn, off = _carve(off, (max_packed_tokens, cfg.num_key_value_heads, cfg.head_dim))
+        att_out, off = _carve(off, (max_packed_tokens, cfg.num_attention_heads, cfg.head_dim))
+        o_out, _ = _carve(off, (max_packed_tokens, cfg.hidden_size))
+
+        off_mlp = 0
+        gate_up, off_mlp = _carve(off_mlp, (max_packed_tokens, 2 * cfg.intermediate_size))
+        intermediate, off_mlp = _carve(off_mlp, (max_packed_tokens, cfg.intermediate_size))
+        mlp_out, _ = _carve(off_mlp, (max_packed_tokens, cfg.hidden_size))
+
         return cls(
             hidden=torch.zeros((max_packed_tokens, cfg.hidden_size), dtype=torch.bfloat16, device=device),
             normed=torch.zeros((max_packed_tokens, cfg.hidden_size), dtype=torch.bfloat16, device=device),
-            qkv=torch.zeros((max_packed_tokens, qkv_dim), dtype=torch.bfloat16, device=device),
-            q_attn=torch.zeros((max_packed_tokens, cfg.num_attention_heads, cfg.head_dim), dtype=torch.bfloat16, device=device),
-            k_attn=torch.zeros((max_packed_tokens, cfg.num_key_value_heads, cfg.head_dim), dtype=torch.bfloat16, device=device),
-            v_attn=torch.zeros((max_packed_tokens, cfg.num_key_value_heads, cfg.head_dim), dtype=torch.bfloat16, device=device),
-            att_out=torch.zeros((max_packed_tokens, cfg.num_attention_heads, cfg.head_dim), dtype=torch.bfloat16, device=device),
-            o_out=torch.zeros((max_packed_tokens, cfg.hidden_size), dtype=torch.bfloat16, device=device),
-            gate_up=torch.zeros((max_packed_tokens, 2 * cfg.intermediate_size), dtype=torch.bfloat16, device=device),
-            intermediate=torch.zeros((max_packed_tokens, cfg.intermediate_size), dtype=torch.bfloat16, device=device),
-            mlp_out=torch.zeros((max_packed_tokens, cfg.hidden_size), dtype=torch.bfloat16, device=device),
+            work_slab=work_slab,
+            qkv=qkv,
+            q_attn=q_attn,
+            k_attn=k_attn,
+            v_attn=v_attn,
+            att_out=att_out,
+            o_out=o_out,
+            gate_up=gate_up,
+            intermediate=intermediate,
+            mlp_out=mlp_out,
         )
 
     def all_tensors(self) -> list[torch.Tensor]:
         return [
             self.hidden,
             self.normed,
-            self.qkv,
-            self.q_attn,
-            self.k_attn,
-            self.v_attn,
-            self.att_out,
-            self.o_out,
-            self.gate_up,
-            self.intermediate,
-            self.mlp_out,
+            self.work_slab,
         ]
 
 
@@ -830,6 +870,7 @@ class PreparedQwen3EmbeddingModel:
         self.embeddings[packed_cap]()
         projs = self.projections[packed_cap]
         attn_op = self.attentions[(batch_cap, seq_cap, packed_cap)]
+        cos_sin = precompute_rope_cos_sin(pos, self.inv_freq, tokens=packed_cap, dtype=hidden.dtype)
 
         for layer in self.weights.layers:
             qwen3_rms_norm(hidden, layer.input_norm, cfg.rms_norm_eps, out=normed)
@@ -844,6 +885,7 @@ class PreparedQwen3EmbeddingModel:
                 num_kv_heads=cfg.num_key_value_heads,
                 head_dim=cfg.head_dim,
                 eps=cfg.rms_norm_eps,
+                cos_sin=cos_sin,
                 q_out=q_a,
                 k_out=k_a,
                 v_out=v_a,

@@ -53,21 +53,30 @@
     RoPE, and BF16 causal varlen attention (`--native-dense-activations`
     selects quantized dense activation dispatch on MXFP8 projections).
 - **Qualification:**
+  - Relies on the stateless `GraphOperation::ENCODE` (`EMBEDDING_F32`,
+    `encode_server_config`, `EncodeFrontendContract`, `PromptEncoder.PROMPT_RAW_TEXT`)
+    runtime contract merged in `NVIDIA/hyperflare-inference@457614a1`.
   - Verified on CPU (`tests/recipes/test_qwen3_embedding.py`,
     `tests/cli/test_models.py`, `tests/preparation/test_frontend_metadata.py`)
-    covering checkpoint resolution, CLI/memory planning, `GraphSignature` bucket
-    invariants, `flare_heliopause` `ModelContract` / `EncodeFrontendContract`
-    protobuf serialization, semantic `declare_weights` coverage,
-    `Qwen/Qwen3-Embedding-4B` `<|endoftext|>` tokenization parity, and
-    miniature 2-layer BF16 `Qwen3Model` numerical parity (`cosine > 0.99999` vs
-    left-padded 2D `Qwen3Model`), packed cross-item isolation, Matryoshka
-    projection parity, and two-frame `CompletionRecord` publication.
-  - Exported via `ignition export qwen3-embedding-4b` and live-served via
-    zero-flag `flare run` on a single NVIDIA RTX PRO 6000 Blackwell (`SM120`,
-    `gb202-tp1`, `--max-sequence-tokens 8192 --max-concurrency 16`, `16`
-    captured `ENCODE` CUDA graphs) across a 40-document corpus (`19,255` prompt
-    tokens, `12` to `5,604` tokens per document) against full-precision FP32
-    `Qwen3Model` reference vectors with `<|endoftext|>` (`151643`) framing:
+    covering checkpoint resolution, CLI/memory planning (including short-context
+    replacement checkpoints), `GraphSignature` bucket invariants,
+    `flare_heliopause` `ModelContract` / `EncodeFrontendContract` protobuf
+    serialization, semantic `declare_weights` coverage, strict
+    `transient_storage_context` weight-load scoping, `Qwen/Qwen3-Embedding-4B`
+    `<|endoftext|>` tokenization parity, and miniature 2-layer BF16 `Qwen3Model`
+    numerical parity (`cosine > 0.99999` vs left-padded 2D `Qwen3Model`), packed
+    cross-item isolation, Matryoshka projection parity, and two-frame
+    `CompletionRecord` publication.
+  - Exported via `ignition export qwen3-embedding-4b --gpus 0` (and
+    `--quantization mxfp8`) and live-served via zero-flag `flare run <CORE>` on
+    a single NVIDIA RTX PRO 6000 Blackwell (`SM120`, `gb202-tp1`, default
+    `8,192`-token context and concurrency `16`, `16` captured `ENCODE` CUDA
+    graphs) across a 40-document corpus (`19,255` prompt tokens, `12` to `5,604`
+    tokens per document) against full-precision FP32 `Qwen3Model` reference
+    vectors computed with identical Text Embeddings Inference (TEI)
+    `<|endoftext|>` (`151643`) framing, causal attention, last-token pooling,
+    and FP32 L2 normalization (`POST /v1/embeddings` with `dimensions=1536` and
+    `dimensions=2560`):
     - `--quantization bf16` (`7,686.02 MiB` core payload, `12,190 MiB` peak
       VRAM, `18,828.1` prompt tokens/s): `median cosine = 0.999915` and
       `min cosine = 0.999760` at `dimensions=1536`; `median cosine = 0.999914`
@@ -79,7 +88,7 @@
       `min cosine = 0.993331` at `dimensions=1536`; `median cosine = 0.996486`
       and `min cosine = 0.993241` at `dimensions=2560` (`~0.0034` median cosine
       drift across 36 quantized transformer blocks; workloads requiring
-      `median >= 0.999` and `min >= 0.995` parity with BF16/FP32 embeddings must
-      use the default `--quantization bf16` core).
+      `median >= 0.999` and `min >= 0.995` parity with FP32/BF16 reference
+      embeddings must use the default `--quantization bf16` core).
   - Tensor-parallel execution (`TP > 1`) and non-Blackwell (`SM89` / `SM80` /
     `SM86`) targets are not supported by `b12x` SM120 operators in this recipe.

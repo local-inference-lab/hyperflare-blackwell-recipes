@@ -12,6 +12,7 @@ from pathlib import Path
 
 import torch
 
+from hyperflare_recipes.components.weights import transient_storage_context
 from ignition.components.capacity import MAX_CONCURRENCY, request_capacity
 from ignition.preparation.bootstrap import BasePreparationConfig
 from ignition.preparation.capture import capture_forwards
@@ -51,13 +52,19 @@ def _default_parameters() -> Qwen3EmbeddingParameters:
     return RECIPE.parameters
 
 
-def _snapshot_identity(snapshot: Path) -> str:
+def _snapshot_identity(
+    snapshot: Path,
+    *,
+    quantization: str = "bf16",
+    native_dense_activations: bool = False,
+) -> str:
     digest = hashlib.sha256()
-    for rel in ("config.json", "tokenizer.json", "1_Pooling/config.json"):
+    for rel in ("config.json", "tokenizer.json", "1_Pooling/config.json", "model.safetensors.index.json"):
         path = snapshot / rel
         if path.is_file():
             digest.update(rel.encode("utf-8"))
             digest.update(path.read_bytes())
+    digest.update(f"quantization={quantization};native_dense_activations={int(bool(native_dense_activations))}".encode("utf-8"))
     return digest.hexdigest()
 
 
@@ -160,7 +167,7 @@ def prepare(
         else "Load lossless BF16 Qwen3-Embedding weights"
     )
     before_weights = allocated_tensor_bytes(device)
-    with phase(progress, weight_label):
+    with phase(progress, weight_label), transient_storage_context(core_storage):
         weights = load_weights(snapshot, cfg, device, quantization=quant, progress=progress)
     weights_bytes = max(0, allocated_tensor_bytes(device) - before_weights)
 
@@ -188,8 +195,17 @@ def prepare(
     )
     scratch = EncodeScratch.allocate(cfg, max_packed_tokens, device)
 
-    identity = _snapshot_identity(snapshot)
-    numerical_policy = "mxfp8-bf16attn" if quant == "mxfp8" else "bf16"
+    identity = _snapshot_identity(
+        snapshot,
+        quantization=quant,
+        native_dense_activations=config.native_dense_activations,
+    )
+    if quant == "mxfp8":
+        numerical_policy = (
+            "mxfp8-qact-bf16attn" if config.native_dense_activations else "mxfp8-bf16attn"
+        )
+    else:
+        numerical_policy = "bf16"
     activation_mode = "quantized" if (quant == "mxfp8" and config.native_dense_activations) else "auto"
 
     session = RecordedPreparationSession(
@@ -223,8 +239,7 @@ def prepare(
             activation_mode=activation_mode,
         )
 
-    transient_ctx = core_storage.transient() if core_storage is not None else torch.no_grad()
-    with phase(progress, "Autotune Qwen3-Embedding operators") as stage, transient_ctx:
+    with phase(progress, "Autotune Qwen3-Embedding operators") as stage, transient_storage_context(core_storage):
         session.tune(show_progress=progress is not None, console=stage.console)
     arena.release_preparation()
 

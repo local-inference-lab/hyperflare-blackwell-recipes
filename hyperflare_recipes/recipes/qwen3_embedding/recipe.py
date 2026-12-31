@@ -28,12 +28,18 @@ from .config import (
     PINNED_REVISION,
     QUANTIZATION_CHOICES,
     STORED_BYTES,
+    encode_buckets_for,
     matches_qwen3_embedding_config,
 )
 
-# Shared activation scratch + CUDA graph executables for 16 ENCODE buckets up to 16,384 packed tokens
-# (~0.75 GiB scratch + graph overhead; 1.5 GiB conservative planning allowance, zero KV pages, zero state rows).
-_GRAPH_BYTES = 3 << 29  # 1.5 GiB
+# Measured SM120 non-weight VRAM peak at default 16,384-token packed ENCODE capacity is ~4.52 GiB
+# (12,190 MiB total BF16 peak minus 7,670.9 MiB BF16 weights; 9,086 MiB MXFP8 peak minus 4,422.5 MiB
+# MXFP8 weights), covering EncodeScratch, b12x ScratchArena, graph-pool eager FP32 RMSNorm/RoPE
+# temporaries, and 16 captured CUDA graph executables. Budget 5.0 GiB baseline plus 192 KiB per
+# additional packed token beyond 16,384.
+_DEFAULT_PACKED_TOKENS = 16_384
+_EXTRA_PACKED_TOKEN_BYTES = 196_608  # 192 KiB/token (scratch + graph-pool FP32 temporaries)
+_GRAPH_BYTES = 5 << 30  # 5.0 GiB
 _STATELESS_RANKS = MappingProxyType({1: RankCosts(state_row_bytes=0, page_bytes=0, graph_bytes=_GRAPH_BYTES)})
 
 
@@ -55,8 +61,8 @@ class Qwen3EmbeddingParameters(RecipeParameters):
              " mxfp8 quantizes linear projections to blockscaled MXFP8 while retaining BF16 embeddings, norms, and causal attention",
         status_label=lambda v: "lossless BF16" if v == "bf16" else f"quantization {v.upper()}",
     )
-    max_sequence_tokens: int = param(
-        DEFAULT_CONTEXT,
+    max_sequence_tokens: int | None = param(
+        None,
         flag="--max-sequence-tokens",
         group="capacity and compression",
         metavar="TOKENS",
@@ -67,11 +73,17 @@ class Qwen3EmbeddingParameters(RecipeParameters):
         manifest_key="max_sequence_tokens",
         dict_key="max_sequence_tokens",
         scope=ParameterScope.DEPLOYMENT,
-        default_label=f"{DEFAULT_CONTEXT:,}",
-        help=f"maximum input sequence length in tokens (64..{MAX_POSITION_EMBEDDINGS:,}, multiple of 64)",
-        status_label=lambda v: f"max sequence {v:,}" if v != DEFAULT_CONTEXT else None,
+        default_label=f"{DEFAULT_CONTEXT:,} (capped to checkpoint)",
+        help=f"maximum input sequence length in tokens (64..{MAX_POSITION_EMBEDDINGS:,}, multiple of 64; defaults to min({DEFAULT_CONTEXT:,}, checkpoint max_position_embeddings))",
+        status_label=lambda v: f"max sequence {v:,}" if v is not None and v != DEFAULT_CONTEXT else None,
     )
     native_dense_activations: NativeDenseActivationsParameters = NativeDenseActivationsParameters()
+
+    def _checkpoint_max_pos(self, context: ParameterContext) -> int:
+        max_pos = MAX_POSITION_EMBEDDINGS
+        if context.checkpoint is not None and context.checkpoint.context is not None:
+            max_pos = min(max_pos, context.checkpoint.context)
+        return (max_pos // 64) * 64
 
     def validate(self, context: ParameterContext) -> None:
         if self.speculation is not None:
@@ -95,7 +107,7 @@ class Qwen3EmbeddingParameters(RecipeParameters):
                 f"--quantization for {context.alias} must be one of {', '.join(QUANTIZATION_CHOICES)};"
                 f" got {self.quantization!r}"
             )
-        if (
+        if self.max_sequence_tokens is not None and (
             type(self.max_sequence_tokens) is not int
             or not 64 <= self.max_sequence_tokens <= MAX_POSITION_EMBEDDINGS
             or self.max_sequence_tokens % 64 != 0
@@ -107,10 +119,10 @@ class Qwen3EmbeddingParameters(RecipeParameters):
         super().validate(context)
 
     def adjust_context(self, base_context: int, context: ParameterContext) -> int:
-        del base_context
-        max_pos = MAX_POSITION_EMBEDDINGS
-        if context.checkpoint is not None and context.checkpoint.context is not None:
-            max_pos = min(max_pos, context.checkpoint.context)
+        max_pos = self._checkpoint_max_pos(context)
+        if self.max_sequence_tokens is None:
+            default_target = base_context if type(base_context) is int and base_context >= 64 else DEFAULT_CONTEXT
+            return min(default_target, max_pos)
         if self.max_sequence_tokens > max_pos:
             raise UsageError(
                 f"--max-sequence-tokens {self.max_sequence_tokens:,} exceeds {context.alias} maximum"
@@ -135,11 +147,13 @@ class Qwen3EmbeddingParameters(RecipeParameters):
 
     def adjust_rank_costs(self, costs: RankCosts, context: ParameterContext) -> RankCosts:
         costs = super().adjust_rank_costs(costs, context)
-        if self.max_sequence_tokens <= 16384:
+        effective_ctx = self.adjust_context(DEFAULT_CONTEXT, context)
+        eff_conc = self.max_concurrency if type(self.max_concurrency) is int and self.max_concurrency >= 1 else DEFAULT_MAX_CONCURRENCY
+        max_packed = max(p for _, _, p in encode_buckets_for(effective_ctx, min(eff_conc, 64)))
+        if max_packed <= _DEFAULT_PACKED_TOKENS:
             return costs
-        # Sequences above 16,384 packed tokens grow the shared activation arena linearly (~60 KiB/token).
-        extra_tokens = self.max_sequence_tokens - 16384
-        extra_bytes = extra_tokens * 65_536
+        extra_tokens = max_packed - _DEFAULT_PACKED_TOKENS
+        extra_bytes = extra_tokens * _EXTRA_PACKED_TOKEN_BYTES
         return replace(costs, graph_bytes=costs.graph_bytes + extra_bytes)
 
 
@@ -165,7 +179,7 @@ def _inspect_replacement(metadata: Path, replacement: Checkpoint) -> Checkpoint 
         raise UsageError(
             f"Qwen3-Embedding checkpoint max_position_embeddings ({max_pos!r}) must be an integer >= 64"
         )
-    if type(max_pos) is int and max_pos < DEFAULT_CONTEXT:
+    if type(max_pos) is int and max_pos < MAX_POSITION_EMBEDDINGS:
         aligned = (max_pos // 64) * 64
         if aligned < 64:
             raise UsageError("Qwen3-Embedding max_position_embeddings must be at least 64")
