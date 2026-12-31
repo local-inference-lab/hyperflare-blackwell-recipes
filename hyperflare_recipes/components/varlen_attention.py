@@ -16,10 +16,13 @@ from ignition.preparation.tuning import declare, register_finalizer
 
 class PreparedVarlenAttention:
     def __init__(self, q, k, v, cu, out, *, session, workspace, name, window=None, sink=None, max_seqlen=None,
-                 math_mode="flash", softmax_scale=None):
+                 math_mode="flash", softmax_scale=None, causal=False):
+        if type(causal) is not bool:
+            raise TypeError("attention causal flag must be a bool")
         self.q, self.k, self.v, self.cu, self.out = q, k, v, cu, out
         self.workspace = workspace
         self.sink = sink
+        self.causal = causal
         self.max_seqlen = q.shape[0] if max_seqlen is None else max_seqlen
         self.softmax_scale = q.shape[-1] ** -0.5 if softmax_scale is None else softmax_scale
         if type(self.max_seqlen) is not int or not 0 < self.max_seqlen <= q.shape[0]:
@@ -28,7 +31,7 @@ class PreparedVarlenAttention:
             raise ValueError("attention softmax_scale must be a positive finite float")
         arithmetic = {} if math_mode == "flash" else {"math_mode": math_mode}
         self.plan = varlen.plan(q, k, v, cu, max_seqlen_q=self.max_seqlen, max_seqlen_k=self.max_seqlen,
-                               causal=False, window_size=window, attention_sink_bias=sink, **arithmetic)
+                               causal=self.causal, window_size=window, attention_sink_bias=sink, **arithmetic)
         arguments = {
             "out": out,
             "q": q,
@@ -38,7 +41,7 @@ class PreparedVarlenAttention:
             "max_seqlen_q": self.max_seqlen,
             "max_seqlen_k": self.max_seqlen,
             "softmax_scale": self.softmax_scale,
-            "causal": False,
+            "causal": self.causal,
             "attention_sink_bias": sink,
         }
 
