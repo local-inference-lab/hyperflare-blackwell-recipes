@@ -1688,3 +1688,12 @@ PreparedIsoIndexSelector component (`hyperflare_recipes/components/isoindex_inde
     `--force-moe-decode-a16`). Close once compiled replay, live `flare run`
     serving parity for both default W4A16 and `--force-moe-decode-a16`, and
     SM103 default W4A16 verification pass.
+
+[ ] Qualify `nemotron_decision` (`nemotron-3.5-decision-8b-bf16`,
+    `nemotron-3.5-decision-8b-nvfp4`) and `d3_decision` (`d3-mini`) on SM103
+    and SM121 GPUs (`qualify.disposable_replay`, `ignition export`, and live
+    `flare run` reference parity across `POST /v1/systemone` and
+    `POST /v1/decisions`). SM120 `disposable_replay` and `65,536`-context
+    exported-core serving parity are verified. Close once SM103 and SM121
+    export and serving runs pass reference parity and are recorded in
+    `docs/models/decision_models.md`.

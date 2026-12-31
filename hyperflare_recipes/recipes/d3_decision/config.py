@@ -15,10 +15,7 @@ from typing import Any
 
 from hyperflare_recipes.components.decision_encode import (
     BASE_ENCODE_BUCKETS_8K as _BASE_ENCODE_BUCKETS_8K,
-    decision_runtime_assets,
     encode_decision_buckets,
-    prepare_decision_frontend_settings,
-    prepare_decision_model_contract,
 )
 
 PINNED_REPOSITORY = "vllm-sr/d3-mini"
@@ -29,11 +26,8 @@ STORED_BYTES = 9_081_227_360
 # + 24 linear_attention layers * 225,847,680 + 8 full_attention layers * 214,969,344
 # + final norm (5,120) + FP32 readout.weight (255 * 2560 * 4 = 2,611,200) = 8,414,113,792 bytes.
 BF16_DEVICE_BYTES = 8_414_113_792
-# Online blockscaled MXFP8 device bytes (retaining BF16 embed_tokens, norms, conv1d, A_log, dt_bias,
-# 64-row in_proj_ba, and FP32 readout.weight):
-# 24 * ((12288*2560 + 2560*4096 + 18432*2560 + 2560*9216)*34//32 + 403,840)
-# + 8 * ((10240*2560 + 2560*4096 + 18432*2560 + 2560*9216)*34//32 + 11,264)
-# + 1,271,398,400 + 2,616,320 = 4,869,282,944 bytes.
+# Measured resident device weight allocation under online blockscaled MXFP8 (retaining BF16
+# embed_tokens, norms, conv1d, A_log, dt_bias, 64-row in_proj_ba, and FP32 readout.weight).
 MXFP8_DEVICE_BYTES = 4_869_282_944
 
 HIDDEN_SIZE = 2560
@@ -320,22 +314,3 @@ class D3DecisionConfig:
             token_ids=token_ids,
             synthesized_chat_template=synthesize_d3_chat_template(codes),
         )
-
-
-def prepare_frontend_settings(snapshot: Path) -> dict[str, Any]:
-    """Extract serialized Helios FrontendSettings for Jinja-rendered encode-only decision serving."""
-    return prepare_decision_frontend_settings(snapshot)
-
-
-def runtime_assets(snapshot: Path, cfg: D3DecisionConfig) -> dict[str, dict[str, str]]:
-    """Return verified ``tokenizer.json`` and synthesized ``chat_template`` asset descriptors."""
-    return decision_runtime_assets(snapshot, cfg.synthesized_chat_template)
-
-
-def prepare_model_contract(signatures: Mapping[str, Any], cfg: D3DecisionConfig) -> dict[str, Any]:
-    """Build the stateless zero-KV Helios ModelContract for vllm-sr/d3-mini SCORE_F32 [B, 255] graphs."""
-    return prepare_decision_model_contract(
-        signatures,
-        pad_token_id=cfg.pad_token_id,
-        vocab_size=cfg.vocab_size,
-    )

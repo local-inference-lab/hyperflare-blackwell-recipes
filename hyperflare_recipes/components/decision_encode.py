@@ -166,6 +166,32 @@ def prepare_decision_model_contract(
     )
 
 
+def build_cu_seqlens(
+    query_lengths: torch.Tensor,
+    live_rows: torch.Tensor,
+    *,
+    batch_cap: int,
+    seq_cap: int,
+    packed_cap: int,
+    out: torch.Tensor | None = None,
+) -> torch.Tensor:
+    """Populate ``int32[batch_cap + 1]`` cumulative sequence lengths with zero host-device sync."""
+    import torch
+
+    device = query_lengths.device
+    row_ids = torch.arange(batch_cap, device=device, dtype=torch.int32)
+    active = row_ids < live_rows.reshape(1).to(torch.int32)
+    clean_lengths = torch.where(active, query_lengths[:batch_cap].to(torch.int32), 0).clamp(
+        min=0, max=seq_cap
+    )
+    if out is None:
+        out = torch.empty((batch_cap + 1,), dtype=torch.int32, device=device)
+    out[0].zero_()
+    torch.cumsum(clean_lengths, dim=0, dtype=torch.int32, out=out[1 : batch_cap + 1])
+    out[1 : batch_cap + 1].clamp_(min=0, max=packed_cap)
+    return out
+
+
 def valid_encode_rows(
     cu_seqlens: torch.Tensor,
     query_lengths: torch.Tensor,

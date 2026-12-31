@@ -32,7 +32,7 @@ untrusted payloads cannot inject control tokens or option codes.
   `SCORE_F32` `[B, 256]` logits.
 - **Checkpoints and precision modes:**
   - `nemotron-3.5-decision-8b-bf16` (`nvidia/NVIDIA-Nemotron-3.5-Decision-8B-BF16`
-    @ `cb83b36347f5d5e018c25f9c4e5b27cf7c9eb864`): `--quantization checkpoint`
+    @ `cb83b363e8cbef0b2345a5f656eee0c5fc820146`): `--quantization checkpoint`
     preserves lossless BF16 weights (`18.38 GiB` stored at 8K default context);
     `--quantization mxfp8` quantizes linear projections online to blockscaled
     MXFP8 while retaining BF16 embeddings, norms, and readout rows.
@@ -48,8 +48,8 @@ untrusted payloads cannot inject control tokens or option codes.
 ## `d3_decision` (`d3-mini`)
 
 - **Backbone and readout:** 32-layer hybrid Qwen3.5-4B encoder (`vllm-sr/d3-mini`
-  @ `df99bf4caef409eb8f3e318cf79f2daebed0cc98`, `hidden_size=2560`,
-  `intermediate_size=9728`, zero-centered `Qwen3_5RMSNorm` with `eps=1e-6`,
+  @ `df99bf4ca4418bc6908ee68e9b7479af1f3b8800`, `hidden_size=2560`,
+  `intermediate_size=9216`, zero-centered `Qwen3_5RMSNorm` with `eps=1e-6`,
   omitting the unused `visual.*` tower) alternating 3 causal Gated-DeltaNet
   (`linear_attention`) layers with 1 noncausal full-attention (`full_attention`)
   layer (24 GDN layers with 16 key heads, 32 value heads, `head_dim=128`, causal

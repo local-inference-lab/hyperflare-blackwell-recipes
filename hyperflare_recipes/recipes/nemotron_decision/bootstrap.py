@@ -12,6 +12,11 @@ from pathlib import Path
 
 import torch
 
+from hyperflare_recipes.components.decision_encode import (
+    decision_runtime_assets,
+    prepare_decision_frontend_settings,
+    prepare_decision_model_contract,
+)
 from hyperflare_recipes.components.weights import transient_storage_context
 from ignition.components.capacity import MAX_CONCURRENCY, request_capacity
 from ignition.preparation.bootstrap import BasePreparationConfig
@@ -32,9 +37,6 @@ from .config import (
     QUANTIZATION_CHOICES,
     NemotronDecisionConfig,
     encode_buckets_for,
-    prepare_frontend_settings,
-    prepare_model_contract,
-    runtime_assets,
 )
 from .model import (
     EncodeIOBuffers,
@@ -304,9 +306,13 @@ def prepare(
     torch.cuda.synchronize(device)
     release_unused()
 
-    assets = runtime_assets(snapshot, cfg)
-    frontend = prepare_frontend_settings(snapshot)
-    model_contract = prepare_model_contract(signatures, cfg)
+    assets = decision_runtime_assets(snapshot, cfg.synthesized_chat_template)
+    frontend = prepare_decision_frontend_settings(snapshot)
+    model_contract = prepare_decision_model_contract(
+        signatures,
+        pad_token_id=cfg.pad_token_id,
+        vocab_size=cfg.vocab_size,
+    )
     resolved_model_id = served_model_name or (
         "nvidia/NVIDIA-Nemotron-3.5-Decision-8B-NVFP4"
         if cfg.has_checkpoint_quantization

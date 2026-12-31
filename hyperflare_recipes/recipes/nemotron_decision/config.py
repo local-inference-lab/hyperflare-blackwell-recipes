@@ -15,24 +15,21 @@ from typing import Any
 
 from hyperflare_recipes.components.decision_encode import (
     BASE_ENCODE_BUCKETS_8K as _BASE_ENCODE_BUCKETS_8K,
-    decision_runtime_assets,
     encode_decision_buckets,
-    prepare_decision_frontend_settings,
-    prepare_decision_model_contract,
 )
 
 BF16_REPOSITORY = "nvidia/NVIDIA-Nemotron-3.5-Decision-8B-BF16"
 BF16_REVISION = "cb83b363e8cbef0b2345a5f656eee0c5fc820146"
 BF16_STORED_BYTES = 16_979_143_792
-# Resident BF16 device bytes retaining only the 256 decision-code rows of lm_head:
+# Resident BF16 device bytes retaining only the 256 decision-code rows of lm_head in FP32:
 # embed_tokens (131072 * 4096 * 2 = 1,073,741,824)
 # + 34 layers * (((6144 + 4096 + 43008) * 4096 + 8192) * 2 = 436,224,000)
-# + final norm (8,192) + 256-row BF16 readout (256 * 4096 * 2 = 2,097,152) = 15,907,463,168 bytes.
-BF16_DEVICE_BYTES = 15_907_463_168
+# + final norm (8,192) + 256-row FP32 readout (256 * 4096 * 4 = 4,194,304) = 15,909,560,320 bytes.
+BF16_DEVICE_BYTES = 15_909_560_320
 # Online MXFP8 linear byte sum across all 34 layers (retain_scale_rows=True, all dims 128-aligned):
 # per layer: (6144*4096 + 4096*4096 + 28672*4096 + 4096*14336) * 34 // 32 = 231,735,296 bytes
-# 34 * (231,735,296 + 16,384) + 1,073,741,824 + 8,192 + 2,097,152 = 8,955,404,288 bytes.
-MXFP8_DEVICE_BYTES = 8_955_404_288
+# 34 * (231,735,296 + 16,384) + 1,073,741,824 + 8,192 + 4,194,304 = 8,957,501,440 bytes.
+MXFP8_DEVICE_BYTES = 8_957_501_440
 
 NVFP4_REPOSITORY = "nvidia/NVIDIA-Nemotron-3.5-Decision-8B-NVFP4"
 NVFP4_REVISION = "0fd7092f83574b762c23aef162fe79b1c651b368"
@@ -340,22 +337,3 @@ class NemotronDecisionConfig:
             synthesized_chat_template=synthesized,
             quantization=quant,
         )
-
-
-def prepare_frontend_settings(snapshot: Path) -> dict[str, Any]:
-    """Extract serialized Helios FrontendSettings for Jinja-rendered encode-only decision serving."""
-    return prepare_decision_frontend_settings(snapshot)
-
-
-def runtime_assets(snapshot: Path, cfg: NemotronDecisionConfig) -> dict[str, dict[str, str]]:
-    """Return verified ``tokenizer.json`` and synthesized ``chat_template`` asset descriptors."""
-    return decision_runtime_assets(snapshot, cfg.synthesized_chat_template)
-
-
-def prepare_model_contract(signatures: Mapping[str, Any], cfg: NemotronDecisionConfig) -> dict[str, Any]:
-    """Build the stateless zero-KV Helios ModelContract for Nemotron-3.5-Decision-8B SCORE_F32 graphs."""
-    return prepare_decision_model_contract(
-        signatures,
-        pad_token_id=cfg.pad_token_id,
-        vocab_size=cfg.vocab_size,
-    )

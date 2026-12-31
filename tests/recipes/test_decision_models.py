@@ -374,6 +374,31 @@ def test_decision_recipes_resolve_and_plan_across_96gb_and_32gb_tiers() -> None:
     )
     assert plan_d3_32.fits and plan_d3_32.weights_bytes == d3_cfg_mod.MXFP8_DEVICE_BYTES
 
+    # 65,536-token context planning across 96 GB and 32 GB SM120 tiers
+    plan_nem_65k_96 = planning.fit(
+        nem_bf16.recipe,
+        nem_bf16.checkpoint,
+        _gpu_96gb(),
+        parameters=replace(nem_bf16.recipe.parameters, max_sequence_tokens=65536),
+    )
+    assert plan_nem_65k_96.fits and plan_nem_65k_96.context == 65536
+
+    plan_nem_nvfp4_65k_32 = planning.fit(
+        nem_nvfp4.recipe,
+        nem_nvfp4.checkpoint,
+        _gpu_32gb(),
+        parameters=replace(nem_nvfp4.recipe.parameters, max_sequence_tokens=65536),
+    )
+    assert plan_nem_nvfp4_65k_32.fits and plan_nem_nvfp4_65k_32.context == 65536
+
+    plan_d3_mxfp8_65k_32 = planning.fit(
+        d3.recipe,
+        d3.checkpoint,
+        _gpu_32gb(),
+        parameters=replace(d3.recipe.parameters, quantization="mxfp8", max_sequence_tokens=65536),
+    )
+    assert plan_d3_mxfp8_65k_32.fits and plan_d3_mxfp8_65k_32.context == 65536
+
 
 def test_decision_parameter_validation_and_replacement_inspection(tmp_path: Path) -> None:
     nem_nvfp4 = resolve("nemotron-3.5-decision-8b-nvfp4")
@@ -503,9 +528,19 @@ def test_nemotron_synthesized_template_and_contract_match_reference_format(tmp_p
             output_bindings=(OutputReadback("scores_b1", rank_zero_only=True),),
         )
     }
-    contract = nem_cfg_mod.prepare_model_contract(sigs, cfg)
-    fe = nem_cfg_mod.prepare_frontend_settings(snap)
-    assets = nem_cfg_mod.runtime_assets(snap, cfg)
+    from hyperflare_recipes.components.decision_encode import (
+        decision_runtime_assets,
+        prepare_decision_frontend_settings,
+        prepare_decision_model_contract,
+    )
+
+    contract = prepare_decision_model_contract(
+        sigs,
+        pad_token_id=cfg.pad_token_id,
+        vocab_size=cfg.vocab_size,
+    )
+    fe = prepare_decision_frontend_settings(snap)
+    assets = decision_runtime_assets(snap, cfg.synthesized_chat_template)
     sc = encode_server_config(
         model_id="nvidia/NVIDIA-Nemotron-3.5-Decision-8B-BF16",
         identity="deadbeef",

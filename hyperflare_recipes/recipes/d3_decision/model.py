@@ -6,9 +6,8 @@
 
 from __future__ import annotations
 
-from dataclasses import dataclass
+from dataclasses import dataclass, fields
 from pathlib import Path
-from types import SimpleNamespace
 from typing import Any
 
 import torch
@@ -18,6 +17,7 @@ from hyperflare_recipes.components.decision_encode import (
     COMPLETION_RECORD_WORDS,
     STATUS_COMPLETED,
     EncodeIOBuffers,
+    build_cu_seqlens,
     publish_encode_completion,
     valid_encode_rows as _valid_encode_rows,
 )
@@ -510,11 +510,14 @@ def build_cu_seqlens_and_delta_metadata(
     row_ids = torch.arange(batch_cap, device=device, dtype=torch.int32)
     live = live_rows.reshape(1).to(torch.int32)
     active = row_ids < live
-    clean_lengths = torch.where(active, query_lengths[:batch_cap].to(torch.int32), 0).clamp(min=0, max=seq_cap)
-
-    cu_out[0].zero_()
-    torch.cumsum(clean_lengths, dim=0, dtype=torch.int32, out=cu_out[1 : batch_cap + 1])
-    cu_out[1 : batch_cap + 1].clamp_(min=0, max=packed_cap)
+    build_cu_seqlens(
+        query_lengths,
+        live_rows,
+        batch_cap=batch_cap,
+        seq_cap=seq_cap,
+        packed_cap=packed_cap,
+        out=cu_out[: batch_cap + 1],
+    )
 
     delta.query_start_loc[: batch_cap + 1].copy_(cu_out[: batch_cap + 1])
     if batch_cap < max_batch:
@@ -712,23 +715,15 @@ class EncodeScratch:
         ``export_zero_ranges`` so core load and ``disposable_replay`` sentinel fills never corrupt
         stateless recurrence invariants.
         """
-        gdn_tensors = [
-            getattr(self.gdn, name)
-            for name in (
-                "projected_qkvz",
-                "projected_ba",
-                "convolved_qkv",
-                "recurrence",
-                "gated",
-                "output",
-                "prefill_query",
-                "prefill_key",
-                "prefill_value",
-                "prefill_decay",
-                "prefill_beta",
-            )
-            if isinstance(getattr(self.gdn, name, None), torch.Tensor) and getattr(self.gdn, name).numel() > 0
-        ]
+        seen_storage: set[int] = set()
+        gdn_tensors: list[torch.Tensor] = []
+        for f in fields(self.gdn):
+            val = getattr(self.gdn, f.name)
+            if isinstance(val, torch.Tensor) and val.numel() > 0:
+                sptr = val.untyped_storage().data_ptr()
+                if sptr not in seen_storage:
+                    seen_storage.add(sptr)
+                    gdn_tensors.append(val)
         gdn_tensors.extend(self.gdn_mxfp8_pool.tensors)
         return [
             self.hidden,
