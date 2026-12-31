@@ -53,11 +53,18 @@ def recipes() -> tuple[Recipe, ...]:
     from .ovis_ocr3.recipe import RECIPE as ovis_ocr3
     from .nemotron_parse.recipe import RECIPE as nemotron_parse
     from .voxtral.recipe import RECIPE as voxtral
+    from .nemotron_retrieval.recipe import (
+        EMBED_1B_RECIPE as nemotron_embed_1b,
+        EMBED_8B_RECIPE as nemotron_embed_8b,
+        RERANK_1B_RECIPE as nemotron_rerank_1b,
+        RERANK_8B_RECIPE as nemotron_rerank_8b,
+    )
 
     return (qwen38, qwen38_dense, glm53, deepseek41, deepseek4, mimo_v2, kimi3, kimi31, step5,
             nemotron_h, minimax_m3, gemma4, muse_glimmer, muse_spark, inkling2_mini,
             inkling2, inkling2_parallax, ergo, qwen4_35b, ergo_parallax, mistral5, qwen35_dense, qwen35_9b, qwen35_08b,
-            dots_ocr, ovis_ocr3, nemotron_parse, glm54, ling33, voxtral)
+            dots_ocr, ovis_ocr3, nemotron_parse, glm54, ling33, voxtral,
+            nemotron_embed_1b, nemotron_rerank_1b, nemotron_embed_8b, nemotron_rerank_8b)
 
 
 def aliases() -> tuple[str, ...]:

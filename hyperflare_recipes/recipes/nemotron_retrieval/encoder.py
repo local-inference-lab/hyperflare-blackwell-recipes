@@ -1,0 +1,312 @@
+# SPDX-FileCopyrightText: Copyright (c) 2026 TechnoSmack
+# SPDX-License-Identifier: Apache-2.0
+
+"""Prepared bidirectional Ministral 3 NVFP4 text encoder (Embed & Rerank) with vision fusion."""
+
+from __future__ import annotations
+
+from dataclasses import dataclass
+import math
+
+import torch
+import torch.nn.functional as F
+
+from hyperflare_recipes.components.linear import prepare_projection
+from hyperflare_recipes.components.varlen_attention import PreparedVarlenAttention
+from ignition.preparation.persistent import persistent_empty
+
+from .config import NemotronRetrievalConfig
+from .vision import VisionFeatureArena, _apply_rotary_inplace, _rms_norm_into
+from .weights import NemotronRetrievalWeights
+
+
+def _build_ministral3_rope_and_scale(
+    cfg: NemotronRetrievalConfig,
+    max_seq_len: int,
+    device: torch.device,
+) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+    """Precompute [max_seq_len, head_dim] YaRN RoPE cos/sin and [max_seq_len] llama4 Q-scale."""
+    from transformers.models.ministral3.configuration_ministral3 import Ministral3Config
+    from transformers.modeling_rope_utils import ROPE_INIT_FUNCTIONS
+
+    rope_params = {
+        "rope_type": cfg.rope_type,
+        "rope_theta": cfg.rope_theta,
+        "factor": cfg.rope_factor,
+        "beta_fast": cfg.rope_beta_fast,
+        "beta_slow": cfg.rope_beta_slow,
+        "original_max_position_embeddings": cfg.rope_original_max_pos,
+        "apply_yarn_scaling": cfg.rope_apply_yarn_scaling,
+        "mscale": 1.0,
+        "mscale_all_dim": 1.0,
+    }
+    hf_cfg = Ministral3Config(
+        head_dim=cfg.head_dim,
+        hidden_size=cfg.hidden_size,
+        num_attention_heads=cfg.num_attention_heads,
+        num_key_value_heads=cfg.num_key_value_heads,
+        max_position_embeddings=max(max_seq_len, 262144),
+        rope_parameters=rope_params,
+    )
+    if cfg.rope_type in ROPE_INIT_FUNCTIONS:
+        inv_freq, attn_factor = ROPE_INIT_FUNCTIONS[cfg.rope_type](hf_cfg)
+    else:
+        inv_freq = 1.0 / (cfg.rope_theta ** (torch.arange(0, cfg.head_dim, 2, dtype=torch.float32) / cfg.head_dim))
+        attn_factor = 1.0
+    pos = torch.arange(max_seq_len, dtype=torch.float32)
+    freqs = torch.outer(pos, inv_freq.float())
+    emb = torch.cat([freqs, freqs], dim=-1)
+    cos_cpu = (emb.cos() * attn_factor).to(torch.bfloat16).contiguous()
+    sin_cpu = (emb.sin() * attn_factor).to(torch.bfloat16).contiguous()
+    cos = persistent_empty(cos_cpu.shape, dtype=cos_cpu.dtype, device=device)
+    cos.copy_(cos_cpu)
+    sin = persistent_empty(sin_cpu.shape, dtype=sin_cpu.dtype, device=device)
+    sin.copy_(sin_cpu)
+
+    # get_llama_4_attn_scale(pos, beta=0.1, orig_max=16384) = 1 + beta * log(1 + floor(pos / orig_max))
+    if cfg.llama_4_scaling_beta != 0.0 and cfg.rope_original_max_pos > 0:
+        q_scale = 1.0 + cfg.llama_4_scaling_beta * torch.log(
+            1.0 + torch.floor(pos / float(cfg.rope_original_max_pos))
+        )
+    else:
+        q_scale = torch.ones_like(pos)
+    q_scale_cpu = q_scale.to(torch.bfloat16).contiguous()
+    q_scale_t = persistent_empty(q_scale_cpu.shape, dtype=q_scale_cpu.dtype, device=device)
+    q_scale_t.copy_(q_scale_cpu)
+    return cos, sin, q_scale_t
+
+
+@dataclass
+class EncodeIOBuffers:
+    """Fixed persistent input/output GPU buffers shared across all ENCODE graph buckets."""
+
+    token_ids: torch.Tensor  # [MAX_PACKED_TOKENS] int32
+    position_ids: torch.Tensor  # [MAX_PACKED_TOKENS] int32
+    query_lengths: torch.Tensor  # [MAX_BATCH] int32
+    row_generations: torch.Tensor  # [MAX_BATCH] int64
+    live_rows: torch.Tensor  # [1] int32
+    frame_index: torch.Tensor  # [1] int32
+    submission_sequence: torch.Tensor  # [1] int64
+    completion_records: torch.Tensor  # [2, max_active, 17] int64
+    bucket_outputs: dict[int, torch.Tensor]  # batch_cap -> [batch_cap, out_dim] f32
+    max_active: int
+
+
+class PreparedNemotronTextEncoder:
+    """Prepared CUDA-graph-capturable bidirectional Ministral 3 NVFP4 encoder with vision fusion."""
+
+    def __init__(
+        self,
+        cfg: NemotronRetrievalConfig,
+        weights: NemotronRetrievalWeights,
+        io: EncodeIOBuffers,
+        vision_arena: VisionFeatureArena,
+        *,
+        buckets: tuple[tuple[int, int, int], ...],
+        device: torch.device,
+        session,
+        workspace,
+    ) -> None:
+        self.cfg = cfg
+        self.weights = weights
+        self.io = io
+        self.vision_arena = vision_arena
+        self.device = device
+
+        max_seq = max(seq_cap for _, _, seq_cap in buckets)
+        self.rope_cos, self.rope_sin, self.q_scale = _build_ministral3_rope_and_scale(
+            cfg, max_seq, device
+        )
+
+        # Shared activation scratch sized for the largest packed token bucket
+        max_tokens = max(p for p, _, _ in buckets)
+        max_batch = max(b for _, b, _ in buckets)
+        h = cfg.hidden_size
+        inter = cfg.intermediate_size
+        nh = cfg.num_attention_heads
+        nkv = cfg.num_key_value_heads
+        hd = cfg.head_dim
+
+        self._hidden_buf = torch.empty((max_tokens, h), dtype=torch.bfloat16, device=device)
+        self._norm_buf = torch.empty((max_tokens, h), dtype=torch.bfloat16, device=device)
+        self._q_buf = torch.empty((max_tokens, nh * hd), dtype=torch.bfloat16, device=device)
+        self._k_buf = torch.empty((max_tokens, nkv * hd), dtype=torch.bfloat16, device=device)
+        self._v_buf = torch.empty((max_tokens, nkv * hd), dtype=torch.bfloat16, device=device)
+        self._attn_out = torch.empty((max_tokens, nh, hd), dtype=torch.bfloat16, device=device)
+        self._o_buf = torch.empty((max_tokens, h), dtype=torch.bfloat16, device=device)
+        self._gate_buf = torch.empty((max_tokens, inter), dtype=torch.bfloat16, device=device)
+        self._up_buf = torch.empty((max_tokens, inter), dtype=torch.bfloat16, device=device)
+        self._down_buf = torch.empty((max_tokens, h), dtype=torch.bfloat16, device=device)
+        self._cu_seqlens = torch.zeros((max_batch + 1,), dtype=torch.int32, device=device)
+        self._frame_ids = torch.arange(2, device=device, dtype=torch.long)
+        self._rec_row_arange = torch.arange(io.completion_records.shape[1], device=device, dtype=torch.int32)
+        self._rec_template = torch.tensor(
+            [0, 0, 0, 0, -1, 2, 0, 0, 0, 0, 0, 0, -1, -1, 0, 1, -1],
+            dtype=torch.int64,
+            device=device,
+        )
+        self._col_gen = torch.tensor([i == 0 for i in range(17)], dtype=torch.bool, device=device)
+        self._col_seq = torch.tensor([i == 1 for i in range(17)], dtype=torch.bool, device=device)
+        self._col_cons = torch.tensor([i == 2 for i in range(17)], dtype=torch.bool, device=device)
+
+        self._bucket_ops: dict[tuple[int, int, int], tuple] = {}
+        for token_cap, batch_cap, seq_cap in buckets:
+            t_cap = min(seq_cap, token_cap, cfg.max_seq_len)
+            norm_s = self._norm_buf[:token_cap]
+            q_s = self._q_buf[:token_cap]
+            k_s = self._k_buf[:token_cap]
+            v_s = self._v_buf[:token_cap]
+            attn_s = self._attn_out[:token_cap]
+            o_s = self._o_buf[:token_cap]
+            gate_s = self._gate_buf[:token_cap]
+            up_s = self._up_buf[:token_cap]
+            down_s = self._down_buf[:token_cap]
+            cu_s = self._cu_seqlens[: batch_cap + 1]
+
+            attn_op = PreparedVarlenAttention(
+                q_s.view(token_cap, nh, hd),
+                k_s.view(token_cap, nkv, hd),
+                v_s.view(token_cap, nkv, hd),
+                cu_s,
+                attn_s,
+                session=session,
+                workspace=workspace,
+                name=f"enc_p{token_cap}_b{batch_cap}.attn",
+                max_seqlen=t_cap,
+            )
+
+            layer_ops = []
+            for idx, lw in enumerate(weights.layers):
+                prefix = f"enc_p{token_cap}_b{batch_cap}.l{idx}"
+                q_op = prepare_projection(norm_s, lw.q_proj, q_s, session=session, name=f"{prefix}.q", workspace=workspace)
+                k_op = prepare_projection(norm_s, lw.k_proj, k_s, session=session, name=f"{prefix}.k", workspace=workspace)
+                v_op = prepare_projection(norm_s, lw.v_proj, v_s, session=session, name=f"{prefix}.v", workspace=workspace)
+                o_op = prepare_projection(attn_s.view(token_cap, nh * hd), lw.o_proj, o_s, session=session, name=f"{prefix}.o", workspace=workspace)
+                gate_op = prepare_projection(norm_s, lw.gate_proj, gate_s, session=session, name=f"{prefix}.gate", workspace=workspace)
+                up_op = prepare_projection(norm_s, lw.up_proj, up_s, session=session, name=f"{prefix}.up", workspace=workspace)
+                down_op = prepare_projection(gate_s, lw.down_proj, down_s, session=session, name=f"{prefix}.down", workspace=workspace)
+                layer_ops.append((q_op, k_op, v_op, o_op, gate_op, up_op, down_op))
+
+            self._bucket_ops[(token_cap, batch_cap, t_cap)] = (attn_op, layer_ops)
+
+    def forward_bucket(self, token_cap: int, batch_cap: int, seq_cap: int) -> None:
+        cfg = self.cfg
+        w = self.weights
+        io = self.io
+        nh = cfg.num_attention_heads
+        nkv = cfg.num_key_value_heads
+        hd = cfg.head_dim
+        h = cfg.hidden_size
+
+        attn_op, layer_ops = self._bucket_ops[(token_cap, batch_cap, seq_cap)]
+
+        # 1. Build cu_seqlens[0..batch_cap+1] from live_rows and query_lengths
+        row_idx = torch.arange(batch_cap, device=self.device, dtype=torch.int32)
+        active_row = row_idx < io.live_rows
+        lengths = torch.where(active_row, io.query_lengths[:batch_cap], 0)
+        cu = self._cu_seqlens[: batch_cap + 1]
+        cu[:1].zero_()
+        cu[1:].copy_(torch.cumsum(lengths, dim=0, dtype=torch.int32))
+        total_live = cu[batch_cap : batch_cap + 1]
+
+        # 2. Embed tokens & fuse projected vision features at [IMG] token positions
+        tok_ids = io.token_ids[:token_cap].long().clamp(0, cfg.vocab_size - 1)
+        hidden = self._hidden_buf[:token_cap]
+        hidden.copy_(F.embedding(tok_ids, w.embed_tokens))  # [token_cap, H] bf16
+
+        # Map each packed token index to its row index [0..batch_cap-1]
+        tok_pos_global = torch.arange(token_cap, device=self.device, dtype=torch.int32)
+        # token belongs to row r iff cu[r] <= t < cu[r+1]
+        row_of_tok = (tok_pos_global[:, None] >= cu[1:][None, :]).sum(dim=1).clamp(0, batch_cap - 1)
+        tok_live = tok_pos_global < total_live
+
+        # Per-row image feature index via cumsum of (tok_ids == image_token_id)
+        is_img = (tok_ids == cfg.image_token_id) & tok_live
+        img_cumsum = torch.cumsum(is_img.to(torch.int32), dim=0)
+        cu_starts = cu[:batch_cap].long()
+        prev_idx = (cu_starts - 1).clamp(0, token_cap - 1)
+        row_img_base = torch.where(cu_starts > 0, img_cumsum[prev_idx], 0)
+        local_img_idx = (img_cumsum - 1 - row_img_base[row_of_tok]).clamp(
+            0, self.vision_arena.arena.shape[1] - 1
+        ).long()
+        vis_feats = self.vision_arena.arena[row_of_tok.long(), local_img_idx]
+        hidden.copy_(torch.where(is_img[:, None], vis_feats, hidden))
+
+        # 3. RoPE cos/sin and llama4 query scale lookup from prompt_positions
+        pos = io.position_ids[:token_cap].long().clamp(0, self.rope_cos.shape[0] - 1)
+        cos = self.rope_cos[pos].unsqueeze(1)  # [token_cap, 1, hd]
+        sin = self.rope_sin[pos].unsqueeze(1)
+        q_scale = self.q_scale[pos].view(token_cap, 1, 1)
+
+        norm_s = self._norm_buf[:token_cap]
+        q_s = self._q_buf[:token_cap]
+        k_s = self._k_buf[:token_cap]
+        v_s = self._v_buf[:token_cap]
+        attn_s = self._attn_out[:token_cap]
+        o_s = self._o_buf[:token_cap]
+        gate_s = self._gate_buf[:token_cap]
+        up_s = self._up_buf[:token_cap]
+        down_s = self._down_buf[:token_cap]
+
+        # 4. Bidirectional Ministral 3 transformer layers (in-place to minimize CUDA graph pool)
+        for lw, (q_op, k_op, v_op, o_op, gate_op, up_op, down_op) in zip(w.layers, layer_ops, strict=True):
+            _rms_norm_into(hidden, lw.input_layernorm, cfg.rms_norm_eps, norm_s)
+            q_op(norm_s)
+            k_op(norm_s)
+            v_op(norm_s)
+            # Reuse attn_s as scratch for in-place RoPE on Q and K before attn_op writes attn_s
+            _apply_rotary_inplace(q_s.view(token_cap, nh, hd), cos, sin, attn_s)
+            q_s.view(token_cap, nh, hd).mul_(q_scale)
+            _apply_rotary_inplace(k_s.view(token_cap, nkv, hd), cos, sin, attn_s[:, :nkv, :])
+            attn_op()
+            o_op(attn_s.view(token_cap, nh * hd))
+            hidden.add_(o_s)
+
+            _rms_norm_into(hidden, lw.post_attention_layernorm, cfg.rms_norm_eps, norm_s)
+            gate_op(norm_s)
+            up_op(norm_s)
+            F.silu(gate_s, inplace=True)
+            gate_s.mul_(up_s)
+            down_op(gate_s)
+            hidden.add_(down_s)
+
+        # 5. Final RMSNorm into norm_s
+        _rms_norm_into(hidden, w.norm, cfg.rms_norm_eps, norm_s)
+
+        # 6. Mean pooling per row in FP32
+        hidden_f32 = torch.where(tok_live[:, None], norm_s.float(), 0.0)
+        pooled = torch.zeros((batch_cap, h), dtype=torch.float32, device=self.device)
+        pooled.index_add_(0, row_of_tok.long(), hidden_f32)
+        denom = lengths.float().clamp(min=1.0).unsqueeze(1)
+        pooled = pooled / denom
+
+        out_buf = io.bucket_outputs[batch_cap]
+        if cfg.mode == "embed":
+            norm = pooled.norm(p=2, dim=-1, keepdim=True).clamp(min=1e-12)
+            out_buf.copy_(pooled / norm)
+        else:
+            # Rerank: raw FP32 relevance logit = pooled @ score.T
+            logits = F.linear(pooled, w.score.float())  # [batch_cap, 1]
+            out_buf.copy_(logits)
+
+        # 7. Publish CompletionRecord for each active row (100% GPU-only, CUDA-graph safe)
+        frame = io.frame_index.long() & 1
+        max_active = io.completion_records.shape[1]
+        pad_rows = max_active - batch_cap
+        if pad_rows > 0:
+            full_active = F.pad(active_row, (0, pad_rows), value=False)
+            full_gen = F.pad(io.row_generations[:batch_cap], (0, pad_rows), value=0)
+            full_len = F.pad(lengths.to(torch.int64), (0, pad_rows), value=0)
+        else:
+            full_active = active_row
+            full_gen = io.row_generations[:batch_cap]
+            full_len = lengths.to(torch.int64)
+        base = self._rec_template.unsqueeze(0).expand(max_active, 17)
+        rows = torch.where(self._col_gen.unsqueeze(0), full_gen.unsqueeze(1), base)
+        rows = torch.where(self._col_seq.unsqueeze(0), io.submission_sequence.view(1, 1), rows)
+        rows = torch.where(self._col_cons.unsqueeze(0), full_len.unsqueeze(1), rows)
+        frame_rows = torch.where(full_active.unsqueeze(1), rows, 0)
+        is_target_frame = (self._frame_ids == frame).view(2, 1, 1)
+        io.completion_records.copy_(
+            torch.where(is_target_frame, frame_rows.unsqueeze(0), io.completion_records)
+        )
