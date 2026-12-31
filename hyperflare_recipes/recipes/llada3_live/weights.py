@@ -202,6 +202,18 @@ class LLaDA3LiveWeights:
             raise FileNotFoundError(f"Missing Thinker safetensors file at {st_path}")
 
         use_mxfp8 = quantization == "mxfp8"
+        if use_mxfp8 and config.num_experts > 0:
+            if (
+                (config.num_experts & (config.num_experts - 1)) != 0
+                or config.hidden_size % 128 != 0
+                or config.moe_intermediate_size % 128 != 0
+            ):
+                raise ValueError(
+                    "LLaDA3.0-Live --quantization mxfp8 requires power-of-two num_experts "
+                    "and 128-aligned hidden_size and moe_intermediate_size; got "
+                    f"num_experts={config.num_experts}, hidden_size={config.hidden_size}, "
+                    f"moe_intermediate_size={config.moe_intermediate_size}"
+                )
         before = allocated_tensor_bytes(device)
 
         with phase(progress, f"Load LLaDA3.0-Live Thinker weights ({quantization.upper()})"):
@@ -299,13 +311,18 @@ class LLaDA3LiveWeights:
                 hidden = config.hidden_size
                 moe_inter = config.moe_intermediate_size
                 num_experts = config.num_experts
-                mxfp8_experts_supported = (
-                    use_mxfp8
-                    and num_experts > 0
-                    and (num_experts & (num_experts - 1)) == 0
-                    and hidden % 128 == 0
-                    and moe_inter % 128 == 0
-                )
+                if use_mxfp8 and num_experts > 0:
+                    if (
+                        (num_experts & (num_experts - 1)) != 0
+                        or hidden % 128 != 0
+                        or moe_inter % 128 != 0
+                    ):
+                        raise ValueError(
+                            "LLaDA3.0-Live --quantization mxfp8 requires power-of-two num_experts "
+                            "and 128-aligned hidden_size and moe_intermediate_size; got "
+                            f"num_experts={num_experts}, hidden_size={hidden}, moe_intermediate_size={moe_inter}"
+                        )
+                mxfp8_experts_supported = use_mxfp8 and num_experts > 0
 
                 layers: list[LLaDA3LiveLayerWeights] = []
                 for idx, kind in enumerate(config.layer_types):

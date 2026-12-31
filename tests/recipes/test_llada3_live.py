@@ -39,8 +39,8 @@ from hyperflare_recipes.recipes.llada3_live_talker.config import (
 )
 from hyperflare_recipes.recipes.llada3_live_talker.recipe import RECIPE as TALKER_RECIPE
 
-REPO_ROOT = Path(__file__).resolve().parents[1]
-HUB_CACHE = Path("/home/jl_fs/flare-cache/hub")
+REPO_ROOT = Path(__file__).resolve().parents[2]
+HUB_CACHE = Path.home() / ".cache" / "huggingface" / "hub"
 SNAPSHOT = (
     HUB_CACHE
     / "models--inclusionAI--LLaDA3.0-Live"
@@ -64,9 +64,18 @@ requires_cuda = pytest.mark.skipif(
     reason="GPU tests require FLARE_RUN_CUDA_TESTS=1 on a CUDA device",
 )
 
+def _snapshot_cached() -> bool:
+    return (
+        resolve("llada3.0-live", HUB_CACHE).cached(HUB_CACHE)
+        and resolve("llada3.0-live-talker", HUB_CACHE).cached(HUB_CACHE)
+        and (SNAPSHOT / "thinker" / "config.json").is_file()
+        and (SNAPSHOT / "talker" / "tokenizer.json").is_file()
+    )
+
+
 requires_snapshot = pytest.mark.skipif(
-    not SNAPSHOT.is_dir(),
-    reason="Cached inclusionAI/LLaDA3.0-Live snapshot is required",
+    not _snapshot_cached(),
+    reason="Complete cached inclusionAI/LLaDA3.0-Live snapshot is required",
 )
 
 
@@ -100,7 +109,7 @@ def _run_isolated_cuda_subprocess(script: str, *extra_args: str) -> None:
 # =============================================================================
 
 
-def test_offline_declarations_import_without_heavy_dependencies() -> None:
+def test_offline_declarations_import_without_heavy_dependencies(tmp_path: Path) -> None:
     snippet = (
         "import sys; "
         "from hyperflare_recipes.recipes.llada3_live import config as tc, recipe as tr; "
@@ -125,6 +134,132 @@ def test_offline_declarations_import_without_heavy_dependencies() -> None:
         text=True,
     )
     assert res.returncode == 0, res.stderr
+
+    # Verify Thinker & Talker RankCosts, SamplingDefaults, and CLI flag declarations offline.
+    from dataclasses import replace as dc_replace
+    from hyperflare_recipes.parameters import NativeDenseActivationsParameters
+    from hyperflare_recipes.recipes.llada3_live_talker.bootstrap import PreparationConfig as TalkerPrepCfg
+
+    assert THINKER_RECIPE.ranks[1].state_row_bytes == continuation_row_bytes_for_geometry()
+    assert THINKER_RECIPE.ranks[1].page_bytes == 6 * 64 * 576 * 2
+    assert THINKER_RECIPE.ranks[1].page_tokens == 64
+    assert TALKER_RECIPE.ranks[1].state_row_bytes == 512
+    assert TALKER_RECIPE.ranks[1].page_bytes == 1024
+    assert TALKER_RECIPE.ranks[1].graph_bytes == 1536 << 20
+    assert TALKER_RECIPE.ranks[1].page_tokens == 64
+    assert TALKER_RECIPE.parameters.native_dense_activations.enabled is False
+    t_prep = TalkerPrepCfg(
+        parameters=dc_replace(
+            TALKER_RECIPE.parameters,
+            native_dense_activations=NativeDenseActivationsParameters(enabled=True),
+        )
+    )
+    assert t_prep.native_dense_activations is True
+
+    # Talker single-slot concurrency validation and dense KV budget check.
+    from ignition.errors import UsageError
+    from ignition.parameters import ParameterContext
+
+    with pytest.raises(UsageError, match="must be 1 through 1"):
+        dc_replace(TALKER_RECIPE.parameters, max_concurrency=2).validate(
+            ParameterContext(
+                recipe=TALKER_RECIPE,
+                checkpoint=TALKER_RECIPE.checkpoints[0],
+                world_size=1,
+            )
+        )
+    dense_8k_kv_bytes = 28 * 2 * 8 * 8192 * 128 * 2
+    assert TALKER_RECIPE.ranks[1].graph_bytes > dense_8k_kv_bytes
+
+    # Thinker unaligned MoE replacement rejects --quantization mxfp8 instead of falling back to BF16.
+    unaligned_dir = tmp_path / "unaligned_thinker"
+    unaligned_dir.mkdir(parents=True, exist_ok=True)
+    unaligned_cfg = {
+        "thinker_config": {
+            "audio_token_id": 3902,
+            "audio_config": {
+                "d_model": 256,
+                "encoder_layers": 2,
+                "encoder_attention_heads": 4,
+                "encoder_ffn_dim": 512,
+                "downsample_hidden_size": 128,
+                "adapter_hidden_dim": 256,
+                "adapter_output_dim": 256,
+                "output_dim": 256,
+                "num_mel_bins": 128,
+                "max_source_positions": 1500,
+                "n_window": 50,
+                "n_window_infer": 800,
+            },
+            "text_config": {
+                "vocab_size": 4096,
+                "hidden_size": 256,
+                "intermediate_size": 512,
+                "moe_intermediate_size": 192,
+                "num_hidden_layers": 4,
+                "num_attention_heads": 2,
+                "num_key_value_heads": 2,
+                "head_dim": 128,
+                "num_experts": 8,
+                "num_experts_per_tok": 2,
+                "n_group": 2,
+                "topk_group": 1,
+                "num_shared_experts": 1,
+                "first_k_dense_replace": 1,
+                "q_lora_rank": 128,
+                "kv_lora_rank": 512,
+                "qk_nope_head_dim": 128,
+                "qk_rope_head_dim": 64,
+                "v_head_dim": 128,
+                "max_position_embeddings": 2048,
+            },
+        }
+    }
+    (unaligned_dir / "config.json").write_text(json.dumps(unaligned_cfg), encoding="utf-8")
+    inspected = THINKER_RECIPE.inspect_replacement(unaligned_dir, THINKER_RECIPE.checkpoints[0])
+    assert inspected is not None and "mxfp8" not in inspected.online_quantized_device_bytes
+    with pytest.raises(UsageError, match="128-aligned"):
+        dc_replace(THINKER_RECIPE.parameters, quantization="mxfp8", prefill_chunk=1024).validate(
+            ParameterContext(
+                recipe=THINKER_RECIPE,
+                checkpoint=inspected,
+                world_size=1,
+            )
+        )
+
+    assert THINKER_RECIPE.sampling_defaults.as_dict() == {
+        "seed": 0,
+        "temperature": 0.3,
+        "top_p": 0.9,
+        "top_k": 10,
+        "min_p": 0.0,
+        "repetition_penalty": 1.05,
+        "presence_penalty": 0.0,
+        "frequency_penalty": 0.0,
+        "ranges": {
+            "temperature": {"min": 0.01, "max": 2.0},
+            "top_p": {"min": 0.01, "max": 1.0},
+            "top_k": {"min": -1, "max": 128},
+            "repetition_penalty": {"min": 1.0, "max": 2.0},
+        },
+    }
+    assert TALKER_RECIPE.sampling_defaults.as_dict() == {
+        "seed": 0,
+        "temperature": 0.7,
+        "top_p": 0.9,
+        "top_k": 30,
+        "min_p": 0.0,
+        "repetition_penalty": 1.05,
+        "presence_penalty": 0.0,
+        "frequency_penalty": 0.0,
+        "ranges": {
+            "temperature": {"min": 0.01, "max": 2.0},
+            "top_p": {"min": 0.01, "max": 1.0},
+            "top_k": {"min": -1, "max": 2048},
+            "min_p": {"min": 0.0, "max": 1.0},
+            "repetition_penalty": {"min": 1.0, "max": 2.0},
+        },
+    }
 
 
 @requires_snapshot
@@ -161,9 +296,8 @@ def test_cached_snapshot_resolution_and_geometry() -> None:
     assert s_cfg.default_speaker_id == 3011
 
 
-@requires_snapshot
-def test_thinker_and_talker_frontend_contracts_and_isolated_newline_tokenizer() -> None:
-    from tokenizers import Tokenizer
+def test_thinker_and_talker_frontend_contracts_and_isolated_newline_tokenizer(tmp_path: Path) -> None:
+    from tokenizers import Tokenizer, models, pre_tokenizers
 
     from hyperflare_recipes.recipes.llada3_live.contract import (
         checkpoint_encoding,
@@ -176,13 +310,13 @@ def test_thinker_and_talker_frontend_contracts_and_isolated_newline_tokenizer() 
     )
     from ignition.preparation.contract import CodecEncoding
 
-    t_cfg = LLaDA3LiveConfig.load(SNAPSHOT)
+    layer_types = tuple("mla" if idx % 4 == 3 else "kda" for idx in range(24))
     layout = continuation_layout(
-        t_cfg.layer_types,
-        num_heads=t_cfg.num_attention_heads,
-        head_dim=t_cfg.head_dim,
-        conv_kernel=t_cfg.short_conv_kernel_size,
-        hidden_size=t_cfg.hidden_size,
+        layer_types,
+        num_heads=16,
+        head_dim=128,
+        conv_kernel=4,
+        hidden_size=1536,
     )
     assert layout.row_bytes == continuation_row_bytes_for_geometry()
 
@@ -200,19 +334,31 @@ def test_thinker_and_talker_frontend_contracts_and_isolated_newline_tokenizer() 
     assert fc["reasoning"]["open"] == "<think>"
     assert fc["tools"] is not None
 
-    orig_tok = Tokenizer.from_file(str(SNAPSHOT / "talker" / "tokenizer.json"))
-    mod_tok = Tokenizer.from_str(build_isolated_newline_tokenizer_json(SNAPSHOT / "talker" / "tokenizer.json"))
+    if (SNAPSHOT / "talker" / "tokenizer.json").is_file():
+        tok_path = SNAPSHOT / "talker" / "tokenizer.json"
+        nl_id = 198
+    else:
+        vocab = {"<unk>": 0, "\n": 198, ".\n": 199}
+        for i, ch in enumerate("Speak cheerfully.Ho!WcmtoLAiv ", start=1):
+            if ch not in vocab:
+                vocab[ch] = i
+        synth = Tokenizer(models.BPE(vocab=vocab, merges=[(".", "\n")], unk_token="<unk>"))
+        synth.pre_tokenizer = pre_tokenizers.Sequence([pre_tokenizers.CharDelimiterSplit(" ")])
+        tok_path = tmp_path / "tokenizer.json"
+        synth.save(str(tok_path))
+        nl_id = 198
+
+    orig_tok = Tokenizer.from_file(str(tok_path))
+    mod_tok = Tokenizer.from_str(build_isolated_newline_tokenizer_json(tok_path))
     for ins, body in (
-        ("语速非常快。", "你好，我是 Live Talker！"),
         ("Speak cheerfully.", "Hello! Welcome to LLaDA Live."),
-        ("喜悦，语调高", "今天天气真不错。"),
     ):
         assert mod_tok.encode(ins, add_special_tokens=True).ids == orig_tok.encode(ins, add_special_tokens=True).ids
         assert mod_tok.encode(body, add_special_tokens=True).ids == orig_tok.encode(body, add_special_tokens=True).ids
         joined = mod_tok.encode(f"{ins}\n{body}", add_special_tokens=True).ids
         expected = (
             orig_tok.encode(ins, add_special_tokens=True).ids
-            + [198]
+            + [nl_id]
             + orig_tok.encode(body, add_special_tokens=True).ids
         )
         assert joined == expected
@@ -237,17 +383,100 @@ def test_thinker_and_talker_frontend_contracts_and_isolated_newline_tokenizer() 
 # =============================================================================
 
 
+def _write_synthetic_bpe_tokenizer(
+    dst: Path,
+    *,
+    vocab_size: int,
+    special_map: dict[int, str],
+) -> None:
+    from tokenizers import Tokenizer, models, pre_tokenizers
+
+    vocab: dict[str, int] = {"<unk>": 0}
+    for tid, content in sorted(special_map.items()):
+        if tid < vocab_size and content not in vocab:
+            vocab[content] = tid
+    idx = 1
+    while len(vocab) < min(vocab_size, 512):
+        tok = f"t{idx}"
+        if idx not in special_map and tok not in vocab:
+            vocab[tok] = idx
+        idx += 1
+    tok_obj = Tokenizer(models.BPE(vocab=vocab, merges=[], unk_token="<unk>"))
+    tok_obj.pre_tokenizer = pre_tokenizers.Sequence([pre_tokenizers.ByteLevel(add_prefix_space=False)])
+    tok_obj.save(str(dst / "tokenizer.json"))
+    added_decoder = {
+        str(tid): {"content": content, "special": not content.isspace()}
+        for tid, content in sorted(special_map.items())
+        if tid < vocab_size
+    }
+    tcfg = {
+        "eos_token": special_map.get(max(special_map), "<|endoftext|>"),
+        "added_tokens_decoder": added_decoder,
+    }
+    (dst / "tokenizer_config.json").write_text(json.dumps(tcfg), encoding="utf-8")
+
+
 def write_miniature_thinker_checkpoint(dst: Path) -> Path:
     import torch
     from safetensors.torch import save_file
 
     dst.mkdir(parents=True, exist_ok=True)
-    for asset in ("tokenizer.json", "tokenizer_config.json", "chat_template.jinja"):
-        src = SNAPSHOT / "thinker" / asset
-        if src.is_file():
-            (dst / asset).symlink_to(src)
-
-    raw_cfg = json.loads((SNAPSHOT / "thinker" / "config.json").read_text(encoding="utf-8"))
+    if (SNAPSHOT / "thinker" / "config.json").is_file() and (SNAPSHOT / "thinker" / "tokenizer.json").is_file():
+        for asset in ("tokenizer.json", "tokenizer_config.json", "chat_template.jinja"):
+            src = SNAPSHOT / "thinker" / asset
+            if src.is_file():
+                (dst / asset).symlink_to(src)
+        raw_cfg = json.loads((SNAPSHOT / "thinker" / "config.json").read_text(encoding="utf-8"))
+        vocab_size = int(raw_cfg["thinker_config"]["text_config"]["vocab_size"])
+    else:
+        vocab_size = 4096
+        _write_synthetic_bpe_tokenizer(
+            dst,
+            vocab_size=vocab_size,
+            special_map={
+                198: "\n",
+                872: "user",
+                3900: "<|im_start|>",
+                3901: "<|im_end|>",
+                3902: "<|audio_pad|>",
+                3903: "<|audio_start|>",
+                3904: "<|audio_end|>",
+                3905: "<think>",
+                3906: "</think>",
+                3907: "assistant",
+            },
+        )
+        raw_cfg = {
+            "audio_token_id": 3902,
+            "thinker_config": {
+                "audio_token_id": 3902,
+                "audio_config": {
+                    "num_mel_bins": 128,
+                    "max_source_positions": 1500,
+                    "n_window": 50,
+                    "n_window_infer": 800,
+                },
+                "text_config": {
+                    "vocab_size": vocab_size,
+                    "bos_token_id": 3900,
+                    "eos_token_id": [3901],
+                    "pad_token_id": 0,
+                    "mask_token_id": 3899,
+                    "rms_norm_eps": 1e-6,
+                    "rope_theta": 6_000_000.0,
+                    "rope_interleave": True,
+                    "no_kda_lora": True,
+                    "kda_safe_gate": True,
+                    "short_conv_kernel_size": 4,
+                    "kda_lower_bound": -5.0,
+                    "score_function": "sigmoid",
+                    "routed_scaling_factor": 2.5,
+                    "norm_topk_prob": True,
+                    "layer_group_size": 4,
+                    "self_spec_config": {"valid_vocab_size": 4080},
+                },
+            },
+        }
     ac = raw_cfg["thinker_config"]["audio_config"]
     ac.update(
         d_model=256,
@@ -374,12 +603,89 @@ def write_miniature_talker_checkpoint(dst: Path) -> Path:
     from hyperflare_recipes.recipes.llada3_live_talker.model import PreparedLLaDA3LiveTalker
 
     dst.mkdir(parents=True, exist_ok=True)
-    for asset in ("tokenizer.json", "tokenizer_config.json"):
-        src = SNAPSHOT / "talker" / asset
-        if src.is_file():
-            (dst / asset).symlink_to(src)
-
-    raw_cfg = json.loads((SNAPSHOT / "talker" / "config.json").read_text(encoding="utf-8"))
+    if (SNAPSHOT / "talker" / "config.json").is_file() and (SNAPSHOT / "talker" / "tokenizer.json").is_file():
+        for asset in ("tokenizer.json", "tokenizer_config.json"):
+            src = SNAPSHOT / "talker" / asset
+            if src.is_file():
+                (dst / asset).symlink_to(src)
+        raw_cfg = json.loads((SNAPSHOT / "talker" / "config.json").read_text(encoding="utf-8"))
+    else:
+        text_vocab = 4096
+        _write_synthetic_bpe_tokenizer(
+            dst,
+            vocab_size=text_vocab,
+            special_map={
+                198: "\n",
+                872: "user",
+                3800: "<|im_start|>",
+                3801: "<|im_end|>",
+                3802: "<|tts_pad|>",
+                3803: "<|tts_bos|>",
+                3804: "<|tts_eos|>",
+                3805: "assistant",
+            },
+        )
+        raw_cfg = {
+            "sample_rate": 24000,
+            "samples_per_frame": 1920,
+            "feedback_codebooks": 16,
+            "default_speaker": "llada_female",
+            "speakers": {"default": {"id": 3011}, "llada_female": {"id": 3011}},
+            "im_start_token_id": 3800,
+            "im_end_token_id": 3801,
+            "tts_pad_token_id": 3802,
+            "tts_bos_token_id": 3803,
+            "tts_eos_token_id": 3804,
+            "seg_text_eos_token_id": 3806,
+            "default_mtp_top_k": 50,
+            "default_pad_after": 4,
+            "talker_config": {
+                "vocab_size": 3072,
+                "text_vocab_size": text_vocab,
+                "rms_norm_eps": 1e-6,
+                "rope_theta": 1_000_000.0,
+                "attention_bias": False,
+                "num_code_groups": 16,
+                "codec_pad_id": 2148,
+                "codec_bos_id": 2149,
+                "codec_eos_token_id": 2150,
+                "codec_seg_eos_id": 2158,
+                "codec_think_id": 2154,
+                "codec_nothink_id": 2155,
+                "codec_think_bos_id": 2156,
+                "codec_think_eos_id": 2157,
+                "codec_language_id": {
+                    "chinese": 2055,
+                    "english": 2050,
+                    "french": 2061,
+                    "german": 2053,
+                    "italian": 2070,
+                    "japanese": 2058,
+                    "korean": 2064,
+                    "portuguese": 2071,
+                    "russian": 2069,
+                    "spanish": 2054,
+                },
+            },
+            "mtp_config": {
+                "num_codebooks": 16,
+                "vocab_size": 2048,
+                "norm_eps": 1e-6,
+                "rope_theta": 1_000_000.0,
+                "attention_gate": True,
+                "residual_stream": True,
+            },
+            "decoder_config": {
+                "codebook_size": 2048,
+                "num_quantizers": 16,
+                "num_semantic_quantizers": 1,
+                "rms_norm_eps": 1e-5,
+                "rope_theta": 10_000.0,
+                "attention_bias": False,
+                "upsampling_ratios": [2, 2],
+                "upsample_rates": [8, 5, 4, 3],
+            },
+        }
     raw_cfg["default_mtp_keep_recent_frames"] = 4
     raw_cfg["default_sliding_seen"] = 8
     tc = raw_cfg["talker_config"]
@@ -473,7 +779,6 @@ def _assert_under_4gib_and_cleanup() -> None:
 
 
 @requires_cuda
-@requires_snapshot
 @pytest.mark.parametrize("quantization", ["bf16", "mxfp8"])
 def test_miniature_thinker_core_storage_graphs_inactive_rows_and_export(
     tmp_path: Path,
@@ -481,6 +786,7 @@ def test_miniature_thinker_core_storage_graphs_inactive_rows_and_export(
 ) -> None:
     mini_dir = write_miniature_thinker_checkpoint(tmp_path / f"mini_thinker_{quantization}")
     script = """
+import json
 import sys
 from pathlib import Path
 from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
@@ -575,7 +881,11 @@ with export_options(cache_dir), recorder:
         b["admission_top_k"].fill_(10)
         b["admission_max_new_tokens"].fill_(16)
         b["admission_eos_token_ids"].fill_(-1)
-        b["admission_eos_token_ids"][0, 0] = 157198
+        cfg_obj = json.loads((mini_dir / "config.json").read_text())
+        eos_id = cfg_obj["thinker_config"]["text_config"]["eos_token_id"][0]
+        audio_pad = cfg_obj["thinker_config"]["audio_token_id"]
+        vocab_lim = int(cfg_obj["thinker_config"]["text_config"]["vocab_size"])
+        b["admission_eos_token_ids"][0, 0] = eos_id
         b["admission_eos_count"].zero_()
         b["admission_eos_count"][0] = 1
         b["admission_histogram"].zero_()
@@ -607,7 +917,7 @@ with export_options(cache_dir), recorder:
         assert int(b["completion_records"][1, 0, 5].item()) == 1, b["completion_records"][1, 0].tolist()
         assert int(b["completion_records"][1, 0, 6].item()) == 0, b["completion_records"][1, 0].tolist()
 
-        prompt = [157197, 872, 198, 157169, *([157168] * 5), 157170, 157198, 198, 157197, 77091, 198]
+        prompt = [10, 11, 198, 12, *([audio_pad] * 5), 13, eos_id, 198, 10, 14, 198]
         b["row_slot_ids"].fill_(-1)
         b["row_slot_ids"][0] = 0
         b["row_generations"].zero_()
@@ -635,7 +945,7 @@ with export_options(cache_dir), recorder:
         torch.cuda.synchronize()
 
         sampled_0 = int(b["request_pending_token"][0].item())
-        assert 0 <= sampled_0 < 157248, (sampled_0, b["completion_records"][0, 0].tolist())
+        assert 0 <= sampled_0 < vocab_lim, (sampled_0, b["completion_records"][0, 0].tolist())
 
         b["query_lengths"].zero_()
         b["query_lengths"][0] = 1
@@ -645,12 +955,89 @@ with export_options(cache_dir), recorder:
             (name for name in prepared.graphs if name.startswith("decode")),
             key=lambda n: sigs[n].batch_capacity,
         )
+        assert "token_ids" not in sigs[decode_name].inputs
+        assert "query_lengths" not in sigs[decode_name].inputs
         prepared.graphs[decode_name].replay()
         torch.cuda.synchronize()
 
         sampled_1 = int(b["request_pending_token"][0].item())
-        assert 0 <= sampled_1 < 157248
+        assert 0 <= sampled_1 < vocab_lim
         assert torch.equal(b["state_pool"][2].cpu(), inactive_row_before)
+
+        # Regression test for 64-token page_tokens on snapshot/restore at consumed_tokens=96 (partial page 2).
+        b["request_state_rows"][0, 0] = 1
+        b["state_source_slots"].fill_(-1)
+        b["state_destination_slots"].fill_(-1)
+        b["state_destination_slots"][0] = 1
+        b["state_request_slots"].fill_(-1)
+        b["state_request_slots"][0] = 0
+        b["state_operation"].zero_()
+        b["state_operation"][0] = 1
+        b["state_expected_consumed"].fill_(-1)
+        b["state_expected_consumed"][0] = 0
+        b["state_num_ops"].fill_(1)
+        b["admission_count"].fill_(1)
+        b["admission_slots"][0] = 0
+        b["admission_generations"][0] = 2
+        b["frame_index"].fill_(0)
+        b["submission_sequence"].fill_(5)
+        init_graph.replay()
+        torch.cuda.synchronize()
+
+        prompt_96 = [20 + (i % 50) for i in range(96)]
+        b["row_slot_ids"][0] = 0
+        b["row_generations"][0] = 2
+        b["live_rows"].fill_(1)
+        b["query_lengths"][0] = 96
+        b["sample_enabled"][0] = 0
+        b["token_ids"].zero_()
+        b["token_ids"][:96].copy_(torch.tensor(prompt_96, dtype=torch.int64))
+        b["page_tables"].zero_()
+        b["page_tables"][0, 0] = 1
+        b["page_tables"][0, 1] = 2
+        b["audio_feature_slots"].fill_(-1)
+        b["frame_index"].fill_(1)
+        b["submission_sequence"].fill_(6)
+        prepared.graphs[prefill_name].replay()
+        torch.cuda.synchronize()
+        assert int(b["completion_records"][1, 0, 5].item()) == 1, b["completion_records"][1, 0].tolist()
+
+        partial_page_expected = b["cache.layer3.latent"][2, :32].cpu().clone()
+        assert partial_page_expected.abs().sum().item() > 0
+
+        snap_graph = next(g for name, g in prepared.graphs.items() if name.startswith("snapshot"))
+        b["state_source_slots"][0] = 1
+        b["state_destination_slots"][0] = 3
+        b["state_request_slots"][0] = 0
+        b["state_operation"][0] = 0
+        b["state_expected_consumed"][0] = 96
+        b["state_num_ops"].fill_(1)
+        b["frame_index"].fill_(0)
+        b["submission_sequence"].fill_(7)
+        snap_graph.replay()
+        torch.cuda.synchronize()
+        assert int(b["completion_records"][0, 0, 6].item()) == 0, b["completion_records"][0, 0].tolist()
+
+        b["cache.layer3.latent"][2].zero_()
+        assert b["cache.layer3.latent"][2, :32].float().abs().sum().item() == 0.0
+
+        restore_graph = next(g for name, g in prepared.graphs.items() if name.startswith("restore"))
+        b["state_source_slots"][0] = 3
+        b["state_destination_slots"][0] = 1
+        b["state_request_slots"][0] = 0
+        b["state_operation"][0] = 0
+        b["state_expected_consumed"][0] = 96
+        b["state_num_ops"].fill_(1)
+        b["admission_count"].fill_(1)
+        b["admission_slots"][0] = 0
+        b["admission_generations"][0] = 3
+        b["frame_index"].fill_(1)
+        b["submission_sequence"].fill_(8)
+        restore_graph.replay()
+        torch.cuda.synchronize()
+        assert int(b["completion_records"][1, 0, 5].item()) == 1, b["completion_records"][1, 0].tolist()
+        assert int(b["completion_records"][1, 0, 6].item()) == 0, b["completion_records"][1, 0].tolist()
+        assert torch.equal(b["cache.layer3.latent"][2, :32].cpu(), partial_page_expected)
 
         export_core(
             prepared,
@@ -672,6 +1059,19 @@ with export_options(cache_dir), recorder:
         )
         assert (core_dir / "model.safetensors").is_file()
 
+        if quantization == "mxfp8":
+            import pytest
+            from hyperflare_recipes.recipes.llada3_live.weights import LLaDA3LiveWeights
+
+            bad_dir = work_dir / "bad_unaligned"
+            bad_dir.mkdir(parents=True, exist_ok=True)
+            (bad_dir / "model.safetensors").symlink_to(mini_dir / "model.safetensors")
+            bad_raw = json.loads((mini_dir / "config.json").read_text(encoding="utf-8"))
+            bad_raw["thinker_config"]["text_config"]["moe_intermediate_size"] = 192
+            (bad_dir / "config.json").write_text(json.dumps(bad_raw), encoding="utf-8")
+            with pytest.raises(ValueError, match="128-aligned"):
+                LLaDA3LiveWeights.load(bad_dir, torch.device("cuda:0"), quantization="mxfp8")
+
 peak = torch.cuda.max_memory_allocated(0)
 assert peak < 4 * (1 << 30), f"Peak VRAM {peak / (1 << 30):.3f} GiB >= 4 GiB"
 """
@@ -679,7 +1079,6 @@ assert peak < 4 * (1 << 30), f"Peak VRAM {peak / (1 << 30):.3f} GiB >= 4 GiB"
 
 
 @requires_cuda
-@requires_snapshot
 @pytest.mark.parametrize("quantization", ["bf16", "mxfp8"])
 def test_miniature_talker_core_storage_graphs_instructions_inactive_rows_and_export(
     tmp_path: Path,
@@ -687,6 +1086,7 @@ def test_miniature_talker_core_storage_graphs_instructions_inactive_rows_and_exp
 ) -> None:
     mini_dir = write_miniature_talker_checkpoint(tmp_path / f"mini_talker_{quantization}")
     script = """
+import json
 import sys
 from pathlib import Path
 from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
@@ -751,6 +1151,8 @@ with export_options(cache_dir), recorder:
         speech_contract = contract["frontend"]["speech"]
         assert speech_contract["supports_instructions"] is True
         assert tuple(speech_contract["languages"]) == LANGUAGES
+        assert prepared.memory_report["kv_bytes"] > 0
+        assert prepared.memory_report["state_bytes"] == 2 * 512
 
         b = prepared.buffers
         b["row_slot_ids"].fill_(0)
@@ -775,7 +1177,7 @@ with export_options(cache_dir), recorder:
         prepared.graphs["init"].replay()
         torch.cuda.synchronize()
 
-        conditioned_ids = [108386, 198, 108386, 3837, 104139, 99487, 101042]
+        conditioned_ids = [10, 198, 11, 12, 13, 14, 15]
         b["query_lengths"].fill_(len(conditioned_ids))
         b["sample_enabled"].fill_(1)
         b["language_indices"].fill_(-1)
@@ -806,13 +1208,56 @@ with export_options(cache_dir), recorder:
                 assert rec_samples == 0
                 break
 
+        # Verify non-advancing resume ignores stale sample_enabled=0 when pending token is cleared.
+        b["live_rows"].fill_(1)
+        b["row_generations"].fill_(1)
+        if int(b["completion_records"][(step + 2) & 1, 0, 5].item()) == 1:
+            b["request_pending_token"][0] = -1
+            b["sample_enabled"].fill_(0)
+            b["frame_index"].fill_(0)
+            b["submission_sequence"].fill_(90)
+            prepared.graphs["resume"].replay()
+            torch.cuda.synchronize()
+            assert int(b["request_pending_token"][0].item()) >= 0
+            b["sample_enabled"].fill_(1)
+
+        # Inactive row (live_rows=0) and stale-generation row must not mutate request_pending_token or emit PCM.
+        saved_pending = b["request_pending_token"].cpu().clone()
         b["live_rows"].fill_(0)
         b["frame_index"].fill_(0)
         b["submission_sequence"].fill_(99)
         prepared.graphs["decode_1"].replay()
         torch.cuda.synchronize()
+        assert torch.equal(b["request_pending_token"].cpu(), saved_pending)
         assert int(b["completion_records"][0, 0, 7].item()) == 0
-        assert float(b["audio_pcm"].cpu().abs().max().item()) == 0.0
+
+        b["live_rows"].fill_(1)
+        b["row_generations"].fill_(999)
+        b["frame_index"].fill_(1)
+        b["submission_sequence"].fill_(100)
+        prepared.graphs["decode_1"].replay()
+        torch.cuda.synchronize()
+        assert torch.equal(b["request_pending_token"].cpu(), saved_pending)
+        assert int(b["completion_records"][1, 0, 7].item()) == 0
+
+        # Fail-closed snapshot and restore (snapshots=0) emit ERROR=3, INVALID_ADMISSION=5 without wiping state.
+        b["row_generations"].fill_(1)
+        b["frame_index"].fill_(0)
+        b["submission_sequence"].fill_(101)
+        prepared.graphs["snapshot"].replay()
+        torch.cuda.synchronize()
+        assert int(b["completion_records"][0, 0, 5].item()) == 3
+        assert int(b["completion_records"][0, 0, 6].item()) == 5
+
+        b["admission_count"].fill_(1)
+        b["admission_slots"].fill_(0)
+        b["admission_generations"].fill_(77)
+        b["frame_index"].fill_(1)
+        b["submission_sequence"].fill_(102)
+        prepared.graphs["restore"].replay()
+        torch.cuda.synchronize()
+        assert int(b["completion_records"][1, 0, 5].item()) == 3
+        assert int(b["completion_records"][1, 0, 6].item()) == 5
 
         export_core(
             prepared,

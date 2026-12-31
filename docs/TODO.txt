@@ -1,3 +1,9 @@
+[ ] Qualify `llada3_live` and `llada3_live_talker` (`inclusionAI/LLaDA3.0-Live`)
+    on multi-GPU TP>1 topologies, Thinker block-diffusion preview/verify
+    speculation, and SM121/SM103 GPUs (single-GPU SM120 TP1 BF16 and online
+    MXFP8 export and live `flare run` serving pass for both Thinker and 24 kHz
+    Talker checkpoints).
+
 [ ] Qualify `voxtral` (`voxtral-mini-3b-2507` and `voxtral-small-24b-2507`) on
     multi-GPU TP2/TP4 topologies, `--kv-cache-dtype bf16` exported-core serving,
     and SM121/SM103 GPUs (single-GPU SM120 TP1 export and live `flare run`

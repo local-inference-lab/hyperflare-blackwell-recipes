@@ -155,7 +155,24 @@ def _inspect_replacement(metadata: Path, replacement: Checkpoint) -> Checkpoint 
     if eff_ctx < PAGE_TOKENS:
         raise UsageError(f"LLaDA3.0-Live max_position_embeddings must be at least {PAGE_TOKENS}")
     ctx_override = None if eff_ctx == DEFAULT_CONTEXT else eff_ctx
-    updated = replace(replacement, ranks=ranks, plain_ranks=ranks, context=ctx_override)
+    mxfp8_ok = cfg.num_experts == 0 or (
+        cfg.num_experts > 0
+        and (cfg.num_experts & (cfg.num_experts - 1)) == 0
+        and cfg.hidden_size % 128 == 0
+        and cfg.moe_intermediate_size % 128 == 0
+    )
+    qmap = (
+        replacement.online_quantized_device_bytes
+        if mxfp8_ok
+        else MappingProxyType({})
+    )
+    updated = replace(
+        replacement,
+        ranks=ranks,
+        plain_ranks=ranks,
+        context=ctx_override,
+        online_quantized_device_bytes=qmap,
+    )
     return None if updated == replacement else updated
 
 
@@ -228,6 +245,13 @@ class LLaDA3LiveParameters(RecipeParameters):
                 f"{max_audio_toks} for --max-audio-chunks {self.max_audio_chunks}"
             )
         if self.quantization == "mxfp8":
+            if context.checkpoint is not None:
+                qmap = getattr(context.checkpoint, "online_quantized_device_bytes", None) or {}
+                if "mxfp8" not in qmap:
+                    raise UsageError(
+                        f"{context.alias}: --quantization mxfp8 requires power-of-two num_experts and "
+                        "128-aligned hidden_size and moe_intermediate_size"
+                    )
             unsupported = sorted(
                 {
                     gpu.capability

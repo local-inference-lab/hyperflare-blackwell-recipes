@@ -111,11 +111,13 @@ class TalkerMxfp8Linear(nn.Module):
         padded_in_features: int,
         out_features: int,
         bias: Tensor | None = None,
+        native_dense_activations: bool = False,
     ) -> None:
         super().__init__()
         self.in_features = in_features
         self.padded_in_features = padded_in_features
         self.out_features = out_features
+        self.native_dense_activations = bool(native_dense_activations)
         self.register_buffer("values", values)
         self.register_buffer("scale_mma", scale_mma)
         if bias is not None:
@@ -148,6 +150,7 @@ class TalkerMxfp8Linear(nn.Module):
         *,
         device: torch.device,
         allocate: Callable[..., Tensor] | None = None,
+        native_dense_activations: bool = False,
     ) -> tuple[TalkerMxfp8Linear, int]:
         from b12x.quantization.mxfp8 import quantize_mxfp8_rows_torch
 
@@ -182,6 +185,7 @@ class TalkerMxfp8Linear(nn.Module):
                 padded_in_features=padded,
                 out_features=out_features,
                 bias=bias_t,
+                native_dense_activations=native_dense_activations,
             ),
             nbytes,
         )
@@ -192,7 +196,12 @@ class TalkerMxfp8Linear(nn.Module):
         orig_dtype = x.dtype
         x_bf16 = x if orig_dtype == torch.bfloat16 else x.to(torch.bfloat16)
         prefix = x_bf16.shape[:-1]
-        y = mxfp8_linear.mm(x_bf16.reshape(-1, self.in_features).contiguous(), self._packed())
+        req_mode = "a8" if self.native_dense_activations else "any"
+        y = mxfp8_linear.mm(
+            x_bf16.reshape(-1, self.in_features).contiguous(),
+            self._packed(),
+            required_mode=req_mode,
+        )
         y = y.reshape(*prefix, self.out_features)
         if self.bias is not None:
             y = y + self.bias
@@ -1121,6 +1130,7 @@ class PreparedLLaDA3LiveTalker(nn.Module):
         device: torch.device,
         quantization: str = "bf16",
         allocate: Callable[..., Tensor] | None = None,
+        native_dense_activations: bool = False,
     ) -> int:
         """Stream Talker, MTP, FeedbackRouter, and FP32 Code2Wav weights onto ``device``."""
         if quantization not in ("bf16", "mxfp8"):
@@ -1212,6 +1222,7 @@ class PreparedLLaDA3LiveTalker(nn.Module):
                         b_cpu,
                         device=device,
                         allocate=allocate,
+                        native_dense_activations=native_dense_activations,
                     )
                     total_bytes += nbytes
                     parent_path, _, attr_name = mod_path.rpartition(".")

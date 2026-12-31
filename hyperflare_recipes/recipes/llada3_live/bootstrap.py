@@ -642,6 +642,7 @@ def prepare(
                             mode="prefill",
                             shard=weights.shard,
                             pool=pool,
+                            page_tokens=PAGE_TOKENS,
                             validate_prefill=prefill_validator,
                         )
                         step_fwd = _PreparedTextStep(
@@ -711,6 +712,7 @@ def prepare(
                     mode="decode",
                     shard=weights.shard,
                     pool=pool,
+                    page_tokens=PAGE_TOKENS,
                 )
                 step_fwd = _PreparedTextStep(
                     "decode",
@@ -730,7 +732,10 @@ def prepare(
                     name=f"{name}.step",
                     workspace=arena,
                 )
-                add(name, step_fwd, "decode", capacity, 1, forward_inputs, enabled=False)
+                decode_fields = tuple(
+                    field for field in forward_inputs if field not in ("token_ids", "query_lengths")
+                )
+                add(name, step_fwd, "decode", capacity, 1, decode_fields, enabled=False)
 
             head_act_mode = projection_activation_mode(weights.head)
             for capacity in reversed(batches):
@@ -780,6 +785,7 @@ def prepare(
                         capacity=capacity,
                         admission_buffers=admission,
                         draft_state=False,
+                        page_tokens=PAGE_TOKENS,
                     )
                     fields = (
                         row_inputs

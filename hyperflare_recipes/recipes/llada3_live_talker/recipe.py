@@ -35,9 +35,12 @@ _STORED_BYTES = 4_974_588_948
 _BF16_DEVICE_BYTES = 4_971_208_964
 _MXFP8_DEVICE_BYTES = 3_190_497_540
 
-_TALKER_PAGE_BYTES = 28 * 2 * 8 * 128 * PAGE_TOKENS * 2
-_TALKER_STATE_ROW_BYTES = 64 * 1024
-_GRAPH_BYTES = 512 << 20
+# Matches bootstrap.py CoreStorage pools: `kv_pages = (max_ctx // PAGE_TOKENS, 1024)` uint8
+# and `state_pool = (max_active + 1, 512)` uint8; dense 28-layer Talker KV (939.5 MB @ 8,192 ctx),
+# 19-layer MTP KV, Code2Wav state, and CUDA graph pool reside in `_GRAPH_BYTES`.
+_TALKER_PAGE_BYTES = 1024
+_TALKER_STATE_ROW_BYTES = 512
+_GRAPH_BYTES = 1536 << 20
 _VALID_QUANTIZATIONS = ("bf16", "mxfp8")
 _SUPPORTED_CAPABILITIES = ((12, 0), (12, 1))
 _PLAIN_RANKS = MappingProxyType(
@@ -183,6 +186,10 @@ RECIPE = Recipe(
     served_model_name="LLaDA3.0-Live-Talker",
     prepare=prepare,
     usage=usage,
+    # Verified against inclusionAI/LLaDA3.0-Live@b7a2ee167b7ef057a8708a5daf357c5baaa76d3f
+    # talker/config.json (`default_temperature=0.7`, `default_top_p=0.9`,
+    # `default_top_k=30`, `default_repetition_penalty=1.05`; `seed=0` leaves
+    # per-request sampling unseeded unless overridden).
     sampling_defaults=SamplingDefaults(
         temperature=0.7,
         top_p=0.9,
@@ -203,7 +210,7 @@ RECIPE = Recipe(
     verification_rows=0,
     parameters=LLaDA3LiveTalkerParameters(
         max_concurrency=1,
-        max_concurrency_limit=8,
+        max_concurrency_limit=1,
         prefill_chunk=DEFAULT_PREFILL_CHUNK,
     ),
     ranks=_PLAIN_RANKS,

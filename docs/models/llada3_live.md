@@ -9,8 +9,8 @@
   - `llada3.0-live-talker` -> `inclusionAI/LLaDA3.0-Live@b7a2ee16` (`talker/`:
     `4,974,588,948 B` stored safetensors; `4.63 GiB` BF16 Talker/MTP + FP32
     `Code2Wav`, or `2.97 GiB` online `b12x` MXFP8 Talker/MTP + FP32 `Code2Wav`;
-    single-GPU TP1; 8,192-token context, 64-token KV pages, default concurrency
-    1 up to 8, 256-token prefill chunks).
+    single-GPU TP1; 8,192-token context, 64-token KV pages, single-stream
+    concurrency 1, 256-token prefill chunks).
 - **Thinker hybrid architecture and audio encoder (`llada3_live`):**
   - **24-layer BiKDA + MLA + 128-expert MoE backbone:** `hidden_size=1536`,
     `vocab_size=157248`, untied `word_embeddings` and `lm_head`, logit masking
@@ -21,8 +21,9 @@
     delta matrix `[16, 128, 128]` in `FLOAT32_MATRIX_128`, gated RMSNorm) with 6
     matrix-absorbed Dense MLA layers (`idx % 4 == 3`: `q_a_proj 1536->256` +
     RMSNorm + `q_b_proj 256->3072` with `128` nope + `64` interleaved RoPE at
-    `theta=6e6`, `kv_a_proj_with_mqa 1536->576` stored in `LATENT_576` pages,
-    sigmoid `g_proj` output gate). Layer 0 uses a dense SwiGLU MLP (`4608`), and
+    `theta=6e6`, `kv_a_proj_with_mqa 1536->576` written via Triton
+    `_write_latent_records_kernel` into `LATENT_576` pages, sigmoid `g_proj`
+    output gate). Layer 0 uses a dense SwiGLU MLP (`4608`), and
     Layers `1..23` use 128 routed experts (`intermediate=512`, Top-8 grouped
     sigmoid routing `n_group=8, topk_group=4`, FP32 `gate.weight` and
     `expert_bias`, `routed_scaling_factor=2.5`) plus 1 shared SwiGLU expert.
@@ -36,8 +37,8 @@
     (`1280 -> 1280 -> 1536`) writing into an owner- and generation-bound
     `audio_feature_arena` spliced at `<|audio_pad|>` (`157168`) positions.
     Serves `POST /v1/chat/completions` (`input_audio` + text),
-    `POST /v1/responses`, and `POST /v1/audio/transcriptions` (`THINK_TAGS` +
-    `QWEN_CODER`).
+    `POST /v1/responses`, `POST /v1/audio/transcriptions`, and
+    `POST /v1/audio/translations` (`THINK_TAGS` + `QWEN_CODER`).
 - **Talker 24 kHz streaming speech synthesizer (`llada3_live_talker`):**
   - **28-layer Talker + 19-layer Temporal MTP + FeedbackRouter + FP32
     `Code2Wav`:** Dual-track `text_projection(text_embedding) + codec_embedding`
@@ -57,8 +58,8 @@
   Server Edition`, `hyperflare-inference` `457614a1`) across offline CPU
   contract/planning/CLI tests (`416 passed, 30 skipped`), `< 4 GiB` SM120
   miniature `CoreStorage` export + real-weight KDA / MLA / 128-expert MoE /
-  AudioEncoder / `Code2Wav` parity tests (`tests/test_llada3_live.py`, `11
-  passed`), full-checkpoint `ignition export`, `flare inspect`
+  AudioEncoder / `Code2Wav` parity tests (`tests/recipes/test_llada3_live.py`,
+  `11 passed`), full-checkpoint `ignition export`, `flare inspect`
   (`external_extents == []`), live `flare run` serving, and side-by-side
   comparison against upstream `inclusionAI/LLaDA3.0-Live` PyTorch (`AutoModel`
   + `LLaDA3LiveDuplexSession`):
@@ -76,9 +77,10 @@
     real-time factor (`1.31x–1.71x` faster than Official PyTorch), with
     matching `whisper-large-v3-turbo` ASR transcripts.
   - Co-resident `MXFP8` Thinker (`8,192` KV) + `MXFP8` Talker (`4,096` KV) on a
-    single SM120 GPU occupies `14.58 GiB` (`14,932 MiB`) combined peak VRAM
-    (fitting within a `32 GB` RTX 5090 with `> 17 GiB` headroom vs `36.41 GiB`
-    for Official PyTorch) and serves `400 ms` duplex frames at `47.32 ms` p50
-    (`48.56 ms` mean vs `51.98 ms` in-process Official PyTorch).
+    single SM120 RTX PRO 6000 GPU occupies `14.58 GiB` (`14,932 MiB`) combined
+    peak VRAM (expected to fit within a `32 GB` RTX 5090 with `> 17 GiB`
+    headroom vs `36.41 GiB` for Official PyTorch; physical RTX 5090 untested)
+    and serves `400 ms` duplex frames at `47.32 ms` p50 (`48.56 ms` mean vs
+    `51.98 ms` in-process Official PyTorch).
   - Multi-GPU tensor parallelism, block-diffusion preview/verify speculation,
     SM121, and SM103 are untested on hardware.

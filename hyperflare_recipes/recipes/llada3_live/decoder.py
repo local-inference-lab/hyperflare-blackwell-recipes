@@ -255,7 +255,7 @@ class PreparedLLaDA3LiveDecoder:
         return F.rms_norm(x, (self.weights.norm.numel(),), self.weights.norm, self.eps)
 
     def apply_vocabulary_mask(self, logits: torch.Tensor) -> torch.Tensor:
-        """Mask ``mask_token_id`` (156894) and padded rows ``>= valid_vocab_size`` (157215) to ``-inf``."""
+        """Mask ``mask_token_id`` (156895) and padded rows ``>= valid_vocab_size`` (157217) to ``-inf``."""
         mask_id = self.config.mask_token_id
         if mask_id is not None and 0 <= mask_id < logits.shape[-1]:
             logits[:, mask_id] = float("-inf")

@@ -1225,7 +1225,7 @@ def test_every_recipe_inherits_base_config_and_forwards_shared_plan_fields(monke
     devices = tuple(replace(gpu(i, 4096), total_bytes=4096 * GIB) for i in range(world))
     params = replace(
         recipe.parameters.without_speculation(),
-        max_concurrency=4,
+        max_concurrency=min(4, recipe.parameters.max_concurrency_limit),
         prefill_chunk=8192,
         autotune_effort="audit",
         compile_workers=3,
