@@ -599,6 +599,7 @@ class PreparationConfig(BasePreparationConfig):
     pages: int | None = None
     minimum_pages: int | None = None
     draft_snapshot: Path | None = None
+    draft_is_local: bool = False
 
     @property
     def speculative_method(self) -> str:
@@ -3577,28 +3578,41 @@ def prepare_rank(
                 progress=progress,
             )
             draft_config = draft_weights = draft_embedding = None
+            draft_allocated_bytes = 0
             if has_dflash:
                 from hyperflare_recipes.components.dflash2_weights import DraftWeights
+                from hyperflare_recipes.components.draft_snapshot import resolve_draft_snapshot as resolve_shared_draft_snapshot
+                from ignition.preparation.memory import allocated_tensor_bytes
 
                 from .dflash import draft_embedding as rank_draft_embedding
-                from .draft_config import load as load_draft_config, resolve_draft_snapshot
+                from .draft_config import (
+                    DRAFT_DIRECTORY,
+                    draft_source,
+                    load as load_draft_config,
+                )
 
-                local_draft_snapshot = (
-                    resolve_draft_snapshot(
-                        snapshot,
-                        draft_model=config.parameters.localspark.draft_model,
+                draft_model = config.parameters.localspark.draft_model
+                if shard.rank > 0:
+                    repository, revision = draft_source(draft_model)
+                    local_subdir = (
+                        Path(draft_model).expanduser().resolve()
+                        if config.draft_is_local and draft_model is not None
+                        else Path(snapshot).expanduser().resolve() / DRAFT_DIRECTORY
+                    )
+                    local_draft_snapshot = resolve_shared_draft_snapshot(
+                        config.draft_snapshot,
+                        repository=repository,
+                        revision=revision,
                         rank=shard.rank,
                         hosts=config.hosts,
-                        draft_snapshot=config.draft_snapshot,
-                        expect_local_subdir=(
-                            config.parameters.localspark.draft_model is not None
-                            and config.parameters.localspark.draft_model.startswith(("/", ".", "~"))
-                        ),
+                        local_subdir=local_subdir,
+                        expect_local_subdir=config.draft_is_local,
                     )
-                    if shard.rank > 0
-                    else config.draft_snapshot
-                )
+                else:
+                    local_draft_snapshot = config.draft_snapshot
                 draft_config = load_draft_config(local_draft_snapshot)
+                draft_config.validate_context(config.context)
+                before_draft = allocated_tensor_bytes(device)
                 with transient_storage_context(core_storage):
                     draft_weights = DraftWeights.load(
                         local_draft_snapshot,
@@ -3606,9 +3620,9 @@ def prepare_rank(
                         device,
                         shard,
                         progress=progress if shard.rank == 0 else None,
-                        online_mxfp8=(config.draft_head_quantization == "mxfp8"),
                     )
                 draft_embedding = rank_draft_embedding(weights.embedding, shard)
+                draft_allocated_bytes = max(0, allocated_tensor_bytes(device) - before_draft)
             if config.language_model_only:
                 vision_weights = None
             else:
@@ -3655,6 +3669,7 @@ def prepare_rank(
             draft_config=draft_config,
             draft_weights=draft_weights,
             draft_embedding=draft_embedding,
+            draft_allocated_bytes=draft_allocated_bytes,
         )
     except BaseException:
         cleanup.close()
@@ -3911,6 +3926,7 @@ def _prepare_rank_body(
     draft_config=None,
     draft_weights=None,
     draft_embedding=None,
+    draft_allocated_bytes: int = 0,
 ) -> PreparedModel:
     with phase(progress, "Allocate model state and collectives"):
         has_mtp = bool(config.mtp and config.speculative_method == "mtp")
@@ -5107,7 +5123,7 @@ def _prepare_rank_body(
     weights_bytes = (
         weights.allocated_bytes
         + (0 if vision_weights is None else vision_weights.allocated_bytes)
-        + (0 if draft_weights is None else int(getattr(draft_weights, "allocated_bytes", 0)))
+        + int(draft_allocated_bytes)
     )
     mapped_host_bytes = weights.mapped_host_bytes + (0 if vision_weights is None else vision_weights.mapped_host_bytes)
     memory = {

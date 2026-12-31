@@ -7,6 +7,7 @@
 from __future__ import annotations
 
 import json
+import os
 from collections.abc import Sequence
 from copy import deepcopy
 from pathlib import Path
@@ -120,83 +121,62 @@ def resolve_dflash2_taps(
     return block_tap_slots, final_tap_slot
 
 
-def resolve_draft_snapshot(
-    snapshot: Path | str | None = None,
+def draft_source(draft_model: Path | str | None) -> tuple[str, str | None]:
+    """Return ``(repository, revision)`` for a Hub DFlash2 draft model."""
+    if draft_model is None or str(draft_model) == REPOSITORY:
+        return REPOSITORY, REVISION
+    return str(draft_model), None
+
+
+def resolve_rank0_draft_snapshot(
+    snapshot: Path | str,
     *,
     draft_model: Path | str | None = None,
     cache_dir: Path | str | None = None,
-    rank: int = 0,
-    hosts: tuple[str, ...] | None = None,
-    draft_snapshot: Path | str | None = None,
-    expect_local_subdir: bool = False,
     allow_sharded: bool = False,
-) -> Path:
-    """Resolve a pinned Mistral 5 DFlash2 draft snapshot using the shared multi-host resolver."""
+) -> tuple[Path, bool]:
+    """Resolve ``(draft_snapshot, is_local)`` once on rank 0 before multi-host dispatch.
+
+    Local filesystem paths (explicit ``--draft-model`` directories, or embedded
+    ``snapshot/dflash2`` when ``--draft-model`` is omitted) return ``is_local=True``
+    so remote peers resolve their matching local directory or fail fast instead of
+    silently substituting a Hub download.
+    """
     from hyperflare_recipes.components.draft_snapshot import (
         SINGLE_FILE_DRAFT_ALLOW_PATTERNS,
         has_draft_checkpoint_files,
     )
-    from hyperflare_recipes.components.draft_snapshot import (
-        resolve_draft_snapshot as resolve_shared,
-    )
 
-    repository = REPOSITORY
-    revision = REVISION
-    local_subdir = None if snapshot is None else Path(snapshot).expanduser().resolve() / DRAFT_DIRECTORY
     if draft_model is not None:
-        candidate = Path(draft_model).expanduser()
-        if candidate.is_dir() and has_draft_checkpoint_files(candidate, allow_sharded=allow_sharded):
-            return resolve_shared(
-                candidate.resolve(),
-                repository=repository,
-                revision=revision,
-                rank=rank,
-                hosts=hosts,
-                cache_dir=cache_dir,
-                allow_patterns=SINGLE_FILE_DRAFT_ALLOW_PATTERNS,
-                allow_sharded=allow_sharded,
-                local_subdir=candidate.resolve(),
-                expect_local_subdir=True,
-            )
-        repository = str(draft_model)
-    if rank == 0 and local_subdir is not None and has_draft_checkpoint_files(local_subdir, allow_sharded=allow_sharded):
-        return local_subdir
-    if draft_model is None and rank == 0:
-        from huggingface_hub import snapshot_download
-
-        initial = Path(
-            snapshot_download(
-                repository,
-                revision=revision,
-                cache_dir=None if cache_dir is None else str(cache_dir),
-                allow_patterns=SINGLE_FILE_DRAFT_ALLOW_PATTERNS,
-            )
-        )
-    elif rank == 0:
-        from huggingface_hub import snapshot_download
-
-        initial = Path(
-            snapshot_download(
-                repository,
-                revision=revision if repository == REPOSITORY else None,
-                cache_dir=None if cache_dir is None else str(cache_dir),
-                allow_patterns=SINGLE_FILE_DRAFT_ALLOW_PATTERNS,
-            )
-        )
+        raw = str(draft_model)
+        candidate = Path(raw).expanduser()
+        if candidate.is_dir():
+            resolved = candidate.resolve()
+            if not has_draft_checkpoint_files(resolved, allow_sharded=allow_sharded):
+                raise FileNotFoundError(
+                    f"local --draft-model directory is missing draft checkpoint files: {resolved}"
+                )
+            return resolved, True
+        if raw.startswith(("/", ".", "~")) or os.sep in raw:
+            raise FileNotFoundError(f"local --draft-model directory does not exist: {candidate}")
+        repository, revision = draft_source(raw)
     else:
-        initial = Path(draft_snapshot) if draft_snapshot is not None else (Path(snapshot) if snapshot is not None else Path("."))
-    return resolve_shared(
-        initial,
-        repository=repository,
-        revision=revision,
-        rank=rank,
-        hosts=hosts,
-        cache_dir=cache_dir,
-        allow_patterns=SINGLE_FILE_DRAFT_ALLOW_PATTERNS,
-        allow_sharded=allow_sharded,
-        local_subdir=local_subdir,
-        expect_local_subdir=expect_local_subdir,
+        embedded = Path(snapshot).expanduser().resolve() / DRAFT_DIRECTORY
+        if has_draft_checkpoint_files(embedded, allow_sharded=allow_sharded):
+            return embedded, True
+        repository, revision = REPOSITORY, REVISION
+
+    from huggingface_hub import snapshot_download
+
+    downloaded = Path(
+        snapshot_download(
+            repository,
+            revision=revision,
+            cache_dir=None if cache_dir is None else str(cache_dir),
+            allow_patterns=SINGLE_FILE_DRAFT_ALLOW_PATTERNS,
+        )
     )
+    return downloaded, False
 
 
 def load(snapshot: Path | str):
@@ -221,8 +201,9 @@ __all__ = [
     "REPOSITORY",
     "REVISION",
     "WEIGHT_BYTES",
+    "draft_source",
     "load",
     "normalize_dflash2_config",
     "resolve_dflash2_taps",
-    "resolve_draft_snapshot",
+    "resolve_rank0_draft_snapshot",
 ]

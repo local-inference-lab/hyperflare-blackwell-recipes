@@ -298,12 +298,15 @@ class SpeculativePreparation(DFlash2Preparation):
     ) -> None:
         self.target_weights = weights
         self.shortlist_runtime = shortlist_runtime
+        self.requests_capacity = max(1, int(requests.capacity))
         self.max_width = int(verification_width)
         if pool.speculative_tokens < self.max_width - 1:
             raise ValueError(
                 f"DFlash2 verification_width={self.max_width} requires pool.speculative_tokens "
                 f">= {self.max_width - 1}, got {pool.speculative_tokens}"
             )
+        if self.max_width > 8:
+            raise ValueError(f"Mistral 5 DFlash2 verification_width must be <= 8, got {self.max_width}")
         self.moe_workspace = workspace if moe_workspace is None else moe_workspace
         self.stream_overlap = bool(stream_overlap)
         self.vocabulary_parallel = bool(vocabulary_parallel)
@@ -315,10 +318,7 @@ class SpeculativePreparation(DFlash2Preparation):
         self._gdp_conv_views = tuple(state.conv_state for state in pool.gdp_states())
         cfg = weights.config
         device = pool.backing.device
-        max_width = int(verification_width)
-        if max_width > 8:
-            raise ValueError(f"Mistral 5 DFlash2 verification_width must be <= 8, got {max_width}")
-        max_records = max(1, int(requests.capacity) * max_width)
+        max_records = self.requests_capacity * self.max_width
         self.shared_gdp_records = GDPMultiLayerRecords.allocate(
             cfg.num_gdp_blocks,
             max_records,
@@ -363,7 +363,7 @@ class SpeculativePreparation(DFlash2Preparation):
             sequence=sequence,
             session=session,
             workspace=workspace,
-            verification_width=max_width,
+            verification_width=self.max_width,
             runtime=runtime,
             vocabulary_runtime=vocabulary_runtime,
             coordinator=coordinator,
@@ -378,9 +378,17 @@ class SpeculativePreparation(DFlash2Preparation):
         )
 
     def gdp_records_for(self, batch: int, width: int) -> GDPMultiLayerRecords:
+        if not 1 <= int(batch) <= self.requests_capacity:
+            raise ValueError(
+                f"DFlash2 batch={batch} outside [1, {self.requests_capacity}]"
+            )
         return self.shared_gdp_records.view(batch, width)
 
     def conv_state_for_batch(self, batch: int, max_width: int) -> ConvSpeculativeState:
+        if not 1 <= int(batch) <= self.requests_capacity:
+            raise ValueError(
+                f"DFlash2 batch={batch} outside [1, {self.requests_capacity}]"
+            )
         existing = self.conv_states_by_batch.get(batch)
         if existing is not None:
             return existing

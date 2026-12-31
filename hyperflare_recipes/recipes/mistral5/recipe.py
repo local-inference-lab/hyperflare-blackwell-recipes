@@ -736,7 +736,9 @@ class LocalSparkParameters(ParameterGroup):
         if self.mtp_local_window is not None:
             args.extend(["--mtp-local-window", str(self.mtp_local_window)])
         if self.draft_model is not None:
-            args.extend(["--draft-model", Path(self.draft_model).name])
+            raw_draft = str(self.draft_model)
+            is_local_path = raw_draft.startswith(("/", ".", "~")) or Path(raw_draft).expanduser().is_dir()
+            args.extend(["--draft-model", Path(raw_draft).name if is_local_path else raw_draft])
         return args
 
     def status_parts(self, context: ParameterContext) -> list[str]:
@@ -1306,20 +1308,21 @@ def prepare(
     spec_active = spec_params is not None and spec_params.draft_tokens > 0
     spec_method = "mtp" if spec_params is None else (getattr(spec_params, "method", None) or "mtp")
     draft_snapshot = None
+    draft_is_local = False
     if spec_active and spec_method == "dflash2":
-        from .draft_config import resolve_draft_snapshot
+        from .draft_config import resolve_rank0_draft_snapshot
 
-        draft_snapshot = resolve_draft_snapshot(
+        draft_snapshot, draft_is_local = resolve_rank0_draft_snapshot(
             snapshot,
             draft_model=plan.parameters.localspark.draft_model,
             cache_dir=plan.hub_cache,
-            rank=0,
         )
     config = PreparationConfig(
         **prep_kwargs,
         devices=tuple(range(plan.world_size)) if ranks is None else (0,) * plan.world_size,
         hosts=None if ranks is None else ranks.hosts,
         draft_snapshot=draft_snapshot,
+        draft_is_local=draft_is_local,
     )
     if plan.world_size == 1:
         return prepare_model(snapshot, config, progress=progress, core_storage=core_storage)

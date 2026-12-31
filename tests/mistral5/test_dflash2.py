@@ -363,6 +363,7 @@ def test_conv_state_for_batch_honors_default_verification_width() -> None:
 
     prep = SpeculativePreparation.__new__(SpeculativePreparation)
     prep.conv_states_by_batch = {}
+    prep.requests_capacity = 4
     prep.max_width = 4  # default draft_tokens=3 -> width 4 (conv_width=6 < 10)
     prep.target_weights = SimpleNamespace(
         config=SimpleNamespace(num_gdp_blocks=32, gdp=SimpleNamespace(conv_dim=8448)),
@@ -442,3 +443,106 @@ def test_dflash2_offload_and_identities_and_all_reduce_tokens() -> None:
     id_dflash = _preparation_identities({"dim": 3072}, ["h0"], cfg_dflash, 2)
     assert id_mtp[0] != id_dflash[0]
     assert id_mtp[2] != id_dflash[2]
+
+
+def test_dflash2_draft_snapshot_multihost_and_reproduction_args(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Verify rank-0 local/Hub resolution, peer rank > 0 handling, and HF org/repo preservation."""
+    from hyperflare_recipes.components.draft_snapshot import (
+        resolve_draft_snapshot as resolve_shared_draft_snapshot,
+    )
+    from hyperflare_recipes.recipes.mistral5.draft_config import (
+        REPOSITORY,
+        REVISION,
+        draft_source,
+        resolve_rank0_draft_snapshot,
+    )
+    from hyperflare_recipes.recipes.mistral5.recipe import LocalSparkParameters
+
+    # 1. draft_source keeps REVISION only for the pinned default repo.
+    assert draft_source(None) == (REPOSITORY, REVISION)
+    assert draft_source(REPOSITORY) == (REPOSITORY, REVISION)
+    assert draft_source("org/custom-dflash2") == ("org/custom-dflash2", None)
+
+    # 2. reproduction_args keeps HF org/repo intact while shortening local paths.
+    p_hub = LocalSparkParameters(draft_model="org/custom-dflash2")
+    assert p_hub.reproduction_args(SimpleNamespace(root=None)) == ["--draft-model", "org/custom-dflash2"]
+    p_local = LocalSparkParameters(draft_model="/opt/models/my-dflash2")
+    assert p_local.reproduction_args(SimpleNamespace(root=None)) == ["--draft-model", "my-dflash2"]
+
+    # 3. Missing explicit local path fails fast on rank 0.
+    missing = tmp_path / "does-not-exist"
+    with pytest.raises(FileNotFoundError):
+        resolve_rank0_draft_snapshot(tmp_path, draft_model=str(missing))
+
+    # 4. Embedded snapshot/dflash2 returns is_local=True and remote peer fails fast if missing.
+    model_dir = tmp_path / "target"
+    embedded = model_dir / "dflash2"
+    embedded.mkdir(parents=True)
+    (embedded / "config.json").write_text("{}", encoding="utf-8")
+    (embedded / "model.safetensors").write_bytes(b"ok")
+    got_path, is_local = resolve_rank0_draft_snapshot(model_dir)
+    assert got_path == embedded.resolve()
+    assert is_local is True
+
+    with pytest.raises(FileNotFoundError):
+        resolve_shared_draft_snapshot(
+            tmp_path / "remote-missing",
+            repository=REPOSITORY,
+            revision=REVISION,
+            rank=1,
+            hosts=("h0", "h1"),
+            local_subdir=tmp_path / "peer-missing",
+            expect_local_subdir=True,
+        )
+
+    # 5. Custom HF repo on peer rank > 0 passes revision=None (never default REVISION).
+    seen: list[tuple[str, str | None]] = []
+
+    def _fake_download(repo, revision=None, cache_dir=None, allow_patterns=None):
+        seen.append((repo, revision))
+        out = tmp_path / "hub-dl"
+        out.mkdir(exist_ok=True)
+        return str(out)
+
+    monkeypatch.setattr("huggingface_hub.snapshot_download", _fake_download)
+    repo, rev = draft_source("org/custom-dflash2")
+    resolve_shared_draft_snapshot(
+        tmp_path / "nonexistent-r0",
+        repository=repo,
+        revision=rev,
+        rank=1,
+        hosts=("h0", "h1"),
+        expect_local_subdir=False,
+    )
+    assert seen == [("org/custom-dflash2", None)]
+
+
+def test_dflash2_bootstrap_no_silent_body_requant_and_standalone_head_annotation() -> None:
+    """--draft-head-quantization mxfp8 must not silently requantize DraftWeights body."""
+    import inspect
+    from hyperflare_recipes.recipes.mistral5 import bootstrap
+    from hyperflare_recipes.recipes.mistral5.weights import annotate_mistral5_weights
+
+    src = inspect.getsource(bootstrap.prepare_rank)
+    assert "online_mxfp8=(config.draft_head_quantization" not in src
+    assert "draft_config.validate_context(config.context)" in src
+    # Verify weights.draft_head branch exists inside annotate_mistral5_weights.
+    assert "weights.draft_head" in inspect.getsource(annotate_mistral5_weights)
+
+
+def test_dflash2_batch_bounds_validation() -> None:
+    """gdp_records_for and conv_state_for_batch reject out-of-range batch sizes."""
+    from hyperflare_recipes.recipes.mistral5.dflash import SpeculativePreparation
+
+    prep = SpeculativePreparation.__new__(SpeculativePreparation)
+    prep.requests_capacity = 4
+    with pytest.raises(ValueError):
+        prep.gdp_records_for(0, 8)
+    with pytest.raises(ValueError):
+        prep.gdp_records_for(5, 8)
+    with pytest.raises(ValueError):
+        prep.conv_state_for_batch(0, 8)
+    with pytest.raises(ValueError):
+        prep.conv_state_for_batch(5, 8)
