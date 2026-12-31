@@ -13,10 +13,7 @@ import math
 from pathlib import Path
 from typing import Any
 
-from hyperflare_recipes.components.decision_encode import (
-    BASE_ENCODE_BUCKETS_8K as _BASE_ENCODE_BUCKETS_8K,
-    encode_decision_buckets,
-)
+from hyperflare_recipes.components.decision_encode import encode_decision_buckets
 
 BF16_REPOSITORY = "nvidia/NVIDIA-Nemotron-3.5-Decision-8B-BF16"
 BF16_REVISION = "cb83b363e8cbef0b2345a5f656eee0c5fc820146"

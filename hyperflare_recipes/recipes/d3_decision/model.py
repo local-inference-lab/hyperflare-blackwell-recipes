@@ -8,6 +8,7 @@ from __future__ import annotations
 
 from dataclasses import dataclass, fields
 from pathlib import Path
+from types import SimpleNamespace
 from typing import Any
 
 import torch
@@ -674,9 +675,10 @@ class EncodeScratch:
             value_heads=cfg.gdn_value_heads,
             pack_ba=False,
         )
-        # Stateless GDN state: slot 0 is the b12x recurrence null index (neither read nor mutated when
-        # initial_state_indices == 0, final_state_indices == 0, convolution_slots == -1, fresh == True),
-        # while 1 + 2 * max_batch rows cover live + checkpoint benchmark slots during operator autotuning.
+        # Stateless GDN state: slot 0 is the b12x recurrence null index (retained for inactive rows where
+        # initial_state_indices == 0, final_state_indices == 0, convolution_slots == -1), while active rows
+        # receive disjoint scratch slots 1..live (zeroed before each GDN layer on SM103) and 1 + 2 * max_batch
+        # rows cover live + checkpoint benchmark slots during operator autotuning.
         gdn_null_state = GDNState.allocate(
             1 + 2 * max_batch,
             device,
@@ -715,16 +717,15 @@ class EncodeScratch:
         ``export_zero_ranges`` so core load and ``disposable_replay`` sentinel fills never corrupt
         stateless recurrence invariants.
         """
-        seen_storage: set[int] = set()
-        gdn_tensors: list[torch.Tensor] = []
+        by_storage: dict[int, torch.Tensor] = {}
         for f in fields(self.gdn):
             val = getattr(self.gdn, f.name)
             if isinstance(val, torch.Tensor) and val.numel() > 0:
                 sptr = val.untyped_storage().data_ptr()
-                if sptr not in seen_storage:
-                    seen_storage.add(sptr)
-                    gdn_tensors.append(val)
-        gdn_tensors.extend(self.gdn_mxfp8_pool.tensors)
+                prev = by_storage.get(sptr)
+                if prev is None or val.numel() * val.element_size() > prev.numel() * prev.element_size():
+                    by_storage[sptr] = val
+        gdn_tensors = [*by_storage.values(), *self.gdn_mxfp8_pool.tensors]
         return [
             self.hidden,
             self.normed,

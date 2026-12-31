@@ -13,10 +13,7 @@ import math
 from pathlib import Path
 from typing import Any
 
-from hyperflare_recipes.components.decision_encode import (
-    BASE_ENCODE_BUCKETS_8K as _BASE_ENCODE_BUCKETS_8K,
-    encode_decision_buckets,
-)
+from hyperflare_recipes.components.decision_encode import encode_decision_buckets
 
 PINNED_REPOSITORY = "vllm-sr/d3-mini"
 PINNED_REVISION = "df99bf4ca4418bc6908ee68e9b7479af1f3b8800"

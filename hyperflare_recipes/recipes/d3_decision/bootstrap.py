@@ -332,7 +332,7 @@ def prepare(
     disposable_tensors = list(scratch.disposable_tensors())
     if arena.tensor is not None:
         disposable_tensors.append(arena.tensor)
-    scratch_bytes = sum(t.numel() * t.element_size() for t in disposable_tensors)
+    scratch_bytes = sum({t.untyped_storage().data_ptr(): t.untyped_storage().nbytes() for t in disposable_tensors}.values())
     io_bytes = sum(t.numel() * t.element_size() for t in io.all_tensors())
     private_bytes = scratch.persistent_state_bytes()
     zero_range_tensors = [*disposable_tensors, *io.completion_zero_tensors()]

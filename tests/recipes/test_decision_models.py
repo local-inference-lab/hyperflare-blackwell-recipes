@@ -821,3 +821,59 @@ def test_d3_stateless_delta_metadata_recovers_from_zero_or_sentinel_fills_and_re
     assert len(pool.tensors) == 2
     assert b1.data_ptr() == b0.data_ptr()
     assert s1.data_ptr() == s0.data_ptr()
+
+
+def test_d3_gdn_module_proxy_and_encode_scratch_disposable_storage_accounting(tmp_path: Path):
+    import torch
+    from hyperflare_recipes.components.weights import MLPWeights
+    from hyperflare_recipes.recipes.d3_decision import model as d3_model_mod
+    from hyperflare_recipes.recipes.d3_decision.config import D3DecisionConfig
+
+    snap = _write_synthetic_d3_snapshot(tmp_path / "d3_proxy")
+    cfg = D3DecisionConfig.load(snap)
+    device = torch.device("cpu")
+
+    conv_w = torch.zeros((cfg.gdn_conv_dim, 1, 4), dtype=torch.bfloat16, device=device)
+    dt_b = torch.zeros((cfg.gdn_value_heads,), dtype=torch.bfloat16, device=device)
+    a_log = torch.zeros((cfg.gdn_value_heads,), dtype=torch.float32, device=device)
+    gdn_norm_w = torch.ones((128,), dtype=torch.bfloat16, device=device)
+    lw = d3_model_mod.D3LayerWeights(
+        kind="linear_attention",
+        input_norm=torch.ones((cfg.hidden_size,), dtype=torch.bfloat16, device=device),
+        post_attention_norm=torch.ones((cfg.hidden_size,), dtype=torch.bfloat16, device=device),
+        mlp=MLPWeights(
+            torch.zeros((2 * cfg.intermediate_size, cfg.hidden_size), dtype=torch.bfloat16, device=device),
+            torch.zeros((cfg.hidden_size, cfg.intermediate_size), dtype=torch.bfloat16, device=device),
+        ),
+        conv1d_weight=conv_w,
+        dt_bias=dt_b,
+        A_log=a_log,
+        gdn_norm_weight=gdn_norm_w,
+    )
+    proxy = lw.gdn_module_proxy(cfg)
+    assert proxy.num_k_heads == cfg.gdn_key_heads
+    assert proxy.num_v_heads == cfg.gdn_value_heads
+    assert proxy.head_k_dim == 128
+    assert proxy.head_v_dim == 128
+    assert proxy.hidden_size == cfg.hidden_size
+    assert proxy.conv_dim == cfg.gdn_conv_dim
+    assert proxy.conv1d.weight is conv_w
+    assert proxy.conv1d.bias is None
+    assert proxy.A_log is a_log
+    assert proxy.dt_bias is dt_b
+    assert proxy.norm.weight is gdn_norm_w
+    assert proxy.norm.variance_epsilon == cfg.rms_norm_eps
+
+    scratch = d3_model_mod.EncodeScratch.allocate(cfg, max_batch=4, max_packed_tokens=32, device=device)
+    disposable = scratch.disposable_tensors()
+    ptrs = {t.data_ptr() for t in disposable}
+    # Widest backing parents projected_qkvz and projected_ba must win over narrow column views projected_qkv and a.
+    assert scratch.gdn.projected_qkvz.data_ptr() in ptrs
+    assert scratch.gdn.projected_ba.data_ptr() in ptrs
+    by_storage = {t.untyped_storage().data_ptr(): t for t in disposable}
+    assert by_storage[scratch.gdn.projected_qkvz.untyped_storage().data_ptr()].shape == scratch.gdn.projected_qkvz.shape
+    assert by_storage[scratch.gdn.projected_ba.untyped_storage().data_ptr()].shape == scratch.gdn.projected_ba.shape
+    view_bytes = sum(t.numel() * t.element_size() for t in disposable)
+    storage_bytes = sum({t.untyped_storage().data_ptr(): t.untyped_storage().nbytes() for t in disposable}.values())
+    assert view_bytes == storage_bytes
+
