@@ -14,6 +14,13 @@ from typing import Any
 import torch
 import torch.nn.functional as F
 
+from hyperflare_recipes.components.decision_encode import (
+    COMPLETION_RECORD_WORDS,
+    STATUS_COMPLETED,
+    EncodeIOBuffers,
+    publish_encode_completion,
+    valid_encode_rows as _valid_encode_rows,
+)
 from hyperflare_recipes.components.embedding import PreparedEmbedding
 from hyperflare_recipes.components.gated_delta import GDNScratch, GDNState, PreparedGDN
 from hyperflare_recipes.components.linear import prepare_projection
@@ -25,16 +32,12 @@ from hyperflare_recipes.components.weights import (
     quantize_bf16_linear_as_mxfp8,
     weight_container,
 )
-from ignition.components.completion import COMPLETION_FRAMES, VECTOR_TOKENS_FIELD
 from ignition.preparation.checkpoint import IndexedCheckpoint, inspect_indexed_checkpoint
 from ignition.preparation.persistent import persistent_cat, persistent_copy
 from ignition.preparation.rebuild_manifest import declare_weights
 from ignition.preparation.tensor_metadata import record_numeric_tensor
 
 from .config import QUANTIZATION_CHOICES, D3DecisionConfig
-
-COMPLETION_RECORD_WORDS = VECTOR_TOKENS_FIELD + 1
-STATUS_COMPLETED = 2
 
 
 class _D3WeightLoader(DirectWeightLoader):
@@ -47,7 +50,6 @@ class _D3WeightLoader(DirectWeightLoader):
 
 @weight_container(
     (
-        "kind",
         "input_norm",
         "post_attention_norm",
         "mlp",
@@ -493,7 +495,17 @@ def build_cu_seqlens_and_delta_metadata(
     cu_out: torch.Tensor,
     delta: DeltaMetadata,
 ) -> torch.Tensor:
-    """Populate ``cu_seqlens`` and stateless ``DeltaMetadata`` counts on GPU with zero host sync."""
+    """Populate ``cu_seqlens`` and all stateless ``DeltaMetadata`` fields on GPU with zero host sync.
+
+    Every captured graph writes disjoint per-row scratch slots ``1..live`` into ``convolution_slots``
+    (``-1`` for inactive rows so ``short_conv`` runs on every active row with ``fresh = True`` without
+    reading prior ``conv_state`` or racing across rows), ``accepted_tokens = 1``,
+    ``initial_state_indices = 0`` (the permanent zero null slot on b12x), and disjoint per-row scratch
+    slots ``1..live`` in ``final_state_indices`` and ``state_indices`` (which SM103's
+    ``_zero_fresh_rows`` clears before each layer when ``fresh == True`` and ``slot != 0``). That keeps
+    exported cores and ``disposable_replay`` sentinel runs free of cross-layer or cross-row state
+    contamination on both SM120 and SM103.
+    """
     device = query_lengths.device
     row_ids = torch.arange(batch_cap, device=device, dtype=torch.int32)
     live = live_rows.reshape(1).to(torch.int32)
@@ -509,29 +521,26 @@ def build_cu_seqlens_and_delta_metadata(
         delta.query_start_loc[batch_cap + 1 : max_batch + 1].copy_(
             cu_out[batch_cap : batch_cap + 1].expand(max_batch - batch_cap)
         )
-    # Only count leading live rows within batch_cap; zero-length trailing rows in [0, num_seqs) are valid empty segments.
+
+    scratch_slots = torch.where(active, row_ids + 1, 0)
+    conv_slots = torch.where(active, row_ids + 1, -1)
+    delta.convolution_slots[:batch_cap].copy_(conv_slots)
+    delta.fresh[:max_batch].fill_(True)
+    delta.accepted_tokens[:batch_cap].fill_(1)
+    delta.initial_state_indices[:max_batch].zero_()
+    delta.final_state_indices[:batch_cap].copy_(scratch_slots)
+    delta.state_indices[:batch_cap].copy_(scratch_slots.unsqueeze(-1).expand_as(delta.state_indices[:batch_cap]))
+    delta.checkpoint_state_indices[:max_batch].zero_()
+    delta.checkpoint_offsets[:max_batch].zero_()
+    if batch_cap < max_batch:
+        delta.convolution_slots[batch_cap:max_batch].fill_(-1)
+        delta.accepted_tokens[batch_cap:max_batch].zero_()
+        delta.final_state_indices[batch_cap:max_batch].zero_()
+        delta.state_indices[batch_cap:max_batch].zero_()
+
     delta.num_seqs.copy_(live.clamp(min=0, max=batch_cap))
     delta.num_tokens.copy_(cu_out[batch_cap : batch_cap + 1])
     return cu_out[: batch_cap + 1]
-
-
-def _valid_encode_rows(
-    cu_seqlens: torch.Tensor,
-    query_lengths: torch.Tensor,
-    live_rows: torch.Tensor,
-    *,
-    batch_cap: int,
-) -> torch.Tensor:
-    device = query_lengths.device
-    row_ids = torch.arange(batch_cap, device=device, dtype=torch.int32)
-    lengths = query_lengths[:batch_cap].to(torch.int32)
-    seg_len = cu_seqlens[1 : batch_cap + 1].to(torch.int32) - cu_seqlens[:batch_cap].to(torch.int32)
-    return (
-        (row_ids < live_rows.reshape(1).to(torch.int32))
-        & (lengths > 0)
-        & (seg_len > 0)
-        & (seg_len == lengths)
-    )
 
 
 def last_token_d3_readout(
@@ -563,115 +572,37 @@ def last_token_d3_readout(
     return masked
 
 
-def publish_encode_completion(
-    frame_index: torch.Tensor,
-    submission_sequence: torch.Tensor,
-    live_rows: torch.Tensor,
-    row_generations: torch.Tensor,
-    query_lengths: torch.Tensor,
-    completion_records: torch.Tensor,
-    cu_seqlens: torch.Tensor | None = None,
-    *,
-    batch_cap: int | None = None,
-) -> torch.Tensor:
-    """Write two-frame Helios CompletionRecords into ``completion_records[frame_index]`` without host sync."""
-    request_slots = completion_records.shape[1]
-    device = completion_records.device
-    eff_cap = request_slots if batch_cap is None else max(0, min(int(batch_cap), request_slots))
-    if cu_seqlens is not None:
-        valid_head = _valid_encode_rows(cu_seqlens, query_lengths, live_rows, batch_cap=eff_cap)
-    else:
-        head_ids = torch.arange(eff_cap, device=device, dtype=torch.int32)
-        valid_head = (head_ids < live_rows.reshape(1).to(torch.int32)) & (
-            query_lengths[:eff_cap].to(torch.int32) > 0
-        )
-    if eff_cap < request_slots:
-        active = torch.cat(
-            (valid_head, torch.zeros((request_slots - eff_cap,), dtype=torch.bool, device=device)),
-            dim=0,
-        )
-    else:
-        active = valid_head
+class _ReusableGdnMxfp8Pool:
+    """Shared max-capacity MXFP8 output-activation backing reused across GDN buckets and layers."""
 
-    gen = torch.where(active, row_generations[:request_slots].to(torch.int64), 0)
-    seq = torch.where(active, submission_sequence.reshape(1).to(torch.int64), 0)
-    consumed = torch.where(active, query_lengths[:request_slots].to(torch.int64), 0)
-    zeros = torch.zeros_like(gen)
-    neg_one = torch.where(active, -1, 0)
-    status = torch.where(active, STATUS_COMPLETED, 0)
-    ver_width = torch.where(active, 1, 0)
+    def __init__(self, device: torch.device) -> None:
+        self.device = device
+        self._slots: list[torch.Tensor] = []
+        self._cursor = 0
 
-    frame_words = torch.stack(
-        (
-            gen,
-            seq,
-            consumed,
-            zeros,
-            neg_one,
-            status,
-            zeros,
-            zeros,
-            zeros,
-            zeros,
-            zeros,
-            zeros,
-            neg_one,
-            zeros,
-            zeros,
-            ver_width,
-            neg_one,
-        ),
-        dim=-1,
-    )
-    frame_sel = frame_index.reshape(1).clamp(min=0, max=COMPLETION_FRAMES - 1).to(torch.int64)
-    completion_records.index_copy_(0, frame_sel, frame_words.unsqueeze(0))
-    return completion_records
+    def reset_cursor(self) -> None:
+        self._cursor = 0
 
+    def zeros(self, shape: tuple[int, ...], dtype: torch.dtype) -> torch.Tensor:
+        idx = self._cursor
+        self._cursor += 1
+        needed = 1
+        for d in shape:
+            needed *= int(d)
+        if idx >= len(self._slots):
+            buf = torch.zeros(shape, dtype=dtype, device=self.device)
+            self._slots.append(buf)
+            return buf
+        base = self._slots[idx]
+        if base.dtype != dtype or base.numel() < needed:
+            buf = torch.zeros(shape, dtype=dtype, device=self.device)
+            self._slots[idx] = buf
+            return buf
+        return base.view(-1)[:needed].view(shape)
 
-@dataclass(frozen=True)
-class EncodeIOBuffers:
-    """Registered Helios host-upload, frame-telemetry, and SCORE_F32 readback buffers."""
-
-    token_ids: torch.Tensor
-    positions: torch.Tensor
-    query_lengths: torch.Tensor
-    row_generations: torch.Tensor
-    live_rows: torch.Tensor
-    frame_index: torch.Tensor
-    submission_sequence: torch.Tensor
-    completion_records: torch.Tensor
-    cu_seqlens: torch.Tensor
-    bucket_outputs: dict[int, torch.Tensor]
-    request_slots: int
-
-    def execution_buffers(self) -> dict[str, torch.Tensor]:
-        buffers: dict[str, torch.Tensor] = {
-            "frame_index": self.frame_index,
-            "submission_sequence": self.submission_sequence,
-            "completion_records": self.completion_records,
-            "live_rows": self.live_rows,
-            "row_generations": self.row_generations,
-            "query_lengths": self.query_lengths,
-            "token_ids": self.token_ids,
-            "positions": self.positions,
-        }
-        for batch_cap, tensor in sorted(self.bucket_outputs.items()):
-            buffers[f"scores_b{batch_cap}"] = tensor
-        return buffers
-
-    def all_tensors(self) -> list[torch.Tensor]:
-        return [
-            self.token_ids,
-            self.positions,
-            self.query_lengths,
-            self.row_generations,
-            self.live_rows,
-            self.frame_index,
-            self.submission_sequence,
-            self.completion_records,
-            self.cu_seqlens,
-            *self.bucket_outputs.values(),
-        ]
+    @property
+    def tensors(self) -> list[torch.Tensor]:
+        return list(self._slots)
 
 
 @dataclass(frozen=True)
@@ -682,6 +613,7 @@ class EncodeScratch:
     normed: torch.Tensor
     work_slab: torch.Tensor
     gdn: GDNScratch
+    gdn_mxfp8_pool: _ReusableGdnMxfp8Pool
     gdn_null_state: GDNState
     delta: DeltaMetadata
     qgkv: torch.Tensor
@@ -756,6 +688,7 @@ class EncodeScratch:
             normed=torch.zeros((max_packed_tokens, cfg.hidden_size), dtype=torch.bfloat16, device=device),
             work_slab=work_slab,
             gdn=gdn,
+            gdn_mxfp8_pool=_ReusableGdnMxfp8Pool(device),
             gdn_null_state=gdn_null_state,
             delta=delta,
             qgkv=qgkv,
@@ -770,7 +703,15 @@ class EncodeScratch:
             mlp_out=mlp_out,
         )
 
-    def all_tensors(self) -> list[torch.Tensor]:
+    def disposable_tensors(self) -> list[torch.Tensor]:
+        """Return strictly disposable activation scratch buffers written before read on every graph launch.
+
+        ``gdn_null_state`` (whose slot 0 is b12x's read-only zero null state, while slots ``1..max_batch``
+        are written as scratch outputs or zeroed by SM103 ``_zero_fresh_rows``) and ``delta`` (whose
+        fields are written inside ``build_cu_seqlens_and_delta_metadata``) are excluded from
+        ``export_zero_ranges`` so core load and ``disposable_replay`` sentinel fills never corrupt
+        stateless recurrence invariants.
+        """
         gdn_tensors = [
             getattr(self.gdn, name)
             for name in (
@@ -786,20 +727,20 @@ class EncodeScratch:
                 "prefill_decay",
                 "prefill_beta",
             )
-            if isinstance(getattr(self.gdn, name, None), torch.Tensor)
+            if isinstance(getattr(self.gdn, name, None), torch.Tensor) and getattr(self.gdn, name).numel() > 0
         ]
-        if "mxfp8_output" in self.gdn.__dict__:
-            mxfp8_out = self.gdn.mxfp8_output
-            from b12x.quantization import mxfp8
+        gdn_tensors.extend(self.gdn_mxfp8_pool.tensors)
+        return [
+            self.hidden,
+            self.normed,
+            self.work_slab,
+            *gdn_tensors,
+        ]
 
-            gdn_tensors.extend(
-                [
-                    mxfp8_out.values,
-                    mxfp8_out.scale_rows.view(torch.uint8),
-                    mxfp8.dense_scale_storage(mxfp8_out.scale_mma),
-                ]
-            )
-        delta_tensors = [
+    def persistent_state_bytes(self) -> int:
+        tensors = [
+            self.gdn_null_state.convolution,
+            self.gdn_null_state.recurrent,
             self.delta.query_start_loc,
             self.delta.convolution_slots,
             self.delta.fresh,
@@ -812,15 +753,10 @@ class EncodeScratch:
             self.delta.num_seqs,
             self.delta.num_tokens,
         ]
-        return [
-            self.hidden,
-            self.normed,
-            self.work_slab,
-            *gdn_tensors,
-            self.gdn_null_state.convolution,
-            self.gdn_null_state.recurrent,
-            *delta_tensors,
-        ]
+        return sum(t.numel() * t.element_size() for t in tensors)
+
+    def all_tensors(self) -> list[torch.Tensor]:
+        return self.disposable_tensors()
 
 
 class PreparedD3DecisionModel:
@@ -925,6 +861,7 @@ class PreparedD3DecisionModel:
             for idx, lw in enumerate(weights.layers):
                 if lw.kind != "linear_attention":
                     continue
+                scratch.gdn_mxfp8_pool.reset_cursor()
                 mod_proxy = lw.gdn_module_proxy(cfg)
                 projs = {
                     "in_proj_qkvz": lw.in_proj_qkvz,
@@ -943,6 +880,7 @@ class PreparedD3DecisionModel:
                     name=f"d3_dec.p{packed_cap}.L{idx}.gdn",
                     workspace=workspace,
                     projection_workspace=workspace,
+                    gdn_buffers=scratch.gdn_mxfp8_pool,
                     dense_activation_mode=gdn_dense_mode,
                 )
             self.gdn_layers[packed_cap] = per_gdn

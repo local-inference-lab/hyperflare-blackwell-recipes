@@ -725,3 +725,64 @@ def test_qwen35_zero_centered_norm_and_partial_rotary_gate_unpack() -> None:
     q_normed_ref = d3_model_mod.qwen35_zero_centered_rms_norm(q_raw_ref, q_norm_w, 1e-6)
     assert torch.equal(q_out[..., rotary_dim:], q_normed_ref[..., rotary_dim:])
     assert torch.equal(gate_out, gate_raw_ref.reshape(tokens, q_dim))
+
+
+def test_d3_stateless_delta_metadata_recovers_from_zero_or_sentinel_fills_and_reuses_mxfp8_pool():
+    import torch
+    from hyperflare_recipes.components.recurrent import DeltaMetadata
+    from hyperflare_recipes.recipes.d3_decision import model as d3_model_mod
+
+    device = torch.device("cpu")
+    max_batch = 8
+    batch_cap = 4
+    delta = DeltaMetadata.allocate(max_batch, device, verification_columns=1)
+
+    # Simulate both exported-core zero-fill and disposable_replay sentinel poisoning.
+    for fill_val, bool_val in ((0, False), (0x5A5A5A5A, False)):
+        delta.convolution_slots.fill_(fill_val)
+        delta.fresh.fill_(bool_val)
+        delta.accepted_tokens.fill_(fill_val)
+        delta.initial_state_indices.fill_(fill_val)
+        delta.final_state_indices.fill_(fill_val)
+        delta.state_indices.fill_(fill_val)
+        delta.checkpoint_state_indices.fill_(fill_val)
+        delta.checkpoint_offsets.fill_(fill_val)
+
+        cu = torch.full((max_batch + 1,), fill_val, dtype=torch.int32)
+        ql = torch.tensor([11, 7, 5, 9, 99, 99, 99, 99], dtype=torch.int32)
+        live = torch.tensor([3], dtype=torch.int32)
+        cu_head = d3_model_mod.build_cu_seqlens_and_delta_metadata(
+            ql,
+            live,
+            batch_cap=batch_cap,
+            max_batch=max_batch,
+            seq_cap=32,
+            packed_cap=64,
+            cu_out=cu,
+            delta=delta,
+        )
+        assert cu_head.tolist() == [0, 11, 18, 23, 23]
+        assert int(delta.num_seqs.item()) == 3
+        assert int(delta.num_tokens.item()) == 23
+        assert delta.convolution_slots.tolist() == [1, 2, 3, -1, -1, -1, -1, -1]
+        assert delta.fresh.tolist() == [True] * max_batch
+        assert delta.accepted_tokens[:batch_cap].tolist() == [1] * batch_cap
+        assert delta.initial_state_indices.tolist() == [0] * max_batch
+        # Active rows 0..2 get disjoint non-zero scratch slots 1..3 (safe on SM103 _zero_fresh_rows);
+        # inactive rows 3..7 stay at null slot 0.
+        assert delta.final_state_indices.tolist() == [1, 2, 3, 0, 0, 0, 0, 0]
+        assert delta.state_indices.squeeze(-1).tolist() == [1, 2, 3, 0, 0, 0, 0, 0]
+        assert delta.checkpoint_state_indices.tolist() == [0] * max_batch
+        assert delta.checkpoint_offsets.tolist() == [0] * max_batch
+
+    # Verify _ReusableGdnMxfp8Pool shares a single max-capacity backing buffer across buckets.
+    pool = d3_model_mod._ReusableGdnMxfp8Pool(device)
+    pool.reset_cursor()
+    b0 = pool.zeros((64, 128), torch.uint8)
+    s0 = pool.zeros((64, 4), torch.uint8)
+    pool.reset_cursor()
+    b1 = pool.zeros((16, 128), torch.uint8)
+    s1 = pool.zeros((16, 4), torch.uint8)
+    assert len(pool.tensors) == 2
+    assert b1.data_ptr() == b0.data_ptr()
+    assert s1.data_ptr() == s0.data_ptr()

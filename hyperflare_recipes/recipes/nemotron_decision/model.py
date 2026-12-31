@@ -6,6 +6,7 @@
 
 from __future__ import annotations
 
+from collections.abc import Mapping
 from dataclasses import dataclass
 import math
 from pathlib import Path
@@ -14,6 +15,13 @@ from typing import Any
 import torch
 import torch.nn.functional as F
 
+from hyperflare_recipes.components.decision_encode import (
+    COMPLETION_RECORD_WORDS,
+    STATUS_COMPLETED,
+    EncodeIOBuffers,
+    publish_encode_completion,
+    valid_encode_rows as _valid_encode_rows,
+)
 from hyperflare_recipes.components.embedding import PreparedEmbedding
 from hyperflare_recipes.components.linear import prepare_projection
 from hyperflare_recipes.components.tensor_fp8 import TensorFP8Projection, TensorFP8Weight
@@ -23,7 +31,6 @@ from hyperflare_recipes.components.weights import (
     quantize_bf16_linear_as_mxfp8,
     weight_container,
 )
-from ignition.components.completion import COMPLETION_FRAMES, VECTOR_TOKENS_FIELD
 from ignition.preparation.checkpoint import IndexedCheckpoint, inspect_indexed_checkpoint
 from ignition.preparation.persistent import persistent_cat, persistent_copy
 from ignition.preparation.quantization import linear_format
@@ -31,9 +38,6 @@ from ignition.preparation.rebuild_manifest import declare_weights
 from ignition.preparation.tensor_metadata import record_numeric_tensor
 
 from .config import QUANTIZATION_CHOICES, NemotronDecisionConfig
-
-COMPLETION_RECORD_WORDS = VECTOR_TOKENS_FIELD + 1
-STATUS_COMPLETED = 2
 
 
 class _NemotronDecisionWeightLoader(DirectWeightLoader):
@@ -45,14 +49,11 @@ class _NemotronDecisionWeightLoader(DirectWeightLoader):
         device: torch.device,
         *,
         prefixes: tuple[str, ...],
-        quantization: Mapping_or_dict,
+        quantization: Mapping[str, Any],
         progress=None,
     ):
         self.quantization = dict(quantization)
         super().__init__(manifest, device, prefixes=prefixes, progress=progress)
-
-
-Mapping_or_dict = Any
 
 
 @weight_container(
@@ -401,14 +402,14 @@ def precompute_yarn_rope_and_llama4_scale(
 def apply_ministral_rope_and_scale(
     q_raw: torch.Tensor,
     k_raw: torch.Tensor,
-    v_raw: torch.Tensor,
+    v_raw: torch.Tensor | None = None,
     *,
     cos: torch.Tensor,
     sin: torch.Tensor,
     query_scale: torch.Tensor,
     q_out: torch.Tensor,
     k_out: torch.Tensor,
-    v_out: torch.Tensor,
+    v_out: torch.Tensor | None = None,
 ) -> None:
     """Apply NeoX half-split YaRN RoPE to Q and K plus BF16-rounded Ministral-3 Llama-4 query scaling."""
     half = q_raw.shape[-1] // 2
@@ -416,7 +417,8 @@ def apply_ministral_rope_and_scale(
     k_rot = k_raw * cos + torch.cat((-k_raw[..., half:], k_raw[..., :half]), dim=-1) * sin
     q_out.copy_(q_rot)
     k_out.copy_(k_rot)
-    v_out.copy_(v_raw)
+    if v_raw is not None and v_out is not None and v_out.data_ptr() != v_raw.data_ptr():
+        v_out.copy_(v_raw)
 
 
 def build_cu_seqlens(
@@ -439,25 +441,6 @@ def build_cu_seqlens(
     torch.cumsum(clean_lengths, dim=0, dtype=torch.int32, out=out[1 : batch_cap + 1])
     out[1 : batch_cap + 1].clamp_(min=0, max=packed_cap)
     return out
-
-
-def _valid_encode_rows(
-    cu_seqlens: torch.Tensor,
-    query_lengths: torch.Tensor,
-    live_rows: torch.Tensor,
-    *,
-    batch_cap: int,
-) -> torch.Tensor:
-    device = query_lengths.device
-    row_ids = torch.arange(batch_cap, device=device, dtype=torch.int32)
-    lengths = query_lengths[:batch_cap].to(torch.int32)
-    seg_len = cu_seqlens[1 : batch_cap + 1].to(torch.int32) - cu_seqlens[:batch_cap].to(torch.int32)
-    return (
-        (row_ids < live_rows.reshape(1).to(torch.int32))
-        & (lengths > 0)
-        & (seg_len > 0)
-        & (seg_len == lengths)
-    )
 
 
 def last_token_readout_scores(
@@ -489,117 +472,6 @@ def last_token_readout_scores(
     return masked
 
 
-def publish_encode_completion(
-    frame_index: torch.Tensor,
-    submission_sequence: torch.Tensor,
-    live_rows: torch.Tensor,
-    row_generations: torch.Tensor,
-    query_lengths: torch.Tensor,
-    completion_records: torch.Tensor,
-    cu_seqlens: torch.Tensor | None = None,
-    *,
-    batch_cap: int | None = None,
-) -> torch.Tensor:
-    """Write two-frame Helios CompletionRecords into ``completion_records[frame_index]`` without host sync."""
-    request_slots = completion_records.shape[1]
-    device = completion_records.device
-    eff_cap = request_slots if batch_cap is None else max(0, min(int(batch_cap), request_slots))
-    if cu_seqlens is not None:
-        valid_head = _valid_encode_rows(cu_seqlens, query_lengths, live_rows, batch_cap=eff_cap)
-    else:
-        head_ids = torch.arange(eff_cap, device=device, dtype=torch.int32)
-        valid_head = (head_ids < live_rows.reshape(1).to(torch.int32)) & (
-            query_lengths[:eff_cap].to(torch.int32) > 0
-        )
-    if eff_cap < request_slots:
-        active = torch.cat(
-            (valid_head, torch.zeros((request_slots - eff_cap,), dtype=torch.bool, device=device)),
-            dim=0,
-        )
-    else:
-        active = valid_head
-
-    gen = torch.where(active, row_generations[:request_slots].to(torch.int64), 0)
-    seq = torch.where(active, submission_sequence.reshape(1).to(torch.int64), 0)
-    consumed = torch.where(active, query_lengths[:request_slots].to(torch.int64), 0)
-    zeros = torch.zeros_like(gen)
-    neg_one = torch.where(active, -1, 0)
-    status = torch.where(active, STATUS_COMPLETED, 0)
-    ver_width = torch.where(active, 1, 0)
-
-    frame_words = torch.stack(
-        (
-            gen,
-            seq,
-            consumed,
-            zeros,
-            neg_one,
-            status,
-            zeros,
-            zeros,
-            zeros,
-            zeros,
-            zeros,
-            zeros,
-            neg_one,
-            zeros,
-            zeros,
-            ver_width,
-            neg_one,
-        ),
-        dim=-1,
-    )
-    frame_sel = frame_index.reshape(1).clamp(min=0, max=COMPLETION_FRAMES - 1).to(torch.int64)
-    completion_records.index_copy_(0, frame_sel, frame_words.unsqueeze(0))
-    return completion_records
-
-
-@dataclass(frozen=True)
-class EncodeIOBuffers:
-    """Registered Helios host-upload, frame-telemetry, and SCORE_F32 readback buffers."""
-
-    token_ids: torch.Tensor
-    positions: torch.Tensor
-    query_lengths: torch.Tensor
-    row_generations: torch.Tensor
-    live_rows: torch.Tensor
-    frame_index: torch.Tensor
-    submission_sequence: torch.Tensor
-    completion_records: torch.Tensor
-    cu_seqlens: torch.Tensor
-    bucket_outputs: dict[int, torch.Tensor]
-    request_slots: int
-
-    def execution_buffers(self) -> dict[str, torch.Tensor]:
-        buffers: dict[str, torch.Tensor] = {
-            "frame_index": self.frame_index,
-            "submission_sequence": self.submission_sequence,
-            "completion_records": self.completion_records,
-            "live_rows": self.live_rows,
-            "row_generations": self.row_generations,
-            "query_lengths": self.query_lengths,
-            "token_ids": self.token_ids,
-            "positions": self.positions,
-        }
-        for batch_cap, tensor in sorted(self.bucket_outputs.items()):
-            buffers[f"scores_b{batch_cap}"] = tensor
-        return buffers
-
-    def all_tensors(self) -> list[torch.Tensor]:
-        return [
-            self.token_ids,
-            self.positions,
-            self.query_lengths,
-            self.row_generations,
-            self.live_rows,
-            self.frame_index,
-            self.submission_sequence,
-            self.completion_records,
-            self.cu_seqlens,
-            *self.bucket_outputs.values(),
-        ]
-
-
 @dataclass(frozen=True)
 class EncodeScratch:
     """Shared BF16 activation and FP8 staging buffers reused across all 34 layers and all ENCODE buckets."""
@@ -622,7 +494,7 @@ class EncodeScratch:
     def allocate(cls, cfg: NemotronDecisionConfig, max_packed_tokens: int, device: torch.device) -> EncodeScratch:
         q_dim = cfg.num_attention_heads * cfg.head_dim
         kv_dim = cfg.num_key_value_heads * cfg.head_dim
-        qkv_dim = q_dim + 2 * kv_dim
+        qkv_dim = 0 if cfg.has_checkpoint_quantization else (q_dim + 2 * kv_dim)
         attn_elems = max_packed_tokens * (qkv_dim + 2 * q_dim + 2 * kv_dim + cfg.hidden_size)
         mlp_elems = max_packed_tokens * (3 * cfg.intermediate_size + cfg.hidden_size)
         slab_elems = max(attn_elems, mlp_elems)
@@ -639,7 +511,10 @@ class EncodeScratch:
             return work_slab[offset : offset + n].view(shape), offset + n
 
         off = 0
-        qkv, off = _carve(off, (max_packed_tokens, qkv_dim))
+        if cfg.has_checkpoint_quantization:
+            qkv = work_slab[:0].view(0, 0)
+        else:
+            qkv, off = _carve(off, (max_packed_tokens, qkv_dim))
         q_attn, off = _carve(off, (max_packed_tokens, cfg.num_attention_heads, cfg.head_dim))
         k_attn, off = _carve(off, (max_packed_tokens, cfg.num_key_value_heads, cfg.head_dim))
         v_attn, off = _carve(off, (max_packed_tokens, cfg.num_key_value_heads, cfg.head_dim))
@@ -755,15 +630,9 @@ class PreparedNemotronDecisionModel:
                     "down": _make_proj(inter_m, layer0.down_proj, mlp_m, f"nemotron_dec.p{packed_cap}.down"),
                 }
             else:
-                q_dst = qkv_m[:, :q_dim].contiguous() if not qkv_m[:, :q_dim].is_contiguous() else qkv_m[:, :q_dim]
-                # Use dedicated contiguous row-major slices of work_slab for separate Q/K/V and Gate/Up outputs.
                 q_flat = scratch.q_attn[:packed_cap].view(packed_cap, q_dim)
                 k_flat = scratch.k_attn[:packed_cap].view(packed_cap, kv_dim)
                 v_flat = scratch.v_attn[:packed_cap].view(packed_cap, kv_dim)
-                # For separate gate_proj / up_proj (e.g. TensorFP8 layers 0..2), write gate into qkv_m's unused
-                # slab bytes or into two contiguous [packed_cap, inter] halves of gate_up!
-                # Note: work_slab[:2 * packed_cap * inter] viewed as (2, packed_cap, inter) gives two contiguous
-                # [packed_cap, inter] buffers `gate_contig` and `up_contig`!
                 gu_flat = scratch.gate_up.view(-1)[: 2 * packed_cap * inter]
                 gate_contig = gu_flat[: packed_cap * inter].view(packed_cap, inter)
                 up_contig = gu_flat[packed_cap * inter : 2 * packed_cap * inter].view(packed_cap, inter)
@@ -785,7 +654,6 @@ class PreparedNemotronDecisionModel:
                         ops["gate_buf"] = gate_contig
                         ops["up_buf"] = up_contig
                     per_layer.append(ops)
-                del q_dst
                 self.layer_projections[packed_cap] = per_layer
 
         for batch_cap, seq_cap, packed_cap in sorted(
@@ -888,13 +756,11 @@ class PreparedNemotronDecisionModel:
                 apply_ministral_rope_and_scale(
                     q_a,
                     k_a,
-                    v_a,
                     cos=cos,
                     sin=sin,
                     query_scale=query_scale,
                     q_out=q_a,
                     k_out=k_a,
-                    v_out=v_a,
                 )
                 attn_op()
                 ops["o_proj"](att_2d)

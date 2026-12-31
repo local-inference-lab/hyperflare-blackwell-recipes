@@ -37,8 +37,6 @@ from .config import (
     runtime_assets,
 )
 from .model import (
-    COMPLETION_FRAMES,
-    COMPLETION_RECORD_WORDS,
     EncodeIOBuffers,
     EncodeScratch,
     PreparedD3DecisionModel,
@@ -175,27 +173,16 @@ def prepare(
     weights_bytes = max(0, allocated_tensor_bytes(device) - before_weights)
 
     unique_batches = sorted({batch_cap for batch_cap, _, _ in buckets})
-    bucket_outputs = {
-        batch_cap: torch.zeros((batch_cap, cfg.score_dim), dtype=torch.float32, device=device)
-        for batch_cap in unique_batches
-    }
-    io = EncodeIOBuffers(
-        token_ids=torch.full((max_packed_tokens,), cfg.pad_token_id, dtype=torch.int32, device=device),
-        positions=torch.zeros((max_packed_tokens,), dtype=torch.int32, device=device),
-        query_lengths=torch.zeros((request_slots,), dtype=torch.int32, device=device),
-        row_generations=torch.zeros((request_slots,), dtype=torch.int64, device=device),
-        live_rows=torch.zeros((1,), dtype=torch.int32, device=device),
-        frame_index=torch.zeros((1,), dtype=torch.int32, device=device),
-        submission_sequence=torch.zeros((1,), dtype=torch.int64, device=device),
-        completion_records=torch.zeros(
-            (COMPLETION_FRAMES, request_slots, COMPLETION_RECORD_WORDS),
-            dtype=torch.int64,
-            device=device,
-        ),
-        cu_seqlens=torch.zeros((max_batch + 1,), dtype=torch.int32, device=device),
-        bucket_outputs=bucket_outputs,
+    io = EncodeIOBuffers.allocate(
+        max_packed_tokens=max_packed_tokens,
+        max_batch=max_batch,
         request_slots=request_slots,
+        pad_token_id=cfg.pad_token_id,
+        score_dim=cfg.score_dim,
+        unique_batches=unique_batches,
+        device=device,
     )
+    bucket_outputs = io.bucket_outputs
     scratch = EncodeScratch.allocate(cfg, max_packed_tokens, max_batch, device)
 
     identity = _snapshot_identity(
@@ -284,11 +271,14 @@ def prepare(
         scratch.gdn_null_state.recurrent.zero_()
         scratch.delta.query_start_loc.zero_()
         scratch.delta.convolution_slots.fill_(-1)
+        scratch.delta.convolution_slots[0] = 1
         scratch.delta.fresh.fill_(True)
         scratch.delta.accepted_tokens.fill_(1)
         scratch.delta.state_indices.zero_()
+        scratch.delta.state_indices[0] = 1
         scratch.delta.initial_state_indices.zero_()
         scratch.delta.final_state_indices.zero_()
+        scratch.delta.final_state_indices[0] = 1
         scratch.delta.checkpoint_state_indices.zero_()
         scratch.delta.checkpoint_offsets.zero_()
         scratch.delta.num_seqs.zero_()
@@ -333,10 +323,13 @@ def prepare(
     )
 
     free_bytes, total_bytes = torch.cuda.mem_get_info(device)
-    scratch_tensors = [*scratch.all_tensors(), *io.all_tensors()]
+    disposable_tensors = list(scratch.disposable_tensors())
     if arena.tensor is not None:
-        scratch_tensors.append(arena.tensor)
-    scratch_bytes = sum(t.numel() * t.element_size() for t in scratch_tensors)
+        disposable_tensors.append(arena.tensor)
+    scratch_bytes = sum(t.numel() * t.element_size() for t in disposable_tensors)
+    io_bytes = sum(t.numel() * t.element_size() for t in io.all_tensors())
+    private_bytes = scratch.persistent_state_bytes()
+    zero_range_tensors = [*disposable_tensors, *io.completion_zero_tensors()]
 
     memory_report = dict(
         rank=0,
@@ -352,8 +345,8 @@ def prepare(
         page_tokens=0,
         kv_bytes=0,
         operator_scratch_bytes=scratch_bytes,
-        graph_buffer_bytes=0,
-        private_buffer_bytes=0,
+        graph_buffer_bytes=io_bytes,
+        private_buffer_bytes=private_bytes,
         graphs=len(graphs),
         free_device_bytes=free_bytes,
         total_device_bytes=total_bytes,
@@ -385,6 +378,6 @@ def prepare(
         server_config=server_config,
         memory_report=memory_report,
         forwards={name: compiled.get(name, forwards[name]) for name in graphs},
-        export_zero_ranges=storage_ranges(scratch_tensors),
+        export_zero_ranges=storage_ranges(zero_range_tensors),
         resources=resources,
     )

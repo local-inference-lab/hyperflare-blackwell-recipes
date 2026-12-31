@@ -13,7 +13,13 @@ import math
 from pathlib import Path
 from typing import Any
 
-from ignition.components.capacity import MAX_CONCURRENCY
+from hyperflare_recipes.components.decision_encode import (
+    BASE_ENCODE_BUCKETS_8K as _BASE_ENCODE_BUCKETS_8K,
+    decision_runtime_assets,
+    encode_decision_buckets,
+    prepare_decision_frontend_settings,
+    prepare_decision_model_contract,
+)
 
 BF16_REPOSITORY = "nvidia/NVIDIA-Nemotron-3.5-Decision-8B-BF16"
 BF16_REVISION = "cb83b363e8cbef0b2345a5f656eee0c5fc820146"
@@ -58,25 +64,6 @@ LLAMA4_SCALING_BETA = 0.1
 SUPPORTED_ARCHITECTURES = ("NemotronForDecision",)
 QUANTIZATION_CHOICES = ("checkpoint", "mxfp8")
 
-_BASE_ENCODE_BUCKETS_8K: tuple[tuple[int, int, int], ...] = (
-    (1, 128, 128),
-    (1, 512, 512),
-    (1, 2048, 2048),
-    (1, 8192, 8192),
-    (4, 256, 512),
-    (4, 1024, 2048),
-    (4, 4096, 8192),
-    (4, 8192, 16384),
-    (8, 256, 1024),
-    (8, 1024, 4096),
-    (8, 4096, 8192),
-    (8, 8192, 16384),
-    (16, 256, 2048),
-    (16, 512, 4096),
-    (16, 2048, 8192),
-    (16, 8192, 16384),
-)
-
 _DEFAULT_SYSTEM_HEADER = (
     "<|im_start|>system\n"
     "Evaluate the question using the supplied state as evidence. "
@@ -86,48 +73,17 @@ _DEFAULT_SYSTEM_HEADER = (
 )
 _DEFAULT_ASSISTANT_FOOTER = "<|im_end|>\n<|im_start|>assistant\n<think></think><SPECIAL_100>"
 
-
 def encode_buckets_for(
     context: int = DEFAULT_CONTEXT,
     max_concurrency: int = DEFAULT_MAX_CONCURRENCY,
 ) -> tuple[tuple[int, int, int], ...]:
     """Build sorted ``(batch_capacity, token_capacity, packed_token_capacity)`` ENCODE buckets."""
-    if type(context) is not int or not 64 <= context <= MAX_DECISION_INPUT_TOKENS or context % 64 != 0:
-        raise ValueError(
-            f"context must be a 64-aligned integer in [64, {MAX_DECISION_INPUT_TOKENS}], got {context!r}"
-        )
-    if type(max_concurrency) is not int or not 1 <= max_concurrency <= MAX_CONCURRENCY:
-        raise ValueError(
-            f"max_concurrency must be an integer in [1, {MAX_CONCURRENCY}], got {max_concurrency!r}"
-        )
-
-    candidates: set[tuple[int, int, int]] = set()
-    for b_raw, t_raw, p_raw in _BASE_ENCODE_BUCKETS_8K:
-        b = min(b_raw, max_concurrency)
-        t = min(t_raw, context)
-        p = max(b, t, min(p_raw, b * t, max(16384, context)))
-        candidates.add((b, t, p))
-
-    batch_tiers = sorted({min(b, max_concurrency) for b in (1, 4, 8, 16, max_concurrency)})
-    if context > 8192:
-        long_steps = sorted({s for s in (16384, 32768, 65536, context) if 8192 < s <= context})
-        for t_long in long_steps:
-            candidates.add((1, t_long, t_long))
-            if max_concurrency >= 4 and t_long <= 32768:
-                b_long = min(4, max_concurrency)
-                p_long = min(b_long * t_long, max(t_long, 32768))
-                candidates.add((b_long, t_long, p_long))
-    else:
-        for b in batch_tiers:
-            p = min(b * context, max(b, context, min(16384, b * context)))
-            candidates.add((b, context, p))
-
-    if max_concurrency > 16:
-        for t_wide in sorted({min(t, context) for t in (256, 1024, min(context, 8192))}):
-            p_wide = min(max_concurrency * t_wide, max(max_concurrency, t_wide, 16384))
-            candidates.add((max_concurrency, t_wide, p_wide))
-
-    return tuple(sorted(candidates, key=lambda item: (item[2], item[1], item[0])))
+    return encode_decision_buckets(
+        context,
+        max_concurrency,
+        max_input_tokens=MAX_DECISION_INPUT_TOKENS,
+        long_step_anchors=(16384, 32768, 65536),
+    )
 
 
 def matches_nemotron_decision_config(config_json: Mapping[str, Any]) -> bool:
@@ -211,7 +167,7 @@ def synthesize_decision_chat_template(
         "{% else %}"
         "{% set meaning = opt.description %}"
         "{% endif %}"
-        '{"code": "{{ codes[loop.index0] }}", "label": {{ label | tojson }}, "meaning": {{ meaning | tojson }}}'
+        '{"code": {{ codes[loop.index0] | tojson }}, "label": {{ label | tojson }}, "meaning": {{ meaning | tojson }}}'
         "{% endfor %}"
         "]}"
         f"{{{{ {footer_literal} }}}}"
@@ -388,74 +344,18 @@ class NemotronDecisionConfig:
 
 def prepare_frontend_settings(snapshot: Path) -> dict[str, Any]:
     """Extract serialized Helios FrontendSettings for Jinja-rendered encode-only decision serving."""
-    from ignition.preparation.frontend import PromptEncoder, prepare_frontend
-
-    return prepare_frontend(
-        Path(snapshot),
-        eos_token_ids=(),
-        prompt_encoder=PromptEncoder.PROMPT_JINJA,
-        encode_only=True,
-    )
+    return prepare_decision_frontend_settings(snapshot)
 
 
 def runtime_assets(snapshot: Path, cfg: NemotronDecisionConfig) -> dict[str, dict[str, str]]:
     """Return verified ``tokenizer.json`` and synthesized ``chat_template`` asset descriptors."""
-    from hyperflare_recipes.components.frontend_assets import verified_file_asset, verified_text_asset
-
-    tok_path = Path(snapshot) / "tokenizer.json"
-    if not tok_path.is_file():
-        raise FileNotFoundError(f"missing tokenizer.json in {snapshot}")
-    return {
-        "tokenizer": verified_file_asset(tok_path),
-        "chat_template": verified_text_asset(cfg.synthesized_chat_template),
-    }
+    return decision_runtime_assets(snapshot, cfg.synthesized_chat_template)
 
 
 def prepare_model_contract(signatures: Mapping[str, Any], cfg: NemotronDecisionConfig) -> dict[str, Any]:
     """Build the stateless zero-KV Helios ModelContract for Nemotron-3.5-Decision-8B SCORE_F32 graphs."""
-    from ignition.preparation import contract as c
-    from ignition.preparation import runtime_core_pb2 as pb
-
-    enc_inputs = c.encode_inputs()
-    enc_inputs["token_ids"] = c.binding(
-        "token_ids", pb.PROMPT_TOKEN, pb.PACKED_TOKEN, padding=cfg.pad_token_id
-    )
-    enc_inputs["positions"] = c.binding(
-        "positions", pb.PROMPT_POSITION, pb.PACKED_TOKEN, offset=0, padding=0
-    )
-    enc_inputs["query_lengths"] = c.binding(
-        "query_lengths", pb.QUERY_LENGTH, pb.SUBMISSION_ROW, padding=0
-    )
-    enc_inputs["row_generations"] = c.binding(
-        "row_generations", pb.REQUEST_GENERATION, pb.SUBMISSION_ROW, padding=0
-    )
-
-    outputs = {
-        name: [
-            c.output_binding(
-                sig.output_bindings[0].buffer_name,
-                pb.SCORE_F32,
-                default_variant=(idx == 0),
-            )
-        ]
-        for idx, (name, sig) in enumerate(signatures.items())
-    }
-    graphs = c.graph_contracts(
+    return prepare_decision_model_contract(
         signatures,
-        {"encode": enc_inputs},
-        continuation=None,
-        outputs=outputs,
-    )
-    return c.model_contract(
-        vocabulary=0,
-        input_vocabulary=cfg.vocab_size,
-        page_tokens=0,
-        page_tables=(),
-        regions=(),
-        graphs=graphs,
-        frontend=c.encode_frontend(
-            single_prefix_tokens=(),
-            single_suffix_tokens=(),
-            allow_pretokenized=False,
-        ),
+        pad_token_id=cfg.pad_token_id,
+        vocab_size=cfg.vocab_size,
     )
