@@ -17,12 +17,14 @@ from ignition.components.completion import CompletionOutputs, VECTOR_TOKENS_FIEL
 from ignition.components.sampling import DeviceRequestState, ERROR, RUNNING
 from ignition.preparation.checkpoint import inspect_indexed_checkpoint
 from ignition.preparation.persistent import persistent_cat, persistent_copy
+from ignition.preparation.rebuild_manifest import declare_weights, declared_views
 from ignition.preparation.scratch import ScratchArena
 from ignition.preparation.tuning import RecordedPreparationSession
 
+from hyperflare_recipes.components.linear import QuantizedProjection
 from hyperflare_recipes.components.paged_batch import BatchInputs, Metadata
 from hyperflare_recipes.components.parallel import TensorParallelShard
-from hyperflare_recipes.components.weights import MLPWeights
+from hyperflare_recipes.components.weights import MLPWeights, quantize_bf16_linear_as_mxfp8
 from hyperflare_recipes.recipes.voxtral.audio import PreparedVoxtralAudioEncoder, VoxtralAudioFrontend
 from hyperflare_recipes.recipes.voxtral.audio_state import (
     AudioInputs,
@@ -47,6 +49,8 @@ from hyperflare_recipes.recipes.voxtral.config import (
     VoxtralConfig,
     audio_chunk_count,
     audio_max_samples,
+    audio_tower_bytes,
+    online_mxfp8_device_bytes,
 )
 from hyperflare_recipes.recipes.voxtral.decoder import DecoderScratch, PreparedDecoder
 from hyperflare_recipes.recipes.voxtral.pool import ContinuationPool
@@ -612,3 +616,385 @@ def test_voxtral_real_checkpoint_audio_encoder_parity():
     assert mean_cos > 0.995, f"Real-checkpoint audio encoder mean cosine similarity too low: {mean_cos}"
     assert p05_cos > 0.98, f"Real-checkpoint audio encoder p05 cosine similarity too low: {p05_cos}"
     assert mean_diff < 0.01, f"Real-checkpoint audio encoder mean_diff too large: {mean_diff}"
+
+
+@pytest.mark.parametrize("native_dense_activations", [False, True])
+@torch.no_grad()
+def test_voxtral_decoder_cuda_online_mxfp8_parity(native_dense_activations):
+    from b12x.gemm.blockscaled import MXFP8LinearWeight
+    from transformers import LlamaConfig, LlamaForCausalLM
+
+    device = torch.device("cuda", 0)
+    cfg = _synthetic_voxtral_config(hidden=256, inter=512, num_layers=2)
+    gen = torch.Generator(device="cpu").manual_seed(42)
+
+    def rand_bf16(shape, scale=0.04):
+        return (torch.randn(shape, generator=gen) * scale).to(torch.bfloat16).to(device)
+
+    def ones_w(shape):
+        return persistent_copy(torch.ones(shape, dtype=torch.bfloat16, device=device))
+
+    llama_cfg = LlamaConfig(**cfg.text)
+    hf_lm = LlamaForCausalLM(llama_cfg).to(device=device, dtype=torch.bfloat16).eval()
+
+    emb = persistent_copy(rand_bf16((cfg.vocabulary, cfg.hidden)))
+    norm = ones_w((cfg.hidden,))
+    head = persistent_copy(rand_bf16((cfg.vocabulary, cfg.hidden)))
+    hf_lm.model.embed_tokens.weight.copy_(emb)
+    hf_lm.model.norm.weight.copy_(norm)
+    hf_lm.lm_head.weight.copy_(head)
+
+    layers = []
+    for idx in range(cfg.num_layers):
+        in_norm = ones_w((cfg.hidden,))
+        post_norm = ones_w((cfg.hidden,))
+        q_w = rand_bf16((cfg.num_heads * cfg.head_dim, cfg.hidden))
+        k_w = rand_bf16((cfg.num_kv_heads * cfg.head_dim, cfg.hidden))
+        v_w = rand_bf16((cfg.num_kv_heads * cfg.head_dim, cfg.hidden))
+        o_w = rand_bf16((cfg.hidden, cfg.num_heads * cfg.head_dim))
+        g_w = rand_bf16((cfg.intermediate, cfg.hidden))
+        u_w = rand_bf16((cfg.intermediate, cfg.hidden))
+        d_w = rand_bf16((cfg.hidden, cfg.intermediate))
+
+        hl = hf_lm.model.layers[idx]
+        hl.input_layernorm.weight.copy_(in_norm)
+        hl.post_attention_layernorm.weight.copy_(post_norm)
+        hl.self_attn.q_proj.weight.copy_(q_w)
+        hl.self_attn.k_proj.weight.copy_(k_w)
+        hl.self_attn.v_proj.weight.copy_(v_w)
+        hl.self_attn.o_proj.weight.copy_(o_w)
+        hl.mlp.gate_proj.weight.copy_(g_w)
+        hl.mlp.up_proj.weight.copy_(u_w)
+        hl.mlp.down_proj.weight.copy_(d_w)
+
+        qkv_mxfp8 = quantize_bf16_linear_as_mxfp8(torch.cat((q_w, k_w, v_w)))
+        o_mxfp8 = quantize_bf16_linear_as_mxfp8(o_w)
+        gu_mxfp8 = quantize_bf16_linear_as_mxfp8(torch.cat((g_w, u_w)))
+        d_mxfp8 = quantize_bf16_linear_as_mxfp8(d_w)
+        assert isinstance(qkv_mxfp8, MXFP8LinearWeight)
+        assert isinstance(o_mxfp8, MXFP8LinearWeight)
+        assert isinstance(gu_mxfp8, MXFP8LinearWeight)
+        assert isinstance(d_mxfp8, MXFP8LinearWeight)
+
+        layers.append(
+            DecoderLayerWeights(
+                input_norm=in_norm,
+                qkv=qkv_mxfp8,
+                output=o_mxfp8,
+                post_attention_norm=post_norm,
+                mlp=MLPWeights(gu_mxfp8, d_mxfp8),
+            )
+        )
+
+    weights = ModelWeights(
+        config=cfg,
+        shard=TensorParallelShard(0, 1),
+        embedding=emb,
+        layers=tuple(layers),
+        norm=norm,
+        head=head,
+        audio=None,
+        allocated_bytes=0,
+    )
+    # Verify declare_weights covers every MXFP8LinearWeight storage plane in its layer group.
+    decl = declare_weights(weights, components=("embedding", "norm", "head"))
+    views = list(declared_views(decl))
+    layer_view_ids = {id(tensor) for _, _, tensor, group, _ in views if group.startswith("layer-")}
+    for lw in weights.layers:
+        for proj in (lw.qkv, lw.output, lw.mlp.gate_up, lw.mlp.down):
+            assert id(proj.weight.values) in layer_view_ids
+            assert id(proj.weight.scale_rows) in layer_view_ids
+            assert id(proj.weight.scale_mma) in layer_view_ids
+
+    pool = ContinuationPool.for_model(cfg, slots=8, pages=16, device=device, kv_dtype="fp8")
+    requests = DeviceRequestState.allocate(device, vocab_size=cfg.vocabulary, capacity=4)
+    requests.status[0] = RUNNING
+    requests.generation[0] = 1
+    inputs = BatchInputs.allocate(16, 8, device, capacity=4)
+    inputs.row_slot_ids[0] = 0
+    inputs.row_generations[0] = 1
+    inputs.live_rows[0] = 1
+    prefill_audio = PrefillAudioInputs.allocate(4, device)
+    prefill_audio.audio_feature_slots[0] = 0
+    audio_state = AudioState(
+        inputs,
+        prefill_audio,
+        requests,
+        audio_token_id=AUDIO_TOKEN_ID,
+        hidden=cfg.hidden,
+        feature_slots=4,
+        max_chunks=1,
+    )
+    audio_state.feature_owner_slot[0] = 0
+    audio_state.feature_owner_generation[0] = 1
+    audio_state.feature_count[0] = 4
+    audio_feats = (torch.randn((4, cfg.hidden), generator=gen) * 0.2).to(torch.bfloat16).to(device)
+    audio_state.arena[0, :4].copy_(audio_feats)
+
+    with RecordedPreparationSession(
+        compile_workers=1,
+        autotune_effort="off",
+        native_dense_activations=native_dense_activations,
+        device=device,
+        checkpoint=f"voxtral-synth-mxfp8-native-{int(native_dense_activations)}",
+        workload_schema="voxtral-test",
+        numerical_policy="default",
+    ) as session:
+        arena = ScratchArena(device)
+        session.register_scratch(arena)
+
+        m_pre = Metadata.allocate(16, 1, 8, device)
+        s_pre = DecoderScratch.allocate(cfg, 16, 1, device)
+        dec_pre = PreparedDecoder(
+            weights,
+            s_pre,
+            m_pre,
+            pool,
+            mode="prefill",
+            session=session,
+            workspace=arena,
+            name="pre16",
+            audio_state=audio_state,
+            activation_mode="auto",
+            sample=True,
+        )
+        m_dec = Metadata.allocate(4, 4, 8, device)
+        s_dec = DecoderScratch.allocate(cfg, 4, 4, device)
+        dec_step = PreparedDecoder(
+            weights,
+            s_dec,
+            m_dec,
+            pool,
+            mode="decode",
+            session=session,
+            workspace=arena,
+            name="dec4",
+            activation_mode="auto",
+            sample=True,
+        )
+
+        expected_act = "quantized" if native_dense_activations else "auto"
+        for dec in (dec_pre, dec_step):
+            for layer in dec.layers:
+                assert isinstance(layer.qkv, QuantizedProjection)
+                assert isinstance(layer.o_proj, QuantizedProjection)
+                assert isinstance(layer.mlp.up_projection, QuantizedProjection)
+                assert layer.qkv.activation_mode == expected_act
+                assert layer.o_proj.activation_mode == expected_act
+                assert layer.mlp.up_projection.activation_mode == expected_act
+                if isinstance(layer.mlp.down_projection, QuantizedProjection):
+                    assert layer.mlp.down_projection.activation_mode == expected_act
+
+        session.tune(show_progress=False)
+        arena.release_preparation()
+        dec_pre.release_outputs()
+        dec_step.release_outputs()
+
+        prompt = [1, 3, 25, AUDIO_TOKEN_ID, AUDIO_TOKEN_ID, AUDIO_TOKEN_ID, AUDIO_TOKEN_ID, 4, 34, 100]
+        m_pre.token_ids.zero_()
+        m_pre.token_ids[: len(prompt)] = torch.tensor(prompt, dtype=torch.int64, device=device)
+        m_pre.positions.fill_(-1)
+        m_pre.positions[: len(prompt)] = torch.arange(len(prompt), dtype=torch.int64, device=device)
+        m_pre.starts[0] = 0
+        m_pre.lengths[0] = len(prompt)
+        m_pre.query_start_loc[0] = 0
+        m_pre.query_start_loc[1] = len(prompt)
+        m_pre.sample_indices[0] = len(prompt) - 1
+        m_pre.live_counts[0] = len(prompt)
+        m_pre.live_counts[1] = 1
+        m_pre.page_table.fill_(-1)
+        m_pre.page_table[0, 0] = 0
+        m_pre.token_page_table.fill_(-1)
+        m_pre.token_page_table[: len(prompt), 0] = 0
+
+        _, pre_logits, _, _ = dec_pre(m_pre)
+        assert torch.isfinite(pre_logits[0]).all()
+
+        hf_embeds = emb[torch.tensor(prompt, dtype=torch.long, device=device)].clone()
+        hf_embeds[3:7] = audio_feats
+        hf_out = hf_lm(inputs_embeds=hf_embeds.unsqueeze(0), use_cache=True)
+        ref_pre_logits = hf_out.logits[0, -1]
+        pre_cos = torch.nn.functional.cosine_similarity(
+            pre_logits[0].float().unsqueeze(0), ref_pre_logits.float().unsqueeze(0), dim=-1
+        ).item()
+        pre_max_diff = (pre_logits[0].float() - ref_pre_logits.float()).abs().max().item()
+        assert pre_cos > 0.99, f"online-MXFP8 prefill cosine similarity too low: {pre_cos}"
+        assert pre_max_diff < 0.35, f"online-MXFP8 prefill max abs diff too large: {pre_max_diff}"
+        if not native_dense_activations:
+            assert int(pre_logits[0].argmax()) == int(ref_pre_logits.argmax())
+        else:
+            assert int(ref_pre_logits.argmax()) in pre_logits[0].topk(5).indices.tolist()
+
+        next_tok = 77
+        m_dec.token_ids.zero_()
+        m_dec.token_ids[0] = next_tok
+        m_dec.positions.fill_(-1)
+        m_dec.positions[0] = len(prompt)
+        m_dec.starts.zero_()
+        m_dec.starts[0] = len(prompt)
+        m_dec.lengths.zero_()
+        m_dec.lengths[0] = 1
+        m_dec.query_start_loc.copy_(torch.tensor([0, 1, 1, 1, 1], dtype=torch.int32, device=device))
+        m_dec.sample_indices.zero_()
+        m_dec.live_counts[0] = 1
+        m_dec.live_counts[1] = 1
+        m_dec.page_table.fill_(-1)
+        m_dec.page_table[0, 0] = 0
+        m_dec.token_page_table.fill_(-1)
+        m_dec.token_page_table[0, 0] = 0
+
+        _, dec_logits, _, _ = dec_step(m_dec)
+        assert torch.isfinite(dec_logits[0]).all()
+        hf_dec_out = hf_lm(
+            input_ids=torch.tensor([[next_tok]], dtype=torch.long, device=device),
+            past_key_values=hf_out.past_key_values,
+            use_cache=True,
+        )
+        ref_dec_logits = hf_dec_out.logits[0, -1]
+        dec_cos = torch.nn.functional.cosine_similarity(
+            dec_logits[0].float().unsqueeze(0), ref_dec_logits.float().unsqueeze(0), dim=-1
+        ).item()
+        dec_max_diff = (dec_logits[0].float() - ref_dec_logits.float()).abs().max().item()
+        assert dec_cos > 0.99, f"online-MXFP8 decode cosine similarity too low: {dec_cos}"
+        assert dec_max_diff < 0.35, f"online-MXFP8 decode max abs diff too large: {dec_max_diff}"
+        if not native_dense_activations:
+            assert int(dec_logits[0].argmax()) == int(ref_dec_logits.argmax())
+        else:
+            assert int(ref_dec_logits.argmax()) in dec_logits[0].topk(5).indices.tolist()
+
+
+@pytest.mark.skipif(
+    not os.environ.get("FLARE_VOXTRAL_MINI_SNAPSHOT") and not os.environ.get("FLARE_VOXTRAL_SMALL_SNAPSHOT"),
+    reason="Real-checkpoint parity requires FLARE_VOXTRAL_MINI_SNAPSHOT or FLARE_VOXTRAL_SMALL_SNAPSHOT",
+)
+@torch.no_grad()
+def test_voxtral_real_checkpoint_online_mxfp8_loader_and_parity():
+    from b12x.gemm.blockscaled import MXFP8LinearWeight
+
+    snapshots = [
+        Path(env_val)
+        for key in ("FLARE_VOXTRAL_MINI_SNAPSHOT", "FLARE_VOXTRAL_SMALL_SNAPSHOT")
+        if (env_val := os.environ.get(key))
+    ]
+    device = torch.device("cuda", 0)
+    prompt = [1, 3, 25, 4, 34, 1000, 1001, 1002]
+
+    def _run_prefill_decode(weights, *, tag: str, native_dense_activations: bool):
+        cfg = weights.config
+        pool = ContinuationPool.for_model(cfg, slots=4, pages=16, device=device, kv_dtype="fp8")
+        with RecordedPreparationSession(
+            compile_workers=1,
+            autotune_effort="off",
+            native_dense_activations=native_dense_activations,
+            device=device,
+            checkpoint=tag,
+            workload_schema="voxtral-real-test",
+            numerical_policy="default",
+        ) as session:
+            arena = ScratchArena(device)
+            session.register_scratch(arena)
+            m_pre = Metadata.allocate(16, 1, 8, device)
+            s_pre = DecoderScratch.allocate(cfg, 16, 1, device)
+            dec_pre = PreparedDecoder(
+                weights, s_pre, m_pre, pool, mode="prefill", session=session, workspace=arena, name="pre16", sample=True
+            )
+            m_dec = Metadata.allocate(4, 4, 8, device)
+            s_dec = DecoderScratch.allocate(cfg, 4, 4, device)
+            dec_step = PreparedDecoder(
+                weights, s_dec, m_dec, pool, mode="decode", session=session, workspace=arena, name="dec4", sample=True
+            )
+            session.tune(show_progress=False)
+            arena.release_preparation()
+            dec_pre.release_outputs()
+            dec_step.release_outputs()
+
+            m_pre.token_ids.zero_()
+            m_pre.token_ids[: len(prompt)] = torch.tensor(prompt, dtype=torch.int64, device=device)
+            m_pre.positions.fill_(-1)
+            m_pre.positions[: len(prompt)] = torch.arange(len(prompt), dtype=torch.int64, device=device)
+            m_pre.starts[0] = 0
+            m_pre.lengths[0] = len(prompt)
+            m_pre.query_start_loc[0] = 0
+            m_pre.query_start_loc[1] = len(prompt)
+            m_pre.sample_indices[0] = len(prompt) - 1
+            m_pre.live_counts[0] = len(prompt)
+            m_pre.live_counts[1] = 1
+            m_pre.page_table.fill_(-1)
+            m_pre.page_table[0, 0] = 0
+            m_pre.token_page_table.fill_(-1)
+            m_pre.token_page_table[: len(prompt), 0] = 0
+
+            _, pre_logits, _, _ = dec_pre(m_pre)
+            next_tok = int(pre_logits[0].argmax())
+
+            m_dec.token_ids.zero_()
+            m_dec.token_ids[0] = next_tok
+            m_dec.positions.fill_(-1)
+            m_dec.positions[0] = len(prompt)
+            m_dec.starts.zero_()
+            m_dec.starts[0] = len(prompt)
+            m_dec.lengths.zero_()
+            m_dec.lengths[0] = 1
+            m_dec.query_start_loc.copy_(torch.tensor([0, 1, 1, 1, 1], dtype=torch.int32, device=device))
+            m_dec.sample_indices.zero_()
+            m_dec.live_counts[0] = 1
+            m_dec.live_counts[1] = 1
+            m_dec.page_table.fill_(-1)
+            m_dec.page_table[0, 0] = 0
+            m_dec.token_page_table.fill_(-1)
+            m_dec.token_page_table[0, 0] = 0
+
+            _, dec_logits, _, _ = dec_step(m_dec)
+            return pre_logits[0].float().cpu(), dec_logits[0].float().cpu()
+
+    for snapshot in snapshots:
+        manifest = inspect_indexed_checkpoint(snapshot)
+        bf16_weights = ModelWeights.load(manifest, device, online_mxfp8=False)
+        bf16_allocated = bf16_weights.allocated_bytes
+        cfg = bf16_weights.config
+        ref_pre, ref_dec = _run_prefill_decode(
+            bf16_weights, tag=f"voxtral-real-bf16-{snapshot.name}", native_dense_activations=False
+        )
+        del bf16_weights
+        torch.cuda.empty_cache()
+
+        mxfp8_weights = ModelWeights.load(manifest, device, online_mxfp8=True)
+        try:
+            assert mxfp8_weights.embedding.dtype == torch.bfloat16
+            assert mxfp8_weights.norm.dtype == torch.bfloat16
+            assert mxfp8_weights.head.dtype == torch.bfloat16
+            assert mxfp8_weights.audio.embed_positions.dtype == torch.float32
+            assert mxfp8_weights.audio.projector_linear_1.dtype == torch.bfloat16
+            assert mxfp8_weights.audio.projector_linear_2.dtype == torch.bfloat16
+            for lw in mxfp8_weights.layers:
+                assert lw.input_norm.dtype == torch.bfloat16
+                assert lw.post_attention_norm.dtype == torch.bfloat16
+                assert isinstance(lw.qkv, MXFP8LinearWeight)
+                assert isinstance(lw.output, MXFP8LinearWeight)
+                assert isinstance(lw.mlp.gate_up, MXFP8LinearWeight)
+                assert isinstance(lw.mlp.down, MXFP8LinearWeight)
+
+            tower = audio_tower_bytes(cfg.hidden)
+            expected_total = online_mxfp8_device_bytes(cfg, bf16_allocated - tower) + tower
+            assert abs(mxfp8_weights.allocated_bytes - expected_total) / expected_total < 0.02
+
+            for native in (False, True):
+                pre_logits, dec_logits = _run_prefill_decode(
+                    mxfp8_weights,
+                    tag=f"voxtral-real-mxfp8-{snapshot.name}-n{int(native)}",
+                    native_dense_activations=native,
+                )
+                assert torch.isfinite(pre_logits).all() and torch.isfinite(dec_logits).all()
+                pre_cos = torch.nn.functional.cosine_similarity(
+                    pre_logits.unsqueeze(0), ref_pre.unsqueeze(0), dim=-1
+                ).item()
+                dec_cos = torch.nn.functional.cosine_similarity(
+                    dec_logits.unsqueeze(0), ref_dec.unsqueeze(0), dim=-1
+                ).item()
+                assert pre_cos > 0.995, f"{snapshot.name} native={native}: prefill cos={pre_cos}"
+                assert dec_cos > 0.995, f"{snapshot.name} native={native}: decode cos={dec_cos}"
+                assert int(pre_logits.argmax()) == int(ref_pre.argmax())
+                assert int(dec_logits.argmax()) == int(ref_dec.argmax())
+        finally:
+            del mxfp8_weights
+            torch.cuda.empty_cache()

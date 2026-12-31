@@ -1,7 +1,7 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 Flare community contributors
 # SPDX-License-Identifier: Apache-2.0
 
-"""Prepared BF16 Llama GQA decoder for Voxtral Mini 3B and Small 24B (TP1/TP2/TP4)."""
+"""Prepared BF16 and online-MXFP8 Llama GQA decoder for Voxtral Mini 3B and Small 24B (TP1/TP2/TP4)."""
 
 from __future__ import annotations
 
@@ -11,7 +11,7 @@ import torch
 
 from hyperflare_recipes.components.collectives import PreparedAllReduce
 from hyperflare_recipes.components.embedding import PreparedEmbedding
-from hyperflare_recipes.components.linear import UnquantizedProjection
+from hyperflare_recipes.components.linear import prepare_projection
 from hyperflare_recipes.components.mlp import MLPScratch, PreparedMLP
 from hyperflare_recipes.components.paged_attention import PreparedPagedAttention, PreparedPagedKVWriter
 from hyperflare_recipes.components.paged_schedule import PreparedPagedSchedules
@@ -106,7 +106,7 @@ class DecoderScratch:
 
 
 class PreparedDecoderLayer:
-    """One BF16 Llama GQA + SwiGLU decoder layer with paged KV write/attention and TP reductions."""
+    """One BF16 or online-MXFP8 Llama GQA + SwiGLU decoder layer with paged KV write/attention and TP reductions."""
 
     def __init__(
         self,
@@ -127,8 +127,13 @@ class PreparedDecoderLayer:
         session,
         workspace,
         name: str,
+        activation_mode: str = "auto",
         kv_only: bool = False,
     ):
+        if activation_mode not in ("auto", "a16", "quantized"):
+            raise ValueError(
+                f"Voxtral decoder activation_mode must be 'auto', 'a16', or 'quantized', got {activation_mode!r}"
+            )
         self.index = index
         self.kv_only = bool(kv_only)
         self.heads = config.local_heads(shard)
@@ -155,8 +160,14 @@ class PreparedDecoderLayer:
                 name=f"{name}.input_norm",
             ).functional()
 
-        self.qkv = UnquantizedProjection(
-            s.normalized, weights.qkv, s.qkv, session=session, name=f"{name}.qkv"
+        self.qkv = prepare_projection(
+            s.normalized,
+            weights.qkv,
+            s.qkv,
+            session=session,
+            name=f"{name}.qkv",
+            workspace=workspace,
+            activation_mode=activation_mode,
         ).functional(session=session)
 
         self.writer = PreparedPagedKVWriter(
@@ -193,8 +204,14 @@ class PreparedDecoderLayer:
             caller_owned_placeholders=True,
         ).functional(session=session, cache_seqlens=None, page_table=None, cu_seqlens_q=None, schedule_storage=None)
 
-        self.o_proj = UnquantizedProjection(
-            s.attended.flatten(1), weights.output, s.attn_partial, session=session, name=f"{name}.o_proj"
+        self.o_proj = prepare_projection(
+            s.attended.flatten(1),
+            weights.output,
+            s.attn_partial,
+            session=session,
+            name=f"{name}.o_proj",
+            workspace=workspace,
+            activation_mode=activation_mode,
         ).functional(session=session)
         self.attn_reduce = PreparedAllReduce(
             s.attn_partial,
@@ -223,7 +240,7 @@ class PreparedDecoderLayer:
             session=session,
             name=f"{name}.mlp",
             workspace=workspace,
-            activation_mode="auto",
+            activation_mode=activation_mode,
         ).functional(session=session)
         self.mlp_reduce = PreparedAllReduce(
             s.mlp.output,
@@ -286,10 +303,15 @@ class PreparedDecoder:
         workspace,
         name: str,
         audio_state=None,
+        activation_mode: str = "auto",
         sample: bool = True,
     ):
         if not sample and mode != "prefill":
             raise ValueError("Voxtral non-sampling decoder requires prefill mode")
+        if activation_mode not in ("auto", "a16", "quantized"):
+            raise ValueError(
+                f"Voxtral decoder activation_mode must be 'auto', 'a16', or 'quantized', got {activation_mode!r}"
+            )
         self.weights = weights
         self.scratch = scratch
         self.metadata = metadata
@@ -343,6 +365,7 @@ class PreparedDecoder:
                 session=session,
                 workspace=workspace,
                 name=f"{name}.l{index}",
+                activation_mode=activation_mode,
                 kv_only=(not self.sample and index == last_index),
             )
             for index, layer_weights in enumerate(weights.layers)

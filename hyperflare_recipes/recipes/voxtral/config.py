@@ -13,6 +13,7 @@ from pathlib import Path
 from typing import Any
 
 from hyperflare_recipes.components.parallel import TensorParallelShard
+from hyperflare_recipes.parameters import mxfp8_linear_bytes
 
 PAGE_TOKENS = 128
 DEFAULT_CONTEXT = 32_768
@@ -86,6 +87,76 @@ def audio_projector_bytes(text_hidden: int) -> int:
 def audio_tower_bytes(text_hidden: int) -> int:
     """Replicated resident byte footprint of Voxtral's audio tower plus multimodal projector."""
     return AUDIO_TOWER_BYTES + audio_projector_bytes(text_hidden)
+
+
+def online_mxfp8_device_bytes_for_geometry(
+    *,
+    num_layers: int,
+    hidden: int,
+    intermediate: int,
+    num_heads: int,
+    num_kv_heads: int,
+    head_dim: int,
+    base_device_bytes: int,
+) -> int | None:
+    """Resident sharded decoder device bytes after online MXFP8 conversion of decoder BF16 linears.
+
+    Converts ``qkv``, ``o_proj``, ``gate_up``, and ``down_proj`` across all decoder layers while
+    retaining ``embed_tokens``, ``lm_head``, RMSNorms, ``audio_tower``, and ``multi_modal_projector``
+    in checkpoint BF16/FP32 precision. Returns ``None`` when any projection input width is not
+    32-aligned or conversion does not reduce device bytes.
+    """
+    if any(
+        type(v) is not int or v <= 0
+        for v in (num_layers, hidden, intermediate, num_heads, num_kv_heads, head_dim, base_device_bytes)
+    ):
+        return None
+    q_dim = num_heads * head_dim
+    kv_dim = num_kv_heads * head_dim
+    shapes = (
+        (q_dim + 2 * kv_dim, hidden),
+        (hidden, q_dim),
+        (2 * intermediate, hidden),
+        (hidden, intermediate),
+    )
+    if any(rows <= 0 or cols <= 0 or cols % 32 != 0 for rows, cols in shapes):
+        return None
+    bf16_linear = num_layers * sum(rows * cols * 2 for rows, cols in shapes)
+    mxfp8_linear = num_layers * sum(mxfp8_linear_bytes(rows, cols) for rows, cols in shapes)
+    saving = bf16_linear - mxfp8_linear
+    if saving <= 0 or bf16_linear > base_device_bytes:
+        return None
+    return base_device_bytes - saving
+
+
+def online_mxfp8_linear_shapes(
+    config: VoxtralConfig,
+    shard: TensorParallelShard = TensorParallelShard(0, 1),
+) -> tuple[tuple[int, int], ...]:
+    """Per-layer fused decoder linear weight shapes ``(rows, cols)`` on ``shard``."""
+    q_dim = config.local_heads(shard) * config.head_dim
+    kv_dim = config.local_kv_heads(shard) * config.head_dim
+    i0, i1 = config.intermediate_range(shard)
+    local_inter = i1 - i0
+    return (
+        (q_dim + 2 * kv_dim, config.hidden),
+        (config.hidden, q_dim),
+        (2 * local_inter, config.hidden),
+        (config.hidden, local_inter),
+    )
+
+
+def online_mxfp8_device_bytes(config: VoxtralConfig, base_device_bytes: int) -> int | None:
+    """Resident sharded decoder device bytes for ``config`` after online MXFP8 conversion."""
+    return online_mxfp8_device_bytes_for_geometry(
+        num_layers=config.num_layers,
+        hidden=config.hidden,
+        intermediate=config.intermediate,
+        num_heads=config.num_heads,
+        num_kv_heads=config.num_kv_heads,
+        head_dim=config.head_dim,
+        base_device_bytes=base_device_bytes,
+    )
 
 
 def audio_chunk_count(audio_samples: int, *, max_chunks: int = DEFAULT_MAX_AUDIO_CHUNKS) -> int:
@@ -326,3 +397,24 @@ class VoxtralConfig:
         self.kv_head_range(shard)
         self.intermediate_range(shard)
         self.vocabulary_partition(shard)
+
+    def validate_online_mxfp8_shard(self, shard: TensorParallelShard) -> None:
+        """Verify that every sharded decoder linear projection on ``shard`` has 32-aligned input width."""
+        self.validate_shard(shard)
+        if self.hidden % 32 != 0:
+            raise ValueError(
+                f"Voxtral online MXFP8 requires hidden_size divisible by 32, got {self.hidden}"
+            )
+        local_q = self.local_heads(shard) * self.head_dim
+        if local_q % 32 != 0:
+            raise ValueError(
+                f"Voxtral online MXFP8 at TP{shard.world_size} requires local attention input width "
+                f"({local_q}) divisible by 32"
+            )
+        i0, i1 = self.intermediate_range(shard)
+        local_inter = i1 - i0
+        if local_inter % 32 != 0:
+            raise ValueError(
+                f"Voxtral online MXFP8 at TP{shard.world_size} requires local MLP intermediate width "
+                f"({local_inter}) divisible by 32"
+            )

@@ -29,6 +29,7 @@ from ignition.preparation import runtime_core_pb2 as wire
 from ignition.preparation.execution import GraphSignature
 
 from hyperflare_recipes.components.parallel import TensorParallelShard
+from hyperflare_recipes.parameters import OnlineMXFP8Parameters, mxfp8_linear_bytes
 from hyperflare_recipes.recipes import aliases as official_aliases, recipes as official_recipes, resolve
 from hyperflare_recipes.recipes.voxtral import bootstrap as voxtral_bootstrap
 from hyperflare_recipes.recipes.voxtral import contract as voxtral_contract
@@ -72,8 +73,10 @@ from hyperflare_recipes.recipes.voxtral.config import (
     audio_tower_bytes,
     audio_upload_bytes,
     matches_supported_audio_contract,
+    online_mxfp8_device_bytes,
+    online_mxfp8_linear_shapes,
 )
-from hyperflare_recipes.recipes.voxtral.weights import AudioEncoderWeights
+from hyperflare_recipes.recipes.voxtral.weights import AudioEncoderWeights, ModelWeights
 
 ROOT = Path(__file__).resolve().parents[2]
 
@@ -438,6 +441,210 @@ def test_voxtral_parameters_planning_max_audio_chunks_and_replacement(tmp_path):
     (minimal_bad / "config.json").write_text(json.dumps({"baseten_modeling_overrides": {"x": 1}}))
     with pytest.raises(UsageError, match="baseten_modeling_overrides"):
         voxtral_recipe._inspect_replacement(minimal_bad, mini_model.checkpoint)
+
+
+def test_voxtral_online_mxfp8_parameters_planning_and_validation(tmp_path):
+    from dataclasses import replace
+
+    gpu_72g = planning.Gpu(0, "NVIDIA RTX PRO 5000 Blackwell", "GPU-0", 72 << 30, 71 << 30, (12, 0))
+    gpu_48g = planning.Gpu(0, "NVIDIA RTX PRO 5000 Blackwell 48GB", "GPU-0", 48 << 30, 47 << 30, (12, 0))
+    all_recipes = official_recipes()
+
+    expected_quant_bytes = {
+        "voxtral-mini-3b-2507": (5_020_170_240, _mini_raw_config()),
+        "voxtral-small-24b-2507": (26_304_358_400, _small_raw_config()),
+    }
+
+    for alias, (expected_qbytes, raw_cfg) in expected_quant_bytes.items():
+        model = resolve(alias)
+        cfg = VoxtralConfig.from_dict(raw_cfg)
+        ckpt = model.checkpoint
+        assert ckpt.online_quantized_device_bytes["all"] == expected_qbytes
+        assert online_mxfp8_device_bytes(cfg, ckpt.device_bytes) == expected_qbytes
+
+        # Cross-check exact sum of MXFP8 linear weights + retained BF16 embeddings/head/norms.
+        mxfp8_linear = cfg.num_layers * sum(
+            mxfp8_linear_bytes(r, c) for r, c in online_mxfp8_linear_shapes(cfg)
+        )
+        non_linear_bf16 = (2 * cfg.vocabulary * cfg.hidden + (2 * cfg.num_layers + 1) * cfg.hidden) * 2
+        assert mxfp8_linear + non_linear_bf16 == expected_qbytes
+
+        # CLI parsing, defaults, reproduction_args, manifest_parameters, and Plan.to_dict().
+        p_bf16 = preparation.resolve_parameters(
+            model, parse_args(["export", alias, "--gpus", "0"], recipes=all_recipes)
+        )
+        p_mxfp8 = preparation.resolve_parameters(
+            model, parse_args(["export", alias, "--gpus", "0", "--online-mxfp8"], recipes=all_recipes)
+        )
+        assert p_bf16.online_mxfp8.enabled is False
+        assert p_mxfp8.online_mxfp8.enabled is True
+        assert p_mxfp8.online_mxfp8.effective_scope == "all"
+        assert voxtral_bootstrap.PreparationConfig(parameters=p_mxfp8).online_mxfp8 is True
+
+        plan_bf16 = planning.fit(model.recipe, ckpt, (gpu_72g,), parameters=p_bf16, reserve_bytes=0)
+        plan_mxfp8 = planning.fit(model.recipe, ckpt, (gpu_72g,), parameters=p_mxfp8, reserve_bytes=0)
+        assert plan_bf16.weights_bytes == ckpt.device_bytes
+        assert plan_mxfp8.weights_bytes == expected_qbytes
+        plan_dict_mxfp8 = plan_mxfp8.to_dict()
+        plan_dict_bf16 = plan_bf16.to_dict()
+        assert plan_dict_mxfp8["online_mxfp8"] is True
+        assert plan_dict_mxfp8["online_mxfp8_scope"] == "all"
+        assert plan_dict_mxfp8["weights_bytes"] == expected_qbytes
+        assert plan_dict_bf16["online_mxfp8"] is False
+
+        # Reproduction args round-trip (standalone and combined with other flags).
+        assert "--online-mxfp8" not in p_bf16.reproduction_args(plan_bf16.parameter_context)
+        repro = p_mxfp8.reproduction_args(plan_mxfp8.parameter_context)
+        assert "--online-mxfp8" in repro
+        p_rt = preparation.resolve_parameters(
+            model, parse_args(["export", alias, "--gpus", "0", *repro], recipes=all_recipes)
+        )
+        assert p_rt.online_mxfp8.enabled is True
+
+        p_combo = preparation.resolve_parameters(
+            model,
+            parse_args(
+                [
+                    "export",
+                    alias,
+                    "--gpus",
+                    "0",
+                    "--online-mxfp8",
+                    "--native-dense-activations",
+                    "--max-audio-chunks",
+                    "4",
+                    "--kv-cache-dtype",
+                    "bf16",
+                ],
+                recipes=all_recipes,
+            ),
+        )
+        plan_combo = planning.fit(model.recipe, ckpt, (gpu_72g,), parameters=p_combo, reserve_bytes=0)
+        combo_repro = p_combo.reproduction_args(plan_combo.parameter_context)
+        p_combo_rt = preparation.resolve_parameters(
+            model, parse_args(["export", alias, "--gpus", "0", *combo_repro], recipes=all_recipes)
+        )
+        assert p_combo_rt.online_mxfp8.enabled is True
+        assert p_combo_rt.native_dense_activations.enabled is True
+        assert p_combo_rt.max_audio_chunks == 4
+        assert p_combo_rt.kv_cache_dtype.dtype == "bf16"
+
+        # Manifest parameters scope and round-trip.
+        manifest_map = {k: (scope, val) for k, scope, val in p_mxfp8.manifest_parameters(plan_mxfp8.parameter_context)}
+        assert manifest_map["online_mxfp8"] == (ParameterScope.TARGET_WEIGHT, True)
+        assert manifest_map["online_mxfp8_scope"] == (ParameterScope.TARGET_WEIGHT, "all")
+        restored = model.recipe.parameters.from_manifest({"online_mxfp8": True})
+        assert restored.online_mxfp8.enabled is True
+
+        # TP1/TP2/TP4 exact weights_bytes composition (sharded MXFP8 + replicated BF16 embed_tokens).
+        embedding_bytes = cfg.vocabulary * cfg.hidden * 2
+        for world_size in (1, 2, 4):
+            gpus = tuple(
+                planning.Gpu(i, "NVIDIA RTX PRO 6000 Blackwell", f"GPU-{i}", 96 << 30, 95 << 30, (12, 0))
+                for i in range(world_size)
+            )
+            tp_plan = planning.fit(model.recipe, ckpt, gpus, parameters=p_mxfp8, reserve_bytes=0)
+            assert tp_plan.fits
+            assert world_size * tp_plan.weights_bytes == expected_qbytes + (world_size - 1) * embedding_bytes
+
+        # Pickle round-trip preserves online_quantized_device_bytes and geometry.
+        rt_ckpt = pickle.loads(pickle.dumps(ckpt))
+        assert rt_ckpt.online_quantized_device_bytes["all"] == expected_qbytes
+        assert rt_ckpt.q_dim == cfg.num_heads * cfg.head_dim
+        assert rt_ckpt.intermediate_size == cfg.intermediate
+
+    # Voxtral Small 24B fits on a single 48 GiB GPU at default 32k context with --online-mxfp8, whereas BF16 does not.
+    small_model = resolve("voxtral-small-24b-2507")
+    p_small_bf16 = small_model.recipe.parameters
+    p_small_mxfp8 = replace(p_small_bf16, online_mxfp8=OnlineMXFP8Parameters(enabled=True))
+    assert not planning.fit(small_model.recipe, small_model.checkpoint, (gpu_48g,), parameters=p_small_bf16, reserve_bytes=0).fits
+    assert planning.fit(small_model.recipe, small_model.checkpoint, (gpu_48g,), parameters=p_small_mxfp8, reserve_bytes=0).fits
+
+    # Replacement checkpoint computes exact online_quantized_device_bytes.
+    local_small = tmp_path / "local_small_mxfp8"
+    local_small.mkdir()
+    (local_small / "config.json").write_text(json.dumps(_small_raw_config()))
+    (local_small / "model.safetensors.index.json").write_text(
+        json.dumps({"metadata": {"total_size": 48_527_441_920}, "weight_map": {}})
+    )
+    resolved_local = resolve(str(local_small))
+    assert resolved_local.checkpoint.online_quantized_device_bytes["all"] == 26_304_358_400
+    assert pickle.loads(pickle.dumps(resolved_local.checkpoint)).online_quantized_device_bytes["all"] == 26_304_358_400
+
+    # Fail-closed local_cols % 32 != 0 validation (TP1 unaligned hidden_size).
+    bad_hidden_raw = _mini_raw_config()
+    bad_hidden_raw["hidden_size"] = 300
+    bad_hidden_raw["text_config"] = {**bad_hidden_raw["text_config"], "hidden_size": 300}
+    bad_hidden_dir = tmp_path / "bad_hidden"
+    bad_hidden_dir.mkdir()
+    (bad_hidden_dir / "config.json").write_text(json.dumps(bad_hidden_raw))
+    (bad_hidden_dir / "model.safetensors.index.json").write_text(
+        json.dumps({"metadata": {"total_size": 4_000_000_000}, "weight_map": {}})
+    )
+    resolved_bad_hidden = resolve(str(bad_hidden_dir))
+    assert not resolved_bad_hidden.checkpoint.online_quantized_device_bytes
+    with pytest.raises(UsageError, match="hidden_size divisible by 32"):
+        planning.fit(
+            resolved_bad_hidden.recipe,
+            resolved_bad_hidden.checkpoint,
+            (gpu_72g,),
+            parameters=p_small_mxfp8,
+            reserve_bytes=0,
+        )
+    bad_hidden_cfg = VoxtralConfig.from_dict(bad_hidden_raw)
+    with pytest.raises(ValueError, match="hidden_size divisible by 32"):
+        bad_hidden_cfg.validate_online_mxfp8_shard(TensorParallelShard(0, 1))
+    with pytest.raises(ValueError, match="hidden_size divisible by 32"):
+        ModelWeights.load(SimpleNamespace(snapshot=bad_hidden_dir), torch.device("cpu"), config=bad_hidden_cfg, online_mxfp8=True)
+
+    # Fail-closed TP-sharded local_cols % 32 != 0: intermediate=352 (11*32) is valid at TP1 but invalid at TP2/TP4.
+    tp1_only_raw = _mini_raw_config()
+    tp1_only_raw["text_config"] = {**tp1_only_raw["text_config"], "intermediate_size": 352}
+    tp1_only_dir = tmp_path / "tp1_only_inter"
+    tp1_only_dir.mkdir()
+    (tp1_only_dir / "config.json").write_text(json.dumps(tp1_only_raw))
+    (tp1_only_dir / "model.safetensors.index.json").write_text(
+        json.dumps({"metadata": {"total_size": 8_000_000_000}, "weight_map": {}})
+    )
+    resolved_tp1_only = resolve(str(tp1_only_dir))
+    assert "all" in resolved_tp1_only.checkpoint.online_quantized_device_bytes
+    assert planning.fit(
+        resolved_tp1_only.recipe,
+        resolved_tp1_only.checkpoint,
+        (gpu_72g,),
+        parameters=p_small_mxfp8,
+        reserve_bytes=0,
+    ).fits
+    ctx_tp_filter = ParameterContext(recipe=resolved_tp1_only.recipe, checkpoint=resolved_tp1_only.checkpoint)
+    assert p_small_mxfp8.filter_world_sizes((1, 2, 4), ctx_tp_filter) == (1,)
+    for bad_tp in (2, 4):
+        gpus_bad = tuple(
+            planning.Gpu(i, "NVIDIA RTX PRO 5000 Blackwell", f"GPU-{i}", 72 << 30, 71 << 30, (12, 0))
+            for i in range(bad_tp)
+        )
+        with pytest.raises(UsageError, match="local MLP intermediate width"):
+            planning.fit(
+                resolved_tp1_only.recipe,
+                resolved_tp1_only.checkpoint,
+                gpus_bad,
+                parameters=p_small_mxfp8,
+                reserve_bytes=0,
+            )
+    tp1_only_cfg = VoxtralConfig.from_dict(tp1_only_raw)
+    tp1_only_cfg.validate_online_mxfp8_shard(TensorParallelShard(0, 1))
+    with pytest.raises(ValueError, match="local MLP intermediate width"):
+        tp1_only_cfg.validate_online_mxfp8_shard(TensorParallelShard(0, 2))
+    with pytest.raises(ValueError, match="local MLP intermediate width"):
+        tp1_only_cfg.validate_online_mxfp8_shard(TensorParallelShard(0, 4))
+
+    # quantization_config still fails closed in _inspect_replacement even when --online-mxfp8 is added.
+    quant_bad_dir = tmp_path / "quant_bad"
+    quant_bad_dir.mkdir()
+    (quant_bad_dir / "config.json").write_text(
+        json.dumps({**_mini_raw_config(), "quantization_config": {"quant_method": "fp8"}})
+    )
+    with pytest.raises(UsageError, match="unquantized BF16"):
+        voxtral_recipe._inspect_replacement(quant_bad_dir, small_model.checkpoint)
 
 
 def test_voxtral_templates_and_protobuf_contract():

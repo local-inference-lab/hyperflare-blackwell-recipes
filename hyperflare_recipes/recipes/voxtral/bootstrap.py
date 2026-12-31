@@ -123,6 +123,10 @@ class PreparationConfig(BasePreparationConfig):
         return self.parameters.native_dense_activations.enabled
 
     @property
+    def online_mxfp8(self) -> bool:
+        return self.parameters.online_mxfp8.enabled
+
+    @property
     def speculative_round_shapes(self) -> tuple[tuple[int, int, int], ...]:
         return ()
 
@@ -160,6 +164,8 @@ class PreparationConfig(BasePreparationConfig):
             raise TypeError("Voxtral PreparationConfig requires VoxtralParameters")
         if self.parameters.speculation is not None:
             raise ValueError("Voxtral preparation does not support speculative decoding")
+        if type(self.online_mxfp8) is not bool:
+            raise TypeError("online MXFP8 selection must be a boolean")
         resolve_kv_dtype(self.kv_cache_dtype)
         validate_max_audio_chunks(self.max_audio_chunks)
         from ignition.planning import host_shape_error
@@ -288,7 +294,13 @@ def prepare_rank(
         manifest = inspect_indexed_checkpoint(snapshot)
 
     with transient_storage_context(core_storage):
-        weights = ModelWeights.load(manifest, device, shard=shard, progress=progress)
+        weights = ModelWeights.load(
+            manifest,
+            device,
+            shard=shard,
+            online_mxfp8=config.online_mxfp8,
+            progress=progress,
+        )
     if torch.cuda.get_device_properties(device).is_integrated:
         from ignition.preparation.host_memory import release_page_cache
 
@@ -380,6 +392,8 @@ def prepare_rank(
                 "context": effective_context,
                 "contract": "voxtral.audio.v1",
             }
+            if config.online_mxfp8:
+                identity_payload["online_mxfp8"] = True
             identity = hashlib.sha256(json.dumps(identity_payload, sort_keys=True).encode()).hexdigest()
 
             session = RecordedPreparationSession(
@@ -505,6 +519,7 @@ def prepare_rank(
                         workspace=arena,
                         name=name,
                         audio_state=audio_state,
+                        activation_mode="auto",
                         sample=sample,
                     )
                     batch = PreparedBatch(
@@ -557,6 +572,7 @@ def prepare_rank(
                     workspace=arena,
                     name=name,
                     audio_state=None,
+                    activation_mode="auto",
                     sample=True,
                 )
                 batch = PreparedBatch(inputs, requests, m, mode="decode", shard=weights.shard, pool=pool)
@@ -707,6 +723,7 @@ def prepare_rank(
             page_tokens=PAGE_TOKENS,
             kv_bytes=pages * pbytes,
             kv_dtype="bfloat16" if kv_dtype == torch.bfloat16 else "float8_e4m3fn",
+            online_mxfp8=config.online_mxfp8,
             completion_output_bytes=completion.nbytes,
             operator_scratch_bytes=arena.nbytes,
             audio_feature_bytes=audio_state.arena.nbytes,

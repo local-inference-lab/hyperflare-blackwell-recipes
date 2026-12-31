@@ -37,15 +37,30 @@
     failing closed on cross-slot mismatches, non-contiguous audio spans,
     cross-generation mid-clip restores, and invalid PCM (`error_code=129`) or
     non-finite encoder output (`error_code=192`).
-- **Language model and KV cache:** Unquantized BF16 Llama GQA decoder
+- **Language model, `--online-mxfp8`, and KV cache:** BF16 Llama GQA decoder
   (`32` query heads, `8` KV heads, explicit `head_dim=128` where
   `num_heads * head_dim = 4096 != hidden_size`, `rope_theta=1e8`,
   `rms_norm_eps=1e-5`, untied `lm_head`; 30 layers / `hidden=3072` /
   `intermediate=8192` on Mini-3B, 40 layers / `hidden=5120` /
-  `intermediate=32768` on Small-24B). `--kv-cache-dtype {fp8,bf16}` selects
-  unit-scale FP8 E4M3 (default: `7.5 MiB`/page on Mini-3B TP1, `10 MiB`/page on
-  Small-24B TP1) or native BF16 (`15 MiB`/page on Mini-3B TP1, `20 MiB`/page on
-  Small-24B TP1).
+  `intermediate=32768` on Small-24B).
+  - `--online-mxfp8` converts the decoder's BF16 linear projections (`qkv`,
+    `o_proj`, `gate_up`, `down_proj`) to packed `MXFP8LinearWeight` storage on
+    load while keeping `embed_tokens`, `lm_head`, RMSNorms, `audio_tower`
+    (BF16 plus FP32 `embed_positions`), and `multi_modal_projector` in exact
+    checkpoint precision. On-load conversion reduces sharded decoder weight
+    memory from `7.48 GiB` to `4.68 GiB` on `voxtral-mini-3b-2507` (`5.91 GiB`
+    total resident weights at TP1) and from `43.91 GiB` to `24.50 GiB` on
+    `voxtral-small-24b-2507` (`25.79 GiB` total resident weights at TP1,
+    fitting on a 48 GiB GPU at the default 32,768-token context). Preparation
+    requires 32-aligned local projection
+    input widths (`hidden_size`, `q_dim / world_size`, and
+    `intermediate_size / world_size`) and still rejects pre-quantized
+    checkpoints declaring `quantization_config`. Combining `--online-mxfp8`
+    with `--native-dense-activations` enables quantized A8 activations across
+    all dense decoder projections instead of the `auto` precision policy.
+  - `--kv-cache-dtype {fp8,bf16}` selects unit-scale FP8 E4M3 (default:
+    `7.5 MiB`/page on Mini-3B TP1, `10 MiB`/page on Small-24B TP1) or native
+    BF16 (`15 MiB`/page on Mini-3B TP1, `20 MiB`/page on Small-24B TP1).
 - **Tokenizer and endpoints:** `hyperflare_recipes/recipes/voxtral/tokenizer.py`
   converts Tekken v7 (`tekken.json`, slicing the first `130,072` of `150,000`
   BPE ranks plus `1,000` special tokens to `vocab_size=131,072`) into an inline
@@ -63,28 +78,49 @@
     `TEMPLATE_TOKEN_SEGMENTS` framing (`<s>`, `[SYSTEM_PROMPT]`, `[INST]`,
     `[/INST]`, `</s>`) with control-token isolation.
 - **Qualification:** Qualified at TP1 on SM120 (`NVIDIA RTX PRO 5000 72GB
-  Blackwell`, `hyperflare-inference` `3aaf16e`, `flashinfer` `199b1f1be`) across
-  offline CPU contract/planning/tokenizer tests (`tests/recipes/test_voxtral.py`),
-  Layer-2 CUDA parity and `CUDAGraph` replay tests
-  (`tests/recipes/test_voxtral_cuda.py`), `--clean-cache` `ignition export`, and
-  live `flare run --verify-weights` serving with VMM sleep/wake:
-  - `voxtral-mini-3b-2507` (`3060fe34`): default `--max-audio-chunks 2` (`37`
-    graphs, `9.06 GiB` loaded VRAM, `60.40 GiB` / `1,052,672`-token FP8 KV)
-    achieves `1.93%` LibriSpeech `test-clean` short WER (`100` clips, RTF
-    `0.0309`), `2.83%` multi-chunk 30–60 s WER (`20` clips, `750` audio tokens),
-    `4.24%` FLEURS 4-language macro ASR WER (`en`/`fr`/`es`/`de`, `160` clips),
-    `36.50` `flores200` `spBLEU` (`60.57` `chrF`) X->En and `38.35` `spBLEU`
-    En->Fr translation, `5/5` text chat checks, and `168.6 tok/s` BS=1 streaming
-    decode. `--max-audio-chunks 1` (`37` graphs, `9.04 GiB` loaded VRAM)
-    verifies 30 s admission (`30.1 s` rejected HTTP 400) and `69.45 GiB` VMM
-    sleep/wake.
-  - `voxtral-small-24b-2507` (`da5b4240`): default `--max-audio-chunks 2` (`37`
-    graphs, `46.13 GiB` loaded VRAM, `23.34 GiB` / `303,104`-token FP8 KV)
-    achieves `1.76%` LibriSpeech `test-clean` short WER (`100` clips), `2.93%`
-    multi-chunk 30–60 s WER (`20` clips), `2.88%` FLEURS 4-language macro ASR
-    WER (`160` clips), `42.43` `flores200` `spBLEU` (`65.26` `chrF`) X->En and
-    `47.32` `spBLEU` En->Fr translation, `5/5` text chat checks, `29.1 tok/s`
-    BS=1 streaming decode, and `69.32 GiB` VMM sleep/wake.
-  - Multi-GPU TP2/TP4, `--kv-cache-dtype bf16` exported-core serving, SM121, and
-    SM103 remain implemented and untested on hardware (tracked in
-    [`docs/TODO.txt`](../TODO.txt)).
+  Blackwell`, FP8 KV cache, default `--max-audio-chunks 2`) across offline CPU
+  contract/planning/tokenizer tests (`tests/recipes/test_voxtral.py`), Layer-2
+  CUDA parity and `CUDAGraph` replay tests (`tests/recipes/test_voxtral_cuda.py`),
+  `--clean-cache` `ignition export`, and live `flare run --verify-weights`
+  serving with VMM sleep/wake:
+  - `voxtral-mini-3b-2507` (`3060fe34`):
+    - BF16 (`hyperflare-inference@3aaf16e`, `flashinfer@199b1f1be`): `37`
+      graphs, `9.06 GiB` loaded VRAM, `60.40 GiB` / `1,052,672`-token FP8 KV;
+      `1.93%` LibriSpeech `test-clean` short WER (`100` clips, RTF `0.0309`),
+      `2.83%` multi-chunk 30–60 s WER (`20` clips, `750` audio tokens), `4.24%`
+      FLEURS 4-language macro ASR WER (`en`/`fr`/`es`/`de`, `160` clips),
+      `36.50` `flores200` `spBLEU` (`60.57` `chrF`) X->En and `38.35` `spBLEU`
+      En->Fr translation, `5/5` text chat checks, and `168.6 tok/s` BS=1
+      streaming decode. `--max-audio-chunks 1` (`37` graphs, `9.04 GiB` loaded
+      VRAM) verifies 30 s admission (`30.1 s` rejected HTTP 400) and `69.45 GiB`
+      VMM sleep/wake.
+    - `--online-mxfp8` (`hyperflare-inference@3640c2a`, `flashinfer@48dec6613`):
+      `37` graphs, `6.27 GiB` loaded VRAM (`-2.79 GiB`), `63.20 GiB` /
+      `1,101,824`-token FP8 KV (`+49,152` tokens); `1.93%` LibriSpeech short
+      WER (`100` clips, RTF `0.0216`), `2.78%` multi-chunk 30–60 s WER (`20`
+      clips, RTF `0.0142`), `4.27%` FLEURS 4-language macro ASR WER (`160`
+      clips), `35.97` `spBLEU` (`60.11` `chrF`) X->En and `38.62` `spBLEU`
+      En->Fr translation, `5/5` text chat checks, `269.10 tok/s` BS=1 streaming
+      decode (`1.60x` vs BF16, `3.716 ms/tok`), and `69.37 GiB` VMM sleep/wake.
+  - `voxtral-small-24b-2507` (`da5b4240`):
+    - BF16 (`hyperflare-inference@3aaf16e`, `flashinfer@199b1f1be`): `37`
+      graphs, `46.13 GiB` loaded VRAM, `23.34 GiB` / `303,104`-token FP8 KV;
+      `1.76%` LibriSpeech `test-clean` short WER (`100` clips, RTF `0.1497`),
+      `2.93%` multi-chunk 30–60 s WER (`20` clips, RTF `0.1178`), `2.88%`
+      FLEURS 4-language macro ASR WER (`160` clips), `42.43` `flores200`
+      `spBLEU` (`65.26` `chrF`) X->En and `47.32` `spBLEU` En->Fr translation,
+      `5/5` text chat checks, `29.1 tok/s` BS=1 streaming decode, and
+      `69.32 GiB` VMM sleep/wake.
+    - `--online-mxfp8` (`hyperflare-inference@3640c2a`, `flashinfer@48dec6613`):
+      `37` graphs, `26.65 GiB` loaded VRAM (`-19.48 GiB`), `42.81 GiB` /
+      `559,104`-token FP8 KV (`+256,000` tokens / `+84.5%`); `1.76%`
+      LibriSpeech short WER (`100` clips, RTF `0.0849`), `2.88%` multi-chunk
+      30–60 s WER (`20` clips, RTF `0.0656`), `2.98%` FLEURS 4-language macro
+      ASR WER (`160` clips), `43.19` `spBLEU` (`65.65` `chrF`) X->En and
+      `46.05` `spBLEU` En->Fr translation, `5/5` text chat checks, `52.68 tok/s`
+      BS=1 streaming decode (`1.81x` vs BF16, `18.982 ms/tok`), and `69.37 GiB`
+      VMM sleep/wake.
+  - Multi-GPU TP2/TP4, `--kv-cache-dtype bf16` exported-core serving,
+    `--native-dense-activations` exported-core serving (covered in Layer-2
+    CUDA parity tests), SM121, and SM103 remain implemented and untested on
+    hardware (tracked in [`docs/TODO.txt`](../TODO.txt)).
