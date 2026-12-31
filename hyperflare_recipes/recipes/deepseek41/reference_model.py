@@ -771,7 +771,8 @@ class ReferenceModel(nn.Module):
         )
         from hyperflare_recipes.components.sm103_mhc_overlap import (
             MHC_SEAM_MAX_ROWS, FastRMSNormF8, bind_engram_mhc_fusion,
-            bind_indexer_kv_overlap, bind_mhc_overlap_layer, bind_swa_kv_overlap,
+            bind_indexer_kv_overlap, bind_mhc_overlap_layer,
+            bind_sm103_prefill_optimizations, bind_swa_kv_overlap,
         )
         from hyperflare_recipes.components.sm103_projection import is_sm103
         from hyperflare_recipes.components.sm103_router import SM103RouterWorkspace, supports_sm103_router
@@ -923,6 +924,7 @@ class ReferenceModel(nn.Module):
                 )
                 bind_swa_kv_overlap(layer.self_attn, small_target, aux_stream=aux_swa_stream, is_draft=False)
                 bind_indexer_kv_overlap(layer.self_attn, small_target, aux_kv_stream=aux_kv_stream)
+                bind_sm103_prefill_optimizations(layer.self_attn, aux_swa_stream=aux_swa_stream)
                 if hasattr(layer.mlp, "bind_sm103_aux_stream"):
                     layer.mlp.bind_sm103_aux_stream(aux_stream.cuda_stream)
             if small_target:

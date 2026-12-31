@@ -835,13 +835,67 @@ class _AuxStoreDFlashInput:
         type(self.layer)._store_dflash_input(self.layer, hidden_states, dflash_input)
 
 
+@torch.library.custom_op(
+    "flare::sm103_mega_mhc_no_bf16",
+    mutates_args=("new_residual", "new_prev_mix", "new_post_mix", "new_comb_res_mix", "y_fp8", "y_gemm_sf"),
+)
+def _mega_mhc_no_bf16_into(
+    x: torch.Tensor,
+    residual: torch.Tensor,
+    prev_pre_mix: torch.Tensor | None,
+    post_mix: torch.Tensor,
+    comb_res_mix: torch.Tensor,
+    fn: torch.Tensor,
+    mix_scales: torch.Tensor,
+    mix_bases: torch.Tensor,
+    hc_mult: int,
+    hc_norm_eps: float,
+    hc_pre_eps: float,
+    hc_post_scale: float,
+    sinkhorn_eps: float,
+    num_sinkhorn_iters: int,
+    rmsnorm_weight: torch.Tensor,
+    rmsnorm_eps: float,
+    rmsnorm_scale: float,
+    new_residual: torch.Tensor,
+    new_prev_mix: torch.Tensor | None,
+    new_post_mix: torch.Tensor,
+    new_comb_res_mix: torch.Tensor,
+    y_fp8: torch.Tensor,
+    y_gemm_sf: torch.Tensor,
+) -> None:
+    import deep_gemm
+
+    deep_gemm.mega_mhc(
+        x, residual, prev_pre_mix, post_mix, comb_res_mix,
+        fn=fn, mix_scales=mix_scales, mix_bases=mix_bases, hc_mult=hc_mult,
+        hc_norm_eps=hc_norm_eps, hc_pre_eps=hc_pre_eps, hc_post_scale=hc_post_scale,
+        sinkhorn_eps=sinkhorn_eps, num_sinkhorn_iters=num_sinkhorn_iters,
+        rmsnorm_weight=rmsnorm_weight, rmsnorm_eps=rmsnorm_eps, rmsnorm_scale=rmsnorm_scale,
+        new_residual=new_residual, new_prev_mix=new_prev_mix, new_post_mix=new_post_mix,
+        new_comb_res_mix=new_comb_res_mix, y_bf16=None, y_fp8=y_fp8, y_gemm_sf=y_gemm_sf,
+        y_routed_sf=None, y_shared_sf=None, shared_sf_block_m=0,
+    )
+
+
+@_mega_mhc_no_bf16_into.register_fake
+def _mega_mhc_no_bf16_fake(
+    x, residual, prev_pre_mix, post_mix, comb_res_mix, fn, mix_scales, mix_bases,
+    hc_mult, hc_norm_eps, hc_pre_eps, hc_post_scale, sinkhorn_eps, num_sinkhorn_iters,
+    rmsnorm_weight, rmsnorm_eps, rmsnorm_scale, new_residual, new_prev_mix,
+    new_post_mix, new_comb_res_mix, y_fp8, y_gemm_sf,
+):
+    pass
+
+
 class _OverlappedAttnNorm:
     """Picklable replacement for HCLayerMixin.attn_norm_forward."""
 
-    def __init__(self, layer, attn_plans: dict, aux_handle: int):
+    def __init__(self, layer, attn_plans: dict, aux_handle: int, *, skip_large_bf16: bool = False):
         self.layer = layer
         self.attn_plans = attn_plans
         self.aux_handle = aux_handle
+        self.skip_large_bf16 = skip_large_bf16
 
     def __call__(self, hidden_states, residual, hc_post_intervention=None):
         layer = self.layer
@@ -870,6 +924,63 @@ class _OverlappedAttnNorm:
                     )
                     layer._aux_mhc_active = True
                     return (y_fp8, y_sf.view(torch.uint8)), y_bf16, lazy_data
+            if self.skip_large_bf16 and getattr(layer, "use_mega_mhc", False):
+                from deepinfer.model_executor.layers.linear import get_fp8_casting_granularity
+                from deepinfer.model_executor.models.v4_modules.hc_lazy import HCLazyPostData
+
+                hc_modules = layer._attn_hc_modules()
+                if hc_modules.layer_norm.use_fp8 and get_fp8_casting_granularity() == 32:
+                    h = hidden_states.shape[1]
+                    device = hidden_states.device
+                    res = residual.residual.squeeze(0)
+                    post_mix = residual.post_layer_mix.squeeze(0)
+                    comb_res_mix = residual.comb_res_mix.squeeze(0)
+                    prev_pre_mix = residual.pre_layer_mix.squeeze(0) if layer.hc_shifted else None
+                    residual.clear()
+                    new_residual = torch.empty((rows, layer.hc_mult, h), dtype=torch.bfloat16, device=device)
+                    new_prev_mix = (
+                        torch.empty((rows, layer.hc_mult, 1), dtype=torch.float32, device=device)
+                        if layer.hc_shifted else None
+                    )
+                    new_post_mix = torch.empty((rows, layer.hc_mult, 1), dtype=torch.float32, device=device)
+                    new_comb_res_mix = torch.empty((rows, layer.hc_mult, layer.hc_mult), dtype=torch.float32, device=device)
+                    y_fp8 = torch.empty((rows, h), dtype=torch.float8_e4m3fn, device=device)
+                    m_pad = (rows + 3) // 4 * 4
+                    y_gemm_sf = torch.empty((h // 128, m_pad), dtype=torch.int32, device=device).mT[:rows]
+                    _mega_mhc_no_bf16_into(
+                        hidden_states,
+                        res,
+                        prev_pre_mix,
+                        post_mix,
+                        comb_res_mix,
+                        hc_modules.fn,
+                        hc_modules.scale,
+                        hc_modules.base,
+                        layer.hc_mult,
+                        float(layer.hc_norm_eps),
+                        float(layer.hc_pre_eps),
+                        float(layer.hc_post_mult_value),
+                        float(layer.hc_sinkhorn_eps),
+                        int(layer.hc_sinkhorn_repeat),
+                        hc_modules.layer_norm.weight,
+                        float(hc_modules.layer_norm.variance_epsilon),
+                        float(hc_modules.layer_norm.out_scale),
+                        new_residual,
+                        new_prev_mix,
+                        new_post_mix,
+                        new_comb_res_mix,
+                        y_fp8,
+                        y_gemm_sf,
+                    )
+                    lazy_data = HCLazyPostData(
+                        new_residual.unsqueeze(0),
+                        new_post_mix.unsqueeze(0),
+                        new_comb_res_mix.unsqueeze(0),
+                        new_prev_mix.unsqueeze(0) if new_prev_mix is not None else None,
+                    )
+                    # Non-None 0-byte sentinel satisfies Movable(y_bf16) without writing unread BF16.
+                    empty_bf16 = torch.empty((0,), dtype=torch.bfloat16, device=device)
+                    return (y_fp8, y_gemm_sf), empty_bf16, lazy_data
         return type(layer).attn_norm_forward(layer, hidden_states, residual, hc_post_intervention)
 
 
@@ -983,7 +1094,15 @@ def bind_mhc_overlap_layer(
                 kernel_cache=kernel_cache, aux_handle=aux_handle,
             )
 
-    layer.attn_norm_forward = _OverlappedAttnNorm(layer, attn_plans, aux_handle)
+    skip_large_bf16 = (
+        not is_draft
+        and not getattr(layer, "yoco_captures_shared_hidden", False)
+        and getattr(layer.self_attn, "current_hidden_proj", None) is None
+        and not getattr(layer.self_attn, "is_first_yoco_consumer_layer", False)
+    )
+    layer.attn_norm_forward = _OverlappedAttnNorm(
+        layer, attn_plans, aux_handle, skip_large_bf16=skip_large_bf16,
+    )
     layer.ffn_norm_forward = _OverlappedFFNNorm(layer, ffn_plans, aux_handle)
     if attn_plans and getattr(layer, "dflash_input_index", None) is not None:
         layer._store_dflash_input = _AuxStoreDFlashInput(layer, aux_handle)
@@ -1740,24 +1859,43 @@ class _FusedEngramDecoderForward:
             new_prev = torch.empty((rows, 4, 1), dtype=torch.float32, device=device)
             new_post = torch.empty((rows, 4, 1), dtype=torch.float32, device=device)
             new_comb = torch.empty((rows, 4, 4), dtype=torch.float32, device=device)
-            y_bf16 = torch.empty((rows, 5120), dtype=torch.bfloat16, device=device)
+            need_bf16 = (
+                getattr(layer, "yoco_captures_shared_hidden", False)
+                or getattr(layer.self_attn, "current_hidden_proj", None) is not None
+                or getattr(layer.self_attn, "is_first_yoco_consumer_layer", False)
+            )
             y_fp8 = torch.empty((rows, 5120), dtype=torch.float8_e4m3fn, device=device)
             m_pad = (rows + 3) // 4 * 4
             y_gemm_sf = torch.empty((5120 // 128, m_pad), dtype=torch.int32, device=device).mT[:rows]
-            _mega_mhc_into(
-                zero_x, gated_res, prev_pre, zero_post, eye_comb,
-                fn=hc_mod.fn, mix_scales=hc_mod.scale, mix_bases=hc_mod.base,
-                hc_mult=layer.hc_mult, hc_norm_eps=layer.hc_norm_eps,
-                hc_pre_eps=layer.hc_pre_eps, hc_post_scale=layer.hc_post_mult_value,
-                sinkhorn_eps=layer.hc_sinkhorn_eps, num_sinkhorn_iters=layer.hc_sinkhorn_repeat,
-                rmsnorm_weight=hc_mod.layer_norm.weight,
-                rmsnorm_eps=hc_mod.layer_norm.variance_epsilon,
-                rmsnorm_scale=hc_mod.layer_norm.out_scale,
-                new_residual=new_res, new_prev_mix=new_prev,
-                new_post_mix=new_post, new_comb_res_mix=new_comb,
-                y_bf16=y_bf16, y_fp8=y_fp8, y_gemm_sf=y_gemm_sf,
-                y_routed_sf=None, y_shared_sf=None, shared_sf_block_m=0,
-            )
+            if need_bf16:
+                y_bf16 = torch.empty((rows, 5120), dtype=torch.bfloat16, device=device)
+                _mega_mhc_into(
+                    zero_x, gated_res, prev_pre, zero_post, eye_comb,
+                    fn=hc_mod.fn, mix_scales=hc_mod.scale, mix_bases=hc_mod.base,
+                    hc_mult=layer.hc_mult, hc_norm_eps=layer.hc_norm_eps,
+                    hc_pre_eps=layer.hc_pre_eps, hc_post_scale=layer.hc_post_mult_value,
+                    sinkhorn_eps=layer.hc_sinkhorn_eps, num_sinkhorn_iters=layer.hc_sinkhorn_repeat,
+                    rmsnorm_weight=hc_mod.layer_norm.weight,
+                    rmsnorm_eps=hc_mod.layer_norm.variance_epsilon,
+                    rmsnorm_scale=hc_mod.layer_norm.out_scale,
+                    new_residual=new_res, new_prev_mix=new_prev,
+                    new_post_mix=new_post, new_comb_res_mix=new_comb,
+                    y_bf16=y_bf16, y_fp8=y_fp8, y_gemm_sf=y_gemm_sf,
+                    y_routed_sf=None, y_shared_sf=None, shared_sf_block_m=0,
+                )
+            else:
+                y_bf16 = torch.empty((0,), dtype=torch.bfloat16, device=device)
+                _mega_mhc_no_bf16_into(
+                    zero_x, gated_res, prev_pre, zero_post, eye_comb,
+                    hc_mod.fn, hc_mod.scale, hc_mod.base,
+                    layer.hc_mult, float(layer.hc_norm_eps),
+                    float(layer.hc_pre_eps), float(layer.hc_post_mult_value),
+                    float(layer.hc_sinkhorn_eps), int(layer.hc_sinkhorn_repeat),
+                    hc_mod.layer_norm.weight,
+                    float(hc_mod.layer_norm.variance_epsilon),
+                    float(hc_mod.layer_norm.out_scale),
+                    new_res, new_prev, new_post, new_comb, y_fp8, y_gemm_sf,
+                )
             lazy_data = HCLazyPostData(
                 new_res.unsqueeze(0), new_post.unsqueeze(0),
                 new_comb.unsqueeze(0), new_prev.unsqueeze(0),
@@ -1851,3 +1989,368 @@ def bind_engram_mhc_fusion(
             layer, rows_small, aux_handle, buffers, cache_str,
         )
     return (buffers,)
+
+
+@torch.library.custom_op("flare::sm103_swa_kv_prefill_aux", mutates_args=("swa_cache", "kv"))
+def _swa_kv_prefill_aux(
+    kv_swa: torch.Tensor,
+    norm_weight: torch.Tensor,
+    positions: torch.Tensor,
+    cos_sin_cache: torch.Tensor,
+    swa_cache: torch.Tensor,
+    load_segments_swa: torch.Tensor,
+    slot_mapping_store_swa: torch.Tensor,
+    kv: torch.Tensor,
+    total_k_swa_cached: int,
+    norm_eps: float,
+    rope_dim: int,
+    is_neox_style: bool,
+    rope_offset: int,
+    num_per_channels: int,
+    aux_stream: int,
+) -> None:
+    from deepinfer.model_executor.layers.tilelang_ops.fused_transform import (
+        CastArgs, KVCacheOutArgs, NormArgs, RopeArgs,
+        fused_norm_rope_hadamard_cast_store_kvcache,
+    )
+    from deepinfer.model_executor.layers.tilelang_ops.load_paged_kv_cache import load_paged_kv_cache
+
+    def _run() -> None:
+        load_paged_kv_cache(
+            swa_cache,
+            load_segments_swa,
+            total_k_swa_cached,
+            out=kv[:total_k_swa_cached],
+        )
+        # Single-pass norm + RoPE + Hadamard + FP8 cache store + cast-back directly into kv[cached:cached+M].
+        # Cache load completes before store on the same stream, preserving overlapping slot semantics.
+        cur_rows = kv_swa.shape[0]
+        fused_norm_rope_hadamard_cast_store_kvcache(
+            kv_swa,
+            norm_args=NormArgs(norm_weight, norm_eps),
+            rope_args=RopeArgs(positions, cos_sin_cache, rope_dim, is_neox_style, offset=rope_offset),
+            cast_args=CastArgs("e4m3", num_per_channels, round_sf=True, sf_format="ue8m0", cast_back=True),
+            out_args=KVCacheOutArgs(
+                swa_cache,
+                slot_mapping_store_swa,
+                out=kv[total_k_swa_cached : total_k_swa_cached + cur_rows].squeeze(1),
+                out_stage="cast_back",
+            ),
+        )
+
+    if aux_stream:
+        main = torch.cuda.current_stream(kv_swa.device)
+        auxiliary = torch.cuda.ExternalStream(aux_stream, device=kv_swa.device)
+        auxiliary.wait_stream(main)
+        with torch.cuda.stream(auxiliary):
+            _run()
+    else:
+        _run()
+
+
+@_swa_kv_prefill_aux.register_fake
+def _swa_kv_prefill_aux_fake(
+    kv_swa, norm_weight, positions, cos_sin_cache, swa_cache, load_segments_swa,
+    slot_mapping_store_swa, kv, total_k_swa_cached, norm_eps, rope_dim,
+    is_neox_style, rope_offset, num_per_channels, aux_stream,
+):
+    pass
+
+
+@torch.library.custom_op("flare::sm103_swa_kv_prefill_join", mutates_args=("swa_cache", "kv"))
+def _swa_kv_prefill_join(
+    anchor: torch.Tensor,
+    kv_swa: torch.Tensor,
+    swa_cache: torch.Tensor,
+    kv: torch.Tensor,
+    aux_stream: int,
+) -> None:
+    del kv_swa, swa_cache, kv
+    if aux_stream:
+        torch.cuda.current_stream(anchor.device).wait_stream(
+            torch.cuda.ExternalStream(aux_stream, device=anchor.device)
+        )
+
+
+@_swa_kv_prefill_join.register_fake
+def _swa_kv_prefill_join_fake(anchor, kv_swa, swa_cache, kv, aux_stream):
+    pass
+
+
+class _PrefillSwaOverlapForward:
+    """Picklable V4Attention.forward wrapper fusing prefill SWA prep+store on aux_swa_stream."""
+
+    def __init__(self, attn, inner, aux_swa_handle: int):
+        self.attn = attn
+        self.inner = inner
+        self.aux_swa_handle = aux_swa_handle
+
+    def __call__(self, hidden_states, kv_cache, input_metadata, hidden_states_bf16, cross_layer_runtime):
+        from deepinfer.model_executor.layers.tilelang_ops.load_paged_kv_cache import load_paged_kv_cache
+        from deepinfer.model_executor.parallel_utils.parallel_state import PG
+        from deepinfer.model_executor.utils import Movable
+
+        attn = self.attn
+        if (not input_metadata.is_prompt
+                or not attn.use_swa
+                or kv_cache.swa_cache is None
+                or PG.context_parallel_group().size() > 1):
+            if self.inner is not None:
+                return self.inner(hidden_states, kv_cache, input_metadata, hidden_states_bf16, cross_layer_runtime)
+            return type(attn).forward(attn, hidden_states, kv_cache, input_metadata, hidden_states_bf16, cross_layer_runtime)
+
+        hidden_states = hidden_states.move() if isinstance(hidden_states, Movable) else hidden_states
+        hidden_states_bf16 = hidden_states_bf16.move() if isinstance(hidden_states_bf16, Movable) else hidden_states_bf16
+        shared_hidden_bf16 = cross_layer_runtime.shared_hidden
+        block_size = kv_cache.ca_cache.shape[1] * attn.kv_compress_ratio if kv_cache.ca_cache is not None else None
+        input_metadata.compute_attn_info(
+            attn.max_model_len, attn.window_size, block_size,
+            swa_block_size=kv_cache.swa_cache.shape[1],
+        )
+        shared_hidden_bf16 = attn._resolve_shared_hidden(hidden_states_bf16, shared_hidden_bf16)
+        projected_kv, index_weights = attn._project_current_hidden_inputs(hidden_states_bf16)
+        yoco_full_kv_stored = cross_layer_runtime.consumer_full_metadata is not None
+        if yoco_full_kv_stored:
+            attn._store_yoco_full_kv(cross_layer_runtime, kv_cache)
+        elif attn.shared_hidden_kv_proj is not None:
+            assert projected_kv is None and shared_hidden_bf16 is not None
+            projected_kv = attn.shared_hidden_kv_proj(shared_hidden_bf16)
+
+        wait_projected_kv = (
+            (lambda value=projected_kv: value) if (not yoco_full_kv_stored and projected_kv is not None) else None
+        )
+        q_a, kv_swa = attn._project_q_and_swa(hidden_states, shared_hidden_bf16)
+        del hidden_states, hidden_states_bf16, shared_hidden_bf16
+
+        total_k_swa_cached = input_metadata.total_k_swa
+        total_k_swa_cur = kv_swa.shape[0]
+        total_k_compressed = input_metadata.total_k_compressed[attn.ratio_key] if attn.has_packed_kv else 0
+        total_kv = total_k_swa_cached + total_k_swa_cur + total_k_compressed
+        main_kv_offset = total_k_swa_cached + total_k_swa_cur
+        kv = attn._prepare_prefill_kv(total_kv, main_kv_offset, q_a.device, cross_layer_runtime)
+
+        _swa_kv_prefill_aux(
+            kv_swa,
+            attn.kv_swa_norm.weight,
+            input_metadata.positions,
+            attn.rotary_emb.cos_sin_cache,
+            kv_cache.swa_cache,
+            input_metadata.load_segments_swa,
+            input_metadata.slot_mapping_store_swa,
+            kv,
+            int(total_k_swa_cached),
+            float(attn.kv_swa_norm.variance_epsilon),
+            int(attn.qk_rope_head_dim),
+            bool(attn.rotary_emb.is_neox_style),
+            int(attn.qk_head_dim - attn.qk_rope_head_dim),
+            int(attn.swa_cache_num_per_channels),
+            self.aux_swa_handle,
+        )
+
+        q_b, index_q_b = attn._project_q_b(q_a, input_metadata.positions)
+        del q_a
+        kv_ca_index = attn._compute_kv_ca_index(
+            wait_projected_kv,
+            index_weights,
+            index_q_b,
+            kv_cache,
+            input_metadata,
+            cross_layer_runtime,
+        )
+        del wait_projected_kv, projected_kv, index_weights, index_q_b
+
+        if attn.has_packed_kv and (not attn.use_shared_kv or attn.is_kv_source):
+            load_paged_kv_cache(
+                kv_cache.ca_cache,
+                input_metadata.load_segments_ca[attn.ratio_key],
+                total_k_compressed,
+                out=kv[main_kv_offset:],
+            )
+            if attn.use_shared_kv and attn.is_kv_source:
+                cross_layer_runtime.loaded_prefill_kv = kv
+                cross_layer_runtime.loaded_prefill_kv_main_offset = main_kv_offset
+
+        _swa_kv_prefill_join(q_b, kv_swa, kv_cache.swa_cache, kv, self.aux_swa_handle)
+        del kv_swa
+
+        context = attn._prefill_attention(
+            q_b,
+            kv,
+            kv_ca_index,
+            input_metadata.kv_swa_full_index,
+            total_k_swa_cached,
+            total_k_swa_cur,
+            input_metadata,
+        )
+        del kv, q_b, kv_ca_index
+        return attn._wv_and_o_proj(context, input_metadata.positions)
+
+
+class _CachedKvIndexPrefillAttn:
+    """Picklable V4Attention._prefill_attention wrapper caching kv_index_cat across index-consumer layers."""
+
+    def __init__(self, attn):
+        self.attn = attn
+
+    def __call__(
+        self,
+        q_b,
+        kv,
+        kv_ca_index,
+        kv_swa_full_index,
+        total_k_swa_cached,
+        total_k_swa_cur,
+        input_metadata,
+    ):
+        from deepinfer.model_executor.layers.attention_backend import prefill_attn_varlen_sparse
+        from deepinfer.model_executor.layers.tilelang_ops.kv_index_cat import kv_index_cat
+
+        attn = self.attn
+        if not (attn.use_swa and attn.has_packed_kv and attn.is_sparse and kv_ca_index is not None):
+            return type(attn)._prefill_attention(
+                attn, q_b, kv, kv_ca_index, kv_swa_full_index,
+                total_k_swa_cached, total_k_swa_cur, input_metadata,
+            )
+
+        cache = input_metadata.mlp_relu_schedule_metadata
+        if cache is None:
+            cache = {}
+            input_metadata.mlp_relu_schedule_metadata = cache
+        cached = cache.get("_sm103_kv_index")
+        if (cached is not None
+                and cached[0] is kv_ca_index
+                and cached[1] is kv_swa_full_index
+                and cached[2] == total_k_swa_cached
+                and cached[3] == total_k_swa_cur):
+            kv_index = cached[4]
+        else:
+            kv_index = kv_index_cat(kv_swa_full_index, kv_ca_index, total_k_swa_cached, total_k_swa_cur)
+            cache["_sm103_kv_index"] = (
+                kv_ca_index, kv_swa_full_index, total_k_swa_cached, total_k_swa_cur, kv_index,
+            )
+
+        fused_kwargs = attn._fused_norm_rope_cast_kwargs(input_metadata.positions)
+        context, _ = prefill_attn_varlen_sparse(
+            q_b,
+            kv,
+            kv_index,
+            attn.softmax_scale,
+            attn_sink=attn.attn_sink_params,
+            index_length=None,
+            fused_norm_rope_cast_kwargs=fused_kwargs,
+        )
+        return context
+
+
+@torch.library.custom_op("flare::sm103_mqa_logits_metadata", mutates_args=())
+def _mqa_logits_metadata(
+    starts: torch.Tensor,
+    ends: torch.Tensor,
+    num_kv_tokens: int,
+    num_heads: int,
+) -> torch.Tensor:
+    import deep_gemm
+
+    return deep_gemm.get_mqa_logits_metadata(starts, ends, num_kv_tokens, num_heads)
+
+
+@_mqa_logits_metadata.register_fake
+def _mqa_logits_metadata_fake(starts, ends, num_kv_tokens, num_heads):
+    import deep_gemm
+
+    block_q = 128 // num_heads
+    num_q_blocks = (starts.shape[0] + block_q - 1) // block_q
+    num_sms = deep_gemm.get_num_sms()
+    words = ((3 * num_sms + 1) // 2) * 2 + 2 * num_q_blocks
+    return torch.empty((words,), dtype=starts.dtype, device=starts.device)
+
+
+@torch.library.custom_op("flare::sm103_index_dense_scheduled", mutates_args=())
+def _index_dense_scheduled(
+    q: torch.Tensor,
+    qs: torch.Tensor | None,
+    k: torch.Tensor,
+    ks: torch.Tensor,
+    weights: torch.Tensor,
+    starts: torch.Tensor,
+    ends: torch.Tensor,
+    width: int,
+    schedule_meta: torch.Tensor,
+) -> torch.Tensor:
+    import deep_gemm
+
+    assert weights.data_ptr() % 16 == 0, f"unaligned MQA weights: {weights.data_ptr()=}"
+    return deep_gemm.fp8_fp4_mqa_logits(
+        (q, qs), (k, ks), weights, starts, ends, max_seqlen_k=width, schedule_meta=schedule_meta,
+    )
+
+
+@_index_dense_scheduled.register_fake
+def _index_dense_scheduled_fake(q, qs, k, ks, weights, starts, ends, width, schedule_meta):
+    def _align(value: int, alignment: int) -> int:
+        return (value + alignment - 1) // alignment * alignment
+
+    return torch.empty(
+        (_align(q.shape[0], 128 // q.shape[1]), _align(_align(width, 384), 512)),
+        dtype=torch.bfloat16,
+        device=q.device,
+    )[: q.shape[0], :width]
+
+
+class _CachedMqaPrefillPSum:
+    """Picklable IndexAttention._compute_prefill_p_sum wrapper passing cached MQA schedule_meta."""
+
+    def __init__(self, index_attn):
+        self.index_attn = index_attn
+
+    def __call__(
+        self,
+        q,
+        kv,
+        weights,
+        input_metadata,
+        chunk,
+        candidate_blocks,
+        candidate_block_size,
+        cross_layer_runtime,
+    ):
+        idx = self.index_attn
+        q_fp8or4, q_sf = q
+        if candidate_blocks is not None or q_sf is None or q_fp8or4.shape[0] < 1024:
+            return type(idx)._compute_prefill_p_sum(
+                idx, q, kv, weights, input_metadata, chunk,
+                candidate_blocks, candidate_block_size, cross_layer_runtime,
+            )
+
+        q_fp_chunk = q_fp8or4[chunk]
+        q_sf_chunk = q_sf[chunk]
+        ks_chunk = input_metadata.ks[idx.ratio_key][chunk]
+        ke_chunk = input_metadata.ke[idx.ratio_key][chunk]
+        num_kv = int(kv[0].shape[0])
+        num_heads = int(q_fp_chunk.shape[1])
+        if cross_layer_runtime is not None:
+            cache = cross_layer_runtime.candidate_mqa_schedule_metadata
+            key = ("sm103_dense_prefill", idx.ratio_key, chunk.start, chunk.stop, num_kv, num_heads)
+            meta = cache.get(key)
+            if meta is None:
+                meta = _mqa_logits_metadata(ks_chunk, ke_chunk, num_kv, num_heads)
+                cache[key] = meta
+        else:
+            meta = _mqa_logits_metadata(ks_chunk, ke_chunk, num_kv, num_heads)
+        return _index_dense_scheduled(
+            q_fp_chunk, q_sf_chunk, kv[0], kv[1], weights[chunk],
+            ks_chunk, ke_chunk, int(idx.max_kv_len), meta,
+        )
+
+
+def bind_sm103_prefill_optimizations(attn, *, aux_swa_stream: torch.cuda.Stream | None = None):
+    """Bind single-pass SWA prefill overlap, cached kv_index_cat, and cached MQA schedule_meta."""
+    aux_handle = 0 if aux_swa_stream is None else aux_swa_stream.cuda_stream
+    if getattr(attn, "use_swa", False) and hasattr(attn, "kv_swa_norm") and hasattr(attn, "_prepare_prefill_kv"):
+        prev_fwd = attn.__dict__.get("forward")
+        attn.forward = _PrefillSwaOverlapForward(attn, prev_fwd, aux_handle)
+    if getattr(attn, "use_swa", False) and getattr(attn, "has_packed_kv", False) and getattr(attn, "is_sparse", False):
+        attn._prefill_attention = _CachedKvIndexPrefillAttn(attn)
+    idx_attn = getattr(attn, "index_attn", None)
+    if idx_attn is not None and hasattr(idx_attn, "_compute_prefill_p_sum"):
+        idx_attn._compute_prefill_p_sum = _CachedMqaPrefillPSum(idx_attn)

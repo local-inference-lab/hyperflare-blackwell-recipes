@@ -1194,6 +1194,9 @@ class PreparationConfig(BasePreparationConfig):
             supported_world_sizes=self.parameters.row_shard_prefill_world_sizes,
         )
         ladder = aligned_prefill_capacities(self.prefill_chunk_size, alignment=alignment)
+        if self.sm103 is not None and alignment is None and self.prefill_chunk_size == 8192:
+            # Include 128 for small terminal prompt tails and 1024-step mid buckets up to 8192.
+            ladder = (128, 256, 512, 1024, 2048, 3072, 4096, 5120, 6144, 7168, 8192)
         policy = getattr(self, "policy", None)
         kept = None if policy is None else policy.prefill.prefill_graphs
         if kept is None:
@@ -2322,6 +2325,7 @@ def _assemble_reference_prepared_model(model, *, config, metadata_path, snapshot
 
     target_small_rows = sorted({
         *(r for r in config.batch_capacities if r <= LOW_LATENCY_FP8_MAX_ROWS),
+        *(r for r in getattr(config, "prefill_capacities", ()) if r <= LOW_LATENCY_FP8_MAX_ROWS),
         *(b for b, _ in config.speculative_shapes if b <= LOW_LATENCY_FP8_MAX_ROWS),
         *(t for _, _, t in config.packed_speculative_depth_shapes if t <= LOW_LATENCY_FP8_MAX_ROWS),
     })
