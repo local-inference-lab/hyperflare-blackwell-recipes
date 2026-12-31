@@ -97,7 +97,6 @@ def encode_buckets_for(
         b = min(b_raw, max_concurrency)
         t = min(t_raw, context)
         p = max(b, t, min(p_raw, b * t, max(16384, context)))
-        p = min(p, b * t)
         candidates.add((b, t, p))
 
     # Ensure exact context ceiling coverage across active batch tiers when context != 8192.

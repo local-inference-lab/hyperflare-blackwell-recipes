@@ -379,6 +379,26 @@ def build_cu_seqlens(
     return out
 
 
+def _valid_encode_rows(
+    cu_seqlens: torch.Tensor,
+    query_lengths: torch.Tensor,
+    live_rows: torch.Tensor,
+    *,
+    batch_cap: int,
+) -> torch.Tensor:
+    """Return ``bool[batch_cap]`` marking live rows with positive, unclipped packed segments."""
+    device = query_lengths.device
+    row_ids = torch.arange(batch_cap, device=device, dtype=torch.int32)
+    lengths = query_lengths[:batch_cap].to(torch.int32)
+    seg_len = cu_seqlens[1 : batch_cap + 1].to(torch.int32) - cu_seqlens[:batch_cap].to(torch.int32)
+    return (
+        (row_ids < live_rows.reshape(1).to(torch.int32))
+        & (lengths > 0)
+        & (seg_len > 0)
+        & (seg_len == lengths)
+    )
+
+
 def last_token_pool_and_normalize(
     hidden_states: torch.Tensor,
     norm_weight: torch.Tensor,
@@ -392,14 +412,12 @@ def last_token_pool_and_normalize(
 ) -> torch.Tensor:
     """Extract each packed sequence's last token, apply final Qwen3RMSNorm, and L2-normalize in FP32.
 
-    Inactive rows (``row >= live_rows`` or ``query_lengths[row] <= 0``) are deterministically zeroed
+    Inactive, zero-length, or over-packed rows (``row >= live_rows``, ``query_lengths[row] <= 0``,
+    or ``cu_seqlens[row + 1] - cu_seqlens[row] != query_lengths[row]``) are deterministically zeroed
     with zero host-device synchronization.
     """
     packed_cap = hidden_states.shape[0]
-    device = hidden_states.device
-    row_ids = torch.arange(batch_cap, device=device, dtype=torch.int32)
-    lengths = query_lengths[:batch_cap].to(torch.int32)
-    active = (row_ids < live_rows.reshape(1).to(torch.int32)) & (lengths > 0)
+    active = _valid_encode_rows(cu_seqlens, query_lengths, live_rows, batch_cap=batch_cap)
 
     last_indices = (cu_seqlens[1 : batch_cap + 1] - 1).clamp(min=0, max=packed_cap - 1).to(torch.int64)
     gathered = hidden_states.index_select(0, last_indices)
@@ -419,13 +437,17 @@ def publish_encode_completion(
     row_generations: torch.Tensor,
     query_lengths: torch.Tensor,
     completion_records: torch.Tensor,
+    cu_seqlens: torch.Tensor | None = None,
+    *,
+    batch_cap: int | None = None,
 ) -> torch.Tensor:
     """Write two-frame Helios CompletionRecords into ``completion_records[frame_index]`` without host sync.
 
-    Active rows ``0 <= slot < live_rows`` record ``status = 2`` (completed), ``token_id = -1``,
-    ``emitted_count = 0``, ``model_reserved = -1``, ``verification_width = 1``, and ``tokens[0] = -1``,
-    satisfying ``CompletionRecord::validate_vector()`` and ``EncodeWorker::poll_completion()``.
-    Inactive rows ``live_rows <= slot < request_slots`` are zeroed so stale records never survive.
+    Valid active rows ``0 <= slot < min(live_rows, batch_cap)`` with positive unclipped segments record
+    ``status = 2`` (completed), ``token_id = -1``, ``emitted_count = 0``, ``model_reserved = -1``,
+    ``verification_width = 1``, and ``tokens[0] = -1``, satisfying ``CompletionRecord::validate_vector()``
+    and ``EncodeWorker::poll_completion()``. Out-of-bucket, inactive, zero-length, or over-packed clipped
+    rows are zeroed so stale or cross-request records never publish as completed.
     """
     if (
         completion_records.ndim != 3
@@ -438,8 +460,21 @@ def publish_encode_completion(
         )
     request_slots = completion_records.shape[1]
     device = completion_records.device
-    slot_ids = torch.arange(request_slots, device=device, dtype=torch.int32)
-    active = slot_ids < live_rows.reshape(1).to(torch.int32)
+    eff_cap = request_slots if batch_cap is None else max(0, min(int(batch_cap), request_slots))
+    if cu_seqlens is not None:
+        valid_head = _valid_encode_rows(cu_seqlens, query_lengths, live_rows, batch_cap=eff_cap)
+    else:
+        head_ids = torch.arange(eff_cap, device=device, dtype=torch.int32)
+        valid_head = (head_ids < live_rows.reshape(1).to(torch.int32)) & (
+            query_lengths[:eff_cap].to(torch.int32) > 0
+        )
+    if eff_cap < request_slots:
+        active = torch.cat(
+            (valid_head, torch.zeros((request_slots - eff_cap,), dtype=torch.bool, device=device)),
+            dim=0,
+        )
+    else:
+        active = valid_head
 
     gen = torch.where(active, row_generations[:request_slots].to(torch.int64), 0)
     seq = torch.where(active, submission_sequence.reshape(1).to(torch.int64), 0)
@@ -605,6 +640,8 @@ def eager_encode_step(
         row_generations,
         query_lengths,
         completion_records,
+        cu_seqlens,
+        batch_cap=batch_cap,
     )
     return embeddings, cu_seqlens
 
@@ -918,4 +955,6 @@ class PreparedQwen3EmbeddingModel:
             io.row_generations,
             io.query_lengths,
             io.completion_records,
+            cu_t,
+            batch_cap=batch_cap,
         )

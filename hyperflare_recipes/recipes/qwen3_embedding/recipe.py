@@ -119,10 +119,10 @@ class Qwen3EmbeddingParameters(RecipeParameters):
         super().validate(context)
 
     def adjust_context(self, base_context: int, context: ParameterContext) -> int:
+        del base_context
         max_pos = self._checkpoint_max_pos(context)
         if self.max_sequence_tokens is None:
-            default_target = base_context if type(base_context) is int and base_context >= 64 else DEFAULT_CONTEXT
-            return min(default_target, max_pos)
+            return min(DEFAULT_CONTEXT, max_pos)
         if self.max_sequence_tokens > max_pos:
             raise UsageError(
                 f"--max-sequence-tokens {self.max_sequence_tokens:,} exceeds {context.alias} maximum"

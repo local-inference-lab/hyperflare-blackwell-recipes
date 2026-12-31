@@ -297,7 +297,8 @@ def test_parameters_cli_manifest_and_stateless_memory_planning(tmp_path):
     )
     assert short_plan.context == 2048
 
-    # Mid-context replacement checkpoint (max_position_embeddings=16384) records 16384 cap and
+    # Mid-context replacement checkpoint (max_position_embeddings=16384) keeps default 8,192 context
+    # and 5.0 GiB graph budget under default CLI flags, expands cleanly under explicit 16,384, and
     # rejects explicit --max-sequence-tokens 32768 during planning.fit.
     mid_dir = _write_qwen3_embedding_fixture(
         tmp_path / "mid_16384",
@@ -305,6 +306,24 @@ def test_parameters_cli_manifest_and_stateless_memory_planning(tmp_path):
     )
     mid_resolved = resolve(str(mid_dir))
     assert mid_resolved.checkpoint.context == 16384
+    mid_default_plan = planning.fit(
+        RECIPE,
+        mid_resolved.checkpoint,
+        sm120_32gb,
+        parameters=default_params,
+        reserve_bytes=0,
+    )
+    assert mid_default_plan.context == 8192
+    assert mid_default_plan.graph_bytes == 5 << 30
+    mid_16k_plan = planning.fit(
+        RECIPE,
+        mid_resolved.checkpoint,
+        sm120_32gb,
+        parameters=_parse_params("--max-sequence-tokens", "16384"),
+        reserve_bytes=0,
+    )
+    assert mid_16k_plan.context == 16384
+    assert mid_16k_plan.graph_bytes > (5 << 30)
     too_long_for_mid = _parse_params("--max-sequence-tokens", "32768")
     with pytest.raises(UsageError, match="exceeds"):
         planning.fit(
@@ -991,3 +1010,46 @@ def test_build_cu_seqlens_and_publish_encode_completion_edge_cases():
             torch.ones((4,), dtype=torch.int32),
             bad_records,
         )
+
+    # Sub-rectangular bucket (batch_cap=4, seq_cap=64, packed_cap=80):
+    # row 0 (len=50) fits, row 1 (len=0) is zero-length, row 2 (len=40) overflows packed_cap (50+40=90->80),
+    # row 3 (len=10) collapses to [80, 80], and slots 4..5 exceed batch_cap despite live_rows=5.
+    from hyperflare_recipes.recipes.qwen3_embedding.model import last_token_pool_and_normalize
+
+    qlens = torch.tensor([50, 0, 40, 10, 10, 10], dtype=torch.int32)
+    live = torch.tensor([5], dtype=torch.int32)
+    cu_over = build_cu_seqlens(qlens, live, batch_cap=4, seq_cap=64, packed_cap=80)
+    assert cu_over.tolist() == [0, 50, 50, 80, 80]
+
+    hidden = torch.ones((80, 8), dtype=torch.bfloat16)
+    hidden[49] = torch.tensor([1.0, 2.0, 3.0, 4.0, 5.0, 6.0, 7.0, 8.0], dtype=torch.bfloat16)
+    hidden[79] = torch.tensor([8.0, 7.0, 6.0, 5.0, 4.0, 3.0, 2.0, 1.0], dtype=torch.bfloat16)
+    norm_w = torch.ones((8,), dtype=torch.bfloat16)
+    pooled = last_token_pool_and_normalize(
+        hidden,
+        norm_w,
+        cu_over,
+        qlens,
+        live,
+        batch_cap=4,
+        eps=1e-6,
+    )
+    assert torch.linalg.vector_norm(pooled[0]).item() == pytest.approx(1.0, abs=1e-5)
+    assert torch.all(pooled[1] == 0.0)
+    assert torch.all(pooled[2] == 0.0)
+    assert torch.all(pooled[3] == 0.0)
+
+    records = torch.ones((2, 6, 17), dtype=torch.int64)
+    publish_encode_completion(
+        torch.tensor([0], dtype=torch.int32),
+        torch.tensor([9], dtype=torch.int64),
+        live,
+        torch.tensor([101, 102, 103, 104, 105, 106], dtype=torch.int64),
+        qlens,
+        records,
+        cu_over,
+        batch_cap=4,
+    )
+    # Only row 0 has a valid non-empty unclipped segment -> status 2; rows 1..5 must be status 0.
+    assert records[0, :, 5].tolist() == [2, 0, 0, 0, 0, 0]
+    assert records[0, :, 2].tolist() == [50, 0, 0, 0, 0, 0]

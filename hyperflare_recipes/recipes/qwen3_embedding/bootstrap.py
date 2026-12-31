@@ -221,7 +221,7 @@ def prepare(
         benchmark_storage=core_storage,
     )
     session.__enter__()
-    session.set_skip_arena_aux_cublas_seed(skip=True)
+    session.set_skip_arena_aux_cublas_seed(True)
 
     arena = ScratchArena(device)
     session.register_scratch(arena)
