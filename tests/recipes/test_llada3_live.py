@@ -378,6 +378,152 @@ def test_thinker_and_talker_frontend_contracts_and_isolated_newline_tokenizer(tm
     }
 
 
+def test_talker_lifecycle_invariants_and_single_mxfp8_guard(tmp_path: Path) -> None:
+    import ast
+    from dataclasses import replace as dc_replace
+    import torch
+
+    from hyperflare_recipes.parameters import NativeDenseActivationsParameters
+    from hyperflare_recipes.recipes.llada3_live_talker.bootstrap import (
+        PreparationConfig as TalkerPrepCfg,
+        _session_identity,
+    )
+    from hyperflare_recipes.recipes.llada3_live_talker.model import TalkerMxfp8Linear
+
+    bootstrap_path = (
+        REPO_ROOT / "hyperflare_recipes" / "recipes" / "llada3_live_talker" / "bootstrap.py"
+    )
+    source = bootstrap_path.read_text(encoding="utf-8")
+    tree = ast.parse(source, filename=str(bootstrap_path))
+
+    nested_fns: dict[str, ast.FunctionDef] = {}
+    prepare_fn: ast.FunctionDef | None = None
+    for node in ast.walk(tree):
+        if isinstance(node, ast.FunctionDef):
+            if node.name == "prepare":
+                prepare_fn = node
+            elif node.name in {
+                "run_init",
+                "run_restore",
+                "run_snapshot",
+                "run_resume",
+                "_reset_all_state",
+            }:
+                nested_fns[node.name] = node
+
+    assert prepare_fn is not None
+    assert {"run_init", "run_restore", "run_snapshot", "run_resume", "_reset_all_state"} <= set(
+        nested_fns
+    )
+
+    # run_init must validate admissions first, reset in-place via masked_fill_, and never allocate
+    # out-of-place zeros_like / full_like / ones_like / where temporaries inside graph_pool.
+    init_top_stmts = [
+        stmt.value.func.attr
+        for stmt in nested_fns["run_init"].body
+        if isinstance(stmt, ast.Expr)
+        and isinstance(stmt.value, ast.Call)
+        and isinstance(stmt.value.func, ast.Attribute)
+    ]
+    assert init_top_stmts[0] == "validate"
+    assert init_top_stmts[-1] == "apply"
+    init_calls = {
+        call.func.attr
+        for call in ast.walk(nested_fns["run_init"])
+        if isinstance(call, ast.Call) and isinstance(call.func, ast.Attribute)
+    }
+    assert "masked_fill_" in init_calls
+    forbidden_init_allocs = {"zeros_like", "full_like", "ones_like", "where", "empty_like"}
+    assert not (forbidden_init_allocs & init_calls), forbidden_init_allocs & init_calls
+
+    # run_restore and run_snapshot must fail closed without mutating resident req_state.
+    for fn_name in ("run_restore", "run_snapshot"):
+        refs = {
+            name_node.id
+            for name_node in ast.walk(nested_fns[fn_name])
+            if isinstance(name_node, ast.Name)
+        }
+        assert "req_state" not in refs, f"{fn_name} must not mutate resident req_state"
+
+    # Post-capture cleanup must invoke _reset_all_state() rather than no-op run_init().
+    top_expr_calls = [
+        stmt.value.func.id
+        for stmt in prepare_fn.body
+        if isinstance(stmt, ast.Expr)
+        and isinstance(stmt.value, ast.Call)
+        and isinstance(stmt.value.func, ast.Name)
+    ]
+    assert "_reset_all_state" in top_expr_calls
+    assert "run_init" not in top_expr_calls
+
+    # PreparedModel.resources and zero_tensors must retain all captured resume buffers and handles.
+    return_nodes = [n for n in prepare_fn.body if isinstance(n, ast.Return)]
+    assert len(return_nodes) == 1 and isinstance(return_nodes[0].value, ast.Call)
+    resources_kw = next(kw.value for kw in return_nodes[0].value.keywords if kw.arg == "resources")
+    assert isinstance(resources_kw, ast.Tuple)
+    resource_names = {elt.id for elt in resources_kw.elts if isinstance(elt, ast.Name)}
+    assert {
+        "resume_logits_buf",
+        "resume_h_step",
+        "resume_detail",
+        "resume_valid",
+        "resume_sample_enabled",
+        "forwards",
+        "stream",
+        "graph_pool",
+    } <= resource_names
+
+    zero_assign = next(
+        stmt.value
+        for stmt in prepare_fn.body
+        if isinstance(stmt, ast.Assign)
+        and any(isinstance(t, ast.Name) and t.id == "zero_tensors" for t in stmt.targets)
+    )
+    assert isinstance(zero_assign, ast.List)
+    zero_names = {elt.id for elt in zero_assign.elts if isinstance(elt, ast.Name)}
+    assert {
+        "resume_logits_buf",
+        "resume_h_step",
+        "resume_detail",
+        "resume_valid",
+        "resume_sample_enabled",
+    } <= zero_names
+
+    # Spoken body length clamp must allow full max_ctx tokens when body_start == 0.
+    assert "(total_tok - body_start).clamp(1, max_ctx)" in source
+    assert "(total_tok - body_start).clamp(1, max_ctx - 1)" not in source
+
+    # _session_identity and TalkerMxfp8Linear must track native_dense_activations.
+    cfg_dir = tmp_path / "talker_id"
+    cfg_dir.mkdir(parents=True, exist_ok=True)
+    (cfg_dir / "config.json").write_text("{}", encoding="utf-8")
+    p_off = TalkerPrepCfg(parameters=dc_replace(TALKER_RECIPE.parameters, quantization="mxfp8"))
+    p_on = TalkerPrepCfg(
+        parameters=dc_replace(
+            TALKER_RECIPE.parameters,
+            quantization="mxfp8",
+            native_dense_activations=NativeDenseActivationsParameters(enabled=True),
+        )
+    )
+    assert _session_identity(cfg_dir, p_off) != _session_identity(cfg_dir, p_on)
+
+    lin_a8 = TalkerMxfp8Linear(
+        torch.zeros((32, 32), dtype=torch.float8_e4m3fn),
+        torch.zeros((32, 1), dtype=torch.uint8),
+        in_features=32,
+        padded_in_features=32,
+        out_features=32,
+        native_dense_activations=True,
+    )
+    assert lin_a8.native_dense_activations is True
+
+    # Thinker weights.py must check MXFP8 MoE alignment once without a duplicate post-audio block.
+    weights_src = (
+        REPO_ROOT / "hyperflare_recipes" / "recipes" / "llada3_live" / "weights.py"
+    ).read_text(encoding="utf-8")
+    assert weights_src.count("128-aligned hidden_size and moe_intermediate_size") == 1
+
+
 # =============================================================================
 # 2. Miniature Synthetic Checkpoint Builders (Real Tokenizers, < 400 MiB Weights)
 # =============================================================================
@@ -1079,12 +1225,21 @@ assert peak < 4 * (1 << 30), f"Peak VRAM {peak / (1 << 30):.3f} GiB >= 4 GiB"
 
 
 @requires_cuda
-@pytest.mark.parametrize("quantization", ["bf16", "mxfp8"])
+@pytest.mark.parametrize(
+    ("quantization", "native_dense_activations"),
+    [
+        ("bf16", False),
+        ("mxfp8", False),
+        ("mxfp8", True),
+    ],
+)
 def test_miniature_talker_core_storage_graphs_instructions_inactive_rows_and_export(
     tmp_path: Path,
     quantization: str,
+    native_dense_activations: bool,
 ) -> None:
-    mini_dir = write_miniature_talker_checkpoint(tmp_path / f"mini_talker_{quantization}")
+    tag = f"{quantization}_{'a8' if native_dense_activations else 'default'}"
+    mini_dir = write_miniature_talker_checkpoint(tmp_path / f"mini_talker_{tag}")
     script = """
 import json
 import sys
@@ -1092,9 +1247,11 @@ from pathlib import Path
 from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
 import torch
 
+from hyperflare_recipes.parameters import NativeDenseActivationsParameters
 from hyperflare_recipes.recipes.llada3_live_talker.bootstrap import PreparationConfig, prepare
 from hyperflare_recipes.recipes.llada3_live_talker.config import LANGUAGES, SAMPLES_PER_STEP
 from hyperflare_recipes.recipes.llada3_live_talker.recipe import LLaDA3LiveTalkerParameters
+from ignition.components.sampling import DeviceRequestState
 from ignition.preparation.core_snapshot import export_options
 from ignition.preparation.core_storage import CoreStorage
 from ignition.preparation.model_core import export_core
@@ -1105,12 +1262,14 @@ from ignition.preparation.rebuild_manifest import rebuild_weights_metadata
 mini_dir = Path(sys.argv[1])
 work_dir = Path(sys.argv[2])
 quantization = sys.argv[3]
+native_a8 = sys.argv[4] == "1"
 
 torch.cuda.set_device(0)
 torch.cuda.reset_peak_memory_stats(0)
 
 params = LLaDA3LiveTalkerParameters(
     quantization=quantization,
+    native_dense_activations=NativeDenseActivationsParameters(enabled=native_a8),
     max_concurrency=1,
     prefill_chunk=64,
     autotune_effort="off",
@@ -1123,6 +1282,7 @@ prep_cfg = PreparationConfig(
     retain_graphs=True,
     kernel_cache=work_dir / "kcache",
 )
+assert prep_cfg.native_dense_activations is native_a8
 
 pub = Publisher(
     Ed25519PrivateKey.from_private_bytes(bytes([29]) * 32),
@@ -1154,6 +1314,33 @@ with export_options(cache_dir), recorder:
         assert prepared.memory_report["kv_bytes"] > 0
         assert prepared.memory_report["state_bytes"] == 2 * 512
 
+        # Verify _reset_all_state() leaves slot 0 idle and error-free after capture_forwards,
+        # and PreparedModel.resources retains forwards, stream, graph_pool, and resume_* tensors.
+        req_state = next(r for r in prepared.resources if isinstance(r, DeviceRequestState))
+        assert int(req_state.status[0].item()) == 0
+        assert int(req_state.error_code[0].item()) == 0
+        assert int(req_state.generation[0].item()) == 0
+        assert int(req_state.pending_token[0].item()) == -1
+        assert any(isinstance(r, dict) and "resume" in r for r in prepared.resources)
+        assert any(isinstance(r, torch.cuda.Stream) for r in prepared.resources)
+        vocab = int(contract["vocabulary"])
+        f32_logit_bufs = [
+            r for r in prepared.resources
+            if isinstance(r, torch.Tensor) and r.dtype == torch.float32 and tuple(r.shape) == (1, vocab)
+        ]
+        bf16_hidden_bufs = [
+            r for r in prepared.resources
+            if isinstance(r, torch.Tensor) and r.dtype == torch.bfloat16 and tuple(r.shape) == (1, 1, 256)
+        ]
+        kv_5d_bufs = [
+            r for r in prepared.resources
+            if isinstance(r, torch.Tensor) and r.dtype == torch.bfloat16 and r.ndim == 5
+        ]
+        assert len(f32_logit_bufs) == 3  # logits_buf + resume_logits_buf + force_eos_logits
+        assert len(bf16_hidden_bufs) >= 4  # last_feedback, last_detail, resume_h_step, resume_detail
+        assert len(kv_5d_bufs) == 4  # talker_kv_k, talker_kv_v, mtp_kv_k, mtp_kv_v
+        talker_kv_k, _, mtp_kv_k, _ = kv_5d_bufs
+
         b = prepared.buffers
         b["row_slot_ids"].fill_(0)
         b["row_generations"].fill_(1)
@@ -1169,13 +1356,15 @@ with export_options(cache_dir), recorder:
         b["admission_top_k"].fill_(30)
         b["admission_max_new_tokens"].fill_(32)
         b["admission_eos_token_ids"].fill_(-1)
-        b["admission_eos_token_ids"][0, 0] = 2150
-        b["admission_eos_count"].fill_(1)
+        b["admission_eos_count"].fill_(0)
         b["admission_histogram"].zero_()
         b["admission_grammar_mask"].fill_(-1)
         b["admission_grammar_enabled"].zero_()
+        b["frame_index"].fill_(0)
+        b["submission_sequence"].fill_(1)
         prepared.graphs["init"].replay()
         torch.cuda.synchronize()
+        assert int(req_state.status[0].item()) == 1
 
         conditioned_ids = [10, 198, 11, 12, 13, 14, 15]
         b["query_lengths"].fill_(len(conditioned_ids))
@@ -1184,7 +1373,7 @@ with export_options(cache_dir), recorder:
         b["token_ids"].zero_()
         b["token_ids"][: len(conditioned_ids)].copy_(torch.tensor(conditioned_ids, dtype=torch.int32))
         b["frame_index"].fill_(1)
-        b["submission_sequence"].fill_(1)
+        b["submission_sequence"].fill_(2)
         prepared.graphs["prefill_64"].replay()
         torch.cuda.synchronize()
 
@@ -1194,70 +1383,161 @@ with export_options(cache_dir), recorder:
         assert int(b["completion_records"][1, 0, 7].item()) == SAMPLES_PER_STEP
 
         b["query_lengths"].fill_(1)
-        for step in range(6):
-            b["frame_index"].fill_(step + 2)
-            b["submission_sequence"].fill_(step + 2)
+        for step in range(2):
+            f_idx = step & 1
+            b["frame_index"].fill_(f_idx)
+            b["submission_sequence"].fill_(step + 3)
             prepared.graphs["decode_1"].replay()
             torch.cuda.synchronize()
-            rec_status = int(b["completion_records"][(step + 2) & 1, 0, 5].item())
-            rec_samples = int(b["completion_records"][(step + 2) & 1, 0, 7].item())
+            assert int(b["completion_records"][f_idx, 0, 5].item()) == 1
+            assert int(b["completion_records"][f_idx, 0, 7].item()) == SAMPLES_PER_STEP
             assert torch.isfinite(b["audio_pcm"].cpu()).all()
-            if rec_status == 1:
-                assert rec_samples == SAMPLES_PER_STEP
-            else:
-                assert rec_samples == 0
-                break
 
-        # Verify non-advancing resume ignores stale sample_enabled=0 when pending token is cleared.
-        b["live_rows"].fill_(1)
-        b["row_generations"].fill_(1)
-        if int(b["completion_records"][(step + 2) & 1, 0, 5].item()) == 1:
-            b["request_pending_token"][0] = -1
-            b["sample_enabled"].fill_(0)
-            b["frame_index"].fill_(0)
-            b["submission_sequence"].fill_(90)
-            prepared.graphs["resume"].replay()
-            torch.cuda.synchronize()
-            assert int(b["request_pending_token"][0].item()) >= 0
-            b["sample_enabled"].fill_(1)
+        # Rejected admissions (stale generation=1 and invalid temperature=0.0) must leave active
+        # Talker KV, MTP KV, consumed_tokens, pending_token, and RUNNING status untouched.
+        kv_before = talker_kv_k.cpu().clone()
+        mtp_before = mtp_kv_k.cpu().clone()
+        pending_before = b["request_pending_token"].cpu().clone()
+        consumed_before = int(req_state.consumed_tokens[0].item())
 
-        # Inactive row (live_rows=0) and stale-generation row must not mutate request_pending_token or emit PCM.
-        saved_pending = b["request_pending_token"].cpu().clone()
-        b["live_rows"].fill_(0)
+        b["admission_generations"].fill_(1)  # Rejected: epoch must increase on slot reuse
         b["frame_index"].fill_(0)
-        b["submission_sequence"].fill_(99)
-        prepared.graphs["decode_1"].replay()
+        b["submission_sequence"].fill_(20)
+        prepared.graphs["init"].replay()
         torch.cuda.synchronize()
-        assert torch.equal(b["request_pending_token"].cpu(), saved_pending)
-        assert int(b["completion_records"][0, 0, 7].item()) == 0
+        assert int(b["completion_records"][0, 0, 5].item()) == 3
+        assert int(req_state.status[0].item()) == 1
+        assert int(req_state.generation[0].item()) == 1
+        assert int(req_state.consumed_tokens[0].item()) == consumed_before
+        assert torch.equal(talker_kv_k.cpu(), kv_before)
+        assert torch.equal(mtp_kv_k.cpu(), mtp_before)
+        assert torch.equal(b["request_pending_token"].cpu(), pending_before)
 
-        b["live_rows"].fill_(1)
-        b["row_generations"].fill_(999)
+        b["admission_generations"].fill_(2)
+        b["admission_parameters"][0, 0] = 0.0  # Rejected: non-positive temperature
         b["frame_index"].fill_(1)
-        b["submission_sequence"].fill_(100)
-        prepared.graphs["decode_1"].replay()
+        b["submission_sequence"].fill_(21)
+        prepared.graphs["init"].replay()
         torch.cuda.synchronize()
-        assert torch.equal(b["request_pending_token"].cpu(), saved_pending)
-        assert int(b["completion_records"][1, 0, 7].item()) == 0
+        assert int(b["completion_records"][1, 0, 5].item()) == 3
+        assert int(req_state.status[0].item()) == 1
+        assert int(req_state.generation[0].item()) == 1
+        assert torch.equal(talker_kv_k.cpu(), kv_before)
+        assert torch.equal(mtp_kv_k.cpu(), mtp_before)
+        b["admission_parameters"][0, 0] = 0.7
 
-        # Fail-closed snapshot and restore (snapshots=0) emit ERROR=3, INVALID_ADMISSION=5 without wiping state.
+        # Fail-closed snapshot and restore (snapshots=0) emit ERROR=3, INVALID_ADMISSION=5
+        # without mutating resident req_state.status / generation or Talker state.
         b["row_generations"].fill_(1)
         b["frame_index"].fill_(0)
-        b["submission_sequence"].fill_(101)
+        b["submission_sequence"].fill_(22)
         prepared.graphs["snapshot"].replay()
         torch.cuda.synchronize()
         assert int(b["completion_records"][0, 0, 5].item()) == 3
         assert int(b["completion_records"][0, 0, 6].item()) == 5
+        assert int(req_state.status[0].item()) == 1
+        assert int(req_state.error_code[0].item()) == 0
 
         b["admission_count"].fill_(1)
         b["admission_slots"].fill_(0)
         b["admission_generations"].fill_(77)
         b["frame_index"].fill_(1)
-        b["submission_sequence"].fill_(102)
+        b["submission_sequence"].fill_(23)
         prepared.graphs["restore"].replay()
         torch.cuda.synchronize()
         assert int(b["completion_records"][1, 0, 5].item()) == 3
         assert int(b["completion_records"][1, 0, 6].item()) == 5
+        assert int(req_state.status[0].item()) == 1
+        assert int(req_state.generation[0].item()) == 1
+
+        # Valid deferred-sample decode_1(sample_enabled=0) -> resume samples once and emits PCM,
+        # ignoring stale host sample_enabled=0 without desynchronizing subsequent decode_1 steps.
+        b["sample_enabled"].fill_(0)
+        b["frame_index"].fill_(0)
+        b["submission_sequence"].fill_(24)
+        prepared.graphs["decode_1"].replay()
+        torch.cuda.synchronize()
+        assert int(b["request_pending_token"][0].item()) == -1
+        assert int(b["completion_records"][0, 0, 7].item()) == 0
+
+        b["frame_index"].fill_(1)
+        b["submission_sequence"].fill_(25)
+        prepared.graphs["resume"].replay()
+        torch.cuda.synchronize()
+        assert int(b["request_pending_token"][0].item()) >= 0
+        assert int(b["completion_records"][1, 0, 5].item()) == 1
+        assert int(b["completion_records"][1, 0, 7].item()) == SAMPLES_PER_STEP
+        assert torch.isfinite(b["audio_pcm"].cpu()).all()
+
+        b["sample_enabled"].fill_(1)
+        b["frame_index"].fill_(0)
+        b["submission_sequence"].fill_(26)
+        prepared.graphs["decode_1"].replay()
+        torch.cuda.synchronize()
+        assert int(b["completion_records"][0, 0, 5].item()) == 1
+        assert int(b["completion_records"][0, 0, 7].item()) == SAMPLES_PER_STEP
+
+        # Inactive row (live_rows=0) and stale-generation row must not mutate request_pending_token or emit PCM.
+        saved_pending = b["request_pending_token"].cpu().clone()
+        b["live_rows"].fill_(0)
+        b["frame_index"].fill_(1)
+        b["submission_sequence"].fill_(27)
+        prepared.graphs["decode_1"].replay()
+        torch.cuda.synchronize()
+        assert torch.equal(b["request_pending_token"].cpu(), saved_pending)
+        assert int(b["completion_records"][1, 0, 7].item()) == 0
+
+        b["live_rows"].fill_(1)
+        b["row_generations"].fill_(999)
+        b["frame_index"].fill_(0)
+        b["submission_sequence"].fill_(28)
+        prepared.graphs["decode_1"].replay()
+        torch.cuda.synchronize()
+        assert torch.equal(b["request_pending_token"].cpu(), saved_pending)
+        assert int(b["completion_records"][0, 0, 7].item()) == 0
+
+        # Invalid resume when pending_token >= 0 (already-emitted frame) must reject with error 33
+        # without sampling or double-committing MTP/Code2Wav state.
+        b["row_generations"].fill_(1)
+        mtp_after_decode = mtp_kv_k.cpu().clone()
+        gen_count_before = int(req_state.generated_tokens[0].item())
+        b["frame_index"].fill_(1)
+        b["submission_sequence"].fill_(29)
+        prepared.graphs["resume"].replay()
+        torch.cuda.synchronize()
+        assert int(b["completion_records"][1, 0, 5].item()) == 3
+        assert int(b["completion_records"][1, 0, 6].item()) == 33
+        assert int(b["completion_records"][1, 0, 7].item()) == 0
+        assert torch.equal(b["request_pending_token"].cpu(), saved_pending)
+        assert int(req_state.generated_tokens[0].item()) == gen_count_before
+        assert torch.equal(mtp_kv_k.cpu(), mtp_after_decode)
+
+        # Invalid resume after non-terminal prefill_64(sample_enabled=0) must also reject with error 33
+        # instead of sampling uniformly over zero logits.
+        b["admission_generations"].fill_(2)
+        b["row_generations"].fill_(2)
+        b["frame_index"].fill_(0)
+        b["submission_sequence"].fill_(30)
+        prepared.graphs["init"].replay()
+        torch.cuda.synchronize()
+        assert int(req_state.status[0].item()) == 1
+
+        b["query_lengths"].fill_(len(conditioned_ids))
+        b["sample_enabled"].fill_(0)
+        b["frame_index"].fill_(1)
+        b["submission_sequence"].fill_(31)
+        prepared.graphs["prefill_64"].replay()
+        torch.cuda.synchronize()
+        assert int(b["request_pending_token"][0].item()) == -1
+
+        b["frame_index"].fill_(0)
+        b["submission_sequence"].fill_(32)
+        prepared.graphs["resume"].replay()
+        torch.cuda.synchronize()
+        assert int(b["completion_records"][0, 0, 5].item()) == 3
+        assert int(b["completion_records"][0, 0, 6].item()) == 33
+        assert int(b["completion_records"][0, 0, 7].item()) == 0
+        assert int(b["request_pending_token"][0].item()) == -1
 
         export_core(
             prepared,
@@ -1282,7 +1562,13 @@ with export_options(cache_dir), recorder:
 peak = torch.cuda.max_memory_allocated(0)
 assert peak < 4 * (1 << 30), f"Peak VRAM {peak / (1 << 30):.3f} GiB >= 4 GiB"
 """
-    _run_isolated_cuda_subprocess(script, str(mini_dir), str(tmp_path / f"work_talker_{quantization}"), quantization)
+    _run_isolated_cuda_subprocess(
+        script,
+        str(mini_dir),
+        str(tmp_path / f"work_talker_{tag}"),
+        quantization,
+        "1" if native_dense_activations else "0",
+    )
 
 
 # =============================================================================

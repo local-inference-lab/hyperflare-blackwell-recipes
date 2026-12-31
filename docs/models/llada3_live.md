@@ -53,13 +53,22 @@
     `AUDIO_PCM_F32` samples (`80 ms` @ `24,000 Hz`) per `DECODE` step over
     `POST /v1/audio/speech` across 10 languages (`chinese`, `english`, `french`,
     `german`, `italian`, `japanese`, `korean`, `portuguese`, `russian`,
-    `spanish`) with `supports_instructions=True`.
+    `spanish`) with `supports_instructions=True`. Validated `INIT` admissions
+    reset all Talker, MTP, and `Code2Wav` state in-place via `masked_fill_`
+    (`0 B` `graph_pool` temporary allocation) while rejected admissions and
+    fail-closed `SNAPSHOT`/`RESTORE` (`snapshots=0`) preserve resident request
+    and acoustic state; `RESUME` samples and emits at most one deferred
+    `DECODE` (`sample_enabled=0`) frame and rejects invalid invocations with
+    error code `33`.
 - **Qualification:** Qualified at TP1 on SM120 (`NVIDIA RTX PRO 6000 Blackwell
   Server Edition`, `hyperflare-inference` `457614a1`) across offline CPU
-  contract/planning/CLI tests (`416 passed, 30 skipped`), `< 4 GiB` SM120
-  miniature `CoreStorage` export + real-weight KDA / MLA / 128-expert MoE /
-  AudioEncoder / `Code2Wav` parity tests (`tests/recipes/test_llada3_live.py`,
-  `11 passed`), full-checkpoint `ignition export`, `flare inspect`
+  contract/planning/CLI/frontend suites (`499 passed, 70 skipped`), `< 4 GiB`
+  SM120 miniature `CoreStorage` export + lifecycle (`bf16`, `mxfp8`, and
+  `mxfp8 --native-dense-activations`) + real-weight KDA / MLA / 128-expert
+  MoE / AudioEncoder / `Code2Wav` parity tests
+  (`tests/recipes/test_llada3_live.py`, `13` tests: `8` self-contained without
+  cached weights, `13` with cached `inclusionAI/LLaDA3.0-Live` snapshot),
+  full-checkpoint `ignition export`, `flare inspect`
   (`external_extents == []`), live `flare run` serving, and side-by-side
   comparison against upstream `inclusionAI/LLaDA3.0-Live` PyTorch (`AutoModel`
   + `LLaDA3LiveDuplexSession`):

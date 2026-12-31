@@ -24,7 +24,6 @@ from ignition.components.sampling import (
     AdmissionBuffers,
     DeviceRequestState,
     PreparedAdmission,
-    PreparedCompletion,
     PreparedSampling,
 )
 from ignition.preparation import contract as c
@@ -234,6 +233,11 @@ def prepare(
     header_cap = min(MAX_HEADER_TOKENS, max(16, max_ctx // 2))
     mtp_cache_cap = header_cap + max(cfg.mtp_keep_recent_frames, 4) + 4
 
+    # Helios validates page_tokens > 0, pages > 0, and a Capacity::KV_PAGES history
+    # plane on every autoregressive core for --kv-cache-limit sequence-budget accounting.
+    # Talker's heterogeneous multi-tier acoustic caches (talker_kv_{k,v}, across-frame
+    # mtp_kv_{k,v} with keep_recent_frames=32 compaction, and Code2Wav 72-frame sliding
+    # ring + causal conv tails) reside in private single-slot buffers below.
     if core_storage is not None:
         state_pool = core_storage.device_allocate(
             "continuations",
@@ -378,6 +382,13 @@ def prepare(
     force_eos_logits[:, codec_eos_id] = 0.0
     force_eos_logits = _const_tensor(force_eos_logits)
 
+    maint_record_cpu = torch.zeros((max_active, 24), dtype=torch.int64)
+    maint_record_cpu[:, 4] = -1
+    maint_record_cpu[:, 12] = -1
+    maint_record_cpu[:, 15] = 1
+    maint_record_cpu[:, 16:] = -1
+    maint_record_base = _const_tensor(maint_record_cpu)
+
     # Standard Helios AR streaming speech runtime buffers.
     completion = CompletionOutputs.allocate((2, max_active, 24), device=device)
     req_state = DeviceRequestState.allocate(device, vocab_size=vocab, capacity=max_active)
@@ -437,6 +448,8 @@ def prepare(
     resume_logits_buf = torch.zeros((max_active, vocab), device=device, dtype=torch.float32)
     resume_h_step = torch.zeros((1, 1, cfg.talker.hidden_size), device=device, dtype=torch.bfloat16)
     resume_detail = torch.zeros((1, 1, cfg.talker.hidden_size), device=device, dtype=torch.bfloat16)
+    resume_valid = torch.zeros(1, device=device, dtype=torch.bool)
+    resume_sample_enabled = torch.zeros(max_active, device=device, dtype=torch.int32)
 
     prepared_admission = PreparedAdmission(
         req_state,
@@ -470,30 +483,9 @@ def prepare(
         completion,
         frame_index,
         submission_sequence,
+        sample_enabled=resume_sample_enabled,
     )
     prepared_resume_sampling.prepare()
-
-    prepared_snapshot = PreparedCompletion(
-        req_state,
-        row_slot_ids,
-        row_generations,
-        live_rows,
-        completion,
-        frame_index,
-        submission_sequence,
-    )
-    prepared_snapshot.prepare()
-
-    prepared_restore_completion = PreparedCompletion(
-        req_state,
-        admit_bufs.admission_slots,
-        admit_bufs.admission_generations,
-        admit_bufs.admission_count,
-        completion,
-        frame_index,
-        submission_sequence,
-    )
-    prepared_restore_completion.prepare()
 
     _record_numeric_buffers(
         req_state,
@@ -530,6 +522,8 @@ def prepare(
         resume_logits_buf,
         resume_h_step,
         resume_detail,
+        resume_valid,
+        resume_sample_enabled,
     )
 
     def _active_row() -> torch.Tensor:
@@ -542,14 +536,16 @@ def prepare(
     def _emit_frame_from_c0(
         talker_h_step: torch.Tensor,
         detail_in: torch.Tensor,
-        active: torch.Tensor,
+        emit_gate: torch.Tensor,
+        active_row: torch.Tensor | None = None,
     ) -> None:
         """Predict 15 residual RVQ codes when ``c_0 != codec_eos`` and emit 1,920 PCM samples."""
+        clear_row = emit_gate if active_row is None else active_row
         slot = row_slot_ids[0:1].long().clamp(0, max_active - 1)
         frame_idx = (frame_index & 1).long()
         status = completion.records.index_select(0, frame_idx)[0].index_select(0, slot)[0, 5]
         c0 = request_pending_token.index_select(0, slot).long()
-        should_emit = active & (status == RUNNING) & (c0 >= 0) & (c0 < acoustic_vocab)
+        should_emit = emit_gate & (status == RUNNING) & (c0 >= 0) & (c0 < acoustic_vocab)
 
         temp = req_state.parameters.index_select(0, slot)[:, 0]
         seed_i64 = req_state.seed.view(torch.int64).index_select(0, slot)
@@ -591,7 +587,7 @@ def prepare(
         next_pcm = torch.where(
             should_emit.view(1, 1, 1),
             pcm,
-            torch.where(active.view(1, 1, 1), torch.zeros_like(pcm), prev_pcm),
+            torch.where(clear_row.view(1, 1, 1), torch.zeros_like(pcm), prev_pcm),
         )
         audio_pcm.index_copy_(0, slot, next_pcm)
 
@@ -599,7 +595,7 @@ def prepare(
         out_samples = torch.where(
             should_emit[0],
             torch.full_like(prev_rec, samples_per_step),
-            torch.where(active[0], torch.zeros_like(prev_rec), prev_rec),
+            torch.where(clear_row[0], torch.zeros_like(prev_rec), prev_rec),
         )
         frame_plane = completion.records.index_select(0, frame_idx).clone()
         slot_row = frame_plane[0].index_select(0, slot).clone()
@@ -607,94 +603,92 @@ def prepare(
         frame_plane[0].index_copy_(0, slot, slot_row)
         completion.records.index_copy_(0, frame_idx, frame_plane)
 
-    def run_init() -> None:
-        admitting = admit_bufs.admission_count[0:1] > 0
-        prepared_admission()
-        talker_kv_k.copy_(torch.where(admitting.view(1, 1, 1, 1, 1), torch.zeros_like(talker_kv_k), talker_kv_k))
-        talker_kv_v.copy_(torch.where(admitting.view(1, 1, 1, 1, 1), torch.zeros_like(talker_kv_v), talker_kv_v))
-        mtp_kv_k.copy_(torch.where(admitting.view(1, 1, 1, 1, 1), torch.zeros_like(mtp_kv_k), mtp_kv_k))
-        mtp_kv_v.copy_(torch.where(admitting.view(1, 1, 1, 1, 1), torch.zeros_like(mtp_kv_v), mtp_kv_v))
-        mtp_plen.copy_(torch.where(admitting, torch.zeros_like(mtp_plen), mtp_plen))
-        mtp_len.copy_(torch.where(admitting, torch.zeros_like(mtp_len), mtp_len))
-        for t in c2w_state.tensors():
-            shape = (1,) * t.ndim
-            t.copy_(torch.where(admitting.view(*shape), torch.zeros_like(t), t))
-        staged_tokens.copy_(
-            torch.where(admitting, torch.full_like(staged_tokens, tts_pad_id), staged_tokens)
-        )
-        staged_len.copy_(torch.where(admitting, torch.zeros_like(staged_len), staged_len))
-        body_tokens.copy_(
-            torch.where(admitting, torch.full_like(body_tokens, tts_pad_id), body_tokens)
-        )
-        body_len.copy_(torch.where(admitting, torch.ones_like(body_len), body_len))
-        pos_cursor.copy_(torch.where(admitting, torch.zeros_like(pos_cursor), pos_cursor))
-        frame_step.copy_(torch.where(admitting, torch.zeros_like(frame_step), frame_step))
-        last_feedback.copy_(
-            torch.where(admitting.view(1, 1, 1), torch.zeros_like(last_feedback), last_feedback)
-        )
-        last_detail.copy_(
-            torch.where(admitting.view(1, 1, 1), torch.zeros_like(last_detail), last_detail)
-        )
-        seen_ring.copy_(torch.where(admitting, torch.full_like(seen_ring, -1), seen_ring))
-        audio_pcm.copy_(torch.where(admitting.view(1, 1, 1), torch.zeros_like(audio_pcm), audio_pcm))
-        resume_logits_buf.copy_(
-            torch.where(admitting.unsqueeze(1), torch.zeros_like(resume_logits_buf), resume_logits_buf)
-        )
-        resume_h_step.copy_(
-            torch.where(admitting.view(1, 1, 1), torch.zeros_like(resume_h_step), resume_h_step)
-        )
-        resume_detail.copy_(
-            torch.where(admitting.view(1, 1, 1), torch.zeros_like(resume_detail), resume_detail)
-        )
+    def _write_failed_maintenance_record(
+        slots_buf: torch.Tensor,
+        epochs_buf: torch.Tensor,
+        count_buf: torch.Tensor,
+    ) -> None:
+        """Write an ERROR / INVALID_ADMISSION completion record without mutating resident req_state."""
+        active_cmd = (count_buf[0:1] > 0) & (slots_buf[0:1] == 0)
+        rec = maint_record_base.clone()
+        rec[:, 0] = torch.where(active_cmd, epochs_buf[0:1], rec[:, 0])
+        rec[:, 1] = torch.where(active_cmd, submission_sequence[0:1], rec[:, 1])
+        rec[:, 5].masked_fill_(active_cmd, ERROR)
+        rec[:, 6].masked_fill_(active_cmd, INVALID_ADMISSION)
+        frame_idx = (frame_index & 1).long()
+        completion.records.index_copy_(0, frame_idx, rec.unsqueeze(0))
 
-    def run_restore() -> None:
-        """Fail closed on prefix restore (snapshots=0) without mutating persistent Talker state."""
-        slot = admit_bufs.admission_slots[0:1].long().clamp(0, max_active - 1)
-        valid = (
+    def run_init() -> None:
+        prepared_admission.validate()
+        admitting = (
             (admit_bufs.admission_count[0:1] > 0)
             & (admit_bufs.admission_slots[0:1] >= 0)
             & (admit_bufs.admission_slots[0:1] < max_active)
+            & (prepared_admission.errors[0:1] == 0)
         )
-        prev_gen = req_state.generation.index_select(0, slot)
-        prev_status = req_state.status.index_select(0, slot)
-        prev_err = req_state.error_code.index_select(0, slot)
-        req_state.generation.index_copy_(
-            0, slot, torch.where(valid, admit_bufs.admission_generations[0:1], prev_gen)
+        req_state.consumed_tokens.masked_fill_(admitting, 0)
+        talker_kv_k.masked_fill_(admitting.view(1, 1, 1, 1, 1), 0)
+        talker_kv_v.masked_fill_(admitting.view(1, 1, 1, 1, 1), 0)
+        mtp_kv_k.masked_fill_(admitting.view(1, 1, 1, 1, 1), 0)
+        mtp_kv_v.masked_fill_(admitting.view(1, 1, 1, 1, 1), 0)
+        mtp_plen.masked_fill_(admitting, 0)
+        mtp_len.masked_fill_(admitting, 0)
+        for t in c2w_state.tensors():
+            t.masked_fill_(admitting.view(*((1,) * t.ndim)), 0)
+        staged_tokens.masked_fill_(admitting, tts_pad_id)
+        staged_len.masked_fill_(admitting, 0)
+        body_tokens.masked_fill_(admitting, tts_pad_id)
+        body_len.masked_fill_(admitting, 1)
+        pos_cursor.masked_fill_(admitting, 0)
+        frame_step.masked_fill_(admitting, 0)
+        last_feedback.masked_fill_(admitting.view(1, 1, 1), 0)
+        last_detail.masked_fill_(admitting.view(1, 1, 1), 0)
+        seen_ring.masked_fill_(admitting, -1)
+        audio_pcm.masked_fill_(admitting.view(1, 1, 1), 0)
+        resume_logits_buf.masked_fill_(admitting.unsqueeze(1), 0)
+        resume_h_step.masked_fill_(admitting.view(1, 1, 1), 0)
+        resume_detail.masked_fill_(admitting.view(1, 1, 1), 0)
+        resume_valid.masked_fill_(admitting, False)
+        resume_sample_enabled.masked_fill_(admitting, 0)
+        prepared_admission.apply()
+
+    def run_restore() -> None:
+        """Fail closed on prefix restore (snapshots=0) without mutating resident req_state or Talker state."""
+        _write_failed_maintenance_record(
+            admit_bufs.admission_slots,
+            admit_bufs.admission_generations,
+            admit_bufs.admission_count,
         )
-        req_state.status.index_copy_(
-            0, slot, torch.where(valid, torch.full_like(prev_status, ERROR), prev_status)
-        )
-        req_state.error_code.index_copy_(
-            0, slot, torch.where(valid, torch.full_like(prev_err, INVALID_ADMISSION), prev_err)
-        )
-        prepared_restore_completion()
 
     def run_snapshot() -> None:
-        """Fail closed on prefix snapshot (snapshots=0) without mutating persistent Talker state."""
+        """Fail closed on prefix snapshot (snapshots=0) without mutating resident req_state or Talker state."""
+        _write_failed_maintenance_record(row_slot_ids, row_generations, live_rows)
+
+    def run_resume() -> None:
+        """Sample and emit one deferred decode frame when valid; reject invalid resume with error code 33."""
+        active = _active_row()
         slot = row_slot_ids[0:1].long().clamp(0, max_active - 1)
-        valid = (
-            (live_rows[0:1] > 0)
-            & (row_slot_ids[0:1] >= 0)
-            & (row_slot_ids[0:1] < max_active)
-            & (req_state.generation.index_select(0, slot) == row_generations[0:1])
+        can_resume = (
+            active
+            & (req_state.consumed_tokens.index_select(0, slot) > 0)
+            & (request_pending_token.index_select(0, slot) < 0)
+            & resume_valid
         )
+        bad_resume = active & ~can_resume
         prev_status = req_state.status.index_select(0, slot)
         prev_err = req_state.error_code.index_select(0, slot)
         req_state.status.index_copy_(
-            0, slot, torch.where(valid, torch.full_like(prev_status, ERROR), prev_status)
+            0, slot, torch.where(bad_resume, torch.full_like(prev_status, ERROR), prev_status)
         )
         req_state.error_code.index_copy_(
-            0, slot, torch.where(valid, torch.full_like(prev_err, INVALID_ADMISSION), prev_err)
+            0, slot, torch.where(bad_resume, torch.full_like(prev_err, 33), prev_err)
         )
-        prepared_snapshot()
-
-    def run_resume() -> None:
-        """Re-sample pending token from cached logits without advancing Talker KV or cursors."""
-        active = _active_row()
-        slot = row_slot_ids[0:1].long().clamp(0, max_active - 1)
-        no_pending = active & (request_pending_token.index_select(0, slot) < 0)
+        resume_sample_enabled.copy_(can_resume.to(torch.int32))
         prepared_resume_sampling()
-        _emit_frame_from_c0(resume_h_step, resume_detail, no_pending)
+        _emit_frame_from_c0(resume_h_step, resume_detail, can_resume, active_row=active)
+        cf = frame_step.clamp(0, max_ctx - 1)
+        frame_step.copy_(torch.where(can_resume, (cf + 1).clamp(max=max_ctx - 1), frame_step))
+        resume_valid.masked_fill_(can_resume, False)
 
     def run_prefill() -> None:
         active = _active_row()
@@ -748,7 +742,7 @@ def prepare(
             chatml_ins_end,
             torch.where(has_plain_ins, first_nl + 1, torch.zeros_like(total_tok)),
         )
-        raw_body_len = (total_tok - body_start).clamp(1, max_ctx - 1)
+        raw_body_len = (total_tok - body_start).clamp(1, max_ctx)
 
         # Build spoken body tokens and insert `tts_pad` (151671) after `pad_after = 4` tokens when len >= pad_after.
         pad_after = cfg.pad_after
@@ -852,9 +846,7 @@ def prepare(
         )
         logits_f32 = logits_cf0.float().masked_fill(suppress_no_eos, -1e9)
         logits_buf.copy_(torch.where(do_sample.unsqueeze(1), logits_f32, logits_buf))
-        resume_logits_buf.copy_(torch.where(do_sample.unsqueeze(1), logits_f32, resume_logits_buf))
-        resume_h_step.copy_(torch.where(do_sample.view(1, 1, 1), h_cf0, resume_h_step))
-        resume_detail.copy_(torch.where(do_sample.view(1, 1, 1), zero_detail, resume_detail))
+        resume_valid.masked_fill_(active, False)
 
         # Reset output-token histogram before sampling `cf = 0` so input text IDs < 3072 never penalize codec_0.
         hist_row = req_state.histogram.index_select(0, slot)
@@ -867,13 +859,15 @@ def prepare(
             torch.where(active, prev_consumed + n_tok, prev_consumed),
         )
         prepared_sampling()
-        _emit_frame_from_c0(h_cf0, zero_detail, do_sample)
+        _emit_frame_from_c0(h_cf0, zero_detail, do_sample, active_row=active)
 
         pos_cursor.copy_(torch.where(do_sample, plen + 1, pos_cursor))
         frame_step.copy_(torch.where(do_sample, torch.ones_like(frame_step), frame_step))
 
     def run_decode() -> None:
         active = _active_row()
+        do_sample = active & (sample_enabled[0:1] != 0)
+        defer_sample = active & (sample_enabled[0:1] == 0)
         slot = row_slot_ids[0:1].long().clamp(0, max_active - 1)
         prev_pending = request_pending_token.index_select(0, slot)
         request_pending_token.index_copy_(
@@ -921,9 +915,11 @@ def prepare(
         final_logits = torch.where(at_kv_limit.unsqueeze(1), force_eos_logits, masked_logits)
         logits_buf.copy_(torch.where(active.unsqueeze(1), final_logits, logits_buf))
         detail_prev = last_detail.clone()
-        resume_logits_buf.copy_(torch.where(active.unsqueeze(1), final_logits, resume_logits_buf))
-        resume_h_step.copy_(torch.where(active.view(1, 1, 1), h_step, resume_h_step))
-        resume_detail.copy_(torch.where(active.view(1, 1, 1), detail_prev, resume_detail))
+        resume_logits_buf.copy_(torch.where(defer_sample.unsqueeze(1), final_logits, resume_logits_buf))
+        resume_h_step.copy_(torch.where(defer_sample.view(1, 1, 1), h_step, resume_h_step))
+        resume_detail.copy_(torch.where(defer_sample.view(1, 1, 1), detail_prev, resume_detail))
+        resume_valid.masked_fill_(do_sample, False)
+        resume_valid.masked_fill_(defer_sample, True)
 
         prev_consumed = req_state.consumed_tokens.index_select(0, slot)
         req_state.consumed_tokens.index_copy_(
@@ -933,10 +929,10 @@ def prepare(
         )
         prepared_sampling()
 
-        _emit_frame_from_c0(h_step, detail_prev, active)
+        _emit_frame_from_c0(h_step, detail_prev, do_sample, active_row=active)
 
         pos_cursor.copy_(torch.where(active, (pos + 1).clamp(max=max_ctx - 1), pos_cursor))
-        frame_step.copy_(torch.where(active, (cf + 1).clamp(max=max_ctx - 1), frame_step))
+        frame_step.copy_(torch.where(do_sample, (cf + 1).clamp(max=max_ctx - 1), frame_step))
 
     admit_map = {f.name: getattr(admit_bufs, f.name) for f in fields(admit_bufs)}
     memory_capacity = torch.tensor([max_active + 1, max_ctx // PAGE_TOKENS], device=device, dtype=torch.int64)
@@ -1048,8 +1044,68 @@ def prepare(
         warmup_storage=core_storage,
     )
 
-    run_init()
-    logits_buf.zero_()
+    def _reset_all_state() -> None:
+        """Restore all request, completion, and Talker buffers to their initial idle state before export."""
+        req_state.generation.zero_()
+        req_state.consumed_tokens.zero_()
+        req_state.generated_tokens.zero_()
+        req_state.pending_token.fill_(-1)
+        req_state.status.zero_()
+        req_state.error_code.zero_()
+        req_state.seed.zero_()
+        req_state.rng_counter.zero_()
+        req_state.histogram.zero_()
+        req_state.parameters.zero_()
+        req_state.top_k.zero_()
+        req_state.max_new_tokens.zero_()
+        req_state.eos_token_ids.fill_(-1)
+        req_state.eos_count.zero_()
+        req_state.grammar_mask.fill_(-1)
+        req_state.grammar_enabled.zero_()
+        if req_state.grammar_delivery is not None:
+            for slot_idx in range(req_state.capacity):
+                req_state.grammar_delivery.reset_slot(slot_idx)
+        prepared_admission.errors.zero_()
+        for buf in completion.buffers().values():
+            if buf.is_floating_point():
+                buf.fill_(-1.0)
+            else:
+                buf.zero_()
+        frame_index.zero_()
+        submission_sequence.zero_()
+        row_slot_ids.zero_()
+        row_generations.zero_()
+        live_rows.fill_(1)
+        query_lengths.fill_(1)
+        sample_enabled.fill_(1)
+        token_ids.zero_()
+        language_indices.fill_(-1)
+        page_tables.zero_()
+        talker_kv_k.zero_()
+        talker_kv_v.zero_()
+        mtp_kv_k.zero_()
+        mtp_kv_v.zero_()
+        mtp_plen.zero_()
+        mtp_len.zero_()
+        c2w_state.zero_()
+        staged_tokens.fill_(tts_pad_id)
+        staged_len.zero_()
+        body_tokens.fill_(tts_pad_id)
+        body_len.fill_(1)
+        pos_cursor.zero_()
+        frame_step.zero_()
+        last_feedback.zero_()
+        last_detail.zero_()
+        seen_ring.fill_(-1)
+        audio_pcm.zero_()
+        logits_buf.zero_()
+        resume_logits_buf.zero_()
+        resume_h_step.zero_()
+        resume_detail.zero_()
+        resume_valid.zero_()
+        resume_sample_enabled.zero_()
+
+    _reset_all_state()
     torch.cuda.synchronize(device)
     release_unused()
 
@@ -1065,6 +1121,9 @@ def prepare(
         pending=pending,
         outputs={prefill_name: audio_out_prefill, "resume": audio_out_prefill, "decode_1": audio_out_decode},
     )
+    # Helios catalog validation requires a PAGED_KEY_VALUE history region and page_tables
+    # view on every autoregressive core for --kv-cache-limit token-budget admission, even
+    # when snapshots=0 and Talker's multi-tier acoustic state lives in private buffers.
     regions = [
         {"kind": p.CONTINUATION_STATE, "storage": continuation, "tokens_per_record": 1, "window_tokens": 0},
         c.history_region(buffers, "kv_pages", kv_pages, p.PAGED_KEY_VALUE),
@@ -1138,6 +1197,11 @@ def prepare(
         mtp_kv_v,
         *c2w_state.tensors(),
         logits_buf,
+        resume_logits_buf,
+        resume_h_step,
+        resume_detail,
+        resume_valid,
+        resume_sample_enabled,
     ]
 
     dense_kv_bytes = sum(
@@ -1197,14 +1261,13 @@ def prepare(
             suppress_no_eos,
             suppress_with_eos,
             force_eos_logits,
+            maint_record_base,
             req_state,
             admit_bufs,
             completion,
             prepared_admission,
             prepared_sampling,
             prepared_resume_sampling,
-            prepared_snapshot,
-            prepared_restore_completion,
             talker_kv_k,
             talker_kv_v,
             mtp_kv_k,
@@ -1222,5 +1285,13 @@ def prepare(
             last_detail,
             seen_ring,
             logits_buf,
+            resume_logits_buf,
+            resume_h_step,
+            resume_detail,
+            resume_valid,
+            resume_sample_enabled,
+            forwards,
+            stream,
+            graph_pool,
         ),
     )

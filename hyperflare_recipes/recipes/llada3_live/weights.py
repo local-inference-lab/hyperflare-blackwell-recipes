@@ -311,17 +311,6 @@ class LLaDA3LiveWeights:
                 hidden = config.hidden_size
                 moe_inter = config.moe_intermediate_size
                 num_experts = config.num_experts
-                if use_mxfp8 and num_experts > 0:
-                    if (
-                        (num_experts & (num_experts - 1)) != 0
-                        or hidden % 128 != 0
-                        or moe_inter % 128 != 0
-                    ):
-                        raise ValueError(
-                            "LLaDA3.0-Live --quantization mxfp8 requires power-of-two num_experts "
-                            "and 128-aligned hidden_size and moe_intermediate_size; got "
-                            f"num_experts={num_experts}, hidden_size={hidden}, moe_intermediate_size={moe_inter}"
-                        )
                 mxfp8_experts_supported = use_mxfp8 and num_experts > 0
 
                 layers: list[LLaDA3LiveLayerWeights] = []

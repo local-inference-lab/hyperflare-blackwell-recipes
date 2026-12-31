@@ -126,6 +126,35 @@ class TalkerMxfp8Linear(nn.Module):
             self.register_parameter("bias", None)
         self._packed_cache: Any = None
         self._packed_ptrs: tuple[int, int] | None = None
+        self._a8_plans: dict[int, Any] = {}
+
+    def _a8_plan(self, source_2d: Tensor) -> Any:
+        m_rows = int(source_2d.shape[0])
+        plan = self._a8_plans.get(m_rows)
+        if plan is None:
+            from b12x.gemm.blockscaled._preparation import heuristic_plan
+            from b12x.gemm.blockscaled._tuning import BlockscaledQuery
+
+            plan = heuristic_plan(
+                BlockscaledQuery(
+                    recipe="mxfp8",
+                    num_tokens=m_rows,
+                    in_features=self.in_features,
+                    padded_in_features=self.padded_in_features,
+                    out_features=self.out_features,
+                    global_scale_kind="none",
+                    activation_mode="quantized",
+                    activation_scale_available=False,
+                    source_contiguous=True,
+                    source_aligned=True,
+                    output_mode="functional",
+                    workspace_form="owned",
+                    workspace_nbytes=None,
+                ),
+                source_2d.device,
+            )
+            self._a8_plans[m_rows] = plan
+        return plan
 
     def _packed(self) -> Any:
         ptrs = (self.values.data_ptr(), self.scale_mma.data_ptr())
@@ -196,10 +225,13 @@ class TalkerMxfp8Linear(nn.Module):
         orig_dtype = x.dtype
         x_bf16 = x if orig_dtype == torch.bfloat16 else x.to(torch.bfloat16)
         prefix = x_bf16.shape[:-1]
-        req_mode = "a8" if self.native_dense_activations else "any"
+        src_2d = x_bf16.reshape(-1, self.in_features).contiguous()
+        plan = self._a8_plan(src_2d) if self.native_dense_activations else None
+        req_mode = "quantized" if self.native_dense_activations else "any"
         y = mxfp8_linear.mm(
-            x_bf16.reshape(-1, self.in_features).contiguous(),
+            src_2d,
             self._packed(),
+            plan=plan,
             required_mode=req_mode,
         )
         y = y.reshape(*prefix, self.out_features)

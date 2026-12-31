@@ -291,6 +291,8 @@ class _PreparedTextStep:
                 torch.bfloat16,
                 pool.backing.device,
             )
+            # PromptScoring masks trailing padded IDs >= valid_vocab_size (157217);
+            # generation sampling additionally masks interior mask_token_id (156895).
             self.prompt_scorer = scoring.prepare(
                 score_decl,
                 decoder.weights.head,
