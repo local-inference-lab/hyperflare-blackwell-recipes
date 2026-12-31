@@ -170,7 +170,7 @@ def test_parallel_draft_verify_dispatches_pack_verify_and_rejects_non_fp32_steer
 
         def run(self, *_a, **_kw):
             events.append("verify_run")
-            return SimpleNamespace(valid=torch.ones((b, w), dtype=torch.bool))
+            return SimpleNamespace(valid=torch.ones((b,), dtype=torch.bool))
 
     def _fake_commit(*_a, **_kw):
         events.append("commit")
@@ -467,3 +467,155 @@ def test_pack_verify_cuda_rejects_non_fp32_steering_scales_like_fallback() -> No
             steering_scales=fp16_scales,
             fuse_decode_prologue=True,
         )
+
+
+@pytest.mark.skipif(
+    os.environ.get("FLARE_RUN_CUDA_TESTS") != "1" or not torch.cuda.is_available(),
+    reason="requires FLARE_RUN_CUDA_TESTS=1 and a CUDA device",
+)
+@pytest.mark.parametrize(
+    "rows,width,token_capacity,raw_limits,dtype,expected_limits",
+    [
+        # Packed capacity (3 * 5 = 15 > 12): fitting cohort survives intact.
+        (3, 5, 12, [4, 4, 4], torch.int32, [4, 4, 4]),
+        # Packed capacity overflow: individually valid rows summing to 13 > 12 zero the cohort.
+        (3, 5, 12, [5, 4, 4], torch.int32, [0, 0, 0]),
+        # Out-of-range rows (-1, 6 > width) zero out without poisoning valid sibling (4 <= 12).
+        (3, 5, 12, [-1, 6, 4], torch.int32, [0, 0, 4]),
+        # Zero-length and out-of-range rows on width-1 decode.
+        (3, 1, 3, [2, 1, 0], torch.int32, [0, 1, 0]),
+        # Direct int64 caller with value >= 2**32 must reject rather than wrap to 1 in int32.
+        (3, 5, 12, [(1 << 32) + 1, 4, 3], torch.int64, [0, 4, 3]),
+    ],
+)
+def test_pack_verify_and_prologue_cuda_bounds_and_packed_overflow(
+    rows: int,
+    width: int,
+    token_capacity: int,
+    raw_limits: list[int],
+    dtype: torch.dtype,
+    expected_limits: list[int],
+) -> None:
+    """CUDA parity for _verify_metadata_pack_kernel and _verify_prologue_kernel bounds & packed-capacity checks."""
+    import triton
+
+    device = torch.device("cuda:0")
+    capacity, blocks = 16, 8
+    starts = torch.tensor([10 + i * 7 for i in range(rows)], dtype=torch.int64, device=device)
+    row_slots = torch.tensor([(i * 3 + 1) % capacity for i in range(rows)], dtype=torch.int32, device=device)
+    proposal_active = torch.ones((rows,), dtype=torch.bool, device=device)
+    proposal_valid = torch.ones((rows,), dtype=torch.bool, device=device)
+    query_limits = torch.tensor(raw_limits, dtype=dtype, device=device)
+    req_state_rows = torch.arange(capacity * 2, dtype=torch.int64, device=device).view(capacity, 2)
+    pages = torch.arange(capacity * blocks, dtype=torch.int32, device=device).view(capacity, blocks)
+    tokens = torch.arange(1, rows * width + 1, dtype=torch.int64, device=device).view(rows, width)
+    live_rows = torch.tensor(rows, dtype=torch.int32, device=device)
+
+    # Reference eager bounds + packed capacity + Metadata.pack
+    safe_ref = row_slots.long().clamp(0, capacity - 1)
+    qlen_i64 = query_limits.to(torch.int64)
+    active_ref = proposal_active & proposal_valid & (qlen_i64 > 0) & (qlen_i64 <= width)
+    limits_ref = torch.where(active_ref, qlen_i64, 0)
+    if token_capacity < rows * width:
+        fits_ref = limits_ref.sum() <= token_capacity
+        active_ref = active_ref & fits_ref
+        limits_ref = torch.where(active_ref, limits_ref, 0)
+    limits_ref = limits_ref.to(torch.int32)
+    assert limits_ref.tolist() == expected_limits
+
+    ref = Metadata.pack(
+        starts,
+        limits_ref,
+        req_state_rows[safe_ref, 0],
+        pages,
+        tokens,
+        live_rows,
+        token_capacity=token_capacity,
+        sample_count=rows * width,
+        max_query_tokens=width,
+        page_row_indices=safe_ref,
+        fuse_decode_prologue=False,
+    )
+
+    got = Metadata.pack_verify(
+        starts,
+        row_slots,
+        proposal_active,
+        proposal_valid,
+        query_limits,
+        req_state_rows,
+        capacity,
+        pages,
+        tokens,
+        live_rows,
+        token_capacity=token_capacity,
+        sample_count=rows * width,
+        max_query_tokens=width,
+    )
+    torch.cuda.synchronize(device)
+    _assert_pack_metadata_exact(got, ref, has_rotary=False, has_steering=False)
+    assert got.lengths.tolist() == expected_limits
+
+    # Direct CUDA parity for _verify_prologue_kernel with W and TOKEN_CAP constexpr bounds
+    safe_out = torch.empty((rows,), dtype=torch.int64, device=device)
+    limits_out = torch.empty((rows,), dtype=torch.int32, device=device)
+    states_out = torch.empty((rows,), dtype=torch.int64, device=device)
+    torch.library.wrap_triton(parallel_draft._verify_prologue_kernel)[(1,)](
+        row_slots,
+        proposal_active,
+        proposal_valid,
+        query_limits,
+        req_state_rows,
+        safe_out,
+        limits_out,
+        states_out,
+        req_state_rows.stride(0),
+        B=rows,
+        CAPACITY=capacity,
+        BLOCK_B=max(16, triton.next_power_of_2(rows)),
+        HAS_PROPOSAL_VALID=True,
+        W=width,
+        TOKEN_CAP=token_capacity,
+        num_warps=1,
+    )
+    torch.cuda.synchronize(device)
+    assert torch.equal(safe_out, safe_ref)
+    assert limits_out.tolist() == expected_limits
+    assert torch.equal(states_out, req_state_rows[safe_ref, 0])
+
+
+@pytest.mark.skipif(
+    os.environ.get("FLARE_RUN_CUDA_TESTS") != "1" or not torch.cuda.is_available(),
+    reason="requires FLARE_RUN_CUDA_TESTS=1 and a CUDA device",
+)
+def test_verify_valid_and_logprobs_gate_kernel_accepts_int32_limits_on_cuda() -> None:
+    """_verify_valid_and_logprobs_gate_kernel masks acceptance.valid against int32 limits != 0 and sets gate."""
+    import triton
+    from hyperflare_recipes.components.vocabulary_logprobs import _verify_valid_and_logprobs_gate_kernel
+
+    device = torch.device("cuda:0")
+    b, slots = 4, 8
+    acc_valid = torch.tensor([True, True, False, True], dtype=torch.bool, device=device)
+    limits = torch.tensor([0, 3, 2, 5], dtype=torch.int32, device=device)
+    requested = torch.zeros((slots,), dtype=torch.bool, device=device)
+    requested[5] = True
+    row_slots = torch.tensor([1, 5, 2, 3], dtype=torch.int32, device=device)
+    live_rows = torch.tensor([b], dtype=torch.int32, device=device)
+    gate = torch.empty((1,), dtype=torch.int32, device=device)
+
+    torch.library.wrap_triton(_verify_valid_and_logprobs_gate_kernel)[(1,)](
+        acc_valid,
+        limits,
+        requested,
+        row_slots,
+        live_rows,
+        gate,
+        BATCH=b,
+        SLOTS=slots,
+        PAD=max(16, triton.next_power_of_2(b)),
+        HAS_PROPOSAL_VALID=True,
+        num_warps=1,
+    )
+    torch.cuda.synchronize(device)
+    assert acc_valid.tolist() == [False, True, False, True]
+    assert int(gate.item()) == 1

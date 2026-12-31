@@ -272,3 +272,104 @@ def test_functional_token_state_returns_fresh_operands(cpu_token_kernels, with_h
         owner.consume()
     with pytest.raises(ValueError, match="cu_seqlens"):
         owner.consume(second[0], boundaries.to(torch.int64))
+
+
+def test_width_one_speculative_validation_rejects_invalid_lengths_while_ordinary_decode_ignores_them(
+    cpu_token_kernels,
+):
+    """Ordinary decode ignores query_lengths; explicit validate_query_lengths=True enforces width-1 bounds."""
+    ordinary = _make_batch("decode")
+    ordinary.inputs.query_lengths.copy_(torch.tensor([0, 3, -1, 2], dtype=torch.int32))
+    validation, present = ordinary.validate()
+    actual = ordinary.begin(validation * ordinary.shard.world_size, present=present)
+    assert ordinary.validate_query_lengths is False
+    assert ordinary.requests.status.eq(RUNNING).all()
+    assert ordinary.requests.error_code.eq(0).all()
+    assert actual.lengths.tolist() == [1, 1, 1, 1]
+    assert actual.query_start_loc.tolist() == [0, 1, 2, 3, 4]
+
+    # Passing the default verification_width=1 without validate_query_lengths=True matches ordinary decode.
+    default_width_base = _make_batch("decode")
+    default_width_base.inputs.query_lengths.copy_(torch.tensor([0, 3, -1, 2], dtype=torch.int32))
+    default_width = PreparedBatch(
+        default_width_base.inputs,
+        default_width_base.requests,
+        Metadata.allocate(4, 4, 4, "cpu"),
+        mode="decode",
+        shard=default_width_base.shard,
+        pool=default_width_base.pool,
+        verification_width=1,
+    )
+    assert default_width.validate_query_lengths is False
+    validation, present = default_width.validate()
+    default_packed = default_width.begin(validation * default_width.shard.world_size, present=present)
+    assert default_width.requests.status.eq(RUNNING).all()
+    assert default_packed.lengths.tolist() == [1, 1, 1, 1]
+
+    # Disabling query-length validation on prefill or multi-token verification is rejected.
+    prefill_base = _make_batch("prefill")
+    with pytest.raises(ValueError, match="validate query_lengths"):
+        PreparedBatch(
+            prefill_base.inputs,
+            prefill_base.requests,
+            Metadata.allocate(8, 1, 4, "cpu"),
+            mode="prefill",
+            shard=prefill_base.shard,
+            pool=prefill_base.pool,
+            validate_query_lengths=False,
+        )
+    with pytest.raises(ValueError, match="validate query_lengths"):
+        PreparedBatch(
+            ordinary.inputs,
+            ordinary.requests,
+            Metadata.allocate(4, 4, 4, "cpu"),
+            mode="decode",
+            shard=ordinary.shard,
+            pool=ordinary.pool,
+            verification_width=2,
+            validate_query_lengths=False,
+        )
+
+    # Row-to-slot map from _make_batch("decode") is [1, 3, 0, 2]; row 1 (slot 3) is the sole valid length.
+    speculative_base = _make_batch("decode")
+    speculative_base.inputs.query_lengths.copy_(torch.tensor([2, 1, 0, -1], dtype=torch.int32))
+    speculative = PreparedBatch(
+        speculative_base.inputs,
+        speculative_base.requests,
+        Metadata.allocate(4, 4, 4, "cpu"),
+        mode="decode",
+        shard=speculative_base.shard,
+        pool=speculative_base.pool,
+        verification_width=1,
+        target_token_capacity=4,
+        validate_query_lengths=True,
+    )
+    assert speculative.validate_query_lengths is True
+    validation, present = speculative.validate()
+    packed = speculative.begin(validation * speculative.shard.world_size, present=present)
+    assert speculative.requests.status.tolist() == [ERROR, ERROR, ERROR, RUNNING]
+    assert speculative.requests.error_code.tolist() == [32, 32, 32, 0]
+    assert packed.lengths.tolist() == [0, 1, 0, 0]
+    assert packed.state_rows.tolist() == [0, 4, 0, 0]
+    assert packed.query_start_loc.tolist() == [0, 0, 1, 1, 1]
+
+    # Individually valid rows whose total exceeds target_token_capacity still fail together.
+    overflow_base = _make_batch("decode")
+    overflow_base.inputs.live_rows.fill_(2)
+    overflow_base.inputs.query_lengths.copy_(torch.tensor([3, 1, 0, 0], dtype=torch.int32))
+    overflow = PreparedBatch(
+        overflow_base.inputs,
+        overflow_base.requests,
+        Metadata.allocate(2, 2, 4, "cpu"),
+        mode="decode",
+        shard=overflow_base.shard,
+        pool=overflow_base.pool,
+        verification_width=4,
+        target_token_capacity=3,
+    )
+    assert overflow.validate_query_lengths is True
+    validation, present = overflow.validate()
+    overflow_packed = overflow.begin(validation * overflow.shard.world_size, present=present)
+    assert overflow.requests.status[[1, 3]].eq(ERROR).all()
+    assert overflow.requests.error_code[[1, 3]].eq(32).all()
+    assert overflow_packed.lengths.tolist() == [0, 0]

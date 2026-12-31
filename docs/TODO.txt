@@ -1688,3 +1688,13 @@ PreparedIsoIndexSelector component (`hyperflare_recipes/components/isoindex_inde
     `--force-moe-decode-a16`). Close once compiled replay, live `flare run`
     serving parity for both default W4A16 and `--force-moe-decode-a16`, and
     SM103 default W4A16 verification pass.
+
+[ ] Complete live SM103 hardware execution qualification for the width-one
+    `query_lengths` and sibling-isolated `s_offered_sum` edits in
+    `sm103_fused_decode_propose_setup_pdl_kernel`
+    (`hyperflare_recipes/components/sm103_inkling2_seams_kernel/csrc/sm103_inkling2_seams.cu:2689,2723`,
+    currently verified by code inspection against `PreparedBatch.validate()`
+    and offline `nvcc -c` `sm_103a` compilation). Close once live SM103 CUDA
+    parity tests exercise `sm103_fused_decode_propose_setup_pdl_kernel` across
+    `width == 1` invalid lengths and oversized-row sibling isolation (`[5, 4, 4]`
+    and packed capacities) without errors.
