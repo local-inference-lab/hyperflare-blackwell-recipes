@@ -116,7 +116,8 @@ class ReferenceExpertPreparation:
     @classmethod
     def load(cls, checkpoint, placements, *, target_rows, draft_rows=(), storage,
              kernel_cache, session, host_lane_clusters=4, dspark=True,
-             dynamic_mover=None, compute_sm_count=0, inline_csf=False):
+             dynamic_mover=None, compute_sm_count=0, inline_csf=False,
+             tiled_weights=False):
         """Load all target/draft experts into explicit tiers using bounded batches.
 
         The caller owns the native storage context and retains this preparation
@@ -212,6 +213,7 @@ class ReferenceExpertPreparation:
                             tier.cpu_weights,
                             hidden_size=ws.geometry.hidden, intermediate_size=ws.geometry.intermediate,
                             projection_names=("w1", "w3", "w2"),
+                            tiled_weights=tiled_weights,
                         )
                         routed = allocate_mxfp4_weights_csf(
                             hbm_slots, ws.geometry.hidden, ws.geometry.intermediate, device=device,
@@ -223,6 +225,7 @@ class ReferenceExpertPreparation:
                             tier.cpu_weights,
                             hidden_size=ws.geometry.hidden, intermediate_size=ws.geometry.intermediate,
                             projection_names=("w1", "w3", "w2"), scale_name="scale",
+                            tiled_weights=tiled_weights,
                         )
                         routed = allocate_mxfp4_weights(hbm_slots, ws.geometry.hidden, ws.geometry.intermediate, device=device)
                     n_pinned = len(pinned_experts)
@@ -238,6 +241,7 @@ class ReferenceExpertPreparation:
                                 pinned_view,
                                 hidden_size=ws.geometry.hidden, intermediate_size=ws.geometry.intermediate,
                                 projection_names=("w1", "w3", "w2"),
+                                tiled_weights=tiled_weights,
                             )
                         else:
                             load_mxfp4_weights_into(
@@ -246,6 +250,7 @@ class ReferenceExpertPreparation:
                                 pinned_view,
                                 hidden_size=ws.geometry.hidden, intermediate_size=ws.geometry.intermediate,
                                 projection_names=("w1", "w3", "w2"), scale_name="scale",
+                                tiled_weights=tiled_weights,
                             )
                     for dst, src_cpu in zip((*routed.gate_up, *routed.down), tier.host_views):
                         if dst.numel() == 0:
@@ -292,6 +297,7 @@ class ReferenceExpertPreparation:
                         routed,
                         hidden_size=ws.geometry.hidden, intermediate_size=ws.geometry.intermediate,
                         projection_names=("w1", "w3", "w2"),
+                        tiled_weights=tiled_weights,
                     )
                     shared = pack_shared_fp8_planes(load_shared_fp8_planes(
                         loader, name + ".shared_experts",
@@ -315,7 +321,7 @@ class ReferenceExpertPreparation:
                                                 storage, host_lane_clusters)
                     weights = layout.load(loader, (f"{name}.experts.{i}" for i in range(experts)),
                         shared_prefix=name + ".shared_experts", block_size=tuple(model.quantization["weight_block_size"]),
-                        projection_names=("w1", "w3", "w2"), name=name)
+                        projection_names=("w1", "w3", "w2"), name=name, tiled_weights=tiled_weights)
                 weight = loader.load_tensor(name + ".gate.weight")
                 bias = loader.load_tensor(name + ".gate.bias")
                 image_bias = loader.load_tensor(name + ".gate.bias_vl") if model.vision is not None else None
@@ -323,7 +329,7 @@ class ReferenceExpertPreparation:
             modules[name] = ReferenceExperts.prepare(weights, rows, weight=weight, bias=bias, image_bias=image_bias,
                 scaling=model.text["routed_scaling_factor"], scoring_func=model.text["scoring_func"],
                 clamp=model.text["swiglu_limit"], session=session, name=name,
-                compute_sm_count=compute_sm_count)
+                compute_sm_count=compute_sm_count, tiled_weights=tiled_weights)
             if modules[name].placement.data_ptr() != weights.expert_map.data_ptr():
                 raise RuntimeError(f"reference router placement lost its tier mapping alias: {name}")
         mover = None

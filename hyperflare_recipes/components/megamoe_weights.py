@@ -48,7 +48,22 @@ def _pack_scales(value, rows, columns, count):
     return deep_gemm.transform_sf_into_required_layout(fp32, rows, columns, (1, 32), count)
 
 
-def pack_mxfp4_planes(planes, *, temporary=False, gated=True):
+def tile_mxfp4_weights(tensor: torch.Tensor) -> torch.Tensor:
+    """Reorder packed ``[E, N, K//2]`` MXFP4 weights into contiguous 8 KiB (128x128) TMA tiles."""
+    if tensor.ndim != 3:
+        raise ValueError("tiled MXFP4 weights require a 3D [experts, rows, packed_cols] tensor")
+    count, rows, half_cols = tensor.shape
+    if rows % 128 or half_cols % 64:
+        raise ValueError("tiled MXFP4 weights require 128-aligned rows and columns")
+    return (
+        tensor.view(count, rows // 128, 128, half_cols // 64, 64)
+        .permute(0, 1, 3, 2, 4)
+        .contiguous()
+        .view(count, rows, half_cols)
+    )
+
+
+def pack_mxfp4_planes(planes, *, temporary=False, gated=True, tiled_weights=False):
     """Apply DeepGEMM's reference MXFP4 transform without requantizing weights.
 
     Matches vLLM's SM100 MegaMoE preparation: reinterpret native exponent bytes
@@ -83,6 +98,9 @@ def pack_mxfp4_planes(planes, *, temporary=False, gated=True):
         (planes.w2.view(torch.int8), _pack_scales(planes.s2, hidden, intermediate, count)),
         **transform_kwargs,
     )
+    if tiled_weights:
+        gate_up = (tile_mxfp4_weights(gate_up[0]), gate_up[1])
+        down = (tile_mxfp4_weights(down[0]), down[1])
     if temporary:
         return MegaMoeWeights(gate_up, down)
     return MegaMoeWeights(tuple(persistent_copy(t) for t in gate_up),
@@ -266,7 +284,8 @@ def allocate_mxfp4_weights(count, hidden, intermediate, *, device, gated=True):
 
 def load_mxfp4_weights_into(loader, prefixes, destination, *, hidden_size, intermediate_size,
                             batch_experts=8, intermediate_range=None,
-                            projection_names=("w1", "w3", "w2"), scale_name="scale"):
+                            projection_names=("w1", "w3", "w2"), scale_name="scale",
+                            tiled_weights=False):
     """Load and transform bounded batches directly into final physical tier rows.
 
     Destination tensors may be HBM tensors or registered CPU host views. Scale
@@ -295,7 +314,7 @@ def load_mxfp4_weights_into(loader, prefixes, destination, *, hidden_size, inter
         planes = load_mxfp4_planes(loader, prefixes[start:stop], hidden_size=hidden_size,
             intermediate_size=intermediate_size, intermediate_range=(first, last),
             projection_names=projection_names, scale_name=scale_name)
-        packed = pack_mxfp4_planes(planes, temporary=True)
+        packed = pack_mxfp4_planes(planes, temporary=True, tiled_weights=tiled_weights)
         for target, source in zip(targets, (*packed.gate_up, *packed.down), strict=True):
             target[start:stop].copy_(source)
         # Release this batch before allocating the next source/transform planes.
@@ -456,7 +475,8 @@ def allocate_mxfp4_weights_csf(count, hidden, intermediate, *, device, gated=Tru
 
 
 def load_mxfp4_weights_only_into(loader, prefixes, destination, *, hidden_size, intermediate_size,
-                                 batch_experts=16, projection_names=("w1", "w3", "w2")):
+                                 batch_experts=16, projection_names=("w1", "w3", "w2"),
+                                 tiled_weights=False):
     """Load and 8-row-interleave packed MXFP4 weight payloads directly without expanding scales."""
     loader._require_open()
     prefixes = tuple(prefixes)
@@ -498,9 +518,13 @@ def load_mxfp4_weights_only_into(loader, prefixes, destination, *, hidden_size, 
              w3_buf.view(chunk, half_groups, 8, hidden_size // 2)),
             dim=2,
         ).reshape(chunk, 2 * intermediate_size, hidden_size // 2).view(torch.int8)
+        down_vals = w2_buf.view(torch.int8)
+        if tiled_weights:
+            interleaved = tile_mxfp4_weights(interleaved)
+            down_vals = tile_mxfp4_weights(down_vals)
         w13_dst[start:stop].copy_(interleaved)
-        w2_dst[start:stop].copy_(w2_buf.view(torch.int8))
-        del interleaved, w1_buf, w3_buf, w2_buf
+        w2_dst[start:stop].copy_(down_vals)
+        del interleaved, down_vals, w1_buf, w3_buf, w2_buf
     return destination
 
 

@@ -1682,3 +1682,19 @@ def test_declare_reference_weights_omits_routed_for_zero_trimmed_layers():
     assert not any(n.startswith("weights.layers[1].routed.") for n in view_names)
     assert any(n.startswith("weights.layers[1].shared.") for n in view_names)
     assert any(n.startswith("weights.layers[1].host_tier.") for n in view_names)
+
+
+def test_sm103_config_tiled_weights_roundtrip_and_validation(options, tmp_path):
+    tiled = replace(options, tiled_weights=True)
+    data = tiled.to_dict()
+    assert data["tiled_weights"] is True
+    path = tmp_path / "sm103-tiled.json"
+    path.write_text(json.dumps(data))
+    assert SM103Config.load(path) == tiled
+
+    with pytest.raises(ValueError, match="must be booleans"):
+        SM103Config(options.placements, tiled_weights=1)
+    bad_path = tmp_path / "sm103-bad-tiled.json"
+    bad_path.write_text(json.dumps({**data, "tiled_weights": "yes"}))
+    with pytest.raises(ValueError, match="must be booleans"):
+        SM103Config.load(bad_path)

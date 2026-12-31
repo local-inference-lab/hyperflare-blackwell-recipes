@@ -655,7 +655,8 @@ class PreparedMegaMoe:
                  csf_scales=None, csf_desc=None, csf_control=None,
                  post_expert_norm_weight: torch.Tensor | None = None,
                  post_norm_eps: float = 1e-12,
-                 split_down=None):
+                 split_down=None,
+                 tiled_weights: bool = False):
         g = workspace.geometry
         rows = source.shape[0]
         _validate_inputs(source, ids, probabilities, padding, g, workspace.buffer.device, rows)
@@ -750,7 +751,7 @@ class PreparedMegaMoe:
             indirection=indirection, hbm_slots=hbm_slots if indirection else 0,
             compute_sm_count=compute_sm_count, activation=g.activation,
             with_post_norm=g.with_post_norm, post_norm_eps=float(post_norm_eps),
-            tiled_weights=g.tiled_weights, l1_only_sparse=g.l1_only_sparse,
+            tiled_weights=bool(g.tiled_weights or tiled_weights), l1_only_sparse=g.l1_only_sparse,
             prefill_block_m=prefill_bm)
         self.workspace = workspace
         self.plan = native_plan(contract=CONTRACT, query=q, device=source.device,

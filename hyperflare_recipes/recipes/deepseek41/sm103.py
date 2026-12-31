@@ -165,6 +165,7 @@ class SM103Config:
     inline_csf: bool = False
     host_embed_tokens: bool = False
     zero_trim_hbm_cache: bool = False
+    tiled_weights: bool = False
 
     @classmethod
     def load(cls, path):
@@ -186,6 +187,7 @@ class SM103Config:
         optional = {
             "execution", "context", "prefill_staging", "dynamic_mover",
             "inline_csf", "host_embed_tokens", "zero_trim_hbm_cache",
+            "tiled_weights",
         }
         if not required <= set(value) or set(value) - required - optional or not isinstance(value["placements"], dict):
             raise ValueError("SM103 preparation fields do not match reference execution")
@@ -209,12 +211,13 @@ class SM103Config:
         inline_csf = value.get("inline_csf", False)
         host_embed_tokens = value.get("host_embed_tokens", False)
         zero_trim_hbm_cache = value.get("zero_trim_hbm_cache", False)
-        if any(type(flag) is not bool for flag in (inline_csf, host_embed_tokens, zero_trim_hbm_cache)):
-            raise ValueError("inline_csf, host_embed_tokens, and zero_trim_hbm_cache must be booleans")
+        tiled_weights = value.get("tiled_weights", False)
+        if any(type(flag) is not bool for flag in (inline_csf, host_embed_tokens, zero_trim_hbm_cache, tiled_weights)):
+            raise ValueError("inline_csf, host_embed_tokens, zero_trim_hbm_cache, and tiled_weights must be booleans")
         return cls(tuple(placements), value["host_lane_clusters"], staging,
                    execution=execution, context=value.get("context"), dynamic_mover=mover,
                    inline_csf=inline_csf, host_embed_tokens=host_embed_tokens,
-                   zero_trim_hbm_cache=zero_trim_hbm_cache)
+                   zero_trim_hbm_cache=zero_trim_hbm_cache, tiled_weights=tiled_weights)
 
     def __post_init__(self):
         if (not isinstance(self.placements, tuple) or not self.placements
@@ -232,8 +235,8 @@ class SM103Config:
             raise ValueError("SM103 host lane clusters must be in [0, 75]")
         if self.prefill_staging is not None and not isinstance(self.prefill_staging, PrefillExpertStaging):
             raise ValueError("SM103 prefill staging requires explicit row and cold-demand thresholds")
-        if any(type(flag) is not bool for flag in (self.inline_csf, self.host_embed_tokens, self.zero_trim_hbm_cache)):
-            raise ValueError("inline_csf, host_embed_tokens, and zero_trim_hbm_cache must be booleans")
+        if any(type(flag) is not bool for flag in (self.inline_csf, self.host_embed_tokens, self.zero_trim_hbm_cache, self.tiled_weights)):
+            raise ValueError("inline_csf, host_embed_tokens, zero_trim_hbm_cache, and tiled_weights must be booleans")
         if self.zero_trim_hbm_cache and self.dynamic_mover is None:
             raise ValueError("SM103 zero_trim_hbm_cache requires dynamic_mover")
         if self.dynamic_mover is not None:
@@ -265,8 +268,8 @@ class SM103Config:
             result["prefill_staging"] = self.prefill_staging.to_dict()
         if self.context is not None:
             result["context"] = self.context
-        if any(type(flag) is not bool for flag in (self.inline_csf, self.host_embed_tokens, self.zero_trim_hbm_cache)):
-            raise ValueError("inline_csf, host_embed_tokens, and zero_trim_hbm_cache must be booleans")
+        if any(type(flag) is not bool for flag in (self.inline_csf, self.host_embed_tokens, self.zero_trim_hbm_cache, self.tiled_weights)):
+            raise ValueError("inline_csf, host_embed_tokens, zero_trim_hbm_cache, and tiled_weights must be booleans")
         if self.zero_trim_hbm_cache and self.dynamic_mover is None:
             raise ValueError("SM103 zero_trim_hbm_cache requires dynamic_mover")
         if self.dynamic_mover is not None:
@@ -277,6 +280,8 @@ class SM103Config:
             result["host_embed_tokens"] = True
         if self.zero_trim_hbm_cache:
             result["zero_trim_hbm_cache"] = True
+        if self.tiled_weights:
+            result["tiled_weights"] = True
         return result
 
     def staging_bytes(self, model):
@@ -413,6 +418,7 @@ def plan_deepseek41_sm103_config(
     *,
     total_hbm_slots: int,
     min_slots_per_layer: int = 96,
+    min_slots_by_layer=None,
     host_lane_clusters: int = 8,
     context: int | None = 262144,
     dspark: bool = True,
@@ -424,6 +430,7 @@ def plan_deepseek41_sm103_config(
     host_embed_tokens: bool = True,
     zero_trim_hbm_cache: bool = True,
     pinned_full_layers: tuple[str, ...] = (),
+    tiled_weights: bool = False,
 ) -> SM103Config:
     """Build a knapsack-allocated DeepSeek V4.1 SM103Config from per-layer routing counts."""
     if type(dspark) is not bool:
@@ -450,6 +457,7 @@ def plan_deepseek41_sm103_config(
         layer_route_counts,
         total_hbm_slots=total_hbm_slots,
         min_slots_per_layer=min_slots_per_layer,
+        min_slots_by_layer=min_slots_by_layer,
         spare_slots=0 if use_mover is None else use_mover.spare_slots,
         all_movable=use_mover is not None,
         pinned_full_layers=pinned_full_layers,
@@ -469,4 +477,5 @@ def plan_deepseek41_sm103_config(
         inline_csf=inline_csf,
         host_embed_tokens=host_embed_tokens,
         zero_trim_hbm_cache=bool(zero_trim_hbm_cache and use_mover is not None),
+        tiled_weights=tiled_weights,
     )

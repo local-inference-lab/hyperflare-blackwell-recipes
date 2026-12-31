@@ -2271,7 +2271,7 @@ def _prepare_reference_rank(snapshot, config, *, rank, group, progress=None, cor
                 kernel_cache=config.kernel_cache, session=session,
                 host_lane_clusters=config.sm103.host_lane_clusters, dspark=dspark_loaded,
                 dynamic_mover=config.sm103.dynamic_mover, compute_sm_count=compute_sm_count,
-                inline_csf=config.sm103.inline_csf)
+                inline_csf=config.sm103.inline_csf, tiled_weights=config.sm103.tiled_weights)
             model.attach_experts(experts)
         gc.collect()
         release_unused()

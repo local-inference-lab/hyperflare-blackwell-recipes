@@ -50,7 +50,8 @@ class ReferenceExperts(nn.Module):
 
     @classmethod
     def prepare(cls, weights, rows, *, weight, bias, image_bias, scaling,
-                scoring_func, clamp, session, name, compute_sm_count=0):
+                scoring_func, clamp, session, name, compute_sm_count=0,
+                tiled_weights=False):
         """Declare row variants over one layer's residency-owned weight planes."""
         from hyperflare_recipes.components.megamoe import PreparedMegaMoe
 
@@ -72,7 +73,8 @@ class ReferenceExperts(nn.Module):
             weights.routed, weights.shared, workspace=weights.workspace, host_tier=weights.host_tier,
             host_shared_first=True, clamp=clamp, session=session, name=f"{name}.{row}",
             compute_sm_count=compute_sm_count,
-            csf_scales=csf_scales, csf_desc=csf_desc, csf_control=csf_control) for row in rows}
+            csf_scales=csf_scales, csf_desc=csf_desc, csf_control=csf_control,
+            tiled_weights=tiled_weights) for row in rows}
         return cls(operations, weight=weight, bias=bias, image_bias=image_bias,
                    placement=weights.expert_map.reshape(-1, 1), scaling=scaling, scoring_func=scoring_func)
 
