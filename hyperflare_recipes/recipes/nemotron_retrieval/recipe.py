@@ -12,6 +12,7 @@ from ignition.declaration import Checkpoint, RankCosts, RankUsage, Recipe, Sampl
 from ignition.errors import UsageError
 from ignition.parameters import ParameterContext, RecipeParameters
 from ignition.preparation.bootstrap import common_preparation_kwargs
+from hyperflare_recipes.parameters import NativeDenseActivationsParameters
 
 from .config import MAX_BATCH, MAX_SEQ_LEN, matches_nemotron_retrieval_config
 
@@ -21,6 +22,8 @@ _RECIPE_SUPPORTS_MATCHES_CONFIG = any(f.name == "matches_config" for f in fields
 @dataclass(frozen=True)
 class NemotronRetrievalParameters(RecipeParameters):
     """Preparation parameters for multimodal Nemotron-3.5 Embed & Rerank cores."""
+
+    native_dense_activations: NativeDenseActivationsParameters = NativeDenseActivationsParameters()
 
     def validate(self, context: ParameterContext) -> None:
         if self.speculation is not None:
@@ -103,11 +106,11 @@ EMBED_1B_RECIPE = Recipe(
         Checkpoint(
             alias="nemotron-3.5-embed-1b-nvfp4",
             repository="nvidia/Nemotron-3.5-Embed-1B-NVFP4",
-            revision="main",
+            revision="568022c49584f4b9b596f43070ec9b1f5e7480e5",
             architecture="Mistral3Model",
-            stored_bytes=1_500_000_000,
-            device_bytes=3_000_000_000,
-            expansion_bytes=512 << 20,
+            stored_bytes=1_267_625_944,
+            device_bytes=1_267_625_944,
+            expansion_bytes=1_800_000_000,
         ),
     ),
     context=MAX_SEQ_LEN,
@@ -129,11 +132,11 @@ RERANK_1B_RECIPE = Recipe(
         Checkpoint(
             alias="nemotron-3.5-rerank-1b-nvfp4",
             repository="nvidia/Nemotron-3.5-Rerank-1B-NVFP4",
-            revision="main",
+            revision="0f4b9b908e6ea0ae6669e9158672f899ef9fb307",
             architecture="Mistral3ForSequenceClassification",
-            stored_bytes=1_600_000_000,
-            device_bytes=3_000_000_000,
-            expansion_bytes=512 << 20,
+            stored_bytes=1_393_458_208,
+            device_bytes=1_393_458_208,
+            expansion_bytes=1_800_000_000,
         ),
     ),
     context=MAX_SEQ_LEN,
@@ -155,11 +158,11 @@ EMBED_8B_RECIPE = Recipe(
         Checkpoint(
             alias="nemotron-3.5-embed-8b-nvfp4",
             repository="nvidia/Nemotron-3.5-Embed-8B-NVFP4",
-            revision="main",
+            revision="4b87b4556ec5320fe8fec698c2f56c8dbd3c2040",
             architecture="Mistral3Model",
-            stored_bytes=5_600_000_000,
-            device_bytes=10_000_000_000,
-            expansion_bytes=1 << 30,
+            stored_bytes=5_493_755_280,
+            device_bytes=5_493_755_280,
+            expansion_bytes=3_500_000_000,
         ),
     ),
     context=MAX_SEQ_LEN,
@@ -181,11 +184,11 @@ RERANK_8B_RECIPE = Recipe(
         Checkpoint(
             alias="nemotron-3.5-rerank-8b-nvfp4",
             repository="nvidia/Nemotron-3.5-Rerank-8B-NVFP4",
-            revision="main",
+            revision="b96668bf1022b52a9ea357ea118104c6327bb72d",
             architecture="Mistral3ForSequenceClassification",
-            stored_bytes=5_600_000_000,
-            device_bytes=10_000_000_000,
-            expansion_bytes=1 << 30,
+            stored_bytes=5_493_790_560,
+            device_bytes=5_493_790_560,
+            expansion_bytes=3_500_000_000,
         ),
     ),
     context=MAX_SEQ_LEN,

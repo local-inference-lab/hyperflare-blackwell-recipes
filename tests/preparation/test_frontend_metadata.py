@@ -35,14 +35,20 @@ def test_default_mode_uses_manually_declared_model_card_sampling(recipe):
     qwen35 = recipe.name in ("qwen35_dense", "qwen35_9b")
     qwen35_08b = recipe.name == "qwen35_08b"
     nemotron_parse = recipe.name == "nemotron_parse"
+    nemotron_retrieval = recipe.name in (
+        "nemotron_3_5_embed_1b",
+        "nemotron_3_5_rerank_1b",
+        "nemotron_3_5_embed_8b",
+        "nemotron_3_5_rerank_8b",
+    )
     ovis_ocr3 = recipe.name == "ovis_ocr3"
     top_p = (
-        1. if recipe.name in ("deepseek41", "kimi3", "muse_spark", "inkling2", "inkling2_mini", "inkling2_parallax", "mistral5", "qwen35_08b", "dots_ocr", "ovis_ocr3", "nemotron_parse") else
+        1. if recipe.name in ("deepseek41", "kimi3", "muse_spark", "inkling2", "inkling2_mini", "inkling2_parallax", "mistral5", "qwen35_08b", "dots_ocr", "ovis_ocr3", "nemotron_parse") or nemotron_retrieval else
         .99 if recipe.name in ("ergo", "ergo_parallax") else .95
     )
     expected = dict(
         seed=0, temperature=.01 if (ovis_ocr3 or nemotron_parse) else .1 if recipe.name == "dots_ocr" else .2 if recipe.name == "voxtral" else 1., top_p=top_p,
-        top_k=1 if (ovis_ocr3 or nemotron_parse) else 20 if (qwen or qwen35 or qwen35_08b or recipe.name == "ling33") else 64 if recipe.name in ("gemma4", "muse_glimmer") else -1,
+        top_k=1 if (ovis_ocr3 or nemotron_parse or nemotron_retrieval) else 20 if (qwen or qwen35 or qwen35_08b or recipe.name == "ling33") else 64 if recipe.name in ("gemma4", "muse_glimmer") else -1,
         min_p=.005 if recipe.name == "mistral5" else 0.,
         repetition_penalty=1.1 if nemotron_parse else 1.,
         presence_penalty=1.5 if qwen35 else 0., frequency_penalty=0.,

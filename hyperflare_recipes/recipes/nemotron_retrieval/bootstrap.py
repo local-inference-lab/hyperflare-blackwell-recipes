@@ -8,6 +8,7 @@ from __future__ import annotations
 from dataclasses import dataclass, field
 import hashlib
 from pathlib import Path
+import struct
 
 import torch
 
@@ -57,14 +58,72 @@ class PreparationConfig(BasePreparationConfig):
         if not isinstance(self.parameters, NemotronRetrievalParameters):
             raise TypeError("Nemotron retrieval PreparationConfig requires NemotronRetrievalParameters")
 
+    @property
+    def native_dense_activations(self) -> bool:
+        return self.parameters.native_dense_activations.enabled
+
+    @property
+    def mtp_only(self) -> bool:
+        return False
+
+    @property
+    def speculative_widths(self) -> tuple[int, ...]:
+        return (1,)
+
+    @property
+    def speculative_round_shapes(self) -> tuple[()]:
+        return ()
+
+
+class PreparedVisionForward:
+    """Picklable top-level callable for one captured Pixtral vision capacity."""
+
+    def __init__(self, encoder: PreparedNemotronVisionEncoder) -> None:
+        self.encoder = encoder
+
+    def __call__(self) -> None:
+        self.encoder.forward()
+
+
+class PreparedEncodeBucketForward:
+    """Picklable top-level callable for one captured ENCODE bucket."""
+
+    def __init__(
+        self,
+        encoder: PreparedNemotronTextEncoder,
+        token_cap: int,
+        batch_cap: int,
+        seq_cap: int,
+    ) -> None:
+        self.encoder = encoder
+        self.token_cap = token_cap
+        self.batch_cap = batch_cap
+        self.seq_cap = seq_cap
+
+    def __call__(self) -> None:
+        self.encoder.forward_bucket(self.token_cap, self.batch_cap, self.seq_cap)
+
 
 def _snapshot_identity(snapshot: Path) -> str:
     h = hashlib.sha256()
-    for name in ("config.json", "processor_config.json", "tokenizer.json"):
+    for name in (
+        "config.json",
+        "processor_config.json",
+        "tokenizer.json",
+        "model.safetensors.index.json",
+    ):
         p = snapshot / name
         if p.is_file():
             h.update(name.encode())
             h.update(p.read_bytes())
+    for shard in sorted(snapshot.glob("*.safetensors")):
+        h.update(shard.name.encode())
+        with shard.open("rb") as f:
+            raw_len = f.read(8)
+            if len(raw_len) == 8:
+                header_len = struct.unpack("<Q", raw_len)[0]
+                h.update(raw_len)
+                h.update(f.read(min(header_len, 64 << 20)))
     return h.hexdigest()
 
 
@@ -90,7 +149,7 @@ def prepare(
     out_dim = cfg.out_dim
     out_prefix = "embeddings" if cfg.mode == "embed" else "scores"
 
-    with phase(progress, "Load NVFP4 vision + text weights"):
+    with phase(progress, "Load NVFP4 vision + text weights"), core_storage.transient():
         weights = load_weights(snapshot, cfg, device)
 
     unique_batches = sorted({b for _, b, _ in buckets})
@@ -100,6 +159,7 @@ def prepare(
     }
     live_rows = torch.zeros((1,), dtype=torch.int32, device=device)
     row_generations = torch.zeros((max_batch,), dtype=torch.int64, device=device)
+    vision_feature_slots = torch.full((max_batch,), -1, dtype=torch.int32, device=device)
     frame_index = torch.zeros((1,), dtype=torch.int32, device=device)
     submission_sequence = torch.zeros((1,), dtype=torch.int64, device=device)
     completion_records = torch.zeros((2, max_active, 17), dtype=torch.int64, device=device)
@@ -109,6 +169,7 @@ def prepare(
         position_ids=torch.zeros((max_tokens,), dtype=torch.int32, device=device),
         query_lengths=torch.zeros((max_batch,), dtype=torch.int32, device=device),
         row_generations=row_generations,
+        vision_feature_slots=vision_feature_slots,
         live_rows=live_rows,
         frame_index=frame_index,
         submission_sequence=submission_sequence,
@@ -116,7 +177,11 @@ def prepare(
         bucket_outputs=bucket_outputs,
         max_active=max_active,
     )
-    vision_io = VisionIOBuffers.allocate(device, max_patches=max(vision_caps))
+    vision_io = VisionIOBuffers.allocate(
+        device,
+        max_patches=max(vision_caps),
+        patch_features=cfg.vision.patch_features,
+    )
     vision_arena = VisionFeatureArena.allocate(
         device,
         feature_slots=max_batch,
@@ -129,6 +194,7 @@ def prepare(
         compile_workers=config.compile_workers,
         autotune_effort=config.autotune_effort,
         tuning_replica=config.tuning_replica,
+        native_dense_activations=config.native_dense_activations,
         lock_gpu_clocks=config.lock_gpu_clocks,
         device=device,
         checkpoint=identity,
@@ -199,6 +265,7 @@ def prepare(
         "completion_records": completion_records,
         "live_rows": live_rows,
         "row_generations": row_generations,
+        "vision_feature_slots": vision_feature_slots,
         "token_ids": io.token_ids,
         "prompt_positions": io.position_ids,
         "query_lengths": io.query_lengths,
@@ -212,12 +279,7 @@ def prepare(
 
     for cap in vision_caps:
         gname = f"vision_p{cap}"
-        enc = vision_encoders[cap]
-
-        def _make_vfn(e=enc):
-            return lambda: e.forward()
-
-        forwards[gname] = _make_vfn()
+        forwards[gname] = PreparedVisionForward(vision_encoders[cap])
         signatures[gname] = GraphSignature(
             kind="vision",
             batch_capacity=1,
@@ -230,17 +292,20 @@ def prepare(
         t_cap = min(seq_cap, token_cap, cfg.max_seq_len)
         gname = f"encode_p{token_cap}_b{batch_cap}_t{t_cap}"
         out_name = f"{out_prefix}_b{batch_cap}"
-
-        def _make_efn(tc=token_cap, bc=batch_cap, sc=t_cap):
-            return lambda: text_encoder.forward_bucket(tc, bc, sc)
-
-        forwards[gname] = _make_efn()
+        forwards[gname] = PreparedEncodeBucketForward(text_encoder, token_cap, batch_cap, t_cap)
         signatures[gname] = GraphSignature(
             kind="encode",
             batch_capacity=batch_cap,
             token_capacity=t_cap,
             packed_token_capacity=token_cap,
-            inputs=("live_rows", "row_generations", "query_lengths", "token_ids", "prompt_positions"),
+            inputs=(
+                "live_rows",
+                "row_generations",
+                "query_lengths",
+                "token_ids",
+                "prompt_positions",
+                "vision_feature_slots",
+            ),
             output_bindings=(OutputReadback(out_name, rank_zero_only=True),),
         )
 
@@ -255,6 +320,7 @@ def prepare(
         io.live_rows.fill_(1)
         io.row_generations.zero_()
         io.row_generations[0] = 1
+        io.vision_feature_slots.fill_(-1)
         io.frame_index.zero_()
         io.submission_sequence.fill_(1)
         io.completion_records.zero_()
@@ -295,8 +361,8 @@ def prepare(
     release_unused()
 
     assets = runtime_assets(snapshot)
-    frontend = prepare_frontend_settings(snapshot)
-    model_contract = prepare_contract(signatures, cfg, feature_slots=max_batch)
+    frontend = prepare_frontend_settings(snapshot, cfg)
+    model_contract = prepare_contract(signatures, cfg, feature_slots=max_batch, vision_caps=vision_caps)
     server_config = encode_server_config(
         model_id=cfg.served_model_name,
         identity=identity,
@@ -311,6 +377,7 @@ def prepare(
     free, total = torch.cuda.mem_get_info(device)
     scratch_tensors = [
         frame_index, submission_sequence, completion_records, live_rows, row_generations,
+        vision_feature_slots,
         io.token_ids, io.position_ids, io.query_lengths,
         *vision_io.buffers().values(),
         vision_arena.arena,

@@ -9,10 +9,14 @@ from dataclasses import dataclass
 
 import torch
 import torch.nn.functional as F
+import triton
+import triton.language as tl
 
-from hyperflare_recipes.components.linear import QuantizedProjection, prepare_projection
+from hyperflare_recipes.components.linear import prepare_projection
+from hyperflare_recipes.components.rms_norm import PreparedRMSNorm
 from hyperflare_recipes.components.varlen_attention import PreparedVarlenAttention
 from ignition.preparation.persistent import persistent_empty
+from ignition.preparation.tensor_metadata import record_numeric_tensor
 
 from .config import (
     NemotronRetrievalConfig,
@@ -21,15 +25,6 @@ from .config import (
     VISION_PATCH_FEATURES,
 )
 from .weights import VisionWeights
-
-
-def _rms_norm_into(x: torch.Tensor, weight: torch.Tensor, eps: float, out: torch.Tensor) -> None:
-    """In-place-output RMSNorm writing directly into `out` to avoid graph-pool temporaries."""
-    var = x.float().pow_(2).mean(dim=-1, keepdim=True)
-    var.add_(eps).rsqrt_()
-    out.copy_(x)
-    out.mul_(var.to(x.dtype))
-    out.mul_(weight)
 
 
 def _apply_rotary_inplace(x: torch.Tensor, cos: torch.Tensor, sin: torch.Tensor, tmp: torch.Tensor) -> None:
@@ -59,7 +54,6 @@ def _build_pixtral_2d_rope(
     cols = torch.arange(max_patches_per_side, dtype=torch.float32)
     fh = torch.outer(rows, inv_h)  # [S, D/4]
     fw = torch.outer(cols, inv_w)  # [S, D/4]
-    # Broadcast to [S, S, D/2]
     fh_grid = fh[:, None, :].expand(max_patches_per_side, max_patches_per_side, -1)
     fw_grid = fw[None, :, :].expand(max_patches_per_side, max_patches_per_side, -1)
     freqs = torch.cat([fh_grid, fw_grid], dim=-1)  # [S, S, D/2]
@@ -68,25 +62,178 @@ def _build_pixtral_2d_rope(
     sin_cpu = emb.sin().to(torch.bfloat16).contiguous()
     cos = persistent_empty(cos_cpu.shape, dtype=cos_cpu.dtype, device=device)
     cos.copy_(cos_cpu)
+    record_numeric_tensor(cos)
     sin = persistent_empty(sin_cpu.shape, dtype=sin_cpu.dtype, device=device)
     sin.copy_(sin_cpu)
+    record_numeric_tensor(sin)
     return cos, sin
 
 
-def _apply_rotary_half(x: torch.Tensor, cos: torch.Tensor, sin: torch.Tensor) -> torch.Tensor:
-    # x: [N, H, D], cos/sin: [N, 1, D]
-    d2 = x.shape[-1] // 2
-    x1 = x[..., :d2]
-    x2 = x[..., d2:]
-    rot = torch.cat((-x2, x1), dim=-1)
-    return x * cos + rot * sin
+@triton.jit
+def _vision_validate_kernel(
+    Pixels,
+    Positions,
+    Cu,
+    Num,
+    Slot,
+    FeatureSlot,
+    Offset,
+    Errors,
+    CAPACITY: tl.constexpr,
+    PATCH_FEATURES: tl.constexpr,
+    MERGE_AREA: tl.constexpr,
+    MAX_SIDE: tl.constexpr,
+    MAX_ACTIVE: tl.constexpr,
+    FEATURE_SLOTS: tl.constexpr,
+    FEATURES_PER_REQ: tl.constexpr,
+    BLOCK: tl.constexpr,
+):
+    index = tl.program_id(0) * BLOCK + tl.arange(0, BLOCK)
+    slot = tl.load(Slot)
+    fslot = tl.load(FeatureSlot)
+    count = tl.load(Num)
+    offset = tl.load(Offset)
+    active = (slot != -1) | (count != 0)
+    if active:
+        slot_valid = (slot >= 0) & (slot < MAX_ACTIVE)
+        fslot_valid = (fslot >= 0) & (fslot < FEATURE_SLOTS)
+        error = tl.where(~slot_valid | ~fslot_valid, 1, 0)
+        geom = (
+            (count > 0)
+            & (count <= CAPACITY)
+            & (count % MERGE_AREA == 0)
+            & (tl.load(Cu) == 0)
+            & (tl.load(Cu + 1) == count)
+        )
+        error |= tl.where(~geom, 4, 0)
+        valid_feats = count // MERGE_AREA
+        range_ok = (offset >= 0) & (offset + valid_feats <= FEATURES_PER_REQ)
+        error |= tl.where(~range_ok, 8, 0)
+        live_patches = tl.minimum(tl.maximum(count, 0), CAPACITY)
+        pos_mask = index < live_patches * 2
+        pos_val = tl.load(Positions + index, pos_mask, other=0)
+        bad_pos = pos_mask & ((pos_val < 0) | (pos_val >= MAX_SIDE))
+        error |= tl.where(tl.sum(bad_pos.to(tl.int32), 0) > 0, 16, 0)
+        px_mask = index < live_patches * PATCH_FEATURES
+        px_val = tl.load(Pixels + index, px_mask, other=0.0)
+        bad_px = px_mask & ~(tl.abs(px_val) < float("inf"))
+        error |= tl.where(tl.sum(bad_px.to(tl.int32), 0) > 0, 32, 0)
+        if error != 0:
+            tl.atomic_or(Errors, error, sem="relaxed")
+
+
+@triton.jit
+def _vision_check_output_finite_kernel(
+    ProjOut,
+    Num,
+    Slot,
+    Errors,
+    CAPACITY: tl.constexpr,
+    MERGE_AREA: tl.constexpr,
+    HIDDEN: tl.constexpr,
+    BLOCK: tl.constexpr,
+):
+    slot = tl.load(Slot)
+    count = tl.load(Num)
+    active = (slot != -1) | (count != 0)
+    if active & (tl.load(Errors) == 0):
+        live_feats = tl.minimum(tl.maximum(count, 0), CAPACITY) // MERGE_AREA
+        index = tl.program_id(0) * BLOCK + tl.arange(0, BLOCK)
+        mask = index < live_feats * HIDDEN
+        val = tl.load(ProjOut + index, mask, other=0.0).to(tl.float32)
+        bad = mask & ~(tl.abs(val) < float("inf"))
+        if tl.sum(bad.to(tl.int32), 0) > 0:
+            tl.atomic_or(Errors, 64, sem="relaxed")
+
+
+@triton.jit
+def _vision_scatter_kernel(
+    ProjOut,
+    Arena,
+    Num,
+    Slot,
+    FeatureSlot,
+    Offset,
+    Errors,
+    MERGE_AREA: tl.constexpr,
+    HIDDEN: tl.constexpr,
+    FEATURE_SLOTS: tl.constexpr,
+    FEATURES_PER_REQ: tl.constexpr,
+    BLOCK: tl.constexpr,
+):
+    slot = tl.load(Slot)
+    count = tl.load(Num)
+    active = (slot != -1) | (count != 0)
+    err = tl.load(Errors)
+    fslot = tl.load(FeatureSlot).to(tl.int64)
+    offset = tl.load(Offset).to(tl.int64)
+    valid_feats = (count // MERGE_AREA).to(tl.int64)
+    feat_idx = tl.program_id(0).to(tl.int64)
+    dst_feat = offset + feat_idx
+    can_write = (
+        active
+        & (err == 0)
+        & (fslot >= 0)
+        & (fslot < FEATURE_SLOTS)
+        & (feat_idx < valid_feats)
+        & (dst_feat >= 0)
+        & (dst_feat < FEATURES_PER_REQ)
+    )
+    if can_write:
+        src_base = feat_idx * HIDDEN
+        dst_base = (fslot * FEATURES_PER_REQ + dst_feat) * HIDDEN
+        for start in range(0, HIDDEN, BLOCK):
+            cols = start + tl.arange(0, BLOCK)
+            mask = cols < HIDDEN
+            vals = tl.load(ProjOut + src_base + cols, mask, other=0.0)
+            tl.store(Arena + dst_base + cols, vals, mask)
+
+
+@triton.jit
+def _vision_complete_kernel(
+    Records,
+    Frame,
+    Sequence,
+    Slot,
+    Generation,
+    Num,
+    Errors,
+    MAX_ACTIVE: tl.constexpr,
+):
+    slot = tl.load(Slot)
+    count = tl.load(Num)
+    active = (slot != -1) | (count != 0)
+    if active & (slot >= 0) & (slot < MAX_ACTIVE):
+        frame = tl.load(Frame) & 1
+        err = tl.load(Errors)
+        gen = tl.load(Generation)
+        seq = tl.load(Sequence)
+        status = tl.where(err != 0, 3, 2).to(tl.int64)
+        base = ((frame * MAX_ACTIVE + slot) * 17).to(tl.int64)
+        tl.store(Records + base + 0, gen)
+        tl.store(Records + base + 1, seq)
+        tl.store(Records + base + 2, 0)
+        tl.store(Records + base + 3, 0)
+        tl.store(Records + base + 4, -1)
+        tl.store(Records + base + 5, status)
+        tl.store(Records + base + 6, err.to(tl.int64))
+        tl.store(Records + base + 7, 0)
+        tl.store(Records + base + 8, 0)
+        tl.store(Records + base + 9, 0)
+        tl.store(Records + base + 10, 0)
+        tl.store(Records + base + 11, 0)
+        tl.store(Records + base + 12, -1)
+        tl.store(Records + base + 13, -1)
+        tl.store(Records + base + 14, 0)
+        tl.store(Records + base + 15, 1)
+        tl.store(Records + base + 16, -1)
 
 
 @dataclass(frozen=True)
 class VisionIOBuffers:
     """Fixed-capacity device input buffers matching Helios Pixtral/MaxSidePatchMerge ABI."""
 
-    vision_pixel_values: torch.Tensor  # [max_patches, 588] f32
+    vision_pixel_values: torch.Tensor  # [max_patches, patch_features] f32
     vision_position_ids: torch.Tensor  # [max_patches, 2] i64
     vision_cu_seqlens: torch.Tensor  # [2] i32
     vision_num_patches: torch.Tensor  # [1] i32
@@ -96,16 +243,22 @@ class VisionIOBuffers:
     vision_feature_slot: torch.Tensor  # [1] i32
 
     @classmethod
-    def allocate(cls, device: torch.device, *, max_patches: int = VISION_MAX_PATCHES) -> VisionIOBuffers:
+    def allocate(
+        cls,
+        device: torch.device,
+        *,
+        max_patches: int = VISION_MAX_PATCHES,
+        patch_features: int = VISION_PATCH_FEATURES,
+    ) -> VisionIOBuffers:
         return cls(
-            vision_pixel_values=torch.zeros((max_patches, VISION_PATCH_FEATURES), dtype=torch.float32, device=device),
+            vision_pixel_values=torch.zeros((max_patches, patch_features), dtype=torch.float32, device=device),
             vision_position_ids=torch.zeros((max_patches, 2), dtype=torch.int64, device=device),
             vision_cu_seqlens=torch.zeros((2,), dtype=torch.int32, device=device),
             vision_num_patches=torch.zeros((1,), dtype=torch.int32, device=device),
-            vision_slot=torch.zeros((1,), dtype=torch.int32, device=device),
+            vision_slot=torch.full((1,), -1, dtype=torch.int32, device=device),
             vision_generation=torch.zeros((1,), dtype=torch.int64, device=device),
             vision_feature_offset=torch.zeros((1,), dtype=torch.int32, device=device),
-            vision_feature_slot=torch.zeros((1,), dtype=torch.int32, device=device),
+            vision_feature_slot=torch.full((1,), -1, dtype=torch.int32, device=device),
         )
 
     def buffers(self) -> dict[str, torch.Tensor]:
@@ -155,6 +308,7 @@ class VisionScratch:
     proj_in: torch.Tensor
     proj_mid: torch.Tensor
     proj_out: torch.Tensor
+    errors: torch.Tensor
 
     @classmethod
     def allocate(
@@ -186,6 +340,7 @@ class VisionScratch:
             proj_in=torch.empty((feat_cap, hidden_size), dtype=torch.bfloat16, device=device),
             proj_mid=torch.empty((feat_cap, text_hidden_size), dtype=torch.bfloat16, device=device),
             proj_out=torch.empty((feat_cap, text_hidden_size), dtype=torch.bfloat16, device=device),
+            errors=torch.zeros((1,), dtype=torch.int32, device=device),
         )
 
     def all_tensors(self) -> tuple[torch.Tensor, ...]:
@@ -249,18 +404,26 @@ class PreparedNemotronVisionEncoder:
         self._proj_in = scratch.proj_in[:feat_cap]
         self._proj_mid = scratch.proj_mid[:feat_cap]
         self._proj_out = scratch.proj_out[:feat_cap]
-        self._slot_ids = torch.arange(arena.arena.shape[0], device=device, dtype=torch.long)
-        self._rec_slot_ids = torch.arange(completion_records.shape[1], device=device, dtype=torch.long)
-        self._frame_ids = torch.arange(2, device=device, dtype=torch.long)
-        self._feat_arange = torch.arange(feat_cap, device=device, dtype=torch.long)
-        self._cap_arange = torch.arange(cap := capacity, device=device, dtype=torch.long)
-        self._rec_template = torch.tensor(
-            [0, 0, 0, 0, -1, 2, 0, 0, 0, 0, 0, 0, -1, -1, 0, 1, -1],
-            dtype=torch.int64,
-            device=device,
+        self._errors = scratch.errors
+        self._cap_arange = torch.arange(capacity, device=device, dtype=torch.long)
+        record_numeric_tensor(self._cap_arange)
+
+        self.ln_pre_op = PreparedRMSNorm(
+            self._norm_buf,
+            weights.ln_pre,
+            self._hidden,
+            eps=self.vc.norm_eps,
+            session=session,
+            name=f"vision_c{capacity}.ln_pre",
         )
-        self._rec_col_gen = torch.tensor([i == 0 for i in range(17)], dtype=torch.bool, device=device)
-        self._rec_col_seq = torch.tensor([i == 1 for i in range(17)], dtype=torch.bool, device=device)
+        self.proj_norm_op = PreparedRMSNorm(
+            self._hidden,
+            weights.projector_norm,
+            self._norm_buf,
+            eps=self.vc.norm_eps,
+            session=session,
+            name=f"vision_c{capacity}.proj_norm",
+        )
 
         self.attn = PreparedVarlenAttention(
             self._q_buf.view(capacity, nh, hd),
@@ -274,10 +437,16 @@ class PreparedNemotronVisionEncoder:
             max_seqlen=capacity,
         )
 
-        # Prepare NVFP4 projections for each vision layer
+        # Prepare NVFP4 projections and RMSNorms for each vision layer
         self.layer_ops = []
         for idx, lw in enumerate(weights.layers):
             prefix = f"vision_c{capacity}.l{idx}"
+            attn_norm = PreparedRMSNorm(
+                self._hidden, lw.attention_norm, self._norm_buf, eps=self.vc.norm_eps, session=session, name=f"{prefix}.anorm"
+            )
+            ffn_norm = PreparedRMSNorm(
+                self._hidden, lw.ffn_norm, self._norm_buf, eps=self.vc.norm_eps, session=session, name=f"{prefix}.fnorm"
+            )
             q_op = prepare_projection(self._norm_buf, lw.q_proj, self._q_buf, session=session, name=f"{prefix}.q", workspace=workspace)
             k_op = prepare_projection(self._norm_buf, lw.k_proj, self._k_buf, session=session, name=f"{prefix}.k", workspace=workspace)
             v_op = prepare_projection(self._norm_buf, lw.v_proj, self._v_buf, session=session, name=f"{prefix}.v", workspace=workspace)
@@ -285,7 +454,7 @@ class PreparedNemotronVisionEncoder:
             gate_op = prepare_projection(self._norm_buf, lw.gate_proj, self._gate_buf, session=session, name=f"{prefix}.gate", workspace=workspace)
             up_op = prepare_projection(self._norm_buf, lw.up_proj, self._up_buf, session=session, name=f"{prefix}.up", workspace=workspace)
             down_op = prepare_projection(self._gate_buf, lw.down_proj, self._down_buf, session=session, name=f"{prefix}.down", workspace=workspace)
-            self.layer_ops.append((q_op, k_op, v_op, o_op, gate_op, up_op, down_op))
+            self.layer_ops.append((attn_norm, ffn_norm, q_op, k_op, v_op, o_op, gate_op, up_op, down_op))
 
         self.proj_l1 = prepare_projection(
             self._proj_in, weights.linear_1, self._proj_mid, session=session, name=f"vision_c{capacity}.proj1", workspace=workspace
@@ -305,29 +474,57 @@ class PreparedNemotronVisionEncoder:
         hd = vc.head_dim
         h = vc.hidden_size
         max_side = vc.max_patches_per_side
+        patch_features = vc.patch_features
+        max_active = self.completion_records.shape[1]
+        feature_slots = self.arena.arena.shape[0]
+        features_per_req = self.arena.arena.shape[1]
+        text_hidden = self.arena.arena.shape[2]
 
-        count = io.vision_num_patches.clamp(0, cap)
-        slot = io.vision_slot.long().clamp(0, self.arena.arena.shape[0] - 1)
-        fslot = io.vision_feature_slot.long().clamp(0, self.arena.arena.shape[0] - 1)
-        offset = io.vision_feature_offset.long().clamp(0, self.arena.arena.shape[1] - 1)
+        # 1. Validate inputs on GPU (no-op on inactive launches)
+        self._errors.zero_()
+        block = 1024
+        val_grid = (triton.cdiv(cap * patch_features, block),)
+        _vision_validate_kernel[val_grid](
+            io.vision_pixel_values,
+            io.vision_position_ids,
+            io.vision_cu_seqlens,
+            io.vision_num_patches,
+            io.vision_slot,
+            io.vision_feature_slot,
+            io.vision_feature_offset,
+            self._errors,
+            CAPACITY=cap,
+            PATCH_FEATURES=patch_features,
+            MERGE_AREA=m2,
+            MAX_SIDE=max_side,
+            MAX_ACTIVE=max_active,
+            FEATURE_SLOTS=feature_slots,
+            FEATURES_PER_REQ=features_per_req,
+            BLOCK=block,
+        )
+
+        # Sanitize active count to 0 whenever validation failed (prevents NaN/OOB in encoder)
+        valid_launch = self._errors == 0
+        count = torch.where(valid_launch, io.vision_num_patches.clamp(0, cap), 0)
 
         live = self._cap_arange < count
         pixels = torch.where(live[:, None], io.vision_pixel_values[:cap], 0.0).to(torch.bfloat16)
         pos = torch.where(live[:, None], io.vision_position_ids[:cap], 0).clamp(0, max_side - 1)
 
-        # Patch conv (linear over flattened patch features) + pre-LN into shared _hidden
+        # 2. Patch conv + pre-LN
         torch.matmul(pixels, w.patch_conv.t(), out=self._norm_buf)
-        _rms_norm_into(self._norm_buf, w.ln_pre, vc.norm_eps, self._hidden)
+        self.ln_pre_op(self._norm_buf)
 
-        # 2D axial RoPE lookup
+        # 3. 2D axial RoPE lookup
         cos = self.rope_cos[pos[:, 0], pos[:, 1]].unsqueeze(1)  # [cap, 1, hd]
         sin = self.rope_sin[pos[:, 0], pos[:, 1]].unsqueeze(1)
 
         self._cu_buf[:1].zero_()
         self._cu_buf[1:].copy_(count)
 
-        for lw, (q_op, k_op, v_op, o_op, gate_op, up_op, down_op) in zip(w.layers, self.layer_ops, strict=True):
-            _rms_norm_into(self._hidden, lw.attention_norm, vc.norm_eps, self._norm_buf)
+        # 4. 24 Pixtral transformer layers
+        for attn_norm, ffn_norm, q_op, k_op, v_op, o_op, gate_op, up_op, down_op in self.layer_ops:
+            attn_norm(self._hidden)
             q_op(self._norm_buf)
             k_op(self._norm_buf)
             v_op(self._norm_buf)
@@ -337,7 +534,7 @@ class PreparedNemotronVisionEncoder:
             o_op(self._attn_out.view(cap, h))
             self._hidden.add_(self._o_buf)
 
-            _rms_norm_into(self._hidden, lw.ffn_norm, vc.norm_eps, self._norm_buf)
+            ffn_norm(self._hidden)
             gate_op(self._norm_buf)
             up_op(self._norm_buf)
             F.silu(self._gate_buf, inplace=True)
@@ -345,32 +542,46 @@ class PreparedNemotronVisionEncoder:
             down_op(self._gate_buf)
             self._hidden.add_(self._down_buf)
 
-        # MultiModalProjector: RMSNorm -> PatchMerger -> linear_1 -> GELU(exact) -> linear_2
-        _rms_norm_into(self._hidden, w.projector_norm, vc.norm_eps, self._norm_buf)
+        # 5. MultiModalProjector: RMSNorm -> PatchMerger -> linear_1 -> GELU(exact) -> linear_2
+        self.proj_norm_op(self._hidden)
         torch.matmul(self._norm_buf.view(feat_cap, m2 * h), w.patch_merger.t(), out=self._proj_in)
         self.proj_l1(self._proj_in)
         self._proj_mid.copy_(F.gelu(self._proj_mid, approximate="none"))
         self.proj_l2(self._proj_mid)
 
-        # Scatter valid merged features into vision_arena[fslot, offset : offset + valid_features]
-        valid_feats = (count // m2).long()
-        feat_live = self._feat_arange < valid_feats
-        dst_idx = (offset + self._feat_arange).clamp(0, self.arena.arena.shape[1] - 1)
-        # Update only the targeted feature slot without CPU/GPU sync
-        cur_slot_slice = self.arena.arena.index_select(0, fslot).squeeze(0)  # [F_max, H]
-        existing = cur_slot_slice.index_select(0, dst_idx)
-        updated = torch.where(feat_live[:, None], self._proj_out, existing)
-        cur_slot_slice.index_copy_(0, dst_idx, updated)
-        slot_mask = (self._slot_ids == fslot).view(-1, 1, 1)
-        self.arena.arena.copy_(torch.where(slot_mask, cur_slot_slice.unsqueeze(0), self.arena.arena))
-
-        # Write CompletionRecord (17 int64 fields matching Helios transport.rs), 100% GPU-only
-        frame = self.frame_index.long() & 1
-        row_rec = torch.where(self._rec_col_gen, io.vision_generation, self._rec_template)
-        row_rec = torch.where(self._rec_col_seq, self.submission_sequence, row_rec)
-        is_target_slot = (self._rec_slot_ids == slot).unsqueeze(1)
-        frame_rows = torch.where(is_target_slot, row_rec.unsqueeze(0), 0)
-        is_target_frame = (self._frame_ids == frame).view(2, 1, 1)
-        self.completion_records.copy_(
-            torch.where(is_target_frame, frame_rows.unsqueeze(0), self.completion_records)
+        # 6. Check output finiteness, scatter valid features directly into arena, and write CompletionRecord
+        fin_grid = (triton.cdiv(feat_cap * text_hidden, block),)
+        _vision_check_output_finite_kernel[fin_grid](
+            self._proj_out,
+            io.vision_num_patches,
+            io.vision_slot,
+            self._errors,
+            CAPACITY=cap,
+            MERGE_AREA=m2,
+            HIDDEN=text_hidden,
+            BLOCK=block,
+        )
+        _vision_scatter_kernel[(feat_cap,)](
+            self._proj_out,
+            self.arena.arena,
+            io.vision_num_patches,
+            io.vision_slot,
+            io.vision_feature_slot,
+            io.vision_feature_offset,
+            self._errors,
+            MERGE_AREA=m2,
+            HIDDEN=text_hidden,
+            FEATURE_SLOTS=feature_slots,
+            FEATURES_PER_REQ=features_per_req,
+            BLOCK=256,
+        )
+        _vision_complete_kernel[(1,)](
+            self.completion_records,
+            self.frame_index,
+            self.submission_sequence,
+            io.vision_slot,
+            io.vision_generation,
+            io.vision_num_patches,
+            self._errors,
+            MAX_ACTIVE=max_active,
         )

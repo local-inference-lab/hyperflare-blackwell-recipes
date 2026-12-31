@@ -13,13 +13,17 @@ from .config import (
     VISION_FEATURES_PER_REQUEST,
     VISION_MAX_IMAGES,
     VISION_PATCH_CAPACITIES,
-    VISION_PATCH_FEATURES,
-    VISION_PATCHES_PER_FEATURE,
 )
 from .frontend import frontend_contract
 
 
-def prepare(signatures, cfg: NemotronRetrievalConfig, *, feature_slots: int) -> dict:
+def prepare(
+    signatures,
+    cfg: NemotronRetrievalConfig,
+    *,
+    feature_slots: int,
+    vision_caps: tuple[int, ...] = VISION_PATCH_CAPACITIES,
+) -> dict:
     """Declare stateless zero-KV ModelContract with both ENCODE and VISION graphs."""
     enc_inputs = c.encode_inputs()
     enc_inputs["token_ids"] = c.binding(
@@ -33,6 +37,9 @@ def prepare(signatures, cfg: NemotronRetrievalConfig, *, feature_slots: int) -> 
     )
     enc_inputs["row_generations"] = c.binding(
         "row_generations", p.REQUEST_GENERATION, p.SUBMISSION_ROW, padding=0
+    )
+    enc_inputs["vision_feature_slots"] = c.binding(
+        "vision_feature_slots", p.IMAGE_FEATURE_SLOT, p.SUBMISSION_ROW, padding=-1
     )
 
     vision_fields = {
@@ -58,9 +65,9 @@ def prepare(signatures, cfg: NemotronRetrievalConfig, *, feature_slots: int) -> 
     vision = dict(
         features_per_request=VISION_FEATURES_PER_REQUEST,
         max_images=VISION_MAX_IMAGES,
-        patches_per_feature=VISION_PATCHES_PER_FEATURE,
-        patch_capacities=list(VISION_PATCH_CAPACITIES),
-        patch_features=VISION_PATCH_FEATURES,
+        patches_per_feature=cfg.vision.patches_per_feature,
+        patch_capacities=list(vision_caps),
+        patch_features=cfg.vision.patch_features,
         feature_slots=feature_slots,
     )
     return c.model_contract(

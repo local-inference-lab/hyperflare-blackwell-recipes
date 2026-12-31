@@ -15,7 +15,8 @@ import torch
 
 from b12x.gemm.blockscaled import pack_weight
 from b12x.quantization import swizzle_block_scale
-from ignition.preparation.persistent import persistent_copy, persistent_empty, persistent_zeros
+from ignition.preparation.persistent import persistent_empty, persistent_zeros
+from ignition.preparation.tensor_metadata import record_numeric_tensor
 
 from .config import NemotronRetrievalConfig
 
@@ -48,10 +49,20 @@ class _ShardedSafetensors:
     def has(self, name: str) -> bool:
         return name in self._weight_map
 
+    def close(self) -> None:
+        self._handles.clear()
+
+    def __enter__(self) -> _ShardedSafetensors:
+        return self
+
+    def __exit__(self, *_exc) -> None:
+        self.close()
+
 
 def _to_persistent(t: torch.Tensor, device: torch.device) -> torch.Tensor:
     out = persistent_empty(t.shape, dtype=t.dtype, device=device)
     out.copy_(t.to(device=device, non_blocking=False))
+    record_numeric_tensor(out)
     return out
 
 
@@ -72,6 +83,20 @@ def _load_linear(reader: _ShardedSafetensors, prefix: str, device: torch.device)
             raise ValueError(f"{prefix}: expected uint8 2D weight_packed, got {packed.dtype} {tuple(packed.shape)}")
         n, packed_k = packed.shape
         logical_k = packed_k * 2
+        if logical_k <= 0 or logical_k % 16 != 0:
+            raise ValueError(f"{prefix}: NVFP4 logical_k={logical_k} must be a positive multiple of 16")
+        if scale.ndim != 2 or tuple(scale.shape) != (n, logical_k // 16):
+            raise ValueError(
+                f"{prefix}: expected NVFP4 weight_scale shape {(n, logical_k // 16)}, got {tuple(scale.shape)}"
+            )
+        w_gs_val = float(w_gs.item())
+        in_gs_val = float(in_gs.item())
+        if not (w_gs_val > 0.0 and torch.isfinite(w_gs).item()):
+            raise ValueError(f"{prefix}: invalid NVFP4 weight_global_scale={w_gs_val}")
+        if not (in_gs_val > 0.0 and torch.isfinite(in_gs).item()):
+            raise ValueError(f"{prefix}: invalid NVFP4 input_global_scale={in_gs_val}")
+        if not bool(torch.isfinite(scale.to(torch.float32)).all().item()):
+            raise ValueError(f"{prefix}: non-finite NVFP4 weight_scale")
         stored_k = ((logical_k + 127) // 128) * 128
 
         values = persistent_zeros((n, stored_k // 2), dtype=torch.uint8, device=device)
@@ -102,7 +127,15 @@ def _load_linear(reader: _ShardedSafetensors, prefix: str, device: torch.device)
     raw_w = reader.get(f"{prefix}.weight")
     if reader.has(f"{prefix}.weight_scale") and raw_w.dtype == torch.float8_e4m3fn:
         raw_s = reader.get(f"{prefix}.weight_scale")
+        if raw_w.ndim != 2:
+            raise ValueError(f"{prefix}: expected 2D MXFP8 weight, got {tuple(raw_w.shape)}")
         n, logical_k = raw_w.shape
+        if logical_k <= 0 or logical_k % 32 != 0:
+            raise ValueError(f"{prefix}: MXFP8 logical_k={logical_k} must be a positive multiple of 32")
+        if raw_s.ndim != 2 or tuple(raw_s.shape) != (n, logical_k // 32):
+            raise ValueError(
+                f"{prefix}: expected MXFP8 weight_scale shape {(n, logical_k // 32)}, got {tuple(raw_s.shape)}"
+            )
         stored_k = ((logical_k + 127) // 128) * 128
         values = persistent_zeros((n, stored_k), dtype=torch.float8_e4m3fn, device=device)
         values[:, :logical_k].copy_(raw_w.to(device=device, non_blocking=False))
@@ -171,7 +204,15 @@ def load_weights(
     cfg: NemotronRetrievalConfig,
     device: torch.device,
 ) -> NemotronRetrievalWeights:
-    reader = _ShardedSafetensors(snapshot)
+    with _ShardedSafetensors(snapshot) as reader:
+        return _load_weights_from_reader(reader, cfg, device)
+
+
+def _load_weights_from_reader(
+    reader: _ShardedSafetensors,
+    cfg: NemotronRetrievalConfig,
+    device: torch.device,
+) -> NemotronRetrievalWeights:
     p = cfg.weight_prefix
 
     # --- Vision tower (Pixtral 24L + MultiModalProjector) ---

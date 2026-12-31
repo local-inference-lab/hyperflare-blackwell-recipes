@@ -11,7 +11,7 @@ from pathlib import Path
 from typing import Literal
 
 MAX_BATCH = 8
-MAX_SEQ_LEN = 32768
+MAX_SEQ_LEN = 16384
 PAD_TOKEN_ID = 11
 IMAGE_TOKEN_ID = 10
 IMAGE_BREAK_TOKEN_ID = 12
@@ -65,6 +65,11 @@ class NemotronVisionConfig:
     @property
     def max_patches_per_side(self) -> int:
         return self.max_image_size // self.patch_size
+
+    @property
+    def max_image_span_tokens(self) -> int:
+        merged_side = self.max_patches_per_side // self.spatial_merge_size
+        return merged_side * (merged_side + 1)
 
 
 @dataclass(frozen=True)
@@ -120,12 +125,22 @@ class NemotronRetrievalConfig:
 
         # Detect whether safetensors keys start with "model." (Rerank) or not (Embed).
         idx_path = snapshot / "model.safetensors.index.json"
+        st_path = snapshot / "model.safetensors"
         weight_prefix = "model." if is_rerank else ""
         if idx_path.is_file():
             wm = json.loads(idx_path.read_text(encoding="utf-8")).get("weight_map", {})
             if any(k.startswith("model.language_model.") for k in wm):
                 weight_prefix = "model."
             elif any(k.startswith("language_model.") for k in wm):
+                weight_prefix = ""
+        elif st_path.is_file():
+            from safetensors import safe_open
+
+            with safe_open(str(st_path), framework="pt", device="cpu") as f:
+                keys = list(f.keys())
+            if any(k.startswith("model.language_model.") for k in keys):
+                weight_prefix = "model."
+            elif any(k.startswith("language_model.") for k in keys):
                 weight_prefix = ""
 
         hidden_size = int(tc["hidden_size"])

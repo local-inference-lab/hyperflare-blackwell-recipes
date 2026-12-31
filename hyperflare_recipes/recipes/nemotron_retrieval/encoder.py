@@ -6,17 +6,18 @@
 from __future__ import annotations
 
 from dataclasses import dataclass
-import math
 
 import torch
 import torch.nn.functional as F
 
 from hyperflare_recipes.components.linear import prepare_projection
+from hyperflare_recipes.components.rms_norm import PreparedRMSNorm
 from hyperflare_recipes.components.varlen_attention import PreparedVarlenAttention
 from ignition.preparation.persistent import persistent_empty
+from ignition.preparation.tensor_metadata import record_numeric_tensor
 
 from .config import NemotronRetrievalConfig
-from .vision import VisionFeatureArena, _apply_rotary_inplace, _rms_norm_into
+from .vision import VisionFeatureArena, _apply_rotary_inplace
 from .weights import NemotronRetrievalWeights
 
 
@@ -60,8 +61,10 @@ def _build_ministral3_rope_and_scale(
     sin_cpu = (emb.sin() * attn_factor).to(torch.bfloat16).contiguous()
     cos = persistent_empty(cos_cpu.shape, dtype=cos_cpu.dtype, device=device)
     cos.copy_(cos_cpu)
+    record_numeric_tensor(cos)
     sin = persistent_empty(sin_cpu.shape, dtype=sin_cpu.dtype, device=device)
     sin.copy_(sin_cpu)
+    record_numeric_tensor(sin)
 
     # get_llama_4_attn_scale(pos, beta=0.1, orig_max=16384) = 1 + beta * log(1 + floor(pos / orig_max))
     if cfg.llama_4_scaling_beta != 0.0 and cfg.rope_original_max_pos > 0:
@@ -73,6 +76,7 @@ def _build_ministral3_rope_and_scale(
     q_scale_cpu = q_scale.to(torch.bfloat16).contiguous()
     q_scale_t = persistent_empty(q_scale_cpu.shape, dtype=q_scale_cpu.dtype, device=device)
     q_scale_t.copy_(q_scale_cpu)
+    record_numeric_tensor(q_scale_t)
     return cos, sin, q_scale_t
 
 
@@ -84,6 +88,7 @@ class EncodeIOBuffers:
     position_ids: torch.Tensor  # [MAX_PACKED_TOKENS] int32
     query_lengths: torch.Tensor  # [MAX_BATCH] int32
     row_generations: torch.Tensor  # [MAX_BATCH] int64
+    vision_feature_slots: torch.Tensor  # [MAX_BATCH] int32 (-1 for text-only rows)
     live_rows: torch.Tensor  # [1] int32
     frame_index: torch.Tensor  # [1] int32
     submission_sequence: torch.Tensor  # [1] int64
@@ -139,7 +144,6 @@ class PreparedNemotronTextEncoder:
         self._down_buf = torch.empty((max_tokens, h), dtype=torch.bfloat16, device=device)
         self._cu_seqlens = torch.zeros((max_batch + 1,), dtype=torch.int32, device=device)
         self._frame_ids = torch.arange(2, device=device, dtype=torch.long)
-        self._rec_row_arange = torch.arange(io.completion_records.shape[1], device=device, dtype=torch.int32)
         self._rec_template = torch.tensor(
             [0, 0, 0, 0, -1, 2, 0, 0, 0, 0, 0, 0, -1, -1, 0, 1, -1],
             dtype=torch.int64,
@@ -148,10 +152,13 @@ class PreparedNemotronTextEncoder:
         self._col_gen = torch.tensor([i == 0 for i in range(17)], dtype=torch.bool, device=device)
         self._col_seq = torch.tensor([i == 1 for i in range(17)], dtype=torch.bool, device=device)
         self._col_cons = torch.tensor([i == 2 for i in range(17)], dtype=torch.bool, device=device)
+        for const_t in (self._frame_ids, self._rec_template, self._col_gen, self._col_seq, self._col_cons):
+            record_numeric_tensor(const_t)
 
         self._bucket_ops: dict[tuple[int, int, int], tuple] = {}
         for token_cap, batch_cap, seq_cap in buckets:
             t_cap = min(seq_cap, token_cap, cfg.max_seq_len)
+            hidden_s = self._hidden_buf[:token_cap]
             norm_s = self._norm_buf[:token_cap]
             q_s = self._q_buf[:token_cap]
             k_s = self._k_buf[:token_cap]
@@ -178,6 +185,12 @@ class PreparedNemotronTextEncoder:
             layer_ops = []
             for idx, lw in enumerate(weights.layers):
                 prefix = f"enc_p{token_cap}_b{batch_cap}.l{idx}"
+                in_norm = PreparedRMSNorm(
+                    hidden_s, lw.input_layernorm, norm_s, eps=cfg.rms_norm_eps, session=session, name=f"{prefix}.inorm"
+                )
+                post_norm = PreparedRMSNorm(
+                    hidden_s, lw.post_attention_layernorm, norm_s, eps=cfg.rms_norm_eps, session=session, name=f"{prefix}.pnorm"
+                )
                 q_op = prepare_projection(norm_s, lw.q_proj, q_s, session=session, name=f"{prefix}.q", workspace=workspace)
                 k_op = prepare_projection(norm_s, lw.k_proj, k_s, session=session, name=f"{prefix}.k", workspace=workspace)
                 v_op = prepare_projection(norm_s, lw.v_proj, v_s, session=session, name=f"{prefix}.v", workspace=workspace)
@@ -185,9 +198,12 @@ class PreparedNemotronTextEncoder:
                 gate_op = prepare_projection(norm_s, lw.gate_proj, gate_s, session=session, name=f"{prefix}.gate", workspace=workspace)
                 up_op = prepare_projection(norm_s, lw.up_proj, up_s, session=session, name=f"{prefix}.up", workspace=workspace)
                 down_op = prepare_projection(gate_s, lw.down_proj, down_s, session=session, name=f"{prefix}.down", workspace=workspace)
-                layer_ops.append((q_op, k_op, v_op, o_op, gate_op, up_op, down_op))
+                layer_ops.append((in_norm, post_norm, q_op, k_op, v_op, o_op, gate_op, up_op, down_op))
 
-            self._bucket_ops[(token_cap, batch_cap, t_cap)] = (attn_op, layer_ops)
+            final_norm = PreparedRMSNorm(
+                hidden_s, weights.norm, norm_s, eps=cfg.rms_norm_eps, session=session, name=f"enc_p{token_cap}_b{batch_cap}.fnorm"
+            )
+            self._bucket_ops[(token_cap, batch_cap, t_cap)] = (attn_op, layer_ops, final_norm)
 
     def forward_bucket(self, token_cap: int, batch_cap: int, seq_cap: int) -> None:
         cfg = self.cfg
@@ -198,7 +214,7 @@ class PreparedNemotronTextEncoder:
         hd = cfg.head_dim
         h = cfg.hidden_size
 
-        attn_op, layer_ops = self._bucket_ops[(token_cap, batch_cap, seq_cap)]
+        attn_op, layer_ops, final_norm = self._bucket_ops[(token_cap, batch_cap, seq_cap)]
 
         # 1. Build cu_seqlens[0..batch_cap+1] from live_rows and query_lengths
         row_idx = torch.arange(batch_cap, device=self.device, dtype=torch.int32)
@@ -216,7 +232,6 @@ class PreparedNemotronTextEncoder:
 
         # Map each packed token index to its row index [0..batch_cap-1]
         tok_pos_global = torch.arange(token_cap, device=self.device, dtype=torch.int32)
-        # token belongs to row r iff cu[r] <= t < cu[r+1]
         row_of_tok = (tok_pos_global[:, None] >= cu[1:][None, :]).sum(dim=1).clamp(0, batch_cap - 1)
         tok_live = tok_pos_global < total_live
 
@@ -229,8 +244,15 @@ class PreparedNemotronTextEncoder:
         local_img_idx = (img_cumsum - 1 - row_img_base[row_of_tok]).clamp(
             0, self.vision_arena.arena.shape[1] - 1
         ).long()
-        vis_feats = self.vision_arena.arena[row_of_tok.long(), local_img_idx]
-        hidden.copy_(torch.where(is_img[:, None], vis_feats, hidden))
+
+        # Gather per-row vision feature slot bound via ValueSource::IMAGE_FEATURE_SLOT
+        feature_slots = self.vision_arena.arena.shape[0]
+        row_fslot = io.vision_feature_slots[:batch_cap].long()
+        tok_fslot = row_fslot[row_of_tok]
+        fslot_valid = (tok_fslot >= 0) & (tok_fslot < feature_slots)
+        safe_fslot = tok_fslot.clamp(0, feature_slots - 1)
+        vis_feats = self.vision_arena.arena[safe_fslot, local_img_idx]
+        hidden.copy_(torch.where((is_img & fslot_valid)[:, None], vis_feats, hidden))
 
         # 3. RoPE cos/sin and llama4 query scale lookup from prompt_positions
         pos = io.position_ids[:token_cap].long().clamp(0, self.rope_cos.shape[0] - 1)
@@ -249,8 +271,8 @@ class PreparedNemotronTextEncoder:
         down_s = self._down_buf[:token_cap]
 
         # 4. Bidirectional Ministral 3 transformer layers (in-place to minimize CUDA graph pool)
-        for lw, (q_op, k_op, v_op, o_op, gate_op, up_op, down_op) in zip(w.layers, layer_ops, strict=True):
-            _rms_norm_into(hidden, lw.input_layernorm, cfg.rms_norm_eps, norm_s)
+        for in_norm, post_norm, q_op, k_op, v_op, o_op, gate_op, up_op, down_op in layer_ops:
+            in_norm(hidden)
             q_op(norm_s)
             k_op(norm_s)
             v_op(norm_s)
@@ -262,7 +284,7 @@ class PreparedNemotronTextEncoder:
             o_op(attn_s.view(token_cap, nh * hd))
             hidden.add_(o_s)
 
-            _rms_norm_into(hidden, lw.post_attention_layernorm, cfg.rms_norm_eps, norm_s)
+            post_norm(hidden)
             gate_op(norm_s)
             up_op(norm_s)
             F.silu(gate_s, inplace=True)
@@ -271,7 +293,7 @@ class PreparedNemotronTextEncoder:
             hidden.add_(down_s)
 
         # 5. Final RMSNorm into norm_s
-        _rms_norm_into(hidden, w.norm, cfg.rms_norm_eps, norm_s)
+        final_norm(hidden)
 
         # 6. Mean pooling per row in FP32
         hidden_f32 = torch.where(tok_live[:, None], norm_s.float(), 0.0)
