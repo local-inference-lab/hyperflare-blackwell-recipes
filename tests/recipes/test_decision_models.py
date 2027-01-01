@@ -712,7 +712,9 @@ def test_ministral_yarn_llama4_scale_and_readout_parity() -> None:
     assert torch.all(records[0] == 77)  # frame 0 untouched
     assert records[1, 0, 0].item() == 101 and records[1, 0, 2].item() == 5 and records[1, 0, 5].item() == 2
     assert records[1, 1, 0].item() == 102 and records[1, 1, 2].item() == 7 and records[1, 1, 5].item() == 2
-    assert torch.all(records[1, 2:] == 0)
+    idle_expected = [0, 0, 0, 0, -1, 0, 0, 0, 0, 0, 0, 0, -1, 0, 0, 0, -1]
+    assert records[1, 2].tolist() == idle_expected
+    assert records[1, 3].tolist() == idle_expected
 
 
 def test_qwen35_zero_centered_norm_and_partial_rotary_gate_unpack() -> None:

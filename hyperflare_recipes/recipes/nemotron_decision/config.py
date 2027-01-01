@@ -31,8 +31,9 @@ MXFP8_DEVICE_BYTES = 8_957_501_440
 NVFP4_REPOSITORY = "nvidia/NVIDIA-Nemotron-3.5-Decision-8B-NVFP4"
 NVFP4_REVISION = "0fd7092f83574b762c23aef162fe79b1c651b368"
 NVFP4_STORED_BYTES = 7_090_089_840
-# Stored safetensors minus unused 130,816 lm_head rows plus b12x scale metadata padding (~6.15 GiB).
-NVFP4_DEVICE_BYTES = 6_600_000_000
+# Exact resident GPU tensor payload across exported weights/{layer-000..033,misc}.safetensors
+# (ModelOpt NVFP4 MLP + FP8 E4M3 q/o_proj + BF16 k/v_proj/embed/norms + 256-row FP32 readout).
+NVFP4_DEVICE_BYTES = 6_073_824_904
 
 HIDDEN_SIZE = 4096
 INTERMEDIATE_SIZE = 14336

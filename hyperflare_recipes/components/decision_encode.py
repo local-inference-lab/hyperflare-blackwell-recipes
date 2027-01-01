@@ -250,7 +250,7 @@ def publish_encode_completion(
     seq = torch.where(active, submission_sequence.reshape(1).to(torch.int64), 0)
     consumed = torch.where(active, query_lengths[:request_slots].to(torch.int64), 0)
     zeros = torch.zeros_like(gen)
-    neg_one = torch.where(active, -1, 0)
+    neg_one = torch.full_like(gen, -1)
     status = torch.where(active, STATUS_COMPLETED, 0)
     ver_width = torch.where(active, 1, 0)
 
