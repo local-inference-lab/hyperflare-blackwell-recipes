@@ -355,3 +355,99 @@ def gemma4_image_spec(snapshot) -> ImageProcessorSpec:
         default_preprocessor="processor_config.json",
         extract=_extract,
     )
+
+
+MINICPMO_IMAGE_TOKEN_ID = 248_077
+_MINICPMO_TOKEN_SPECS = (
+    ("image_token", "unk", 248_077),
+    ("image_start_token", "im_start", 248_078),
+    ("image_end_token", "im_end", 248_079),
+    ("slice_start_token", "slice_start", 248_088),
+    ("slice_end_token", "slice_end", 248_089),
+    ("image_id_start_token", "im_id_start", 248_090),
+    ("image_id_end_token", "im_id_end", 248_091),
+)
+
+
+def minicpmo_image_spec(snapshot) -> ImageProcessorSpec:
+    """Build a recipe-owned MiniCPM-o 5.5 sliced-canvas ImageProcessorSpec anchored to ``snapshot``."""
+    from tokenizers import Tokenizer
+
+    snapshot = Path(snapshot)
+
+    def _extract(image, model):
+        tokenizer = Tokenizer.from_file(str(snapshot / "tokenizer.json"))
+        use_image_id = bool(image.get("use_image_id", model.get("use_image_id", True)))
+        resolved_tokens: dict[str, str] = {}
+        for field, key, expected_id in _MINICPMO_TOKEN_SPECS:
+            is_id_delim = field in ("image_id_start_token", "image_id_end_token")
+            if is_id_delim and not use_image_id:
+                resolved_tokens[field] = ""
+                continue
+            tok = image.get(key)
+            if not isinstance(tok, str) or not tok:
+                raise ValueError(f"missing MiniCPM-o preprocessor token {key!r}")
+            token_id = tokenizer.token_to_id(tok)
+            if token_id is None or tokenizer.encode(tok, add_special_tokens=False).ids != [token_id]:
+                raise ValueError(f"MiniCPM-o {field} ({tok!r}) must encode as a single vocabulary token")
+            if token_id != expected_id:
+                raise ValueError(
+                    f"MiniCPM-o {field} token ID {token_id} does not match contract token ID {expected_id}"
+                )
+            resolved_tokens[field] = tok
+
+        downsample_mode = image.get("downsample_mode", model.get("downsample_mode", "16x"))
+        if downsample_mode != "16x":
+            raise ValueError(f"MiniCPM-o vision preparation requires downsample_mode='16x', got {downsample_mode!r}")
+        patch_size = int(image["patch_size"])
+        vision_cfg = model["vision_config"]
+        image_size = int(vision_cfg["image_size"])
+        if image_size <= 0 or image_size % patch_size != 0:
+            raise ValueError(
+                f"MiniCPM-o vision_config.image_size ({image_size}) must be divisible by patch_size ({patch_size})"
+            )
+        return {
+            "patch_size": patch_size,
+            "spatial_merge_size": 4,
+            "scale_resolution": int(image["scale_resolution"]),
+            "max_slice_nums": int(image["max_slice_nums"]),
+            "position_grid_size": image_size // patch_size,
+            "image_mean": [float(v) for v in image["norm_mean"]],
+            "image_std": [float(v) for v in image["norm_std"]],
+            "placeholder_text": "<image>./</image>",
+            **resolved_tokens,
+        }
+
+    return ImageProcessorSpec(
+        profile="sliced_canvas",
+        label="MiniCPM-o sliced canvas",
+        image_processor_fields={
+            "processor_class": "MiniCPMOProcessor",
+            "image_processor_type": "MiniCPMVImageProcessor",
+            "patch_size": 14,
+            "scale_resolution": 448,
+            "max_slice_nums": 9,
+            "slice_mode": True,
+            "downsample_mode": "16x",
+            "norm_mean": [0.5, 0.5, 0.5],
+            "norm_std": [0.5, 0.5, 0.5],
+        },
+        model_fields={
+            "model_type": "minicpmo",
+            "mrope_mode": "canvas",
+            "drop_vision_last_layer": False,
+        },
+        vision_fields={
+            "model_type": "minicpmv4_7_vision",
+            "patch_size": 14,
+            "image_size": 980,
+            "hidden_size": 1152,
+            "intermediate_size": 4304,
+            "num_attention_heads": 16,
+            "num_hidden_layers": 27,
+            "num_channels": 3,
+            "insert_layer_id": 6,
+            "window_kernel_size": [2, 2],
+        },
+        extract=_extract,
+    )

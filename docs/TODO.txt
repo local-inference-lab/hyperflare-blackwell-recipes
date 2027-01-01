@@ -1688,3 +1688,25 @@ PreparedIsoIndexSelector component (`hyperflare_recipes/components/isoindex_inde
     `--force-moe-decode-a16`). Close once compiled replay, live `flare run`
     serving parity for both default W4A16 and `--force-moe-decode-a16`, and
     SM103 default W4A16 verification pass.
+
+[ ] Qualify `minicpmo` (`openbmb/MiniCPM-o-5_5`, `hyperflare_recipes/recipes/minicpmo/`)
+    across `SM103` and `SM121` hardware (`ignition export` and live `flare run`),
+    multi-GPU tensor parallelism (`TP>1`), and opt-in `--kv-cache-dtype bf16`,
+    `--packed-prefill`, and `--prompt-logprobs` full-checkpoint exports, and add
+    `minicpmo/assets/chat_template.patch.json` to `tests/frontend/prepare_templates.py`
+    in `NVIDIA/hyperflare-inference` so the offline template-patch CI `--deselect`
+    in `.github/workflows/python-cpu.yml` can be removed. Single-GPU `SM120` TP1
+    BF16 and `--online-mxfp8 --expert-quantization nvfp4` omni exports and live
+    serving are qualified (`docs/models/minicpmo.md`).
+
+[ ] Qualify `minicpm5_moe` (`openbmb/MiniCPM5-15B-A2.5B`,
+    `hyperflare_recipes/recipes/minicpm5_moe/`) across `SM103` and `SM121`
+    hardware (`ignition export` and live `flare run`), multi-GPU tensor
+    parallelism (`TP>1`), and opt-in `--kv-cache-dtype bf16`, `--packed-prefill`,
+    and `--prompt-logprobs` full-checkpoint exports, and add
+    `minicpm5_moe/assets/chat_template.patch.json` to
+    `tests/frontend/prepare_templates.py` in `NVIDIA/hyperflare-inference` so the
+    offline template-patch CI `--deselect` in `.github/workflows/python-cpu.yml`
+    can be removed. Single-GPU `SM120` TP1 BF16 and `--online-mxfp8
+    --expert-quantization nvfp4` exports and live serving are qualified
+    (`docs/models/minicpm5_moe.md`).
