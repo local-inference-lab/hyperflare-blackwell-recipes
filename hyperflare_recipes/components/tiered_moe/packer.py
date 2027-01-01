@@ -820,7 +820,7 @@ def resolve_predictor_weights(
       demand-only (``none``) multi-GPU runs retain knapsack hot-expert placement without
       loading ShadowRecur predictor tensors onto the GPU.
     - When ``predictor_weights`` is omitted, ``include_default_knapsack`` is false, and
-      ``predictor_mode`` is ``"direct"`` or ``"none"``, returns ``None`` without network access.
+      ``predictor_mode`` is ``"direct"``, ``"direct-one"`` or ``"none"``, returns ``None`` without network access.
     """
     if predictor_weights is not None:
         spec_str = str(predictor_weights)
@@ -1105,7 +1105,7 @@ class TieredMoeConfig:
     intermediate_size: int
     top_k: int
     extents_dir: Path
-    predictor_mode: str = "none"  # "learned", "direct", or "none"
+    predictor_mode: str = "none"
     predictor_weights_path: Path | None = None
     s_active_decode: int = 96
     s_active_prefill: int = 128
@@ -1126,10 +1126,13 @@ class TieredMoeConfig:
     model_tag: str = ""
     checkpoint_key: str | None = None
     include_mtp: bool = False
+    share_expert_slots: bool = False
 
     def __post_init__(self) -> None:
-        if self.predictor_mode not in ("learned", "direct", "none"):
+        if self.predictor_mode not in ("learned", "direct", "direct-one", "none"):
             raise ValueError(f"unsupported predictor_mode {self.predictor_mode!r}")
+        if self.predictor_mode == "direct-one" and not 0 < self.top_k < self.num_experts:
+            raise ValueError("direct-one requires a top-k boundary inside the expert set")
         if self.predictor_mode == "learned" and self.predictor_weights_path is None:
             raise ValueError("predictor_mode='learned' requires predictor_weights_path")
         if self.router_score_mode is None:
@@ -1153,6 +1156,11 @@ class TieredMoeConfig:
             raise ValueError("staging capacities must be positive")
         if self.s_active_max > 256:
             raise ValueError("staging capacity must not exceed 256")
+        if self.s_active_max + self.early_slots > 256:
+            raise ValueError("early copies with shared slots need a staging capacity of at most 254")
+        if self.early_slots and self.include_mtp:
+            # Every round has to pass the last layer, where outstanding early copies are drained.
+            raise ValueError("early copies with shared slots do not support an offloaded draft layer")
         if self.max_decode_tokens <= 0:
             raise ValueError("max_decode_tokens must be positive")
 
@@ -1164,6 +1172,20 @@ class TieredMoeConfig:
     @property
     def s_active_max(self) -> int:
         return max(self.s_active_decode, self.s_active_prefill)
+
+    @property
+    def early_slots(self) -> int:
+        """Temporary slots kept free for early copies: one for the running layer, one for the next."""
+        return 2 if self.share_expert_slots and self.predictor_mode == "direct-one" else 0
+
+    @property
+    def startup_slots(self) -> tuple[int, int]:
+        """Temporary slots to ask for at startup, and the fewest with which resident slots may be shared.
+
+        Early copies use the last temporary slots. They count towards both numbers, so a pool that cannot
+        hold a full step and the early copies keeps per-layer slots.
+        """
+        return max(self.s_active_max, self.top_k * 8) + self.early_slots, self.s_active_max + self.early_slots
 
 
 @dataclass(frozen=True)

@@ -651,7 +651,7 @@ class TieredMoeOffloadParameters(ParameterGroup):
         "auto",
         flag="--offload-predictor",
         metavar="MODE",
-        choices=("auto", "learned", "direct", "none"),
+        choices=("auto", "learned", "direct", "direct-one", "none"),
         manifest_key="offload_predictor",
         dict_key="offload_predictor",
         scope=ParameterScope.DEPLOYMENT,
@@ -659,7 +659,8 @@ class TieredMoeOffloadParameters(ParameterGroup):
         help="lookahead predictor for tiered MoE offload: auto (use recipe default — learned predictor on TP=1 "
              "when published or provided, or demand-only with published knapsack placement on multi-GPU TrellisMX "
              "recipes that opt in via default_multi_gpu_predictor='none'), learned (ShadowRecurDepthAttn + "
-             "Embed-Reshaper), direct (zero-parameter router projection), or none (demand-only, no network fetch "
+             "Embed-Reshaper), direct (zero-parameter router projection), direct-one (prefetch at most one "
+             "expert into a spare slot for the following layer), or none (demand-only, no network fetch "
              "unless --offload-predictor-weights is passed)",
     )
     predictor_weights: str | None = param(
@@ -696,6 +697,20 @@ class TieredMoeOffloadParameters(ParameterGroup):
         help="maximum simultaneously active requests for tiered MoE offload (-pool) deployments "
              "(single integer N or per-TP schedule TP:N,... for unified --tp export; default: 4)",
     )
+    share_expert_slots: bool = param(
+        False,
+        flag="--offload-share-expert-slots",
+        manifest_key="offload_share_expert_slots",
+        dict_key="offload_share_expert_slots",
+        scope=ParameterScope.DEPLOYMENT,
+        default_label="disabled",
+        help="with --enable-offload on single-extent TrellisMX experts: let resident expert slots of equal size "
+             "move between layers, ranked by the rounds that used them, halving in weight every 32 rounds, and "
+             "keep experts copied by rounds of at most 64 rows; one GPU only; turns off lookahead copies except "
+             "those of --offload-predictor direct-one; "
+             "per-layer slots stay in use when host RAM cannot hold every expert or temporary slots are "
+             "fewer than the experts one step can use",
+    )
     offloaded_expert_bytes: int = 0
     default_predictor_model: str | None = None
     default_multi_gpu_predictor: str | None = None
@@ -706,6 +721,7 @@ class TieredMoeOffloadParameters(ParameterGroup):
     unified_offload_child: bool = False
     unified_offload_max_concurrency: int | None = None
     SUPPORTED_GPU_CAPABILITIES: ClassVar[tuple[tuple[int, int], ...]] = ((12, 0), (12, 1))
+    SUPPORTS_SHARED_EXPERT_SLOTS: ClassVar[bool] = False
 
     @property
     def _has_user_extents_dir(self) -> bool:
@@ -901,11 +917,18 @@ class TieredMoeOffloadParameters(ParameterGroup):
                 )
             if self.offload_max_concurrency is not None:
                 raise UsageError("--offload-max-concurrency requires --enable-offload")
+            if self.share_expert_slots:
+                raise UsageError("--offload-share-expert-slots requires --enable-offload")
             if self.extents_dir is not None and any(
                 gpu.capability not in self.SUPPORTED_GPU_CAPABILITIES for gpu in context.gpus
             ):
                 raise UsageError("--offload-extents-dir requires SM120/SM121 packed FP4 experts")
             return
+        if self.share_expert_slots:
+            if not self.SUPPORTS_SHARED_EXPERT_SLOTS:
+                raise UsageError("--offload-share-expert-slots requires a recipe with single-extent TrellisMX experts")
+            if any(size > 1 for size in (context.world_size or 1, *(getattr(context, "tp_sizes", None) or ()))):
+                raise UsageError("--offload-share-expert-slots supports one GPU")
         root = context.root
         if self.offload_max_concurrency is not None:
             from ignition.parameters import parse_tp_int_schedule, validate_tp_int_schedule

@@ -62,7 +62,8 @@ PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
         py::arg("device_pool") = c10::nullopt,
         py::arg("unpack_scratch") = c10::nullopt,
         py::arg("atoms_per_expert") = 0, py::arg("hidden_size") = 0, py::arg("canonicalize_ram") = 0,
-        py::arg("comp_slot_expected") = c10::nullopt);
+        py::arg("comp_slot_expected") = c10::nullopt,
+        py::arg("share_expert_slots") = 0);
 
     m.def(
         "tiered_moe_demand_and_remap", &tiered_moe::tiered_moe_demand_and_remap,
@@ -96,7 +97,23 @@ PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
         py::arg("expert_rate_all") = c10::nullopt,
         py::arg("rate_bytes") = c10::nullopt,
         py::arg("num_rates") = 1,
-        py::arg("direct_p8_mode") = 0);
+        py::arg("direct_p8_mode") = 0,
+        py::arg("early_state") = c10::nullopt);
+
+    m.def(
+        "tiered_moe_early_keep", &tiered_moe::tiered_moe_early_keep,
+        py::arg("dir_meta"), py::arg("device_pool"), py::arg("early_state"),
+        py::arg("vram_slot_byte_off"), py::arg("layer"), py::arg("num_experts"));
+
+    m.def(
+        "tiered_moe_early_publish", &tiered_moe::tiered_moe_early_publish,
+        py::arg("control"), py::arg("dev_comp"), py::arg("dir_meta"),
+        py::arg("vram_slot"), py::arg("ram_slot"),
+        py::arg("vram_owner"), py::arg("vram_pin_step"),
+        py::arg("vram_slot_comp"), py::arg("vram_slot_cookie"),
+        py::arg("ram_owner"), py::arg("ram_slot_comp"), py::arg("ram_slot_cookie"),
+        py::arg("vram_slot_n_cmds"), py::arg("ram_slot_n_cmds"), py::arg("comp_slot_expected"),
+        py::arg("early_state"), py::arg("layer"), py::arg("num_experts"), py::arg("drain"));
 
     m.def(
         "tiered_moe_demand_and_wait", &tiered_moe::tiered_moe_demand_and_wait,
@@ -155,7 +172,9 @@ PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
         py::arg("expert_rate_all") = c10::nullopt,
         py::arg("rate_bytes") = c10::nullopt,
         py::arg("num_rates") = 1,
-        py::arg("tok_surv") = c10::nullopt);
+        py::arg("tok_surv") = c10::nullopt,
+        py::arg("one_expert_top_k") = 0,
+        py::arg("early_state") = c10::nullopt);
 
     m.def(
         "tiered_moe_set_tok_surv", &tiered_moe::tiered_moe_set_tok_surv,

@@ -1484,6 +1484,122 @@ def test_tiered_moe_cuda_fork_persists_num_valid_across_main_stream_overwrite(ke
         control.close()
 
 
+@pytest.mark.parametrize("rows,packed,full_host", [(9, False, True), (15, True, True), (16, False, True), (16, True, False)])
+def test_direct_one_prefetch_replays_live_rows_without_evicting(kernel_mod, kernel_cache_dir, rows, packed, full_host):
+    """Only the final live row predicts the host expert. Padding predicts a different expert."""
+    from cuda.bindings import driver as cuda
+
+    from hyperflare_recipes.components.tiered_moe.ops import _op_fork_direct_prefetch, _op_join_predict
+    from hyperflare_recipes.components.tiered_moe.packer import quantize_rowwise_int8_packed
+    from hyperflare_recipes.components.tiered_moe.runtime import _create_dedicated_stream
+
+    device = torch.device("cuda:0")
+    L, E, H, slab, slots = 2, 64, 64, 4096, 16
+    target, padding = 22, 21
+    disk = torch.arange(L * E, dtype=torch.uint8).unsqueeze(1).expand(-1, slab).contiguous()
+    control, pool, status, shares, priority, state, active = _alloc_harness(
+        device=device, L=L, E=E, slab_bytes=slab, vram_slots=slots + 32, s_active=slots,
+        ring_capacity=128, completion_slots=512,
+    )
+    worker = _HostTransferWorker(
+        control=control, device_pool=pool, device_completions=state[1], disk_slabs=disk,
+        host_pool_bytes=(L * E if full_host else E) * slab,
+        ring_capacity=128, completion_slots=512, use_device_completions=True,
+    )
+    aux, raw = _create_dedicated_stream(device)
+    graph = torch.cuda.CUDAGraph()
+    worker.start()
+    try:
+        kernel_mod.tiered_moe_init(
+            *state[:3], shares, priority, *state[3:], status, L, E, slab, L * E, L * E, slots, slots,
+        )
+        torch.cuda.synchronize()
+        assert status.item() == 0
+        meta = state[2]
+        base, count, step = meta[5:8].tolist()
+        assert count == slots
+        idx = E + target
+        assert state[3][idx].item() < 0 and state[4][idx].item() >= 0
+        resident = state[3].clone()
+        owners = state[13][:base].clone()
+        state_reads = [*state[:2], *state[3:]]
+        source = torch.zeros((16, H), dtype=torch.bfloat16, device=device)
+        source[:rows - 1, 0] = 1
+        source[rows - 1, 1] = 1
+        source[rows:, 2] = 1
+        router = torch.full((E, H), -8.0, dtype=torch.bfloat16, device=device)
+        router[0, :] = 8
+        router[1, 0] = router[target, 1] = router[padding, 2] = 8
+        if packed:
+            router = quantize_rowwise_int8_packed(router)
+        local_ids = torch.zeros((16, 2), dtype=torch.int32, device=device)
+        weights = torch.ones_like(local_ids, dtype=torch.float32)
+        valid = torch.zeros((1,), dtype=torch.int32, device=device)
+        feat = torch.zeros((1,), dtype=torch.bfloat16, device=device)
+        logits = torch.full((16 * E,), -99.0, device=device)
+        pred = [logits, torch.zeros_like(feat), torch.zeros_like(feat), torch.zeros_like(valid)]
+        start = len(worker.commands_seen)
+
+        def forecast():
+            _op_fork_direct_prefetch(
+                meta, state_reads, feat, pred, source, valid, local_ids,
+                router, None, None, None, 1, 1, 0, 0, 8, 2, 48, aux, str(kernel_cache_dir),
+            )
+            _op_join_predict(meta, feat, source, local_ids, weights, valid, source, aux)
+
+        forecast()
+        torch.cuda.synchronize()
+        with torch.cuda.graph(graph):
+            forecast()
+        graph.replay()
+        torch.cuda.synchronize()
+        assert (logits == -99).all()
+        assert len(worker.commands_seen) == start
+
+        # No spare destination. Every slot is pinned by the active demand.
+        valid.fill_(rows)
+        state[15][base:].fill_(step)
+        graph.replay()
+        torch.cuda.synchronize()
+        worker.wait_idle()
+        assert len(worker.commands_seen) == start
+        assert logits.view(16, E)[rows - 1, target].item() > 0.99
+        assert (logits.view(16, E)[rows:] == -99).all()
+
+        state[15][base + 1] = 0
+        graph.replay()
+        torch.cuda.synchronize()
+        worker.wait_idle()
+        assert torch.equal(state[3], resident)
+        assert torch.equal(state[13][:base], owners)
+        if not full_host:
+            assert len(worker.commands_seen) == start
+            return
+        assert [(cmd[0], cmd[1]) for cmd in worker.commands_seen[start:]] == [(OPCODE_HOST_TO_DEV, idx)]
+        assert state[5][idx].item() == base + 1 and state[6][idx].item() == 1
+        assert torch.equal(pool[base + 1].cpu(), disk[idx])
+
+        # Demand consumes the ready copy without a second transfer.
+        request = torch.tensor([[target, 0]], dtype=torch.int32, device=device)
+        scale = torch.tensor([[0.75, 0.25]], device=device)
+        kernel_mod.tiered_moe_demand_and_wait(
+            *state, request, scale, None, local_ids[:1], weights[:1], *active, 1, E, slots, -1, -1,
+        )
+        torch.cuda.synchronize()
+        worker.wait_idle()
+        assert len(worker.commands_seen) == start + 1
+        assert active[2][local_ids[0, 0]].item() == base + 1
+        assert torch.equal(weights[:1], scale)
+        assert state[5][idx].item() == -1
+        assert torch.equal(state[3], resident)
+    finally:
+        graph.reset()
+        with torch.cuda.device(device):
+            cuda.cuStreamDestroy(raw)
+        worker.stop()
+        control.close()
+
+
 def test_tiered_moe_cuda_int8_shadow_recur_and_router_parity(kernel_mod):
     """Verify per-row INT8 packed ShadowRecur + INT8 full_router matches BF16 within quantization noise."""
     from hyperflare_recipes.components.tiered_moe_offload import quantize_rowwise_int8_packed
@@ -2045,30 +2161,50 @@ def test_tiered_moe_cuda_congestion_throttling_and_static_layer_skip(kernel_mod)
         worker.wait_idle()
         assert len(worker.commands_seen) == cmds_before
 
-        # 2. Layer 1 with synthetic saturation `active_inflight = 20` (>= nvme_cap=20) -> 0 commands!
-        struct.pack_into("<Q", worker.host_buf, 248, 20)
-        cmds_before = len(worker.commands_seen)
-        with torch.cuda.stream(compute_stream):
+        def prefetch():
             mod.tiered_moe_embed_prefetch(
                 *state, h_in, nv, feat_scratch, logits_scratch,
                 fc1_w, fc1_b, fc2_w, fc2_b, w_router_zero, None,
                 1, 16, 0, 1, 0, 48, 1.0, 2.0, 0.0, 1, 10,
             )
+
+        # Saturate the queue before the first eligible layer.
+        struct.pack_into("<Q", worker.host_buf, 248, 20)
+        with torch.cuda.stream(compute_stream):
+            prefetch()
         compute_stream.synchronize()
         worker.wait_idle()
         assert len(worker.commands_seen) == cmds_before, "saturated NVMe queue must pause speculative prefetch"
 
-        # 3. Clear saturation (`active_inflight = 0`) -> high-confidence predictions issue DISK_TO_DEV!
+        # A single graph must stop before the first copy, partway through a
+        # batch and at its normal limit as temporary slots become available.
         struct.pack_into("<Q", worker.host_buf, 248, 0)
-        with torch.cuda.stream(compute_stream):
-            mod.tiered_moe_embed_prefetch(
-                *state, h_in, nv, feat_scratch, logits_scratch,
-                fc1_w, fc1_b, fc2_w, fc2_b, w_router_zero, None,
-                1, 16, 0, 1, 0, 48, 1.0, 2.0, 0.0, 1, 10,
-            )
-        compute_stream.synchronize()
-        worker.wait_idle()
-        assert len(worker.commands_seen) > cmds_before
+        base, capacity, step = state[2][5:8].tolist()
+        assert capacity == s_active and step > 0
+        pins = state[15][base : base + capacity]
+        graph = torch.cuda.CUDAGraph()
+        with torch.cuda.graph(graph, stream=compute_stream):
+            prefetch()
+
+        for first, free in ((0, 0), (0, 1), (1, 8)):
+            with torch.cuda.stream(compute_stream):
+                pins.fill_(step)
+                pins[first : first + free].zero_()
+                graph.replay()
+            compute_stream.synchronize()
+            worker.wait_idle()
+            copies = worker.commands_seen[cmds_before:]
+            assert len(copies) == free
+            assert {offset for _, _, _, offset in copies} == {
+                slot * slab_bytes for slot in range(base + first, base + first + free)
+            }
+            for opcode, expert, _, offset in copies:
+                assert opcode == OPCODE_DISK_TO_DEV
+                assert E + 400 <= expert < E + 410
+                slot = offset // slab_bytes
+                assert state[5][expert].item() == slot
+                assert torch.equal(device_pool[slot].cpu(), disk_slabs[expert])
+            cmds_before += free
     finally:
         worker.stop()
         control.close()
@@ -3962,6 +4098,15 @@ def _ref_unpack_trellismx_atoms(raw: torch.Tensor, *, atoms_per_expert: int, hid
 
 def test_tiered_moe_cuda_varrate_init_demand_and_wait_bind_p8(kernel_mod):
     """End-to-end CUDA test for tiered_moe_init_varrate + direct_p8_mode + tiered_moe_wait_and_bind_p8 (+ !ok safety)."""
+    _exercise_varrate_demand_and_bind(kernel_mod, prefetch_rate=None)
+
+
+@pytest.mark.parametrize("prefetch_rate", [0, 1])
+def test_tiered_moe_cuda_varrate_init_demand_and_wait_bind_p8_after_prefetch(kernel_mod, prefetch_rate):
+    _exercise_varrate_demand_and_bind(kernel_mod, prefetch_rate=prefetch_rate)
+
+
+def _exercise_varrate_demand_and_bind(kernel_mod, *, prefetch_rate):
     device = torch.device("cuda:0")
     mod = kernel_mod
     compute_stream = torch.cuda.Stream(device=device)
@@ -4007,6 +4152,7 @@ def test_tiered_moe_cuda_varrate_init_demand_and_wait_bind_p8(kernel_mod):
     # 1. Non-live graph-capture warmup (dir_meta[0] == 0): wait_and_bind_p8 zeroes base tables safely.
     layer_w13_base = torch.full((2 * E,), 999, dtype=torch.int64, device=device)
     layer_w2_base = torch.full((E,), 999, dtype=torch.int64, device=device)
+    compute_stream.wait_stream(torch.cuda.current_stream())
     with torch.cuda.stream(compute_stream):
         mod.tiered_moe_wait_and_bind_p8(
             state[0], state[1], state[2],
@@ -4071,6 +4217,31 @@ def test_tiered_moe_cuda_varrate_init_demand_and_wait_bind_p8(kernel_mod):
         hit_r0 = next(e for e in vram_hits_l0 if expert_rates[e] == 0)
         hit_r1 = next(e for e in vram_hits_l0 if expert_rates[e] == 1)
 
+        if prefetch_rate is not None:
+            target = (miss_r0, miss_r1)[prefetch_rate]
+            hidden = torch.ones((16, 64), dtype=torch.bfloat16, device=device)
+            router = torch.full((E, 64), -1.0, dtype=torch.bfloat16, device=device)
+            router[hit_r0] = router[target] = 1
+            scores = torch.empty((16 * E,), dtype=torch.float32, device=device)
+            start = len(worker.commands_seen)
+            compute_stream.wait_stream(torch.cuda.current_stream())
+            with torch.cuda.stream(compute_stream):
+                mod.tiered_moe_direct_prefetch(
+                    *state, hidden, None, scores, router, None, 0, 1, None, None, -1, 0, 1, 2, 48,
+                    *canon_meta, 0, 0, 0, None,
+                    vram_slot_byte_off, ram_slot_byte_off, expert_rate_all, rate_bytes_t, num_rates,
+                    one_expert_top_k=2,
+                )
+            compute_stream.synchronize()
+            worker.wait_idle()
+            vs = state[5][target].item()
+            assert vs >= state[2][5].item() and state[6][target].item() == 1
+            rs = state[4][target].item()
+            assert rs >= 0
+            assert worker.commands_seen[start:] == [
+                (OPCODE_HOST_TO_DEV, target, ram_slot_byte_off[rs].item(), v_offs[vs], rate_list[prefetch_rate])
+            ]
+
         # 2. Demand + wait_and_bind_p8 on mixed VRAM hits & misses across both rate buckets (direct_p8_mode=1).
         route_ids = torch.tensor([[hit_r0, miss_r0], [hit_r1, miss_r1]], dtype=torch.int32, device=device)
         route_wts = torch.tensor([[0.6, 0.4], [0.7, 0.3]], dtype=torch.float32, device=device)
@@ -4079,6 +4250,7 @@ def test_tiered_moe_cuda_varrate_init_demand_and_wait_bind_p8(kernel_mod):
         layer_w13_base.fill_(-1)
         layer_w2_base.fill_(-1)
 
+        compute_stream.wait_stream(torch.cuda.current_stream())
         with torch.cuda.stream(compute_stream):
             mod.tiered_moe_demand_and_remap(
                 *state,
@@ -4104,6 +4276,10 @@ def test_tiered_moe_cuda_varrate_init_demand_and_wait_bind_p8(kernel_mod):
         compute_stream.synchronize()
         assert torch.equal(out_ids, route_ids)
         assert torch.equal(out_wts, route_wts)
+        if prefetch_rate is not None:
+            worker.wait_idle()
+            assert sum(cmd[1] == target for cmd in worker.commands_seen[start:]) == 1
+            assert layer_w13_base[2 * target].item() * 4 == v_offs[vs]
 
         pool_after = device_pool.cpu()
         w13_b = layer_w13_base.cpu().tolist()

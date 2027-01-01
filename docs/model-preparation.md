@@ -165,15 +165,47 @@ alongside universal `ignition` flags (`--max-concurrency`,
   deployment and rejects `--offload-max-concurrency`). Add `--offload-only` to
   omit the resident deployment (clamping omitted defaults to concurrency `4`,
   `5` draft tokens, and `8` target rows). Configure lookahead with
-  `--offload-predictor auto|learned|direct|none`, `--offload-predictor-weights
+  `--offload-predictor auto|learned|direct|direct-one|none`, `--offload-predictor-weights
   PATH|hf://...` (defaulting to pinned
   `local-inference-lab/hyperflare-offload-predictors` when available; on
   `deepseek41` multi-GPU TrellisMX exports `auto` selects demand-only `none`
   while still loading published knapsack placement priorities, whereas standard
   MXFP4 multi-GPU exports keep `learned` and explicit `--offload-predictor none`
   performs no network fetch), `--offload-max-concurrency N|TP:N,...`, and
-  `--offload-extents-dir DIR`. Incompatible with `--mixed-prefill` and
-  `--row-shard-prefill`. On `qwen38` and `qwen4_35b` NVFP4 paths,
+  `--offload-extents-dir DIR`. `--offload-share-expert-slots` (default off,
+  single-extent TrellisMX experts only) lets resident slots of equal size move
+  between layers by the recent rounds that used them and turns off lookahead
+  copies other than those of `--offload-predictor direct-one`. It supports one GPU. Slots stay per layer when host RAM cannot hold
+  every expert or when there are fewer temporary slots than experts one step
+  can use; startup prints the reason. Incompatible with `--mixed-prefill` and
+  `--row-shard-prefill`.
+
+  `--offload-predictor direct-one` projects up to 16 live decode rows
+  onto the following layer's router while the current demand transfers
+  finish. It uses the two eight-row score buffers for a single layer.
+  Batches that exceed 16 rows or the recipe's staging capacity use tiled
+  execution. The option leaves request concurrency and graph selection
+  limits unchanged.
+
+  For each row, the predictor measures the margin above the midpoint
+  between the last selected and first unselected sigmoid scores. It
+  combines the row estimates into a score for each expert. If the whole
+  target layer fits in host memory, the highest scoring absent expert
+  with a score of at least 0.85 can use a spare temporary device slot.
+  The predictor never evicts a persistent expert or requests a disk read.
+  A wrong guess can waste one host-to-device transfer. Demand routing,
+  weights and the selected experts are independent of the prediction.
+
+  With `--offload-share-expert-slots`, `direct-one` keeps two more temporary
+  slots, each the size of the largest expert, one for the running layer and
+  one for the next. A right guess is used from its temporary slot. If the
+  layer's replacement rule also gives that expert a resident slot, the bytes
+  are copied there on the GPU, so they cross the host link once. A guess never
+  evicts a resident expert. A wrong guess keeps its temporary slot until its
+  copy lands, and the last layer waits for any that are left. An export with
+  an offloaded draft layer is refused.
+
+  On `qwen38` and `qwen4_35b` NVFP4 paths,
   `--expert-scale-compression csf` works alongside `--enable-offload` (including
   with `--force-moe-decode-a16`) by keeping compressed CSF scales resident in
   VRAM while offloading 2-tensor FP4 expert slabs (using zero-copy direct-pool

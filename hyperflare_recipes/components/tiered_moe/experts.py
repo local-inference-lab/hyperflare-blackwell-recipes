@@ -19,6 +19,8 @@ from hyperflare_recipes.components.tiered_moe.ops import (
     _op_add_bf16_if_active,
     _op_demand_and_remap,
     _op_demand_and_wait,
+    _op_early_keep,
+    _op_early_publish,
     _op_expand_csf_scales,
     _op_fork_direct_prefetch,
     _op_fork_predict_shadow_recur_handle,
@@ -302,6 +304,8 @@ class PreparedTieredRoutedExperts:
         nvme_hi = 36 if runtime.config.num_experts >= 512 else 18
         self._m_dma = max(8, min(dma_hi, int(round(self.top_k * (0.90 + 0.35 * (w_eff - 1))))))
         self._m_nvme = max(10, min(nvme_hi, int(round(self.top_k * (1.05 + 0.35 * (w_eff - 1))))))
+        if runtime.config.predictor_mode == "direct-one":
+            self._m_dma, self._m_nvme = 1, 0
 
         # Evaluate zero-copy SM120 NVFP4 direct-pool eligibility before allocating any staging buffer.
         hidden = int(source.shape[1])
@@ -952,6 +956,23 @@ class PreparedTieredRoutedExperts:
             prequant_a_scales=prequant_a_scales,
         )
 
+    def _keep_early(self, early_state: torch.Tensor, dep: torch.Tensor, *, auxiliary_stream: int) -> None:
+        rt = self.runtime
+        assert rt.vram_slot_byte_off is not None
+        _op_early_keep(
+            rt.dir_meta, rt.device_pool, early_state, rt.vram_slot_byte_off, dep,
+            self._layer_handle, rt.config.num_experts, auxiliary_stream, rt.cache_dir,
+        )
+
+    def _publish_early(self, early_state: torch.Tensor, out: torch.Tensor) -> None:
+        """Runs once the experts and the kept copy are done, before the next layer plans its demand."""
+        rt = self.runtime
+        _op_early_publish(
+            rt.dir_meta, rt._state_reads, early_state, out,
+            self._layer_handle, rt.config.num_experts,
+            int(self.layer == rt.config.num_layers - 1), rt.cache_dir,
+        )
+
     def _finalize_direct_pool_functional(self) -> None:
         self.workspace_nbytes = _direct_pool_scratch_nbytes(self.plan.scratch_specs())
         self.scratch = None
@@ -1023,6 +1044,10 @@ class PreparedTieredRoutedExperts:
         rt = self.runtime
         E = rt.config.num_experts
         pred_source = source if predictor_hidden is None else predictor_hidden
+        early_state = getattr(rt, "early_state", None)
+        early_args: tuple[Any, ...] = () if early_state is None else (early_state,)
+        if early_state is not None and defer_join:
+            raise ValueError("early copies with shared slots require joining the predictor inside the layer")
         if self._is_trellis_p8:
             var_args: tuple[Any, ...] = (
                 rt.vram_slot_byte_off,
@@ -1031,7 +1056,7 @@ class PreparedTieredRoutedExperts:
                 rt.rate_bytes,
                 rt.num_rates,
             )
-            demand_extra: tuple[Any, ...] = (*var_args, 1)
+            demand_extra: tuple[Any, ...] = (*var_args, 1, *early_args)
             p8_unpack_args: tuple[Any, ...] = (
                 (
                     rt.device_pool,
@@ -1151,6 +1176,10 @@ class PreparedTieredRoutedExperts:
                         prequant_a_values=prequant_a_values,
                         prequant_a_scales=prequant_a_scales,
                     )
+                    if early_state is not None:
+                        # The last layer predicts nothing, but may have received an early copy.
+                        self._keep_early(early_state, out, auxiliary_stream=0)
+                        self._publish_early(early_state, out)
                 else:
                     assert self.staged is not None
                     _op_tile_prepare(
@@ -1230,7 +1259,12 @@ class PreparedTieredRoutedExperts:
                     rt.config.max_bg_inflight, self.stream_handle, rt.cache_dir,
                     self._atoms_per_expert, self._atom_bytes, self._sfb_bytes,
                     *var_args,
+                    *early_args,
                 )
+                if early_state is not None:
+                    # The next layer's request is already queued. Keep this layer's early arrival
+                    # while the experts read the same bytes from the early slot.
+                    self._keep_early(early_state, local_ids, auxiliary_stream=self.stream_handle)
 
             if use_direct_pool:
                 # 3. Wait for any Layer l misses without copying slabs into staging.
@@ -1310,6 +1344,8 @@ class PreparedTieredRoutedExperts:
             #    Pass pred_source, ids, and weights so Inductor keeps their transient buffers
             #    alive across the asynchronous auxiliary-stream window (pred_num_valid is persistent).
             rt.join_pending_predict(pending, out)
+            if early_state is not None:
+                self._publish_early(early_state, out)
             return out
 
         if self._use_direct_pool_prefill:

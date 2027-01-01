@@ -282,6 +282,75 @@ def test_prepared_tiered_routed_experts_validates_and_forwards_a4_prefill_terms(
     assert staged_calls[-1]["a4_prefill_terms"] == 2
 
 
+@pytest.mark.parametrize("rows", [1, 8, 9, 12, 15, 16, 17])
+def test_direct_one_export_and_decode_capacity(tmp_path, monkeypatch, rows):
+    import argparse
+
+    import hyperflare_recipes.components.tiered_moe.experts as experts_mod
+    from hyperflare_recipes.recipes.deepseek41.recipe import RECIPE
+    from ignition.parameters import ParameterContext
+
+    defaults = RECIPE.parameters
+    ctx = ParameterContext(
+        command="export", recipe=RECIPE, checkpoint=RECIPE.checkpoints[0],
+        world_size=1, root=defaults, defaults=defaults,
+    )
+    parser = argparse.ArgumentParser()
+    defaults.add_arguments(parser, ctx)
+    args = ["--enable-offload", "--offload-only", "--offload-predictor", "direct-one"]
+    params = defaults.resolve(parser.parse_args(args), None, "", ctx)
+    ctx = dataclasses.replace(ctx, root=params)
+    params.validate(ctx)
+    assert params.tiered_moe_offload.reproduction_args(ctx) == args
+    restored = defaults.from_manifest({key: value for key, _, value in params.manifest_parameters(ctx)})
+    group = restored.tiered_moe_offload
+    geometry = dict(
+        model_tag="fixture", num_layers=4, num_experts=64, hidden_size=64, intermediate_size=32,
+        kernel_cache=tmp_path, top_k=4, max_decode_tokens=8, s_active_decode=96, s_active_prefill=128,
+    )
+    att = TieredMoeAttachment.configure(group, **geometry)
+    cfg = att.config
+    assert cfg.predictor_mode == "direct-one" and cfg.predictor_weights_path is None
+    assert att.identity_fields()["tiered_moe_offload"] == "direct-one"
+    direct = TieredMoeAttachment.configure(dataclasses.replace(group, predictor_mode="direct"), **geometry)
+    assert direct.config.max_decode_tokens == 8
+    assert att.identity_fields() != direct.identity_fields()
+    assert cfg.max_decode_tokens == 16
+
+    # Only the projection implementation requires device preparation.
+    monkeypatch.setattr(experts_mod, "PreparedRoutedExperts", lambda *a, **kw: SimpleNamespace(plan=None))
+    rt = object.__new__(TieredMoeRuntime)
+    rt.config = cfg
+    rt.stream_handle = 0
+    rt.k_dma, rt.k_nvme = 2, 3
+    rt.layout = SimpleNamespace(slab_bytes=4096, b_w1=1024, b_w2=1024, b_w1s=512, b_w2s=512)
+    rt.layer_scales = tuple(_dummy_scales(layer=i) for i in range(4))
+    rt.router_weights = tuple(torch.zeros((64, 64), dtype=torch.bfloat16) for _ in range(4))
+    rt.router_biases = ()
+    rt.stg_w1 = torch.empty((cfg.s_active_max, 64), dtype=torch.uint8)
+    rt.staged_experts_weights = object()
+    assert rt.horizons_for_layer(0) == (1, -1)
+    assert rt.horizons_for_layer(3) == (-1, -1)
+    src = torch.zeros((rows, 64), dtype=torch.bfloat16)
+    ids = torch.zeros((rows, 4), dtype=torch.int32)
+    weights = torch.ones((rows, 4), dtype=torch.float32)
+    experts = PreparedTieredRoutedExperts(
+        src, rt, 0, ids, weights, torch.empty_like(src), session=SimpleNamespace(), name="experts",
+    )
+    assert experts.is_tiled_prefill == (rows > 16)
+    assert (experts._m_dma, experts._m_nvme) == (1, 0)
+    assert experts._w_router_dma is rt.router_weights[1]
+    assert experts._w_router_nvme is None
+    rt.config = direct.config
+    assert rt.horizons_for_layer(0) == (2, 3)
+
+
+@pytest.mark.parametrize("top_k", [0, 64, 65])
+def test_direct_one_requires_a_top_k_boundary(tmp_path, top_k):
+    with pytest.raises(ValueError, match="top-k boundary"):
+        TieredMoeConfig(2, 64, 64, 32, top_k, tmp_path, predictor_mode="direct-one")
+
+
 def test_tiered_staging_preserves_a4_prefill_scales_capability(tmp_path, monkeypatch):
     from dataclasses import dataclass
 

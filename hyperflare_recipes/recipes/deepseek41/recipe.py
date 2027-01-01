@@ -130,6 +130,8 @@ def _resolve_dfly2_checkpoint(snapshot, plan) -> tuple[str, bool]:
 
 @dataclass(frozen=True)
 class _DeepSeek41OffloadParameters(TieredMoeOffloadParameters):
+    SUPPORTS_SHARED_EXPERT_SLOTS = True
+
     def _preserves_parent_offload_concurrency(self, context: ParameterContext) -> bool:
         return (
             context.root is not None
@@ -1263,6 +1265,8 @@ def prepare(snapshot, plan, *, compile_forwards, kernel_cache, progress, retain_
 
         model_tag = trellismx_predictor_model_tag(tmx_source)
         offload_params = plan.parameters.tiered_moe_offload
+        if offload_params.share_expert_slots and tmx_source is None:
+            raise UsageError("--offload-share-expert-slots requires a TrellisMX checkpoint")
         if tmx_source is not None:
             offload_params = replace(
                 offload_params,

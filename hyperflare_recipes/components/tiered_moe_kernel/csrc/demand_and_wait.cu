@@ -2,6 +2,7 @@
 // SPDX-License-Identifier: Apache-2.0
 
 #include "abi_ring.cuh"
+#include "early_copy.cuh"
 #include "kernels_decl.cuh"
 #include "unpack_trellismx.cuh"
 #include "unpack_w4a8.cuh"
@@ -104,7 +105,8 @@ __global__ void tiered_moe_demand_and_remap_kernel(
     const int32_t* expert_rate_all = nullptr,
     const int64_t* rate_bytes = nullptr,
     int num_rates = 1,
-    int direct_p8_mode = 0
+    int direct_p8_mode = 0,
+    early::Record* early_state = nullptr
 ) {
     if (blockIdx.x != 0) return;
     const int tid = threadIdx.x;
@@ -292,6 +294,13 @@ __global__ void tiered_moe_demand_and_remap_kernel(
     for (int u = U + tid; u < s_cap; u += 256) {
         active_expert_ids[u] = -1;
     }
+    if (!full_res && expert_pool::active(dir_meta, vram_last_use)) {
+        if (tid == 0 && early_state) {
+            early::check_layout(dir_meta, layer, E);
+            if (layer == 0 && (early_state[0].phase || early_state[1].phase)) __trap();
+        }
+        expert_pool::begin_step(s_step_clock, dir_meta, admit_score);
+    }
     if (U == 0) return;
 
     // Fast path for 100%-resident VRAM: avoid PCIe ControlHeader reads completely.
@@ -320,6 +329,143 @@ __global__ void tiered_moe_demand_and_remap_kernel(
     const bool is_dev = (s_is_dev != 0);
     uint64_t* comp = s_comp;
     const uint32_t comp_slots = s_comp_slots;
+
+    if (expert_pool::active(dir_meta, vram_last_use)) {
+        // Predictions never enter the resident map. Pin hits and reserve
+        // destinations in demand order, including any predicted miss.
+        const int first = layer * E;
+        for (int u = tid; u < U; u += 256) {
+            const int idx = first + s_active_e[u];
+            const int slot = vram_slot[idx];
+            if (inflight_slot[idx] >= 0 || ram_inflight_slot[idx] >= 0) __trap();
+            if (slot >= 0) {
+                if (slot >= dir_meta[5] || vram_owner[slot] != idx ||
+                    vram_slot_comp[slot] >= 0 ||
+                    (vram_slot_needs_unpack && vram_slot_needs_unpack[slot])) __trap();
+                vram_pin_step[slot] = step_clock;
+            }
+            admit_score[idx] = expert_pool::touch(
+                admit_score[idx], expert_pool::round_at(step_clock, dir_meta));
+            gather_src_slots[u] = slot;
+            wait_comp_slots[u] = -1;
+            wait_cookies[u] = 0;
+            if (wait_n_cmds) wait_n_cmds[u] = 0;
+        }
+        __syncthreads();
+        if (tid == 0) {
+            int count = 0;
+            for (int u = 0; u < U; ++u) {
+                if (gather_src_slots[u] < 0) s_miss_u[count++] = s_active_e[u];
+            }
+            s_M = count;
+            dir_meta[13] += U - count;
+        }
+        __syncthreads();
+        if (!s_M) return;
+        if (s_M > dir_meta[6] - (early_state ? 2 : 0) || !comp_slot_expected ||
+            static_cast<uint32_t>(s_M) > comp_slots / 2) __trap();
+        expert_pool::reserve(s_miss_u, s_M, first, dir_meta, step_clock, vram_last_use,
+                             vram_owner, vram_slot, vram_pin_step, vram_slot_comp, admit_score,
+                             expert_rate_all, rate_bytes, vram_slot_byte_off);
+        __syncthreads();
+        if (tid == 0) {
+            const uint64_t initial = hdr->cmd_tail;
+            uint64_t tail = initial;
+            uint64_t head = ld_acquire_sys_u64(&hdr->cmd_head);
+            int submitted = 0;
+            auto* rec = early_state ? early_state + (layer & 1) : nullptr;
+            for (int m = 0; m < s_M; ++m) {
+                const int entry = s_miss_u[m];
+                const int e = entry % SMEM_CAP;
+                const int u = s_exp_to_loc[e];
+                const int idx = first + e;
+                const int r = ram_slot[idx];
+                const int reserved = expert_pool::reserved(entry, SMEM_CAP);
+                const int s = reserved >= 0 ? reserved : int(dir_meta[5]) + m;
+                if (r < 0 || r >= dir_meta[4] || ram_owner[r] != e ||
+                    u < 0 || u >= U || s >= dir_meta[3] ||
+                    vram_owner[s] != -1 || vram_slot_comp[s] >= 0) __trap();
+                if (rec && rec->phase && rec->index == idx) {
+                    const early::Directory directory{
+                        dir_meta, vram_slot, ram_slot, vram_owner, ram_owner, vram_slot_comp, ram_slot_comp,
+                        vram_slot_cookie, ram_slot_cookie, vram_slot_n_cmds, ram_slot_n_cmds, comp_slot_expected};
+                    directory.check(*rec, layer & 1, E, comp_slots);
+                    const int rate = expert_rate_all[idx];
+                    if (rec->phase != early::submitted || rec->step != dir_meta[7] - 1 ||
+                        rec->reserved != -1 || rec->reservation || rate < 0 || rate >= num_rates ||
+                        rec->bytes != rate_bytes[rate] || rec->source != vram_slot_byte_off[rec->slot] ||
+                        !early::fits(rec->source, rec->bytes, hdr->device_pool_bytes)) __trap();
+                    gather_src_slots[u] = rec->slot;
+                    wait_comp_slots[u] = rec->ticket;
+                    wait_cookies[u] = rec->cookie;
+                    if (wait_n_cmds) wait_n_cmds[u] = 1;
+                    continue;
+                }
+                if (ram_slot_comp[r] >= 0) __trap();
+                ++submitted;
+                uint32_t ticket = 0;
+                uint64_t cookie = 0;
+                uint8_t commands = 1;
+                if (!submit_expert_host_to_dev(
+                        hdr, s_ring_cap, comp, comp_slots, is_dev, comp_slot_expected,
+                        tail, head, dir_meta, atom_cfg,
+                        idx, r, s, dir_meta[2], PRIO_DEMAND, dir_meta[10], true,
+                        ram_slot_format, vram_slot_needs_unpack, ticket, cookie, commands,
+                        vram_slot_byte_off, ram_slot_byte_off, expert_rate_all, rate_bytes)) __trap();
+                gather_src_slots[u] = s;
+                wait_comp_slots[u] = ticket;
+                wait_cookies[u] = cookie;
+                if (wait_n_cmds) wait_n_cmds[u] = commands;
+                vram_slot_cookie[s] = ram_slot_cookie[r] = cookie;
+                vram_slot_comp[s] = ram_slot_comp[r] = ticket;
+                if (vram_slot_n_cmds) vram_slot_n_cmds[s] = commands;
+                if (ram_slot_n_cmds) ram_slot_n_cmds[r] = commands;
+            }
+            dir_meta[14] += submitted;
+            if (tail != initial) commit_ring_tail(hdr, s_ring_cap, tail);
+        }
+        __syncthreads();
+        for (int m = tid; m < s_M; m += 256) {
+            const int entry = s_miss_u[m];
+            const int e = entry % SMEM_CAP;
+            const int u = s_exp_to_loc[e];
+            const int idx = first + e;
+            const int s = gather_src_slots[u], r = ram_slot[idx];
+            const int cs = wait_comp_slots[u];
+            const uint64_t ck = wait_cookies[u];
+            const int reserved = expert_pool::reserved(entry, SMEM_CAP);
+            const bool claimed = early_state && s == early::staging(dir_meta, layer);
+            const int64_t expected = claimed ? early::staging(dir_meta, layer)
+                                            : (reserved >= 0 ? reserved : dir_meta[5] + m);
+            if (s < 0 || s >= dir_meta[3] || r < 0 || r >= dir_meta[4] ||
+                vram_owner[s] != -1 || vram_slot[idx] >= 0 ||
+                !expert_pool::matches(s, expected, dir_meta[3], r, dir_meta[4], ram_slot[idx],
+                    cs, comp_slots, ck, vram_slot_comp[s], vram_slot_cookie[s],
+                    ram_slot_comp[r], ram_slot_cookie[r]) ||
+                !wait_cookie_group(hdr, comp, comp_slots, uint32_t(cs),
+                                   read_n_cmds(wait_n_cmds, u), ck, is_dev)) __trap();
+            if (claimed) {
+                auto& rec = early_state[layer & 1];
+                if (rec.index != idx || rec.slot != s || rec.ticket != cs || uint64_t(rec.cookie) != ck) __trap();
+                rec.reserved = reserved;
+                rec.reservation = reserved + 2;
+                rec.destination = reserved < 0 ? 0 : vram_slot_byte_off[reserved];
+                rec.phase = early::consumed;
+            } else {
+                vram_slot_comp[s] = ram_slot_comp[r] = -1;
+                if (vram_slot_n_cmds) vram_slot_n_cmds[s] = 0;
+                if (ram_slot_n_cmds) ram_slot_n_cmds[r] = 0;
+                if (reserved >= 0) {
+                    vram_owner[s] = idx;
+                    vram_slot[idx] = s;
+                }
+            }
+            wait_comp_slots[u] = -1;
+            wait_cookies[u] = 0;
+            if (wait_n_cmds) wait_n_cmds[u] = 0;
+        }
+        return;
+    }
 
     // Phase 2: Parallel Pass 1 across U threads — retire completed inflight transfers & pin all active hits
     if (tid < U) {
@@ -1318,6 +1464,105 @@ __global__ void tiered_moe_clear_unpacked_flags_kernel(
     }
 }
 
+// Both streams may read the early slot. The reserved slot has no owner
+// until publication, and the next demand starts after the join.
+__global__ void early_keep_kernel(
+    const int64_t* meta, uint8_t* pool, const early::Record* records,
+    const int64_t* offsets, int64_t capacity, int layer, int experts
+) {
+    const auto& rec = records[layer & 1];
+    if (rec.phase != early::consumed) return;
+    early::check_layout(meta, layer, experts);
+    early::check_claim(rec, meta, layer, experts);
+    if (rec.reserved < 0) return;
+    if (meta[3] > capacity || rec.source != offsets[rec.slot] ||
+        rec.destination != offsets[rec.reserved] || rec.source < 0 || (rec.source & 15) ||
+        !early::fits(rec.destination, rec.bytes, rec.source) ||
+        rec.bytes != offsets[rec.reserved + 1] - rec.destination) __trap();
+
+    const auto* src = reinterpret_cast<const uint4*>(pool + rec.source);
+    auto* dst = reinterpret_cast<uint4*>(pool + rec.destination);
+    for (int64_t i = blockIdx.x * blockDim.x + threadIdx.x; i < rec.bytes / 16; i += gridDim.x * blockDim.x) {
+        dst[i] = src[i];
+    }
+}
+
+__global__ void early_publish_kernel(
+    ControlHeader* hdr, uint64_t* dev_comp, early::Directory directory, const uint64_t* pins,
+    early::Record* records, int layer, int experts, bool drain
+) {
+    if (!records[0].phase && !records[1].phase) return;
+    const auto* meta = directory.meta;
+    early::check_layout(meta, layer, experts);
+    const bool is_dev = is_dev_completions(hdr, dev_comp);
+    uint64_t* comp = completions_ptr(hdr, dev_comp);
+    for (int parity = 0; parity < 2; ++parity) {
+        auto& rec = records[parity];
+        if (rec.phase == early::empty) continue;
+        directory.check(rec, parity, experts, hdr->completion_slots);
+        if (rec.phase == early::submitted) {
+            // The next layer still has first refusal even if its DMA has finished.
+            if (!drain && rec.step == meta[7]) {
+                if (rec.index / experts != layer + 1) __trap();
+                continue;
+            }
+            directory.discard(rec, hdr, comp, is_dev, drain);
+            continue;
+        }
+        early::check_claim(rec, meta, layer, experts);
+        if (!slot_group_done(comp, hdr->completion_slots, rec.ticket, 1, rec.cookie, is_dev)) __trap();
+        const int s = rec.reserved;
+        if (s >= 0) {
+            if (pins[s] != uint64_t(meta[7]) || directory.owners[s] != -1 || directory.tickets[s] >= 0) __trap();
+            directory.owners[s] = rec.index;
+            directory.slots[rec.index] = s;
+        }
+        directory.release(rec);
+    }
+}
+
+void tiered_moe_early_keep(
+    torch::Tensor dir_meta, torch::Tensor device_pool, torch::Tensor early_state,
+    torch::Tensor vram_slot_byte_off, int layer, int num_experts
+) {
+    auto* records = early::records(early_state, dir_meta, layer, num_experts);
+    TORCH_CHECK(device_pool.device() == dir_meta.device() && device_pool.is_contiguous() &&
+                !(reinterpret_cast<uintptr_t>(device_pool.data_ptr()) & 15) &&
+                vram_slot_byte_off.device() == dir_meta.device() && vram_slot_byte_off.is_contiguous(),
+                "early keep requires an aligned pool and contiguous offsets on the directory device");
+    early_keep_kernel<<<128, 256, 0, c10::cuda::getCurrentCUDAStream()>>>(
+        dir_meta.data_ptr<int64_t>(), device_pool.data_ptr<uint8_t>(), records,
+        vram_slot_byte_off.data_ptr<int64_t>(), vram_slot_byte_off.numel(), layer, num_experts);
+}
+
+void tiered_moe_early_publish(
+    torch::Tensor control, torch::Tensor dev_comp, torch::Tensor dir_meta,
+    torch::Tensor vram_slot, torch::Tensor ram_slot,
+    torch::Tensor vram_owner, torch::Tensor vram_pin_step,
+    torch::Tensor vram_slot_comp, torch::Tensor vram_slot_cookie,
+    torch::Tensor ram_owner, torch::Tensor ram_slot_comp, torch::Tensor ram_slot_cookie,
+    c10::optional<torch::Tensor> vram_slot_n_cmds,
+    c10::optional<torch::Tensor> ram_slot_n_cmds,
+    c10::optional<torch::Tensor> comp_slot_expected,
+    torch::Tensor early_state, int layer, int num_experts, int drain
+) {
+    auto* records = early::records(early_state, dir_meta, layer, num_experts);
+    auto* expected = extract_comp_slot_expected_ptr(comp_slot_expected, dev_comp, "tiered_moe_early_publish");
+    const early::Directory directory{
+        dir_meta.data_ptr<int64_t>(), vram_slot.data_ptr<int32_t>(), ram_slot.data_ptr<int32_t>(),
+        vram_owner.data_ptr<int32_t>(), ram_owner.data_ptr<int32_t>(),
+        vram_slot_comp.data_ptr<int32_t>(), ram_slot_comp.data_ptr<int32_t>(),
+        reinterpret_cast<uint64_t*>(vram_slot_cookie.data_ptr<int64_t>()),
+        reinterpret_cast<uint64_t*>(ram_slot_cookie.data_ptr<int64_t>()),
+        vram_slot_n_cmds ? vram_slot_n_cmds->data_ptr<uint8_t>() : nullptr,
+        ram_slot_n_cmds ? ram_slot_n_cmds->data_ptr<uint8_t>() : nullptr, expected};
+    early_publish_kernel<<<1, 1, 0, c10::cuda::getCurrentCUDAStream()>>>(
+        reinterpret_cast<ControlHeader*>(control.data_ptr<uint8_t>()),
+        reinterpret_cast<uint64_t*>(dev_comp.data_ptr<int64_t>()),
+        directory, reinterpret_cast<uint64_t*>(vram_pin_step.data_ptr<int64_t>()),
+        records, layer, num_experts, drain != 0);
+}
+
 static void launch_demand_and_remap_impl(
     torch::Tensor control, torch::Tensor dev_comp, torch::Tensor dir_meta,
     torch::Tensor vram_slot, torch::Tensor ram_slot,
@@ -1349,7 +1594,8 @@ static void launch_demand_and_remap_impl(
     c10::optional<torch::Tensor> expert_rate_all,
     c10::optional<torch::Tensor> rate_bytes,
     int num_rates,
-    int direct_p8_mode
+    int direct_p8_mode,
+    c10::optional<torch::Tensor> early_state = c10::nullopt
 ) {
     CanonicalAtomConfig atom_cfg = make_validated_canonical_atom_config(
         atoms_per_expert, atom_bytes, sfb_bytes, "tiered_moe_demand_and_remap",
@@ -1393,7 +1639,7 @@ static void launch_demand_and_remap_impl(
         ram_slot_byte_off.has_value() ? ram_slot_byte_off->data_ptr<int64_t>() : nullptr,
         expert_rate_all.has_value() ? expert_rate_all->data_ptr<int32_t>() : nullptr,
         rate_bytes.has_value() ? rate_bytes->data_ptr<int64_t>() : nullptr,
-        num_rates, direct_p8_mode);
+        num_rates, direct_p8_mode, early_state ? early::records(*early_state, dir_meta, layer, E) : nullptr);
 }
 
 void tiered_moe_demand_and_remap(
@@ -1427,7 +1673,8 @@ void tiered_moe_demand_and_remap(
     c10::optional<torch::Tensor> expert_rate_all,
     c10::optional<torch::Tensor> rate_bytes,
     int num_rates,
-    int direct_p8_mode
+    int direct_p8_mode,
+    c10::optional<torch::Tensor> early_state
 ) {
     launch_demand_and_remap_impl(
         control, dev_comp, dir_meta,
@@ -1444,7 +1691,7 @@ void tiered_moe_demand_and_remap(
         vram_slot_n_cmds, ram_slot_n_cmds, inflight_n_cmds, ram_inflight_n_cmds,
         ram_slot_format, vram_slot_needs_unpack, wait_n_cmds,
         atoms_per_expert, atom_bytes, sfb_bytes, comp_slot_expected,
-        vram_slot_byte_off, ram_slot_byte_off, expert_rate_all, rate_bytes, num_rates, direct_p8_mode);
+        vram_slot_byte_off, ram_slot_byte_off, expert_rate_all, rate_bytes, num_rates, direct_p8_mode, early_state);
 }
 
 void tiered_moe_demand_and_wait(

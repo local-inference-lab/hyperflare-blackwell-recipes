@@ -2,6 +2,7 @@
 // SPDX-License-Identifier: Apache-2.0
 
 #include "abi_ring.cuh"
+#include "expert_pool.cuh"
 #include "kernels_decl.cuh"
 #include "unpack_trellismx.cuh"
 #include "unpack_w4a8.cuh"
@@ -583,6 +584,7 @@ void tiered_moe_init(
 // Supports both standalone single-extent TrellisMX (atoms_per_expert <= 1) and canonical multi-atom
 // TrellisMX (atoms_per_expert > 1, C extents per expert, followed by GDDR7 in-place de-interleave).
 
+template<bool ShareExpertSlots>
 __global__ void tiered_moe_init_varrate_kernel(
     uint8_t* control_raw,
     uint64_t* dev_comp,
@@ -1274,6 +1276,20 @@ __global__ void tiered_moe_init_varrate_kernel(
     for (int64_t i = 0; i < total_exp; ++i) {
         admit_score[i] = (vram_slot[i] >= 0) ? ADMIT_THRESHOLD : 0;
     }
+    if constexpr (ShareExpertSlots) {
+        if (comp_slot_expected) {
+            expert_pool::initialize(dir_meta, num_rates, s_active_max, atom_cfg.atoms_per_expert,
+                                    vram_slot, ram_slot, vram_owner, ram_owner, admit_score, vram_last_use);
+        }
+        if (!expert_pool::active(dir_meta, vram_last_use)) {
+            printf("tiered_moe: shared expert slots unavailable, using per-layer slots "
+                   "(tickets=%d atoms=%d host_slots=%lld experts=%lld device_slots=%lld "
+                   "bypass=%lld required=%d full_resident=%d)\n",
+                   int(comp_slot_expected != nullptr), int(atom_cfg.atoms_per_expert),
+                   (long long)dir_meta[4], (long long)total_exp, (long long)dir_meta[5],
+                   (long long)dir_meta[6], max(num_rates + 1, int(s_active_max)), int(dir_meta[12] != 0));
+        }
+    }
     dir_meta[7] = static_cast<int64_t>(E) + 3;
     *status_out = 0;
 }
@@ -1587,8 +1603,13 @@ void tiered_moe_init_varrate(
     c10::optional<torch::Tensor> device_pool,
     c10::optional<torch::Tensor> unpack_scratch,
     int atoms_per_expert, int hidden_size, int canonicalize_ram,
-    c10::optional<torch::Tensor> comp_slot_expected
+    c10::optional<torch::Tensor> comp_slot_expected,
+    int share_expert_slots
 ) {
+    TORCH_CHECK(share_expert_slots == 0 || share_expert_slots == 1,
+                "share_expert_slots must be zero or one");
+    TORCH_CHECK(!share_expert_slots || atoms_per_expert == 0,
+                "shared slots require single-extent experts");
     TORCH_CHECK(num_rates >= 1 && num_rates <= MAX_RATES, "num_rates out of range: ", num_rates);
     TORCH_CHECK(dir_meta.numel() >= static_cast<int64_t>(META_HEADER + 4 * L * (1 + num_rates)),
                 "dir_meta too small for varrate");
@@ -1629,32 +1650,37 @@ void tiered_moe_init_varrate(
     }
 
     auto stream = c10::cuda::getCurrentCUDAStream();
-    tiered_moe_init_varrate_kernel<<<1, 1, 0, stream>>>(
-        control.data_ptr<uint8_t>(),
-        reinterpret_cast<uint64_t*>(dev_comp.data_ptr<int64_t>()),
-        dir_meta.data_ptr<int64_t>(),
-        layer_weights.data_ptr<float>(),
-        priority_order.data_ptr<int32_t>(),
-        expert_rate_all.data_ptr<int32_t>(),
-        rate_bytes.data_ptr<int64_t>(),
-        vram_slot_byte_off.data_ptr<int64_t>(),
-        ram_slot_byte_off.data_ptr<int64_t>(),
-        vram_slot.data_ptr<int32_t>(), ram_slot.data_ptr<int32_t>(),
-        inflight_slot.data_ptr<int32_t>(), inflight_is_bypass.data_ptr<int32_t>(),
-        inflight_comp.data_ptr<int32_t>(), reinterpret_cast<uint64_t*>(inflight_cookie.data_ptr<int64_t>()),
-        ram_inflight_slot.data_ptr<int32_t>(), ram_inflight_comp.data_ptr<int32_t>(),
-        reinterpret_cast<uint64_t*>(ram_inflight_cookie.data_ptr<int64_t>()),
-        admit_score.data_ptr<int32_t>(),
-        vram_owner.data_ptr<int32_t>(), reinterpret_cast<uint64_t*>(vram_last_use.data_ptr<int64_t>()),
-        reinterpret_cast<uint64_t*>(vram_pin_step.data_ptr<int64_t>()),
-        vram_slot_comp.data_ptr<int32_t>(), reinterpret_cast<uint64_t*>(vram_slot_cookie.data_ptr<int64_t>()),
-        ram_owner.data_ptr<int32_t>(), reinterpret_cast<uint64_t*>(ram_last_use.data_ptr<int64_t>()),
-        ram_slot_comp.data_ptr<int32_t>(), reinterpret_cast<uint64_t*>(ram_slot_cookie.data_ptr<int64_t>()),
-        v_ncmds_ptr, r_ncmds_ptr, inf_ncmds_ptr, rinf_ncmds_ptr, r_fmt_ptr, v_unpk_ptr,
-        comp_expected_ptr,
-        status_out.data_ptr<int32_t>(),
-        L, E, num_rates, max_vram_slots, max_ram_slots, min_bypass, s_active_max,
-        atom_cfg, hidden_size);
+    // Select the specialization during capture. Neither kernel needs a runtime policy argument.
+    auto launch = [&]<bool Share>() {
+        tiered_moe_init_varrate_kernel<Share><<<1, 1, 0, stream>>>(
+            control.data_ptr<uint8_t>(),
+            reinterpret_cast<uint64_t*>(dev_comp.data_ptr<int64_t>()),
+            dir_meta.data_ptr<int64_t>(),
+            layer_weights.data_ptr<float>(),
+            priority_order.data_ptr<int32_t>(),
+            expert_rate_all.data_ptr<int32_t>(),
+            rate_bytes.data_ptr<int64_t>(),
+            vram_slot_byte_off.data_ptr<int64_t>(),
+            ram_slot_byte_off.data_ptr<int64_t>(),
+            vram_slot.data_ptr<int32_t>(), ram_slot.data_ptr<int32_t>(),
+            inflight_slot.data_ptr<int32_t>(), inflight_is_bypass.data_ptr<int32_t>(),
+            inflight_comp.data_ptr<int32_t>(), reinterpret_cast<uint64_t*>(inflight_cookie.data_ptr<int64_t>()),
+            ram_inflight_slot.data_ptr<int32_t>(), ram_inflight_comp.data_ptr<int32_t>(),
+            reinterpret_cast<uint64_t*>(ram_inflight_cookie.data_ptr<int64_t>()),
+            admit_score.data_ptr<int32_t>(),
+            vram_owner.data_ptr<int32_t>(), reinterpret_cast<uint64_t*>(vram_last_use.data_ptr<int64_t>()),
+            reinterpret_cast<uint64_t*>(vram_pin_step.data_ptr<int64_t>()),
+            vram_slot_comp.data_ptr<int32_t>(), reinterpret_cast<uint64_t*>(vram_slot_cookie.data_ptr<int64_t>()),
+            ram_owner.data_ptr<int32_t>(), reinterpret_cast<uint64_t*>(ram_last_use.data_ptr<int64_t>()),
+            ram_slot_comp.data_ptr<int32_t>(), reinterpret_cast<uint64_t*>(ram_slot_cookie.data_ptr<int64_t>()),
+            v_ncmds_ptr, r_ncmds_ptr, inf_ncmds_ptr, rinf_ncmds_ptr, r_fmt_ptr, v_unpk_ptr,
+            comp_expected_ptr,
+            status_out.data_ptr<int32_t>(),
+            L, E, num_rates, max_vram_slots, max_ram_slots, min_bypass, s_active_max,
+            atom_cfg, hidden_size);
+    };
+    if (share_expert_slots) launch.template operator()<true>();
+    else launch.template operator()<false>();
 
     if (atoms_per_expert > 1) {
         tiered_moe_init_unpack_trellismx_kernel<<<scratch_slots, 1024, 0, stream>>>(
