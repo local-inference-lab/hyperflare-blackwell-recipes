@@ -305,6 +305,7 @@ jobs:
             --deselect="tests/preparation/test_template_patches.py::test_recipe_patches_preserve_previously_exported_bytes[ovis_ocr3/chat_template.patch.json]" \
             --deselect="tests/preparation/test_template_patches.py::test_recipe_patches_preserve_previously_exported_bytes[glm54/chat_template.patch.json]" \
             --deselect="tests/preparation/test_template_patches.py::test_recipe_patches_preserve_previously_exported_bytes[ling33/chat_template.patch.json]" \
+            --deselect="tests/preparation/test_template_patches.py::test_recipe_patches_preserve_previously_exported_bytes[glm54_gb300/chat_template.patch.json]" \
             -q -ra
       - name: Run CPU recipe contract tests
         env:
@@ -340,6 +341,7 @@ jobs:
             tests/recipes/test_ling33_weights_batch.py \
             tests/recipes/test_glm54_swa_ring_ptx.py \
             tests/recipes/test_glm54_swa_ring_cuda.py \
+            tests/recipes/test_glm54_gb300_sm103.py \
             tests/recipes/test_deepseek41_canonical_resident_csf.py \
             tests/recipes/test_deepseek41_rebuild.py \
             tests/recipes/test_deepseek41_expert_overlap.py \
