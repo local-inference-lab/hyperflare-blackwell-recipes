@@ -62,6 +62,8 @@ class MegaMoeZeroTrimmedLayerWeights:
 
     shared: MegaMoeWeights | None
     host_tier: object | None
+    csf_scales: MegaMoeCsfScales | None = None
+    split_down: SplitTierDownWeights | None = None
 
 
 def make_hbm_csf_control(experts: int, csf_desc: torch.Tensor, *, device) -> torch.Tensor:

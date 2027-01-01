@@ -21,6 +21,7 @@ auxiliary launch is passed to the matching stream join op so TorchInductor and
 from __future__ import annotations
 
 from dataclasses import dataclass
+import inspect
 
 import torch
 from torch import nn
@@ -2061,11 +2062,14 @@ def _swa_kv_prefill_aux_fake(
 def _swa_kv_prefill_join(
     anchor: torch.Tensor,
     kv_swa: torch.Tensor,
+    positions: torch.Tensor,
+    load_segments_swa: torch.Tensor,
+    slot_mapping_store_swa: torch.Tensor,
     swa_cache: torch.Tensor,
     kv: torch.Tensor,
     aux_stream: int,
 ) -> None:
-    del kv_swa, swa_cache, kv
+    del kv_swa, positions, load_segments_swa, slot_mapping_store_swa, swa_cache, kv
     if aux_stream:
         torch.cuda.current_stream(anchor.device).wait_stream(
             torch.cuda.ExternalStream(aux_stream, device=anchor.device)
@@ -2073,7 +2077,9 @@ def _swa_kv_prefill_join(
 
 
 @_swa_kv_prefill_join.register_fake
-def _swa_kv_prefill_join_fake(anchor, kv_swa, swa_cache, kv, aux_stream):
+def _swa_kv_prefill_join_fake(
+    anchor, kv_swa, positions, load_segments_swa, slot_mapping_store_swa, swa_cache, kv, aux_stream,
+):
     pass
 
 
@@ -2170,7 +2176,16 @@ class _PrefillSwaOverlapForward:
                 cross_layer_runtime.loaded_prefill_kv = kv
                 cross_layer_runtime.loaded_prefill_kv_main_offset = main_kv_offset
 
-        _swa_kv_prefill_join(q_b, kv_swa, kv_cache.swa_cache, kv, self.aux_swa_handle)
+        _swa_kv_prefill_join(
+            q_b,
+            kv_swa,
+            input_metadata.positions,
+            input_metadata.load_segments_swa,
+            input_metadata.slot_mapping_store_swa,
+            kv_cache.swa_cache,
+            kv,
+            self.aux_swa_handle,
+        )
         del kv_swa
 
         context = attn._prefill_attention(
@@ -2212,11 +2227,7 @@ class _CachedKvIndexPrefillAttn:
                 total_k_swa_cached, total_k_swa_cur, input_metadata,
             )
 
-        cache = input_metadata.mlp_relu_schedule_metadata
-        if cache is None:
-            cache = {}
-            input_metadata.mlp_relu_schedule_metadata = cache
-        cached = cache.get("_sm103_kv_index")
+        cached = getattr(input_metadata, "_sm103_kv_index_cache", None)
         if (cached is not None
                 and cached[0] is kv_ca_index
                 and cached[1] is kv_swa_full_index
@@ -2225,7 +2236,7 @@ class _CachedKvIndexPrefillAttn:
             kv_index = cached[4]
         else:
             kv_index = kv_index_cat(kv_swa_full_index, kv_ca_index, total_k_swa_cached, total_k_swa_cur)
-            cache["_sm103_kv_index"] = (
+            input_metadata._sm103_kv_index_cache = (
                 kv_ca_index, kv_swa_full_index, total_k_swa_cached, total_k_swa_cur, kv_index,
             )
 
@@ -2324,13 +2335,28 @@ class _CachedMqaPrefillPSum:
 
         q_fp_chunk = q_fp8or4[chunk]
         q_sf_chunk = q_sf[chunk]
-        ks_chunk = input_metadata.ks[idx.ratio_key][chunk]
-        ke_chunk = input_metadata.ke[idx.ratio_key][chunk]
+        ks_table = input_metadata.ks[idx.ratio_key]
+        ke_table = input_metadata.ke[idx.ratio_key]
+        ks_chunk = ks_table[chunk]
+        ke_chunk = ke_table[chunk]
         num_kv = int(kv[0].shape[0])
         num_heads = int(q_fp_chunk.shape[1])
-        if cross_layer_runtime is not None:
-            cache = cross_layer_runtime.candidate_mqa_schedule_metadata
-            key = ("sm103_dense_prefill", idx.ratio_key, chunk.start, chunk.stop, num_kv, num_heads)
+        cache = (
+            getattr(cross_layer_runtime, "candidate_mqa_schedule_metadata", None)
+            if cross_layer_runtime is not None
+            else None
+        )
+        if cache is not None:
+            key = (
+                "sm103_dense_prefill",
+                idx.ratio_key,
+                id(ks_table),
+                id(ke_table),
+                chunk.start,
+                chunk.stop,
+                num_kv,
+                num_heads,
+            )
             meta = cache.get(key)
             if meta is None:
                 meta = _mqa_logits_metadata(ks_chunk, ke_chunk, num_kv, num_heads)
@@ -2343,6 +2369,21 @@ class _CachedMqaPrefillPSum:
         )
 
 
+def _deepgemm_supports_scheduled_mqa() -> bool:
+    """Return whether installed deep_gemm exposes prefill MQA schedule_meta helpers."""
+    try:
+        import deep_gemm
+    except ImportError:
+        return False
+    if not (hasattr(deep_gemm, "get_mqa_logits_metadata") and hasattr(deep_gemm, "fp8_fp4_mqa_logits")):
+        return False
+    fn = deep_gemm.fp8_fp4_mqa_logits
+    try:
+        return "schedule_meta" in inspect.signature(fn).parameters
+    except (TypeError, ValueError):
+        return "schedule_meta" in (getattr(fn, "__doc__", None) or "")
+
+
 def bind_sm103_prefill_optimizations(attn, *, aux_swa_stream: torch.cuda.Stream | None = None):
     """Bind single-pass SWA prefill overlap, cached kv_index_cat, and cached MQA schedule_meta."""
     aux_handle = 0 if aux_swa_stream is None else aux_swa_stream.cuda_stream
@@ -2352,5 +2393,6 @@ def bind_sm103_prefill_optimizations(attn, *, aux_swa_stream: torch.cuda.Stream 
     if getattr(attn, "use_swa", False) and getattr(attn, "has_packed_kv", False) and getattr(attn, "is_sparse", False):
         attn._prefill_attention = _CachedKvIndexPrefillAttn(attn)
     idx_attn = getattr(attn, "index_attn", None)
-    if idx_attn is not None and hasattr(idx_attn, "_compute_prefill_p_sum"):
+    if (idx_attn is not None and hasattr(idx_attn, "_compute_prefill_p_sum")
+            and _deepgemm_supports_scheduled_mqa()):
         idx_attn._compute_prefill_p_sum = _CachedMqaPrefillPSum(idx_attn)

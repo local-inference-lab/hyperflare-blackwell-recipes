@@ -323,6 +323,8 @@ jobs:
             tests/recipes/test_deepseek4_hosts.py \
             tests/recipes/test_deepseek4_shared_expert_schedule.py \
             tests/recipes/test_deepseek41_hosts.py \
+            tests/recipes/test_deepseek41_sm103.py \
+            tests/recipes/test_deepseek41_reference_checkpoint.py \
             tests/recipes/test_steering_sidecar.py \
             tests/recipes/test_published_sidecar_compat.py \
             tests/recipes/test_ergo_steering_sidecar.py \

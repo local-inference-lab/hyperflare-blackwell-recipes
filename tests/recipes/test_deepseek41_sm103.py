@@ -1640,7 +1640,7 @@ def test_declare_reference_weights_omits_routed_for_zero_trimmed_layers():
     from ignition.preparation.rebuild_manifest import declared_views
     from hyperflare_recipes.components import weights as _registered_containers
     from hyperflare_recipes.components.megamoe_tiers import MegaMoeDynamicHostTier, MegaMoeLayerWeights
-    from hyperflare_recipes.components.megamoe_weights import MegaMoeWeights
+    from hyperflare_recipes.components.megamoe_weights import MegaMoeCsfScales, MegaMoeWeights
     from hyperflare_recipes.recipes.deepseek41.reference_model import declare_reference_weights
 
     del _registered_containers
@@ -1659,7 +1659,15 @@ def test_declare_reference_weights_omits_routed_for_zero_trimmed_layers():
             (torch.full((4, 4), val + 4, dtype=torch.int8), torch.empty((0,), dtype=torch.int32)),
             (torch.full((4, 4), val + 5, dtype=torch.int8), torch.empty((0,), dtype=torch.int32)),
         )
-        return MegaMoeLayerWeights(routed, shared, None, host_tier, torch.arange(4, dtype=torch.int32))
+        csf_scales = MegaMoeCsfScales(
+            l1_packets=torch.full((4, 8), val + 6, dtype=torch.uint8),
+            l1_overflow=torch.full((4, 2), val + 7, dtype=torch.uint8),
+            l2_packets=torch.full((4, 8), val + 8, dtype=torch.uint8),
+            l2_overflow=torch.full((4, 2), val + 9, dtype=torch.uint8),
+        )
+        return MegaMoeLayerWeights(
+            routed, shared, None, host_tier, torch.arange(4, dtype=torch.int32), csf_scales=csf_scales,
+        )
 
     w0 = _make_layer_w(1)
     w1 = _make_layer_w(10)
@@ -1675,13 +1683,17 @@ def test_declare_reference_weights_omits_routed_for_zero_trimmed_layers():
 
     decl = declare_reference_weights(fake_model, zero_trim_layers=("layers.1.ffn",))
     view_names = {name for name, *_ in declared_views(decl)}
-    # Layer 0 (not zero-trimmed) declares routed + shared + host_tier; Layer 1 omits routed HBM cache!
+    # Layer 0 declares routed + shared + host_tier + csf_scales; Layer 1 omits routed HBM cache
+    # while preserving permanently resident HBM csf_scales.
     assert any(n.startswith("weights.layers[0].routed.") for n in view_names)
     assert any(n.startswith("weights.layers[0].shared.") for n in view_names)
     assert any(n.startswith("weights.layers[0].host_tier.") for n in view_names)
+    assert any(n.startswith("weights.layers[0].csf_scales.") for n in view_names)
     assert not any(n.startswith("weights.layers[1].routed.") for n in view_names)
     assert any(n.startswith("weights.layers[1].shared.") for n in view_names)
     assert any(n.startswith("weights.layers[1].host_tier.") for n in view_names)
+    for field in ("l1_packets", "l1_overflow", "l2_packets", "l2_overflow"):
+        assert f"weights.layers[1].csf_scales.{field}" in view_names
 
 
 def test_sm103_config_tiled_weights_roundtrip_and_validation(options, tmp_path):
@@ -1698,3 +1710,228 @@ def test_sm103_config_tiled_weights_roundtrip_and_validation(options, tmp_path):
     bad_path.write_text(json.dumps({**data, "tiled_weights": "yes"}))
     with pytest.raises(ValueError, match="must be booleans"):
         SM103Config.load(bad_path)
+
+
+def test_sm103_prefill_optimizations_binding_and_capability_gate(monkeypatch):
+    import sys
+    import types
+    from hyperflare_recipes.components.sm103_mhc_overlap import (
+        _CachedKvIndexPrefillAttn,
+        _CachedMqaPrefillPSum,
+        _PrefillSwaOverlapForward,
+        bind_sm103_prefill_optimizations,
+    )
+
+    def _make_attn():
+        idx = types.SimpleNamespace(_compute_prefill_p_sum=lambda *a, **kw: None)
+        return types.SimpleNamespace(
+            use_swa=True,
+            has_packed_kv=True,
+            is_sparse=True,
+            kv_swa_norm=object(),
+            _prepare_prefill_kv=lambda *a, **kw: None,
+            _prefill_attention=lambda *a, **kw: None,
+            forward=lambda *a, **kw: None,
+            index_attn=idx,
+        )
+
+    # Older deep_gemm lacking get_mqa_logits_metadata/schedule_meta skips _CachedMqaPrefillPSum cleanly.
+    old_dg = types.ModuleType("deep_gemm")
+    old_dg.fp8_fp4_mqa_logits = lambda q, kv, weights, starts, ends, max_seqlen_k=0: None
+    monkeypatch.setitem(sys.modules, "deep_gemm", old_dg)
+    attn_old = _make_attn()
+    bind_sm103_prefill_optimizations(attn_old)
+    assert isinstance(attn_old.forward, _PrefillSwaOverlapForward)
+    assert isinstance(attn_old._prefill_attention, _CachedKvIndexPrefillAttn)
+    assert not isinstance(attn_old.index_attn._compute_prefill_p_sum, _CachedMqaPrefillPSum)
+
+    # deep_gemm exposing both get_mqa_logits_metadata and schedule_meta binds _CachedMqaPrefillPSum.
+    capable_dg = types.ModuleType("deep_gemm")
+    capable_dg.get_mqa_logits_metadata = lambda starts, ends, num_kv, num_heads: None
+    capable_dg.fp8_fp4_mqa_logits = lambda q, kv, weights, starts, ends, max_seqlen_k=0, schedule_meta=None: None
+    monkeypatch.setitem(sys.modules, "deep_gemm", capable_dg)
+    attn_new = _make_attn()
+    bind_sm103_prefill_optimizations(attn_new)
+    assert isinstance(attn_new.forward, _PrefillSwaOverlapForward)
+    assert isinstance(attn_new._prefill_attention, _CachedKvIndexPrefillAttn)
+    assert isinstance(attn_new.index_attn._compute_prefill_p_sum, _CachedMqaPrefillPSum)
+
+
+def test_sm103_prefill_custom_op_fake_contracts(monkeypatch):
+    import sys
+    import types
+    import torch
+    from torch._subclasses.fake_tensor import FakeTensorMode
+    from hyperflare_recipes.components import sm103_mhc_overlap as mhc
+
+    fake_dg = types.ModuleType("deep_gemm")
+    fake_dg.get_num_sms = lambda: 148
+    monkeypatch.setitem(sys.modules, "deep_gemm", fake_dg)
+
+    with FakeTensorMode():
+        m, h = 16, 128
+        x = torch.empty((m, h), dtype=torch.bfloat16)
+        res = torch.empty((m, 4, h), dtype=torch.bfloat16)
+        pre = torch.empty((m, 4, 1), dtype=torch.float32)
+        post = torch.empty((m, 4, 1), dtype=torch.float32)
+        comb = torch.empty((m, 4, 4), dtype=torch.float32)
+        fn = torch.empty((4 * h, 24), dtype=torch.bfloat16)
+        scales = torch.empty((3,), dtype=torch.float32)
+        bases = torch.empty((24,), dtype=torch.float32)
+        nw = torch.empty((h,), dtype=torch.bfloat16)
+        y_fp8 = torch.empty((m, h), dtype=torch.float8_e4m3fn)
+        y_sf = torch.empty((m, h // 128), dtype=torch.int32)
+        torch.ops.flare.sm103_mega_mhc_no_bf16(
+            x, res, pre, post, comb, fn, scales, bases,
+            4, 1e-20, 1e-6, 2.0, 1e-6, 20, nw, 1e-20, 1.0,
+            res.clone(), pre.clone(), post.clone(), comb.clone(), y_fp8, y_sf,
+        )
+
+        kv_swa = torch.empty((m, 1, h), dtype=torch.bfloat16)
+        positions = torch.empty((m,), dtype=torch.int32)
+        cos_sin = torch.empty((64, 64), dtype=torch.float32)
+        swa_cache = torch.empty((4, 128, h), dtype=torch.uint8)
+        load_seg = torch.empty((3, 4), dtype=torch.int32)
+        slot_map = torch.empty((m,), dtype=torch.int32)
+        kv = torch.empty((128 + m, 1, h), dtype=torch.bfloat16)
+        q_b = torch.empty((m, 4, h), dtype=torch.bfloat16)
+        torch.ops.flare.sm103_swa_kv_prefill_aux(
+            kv_swa, nw, positions, cos_sin, swa_cache, load_seg, slot_map, kv,
+            128, 1e-6, 64, True, 64, 128, 0,
+        )
+        # Join retains all transient metadata inputs read by aux_swa_stream.
+        torch.ops.flare.sm103_swa_kv_prefill_join(
+            q_b, kv_swa, positions, load_seg, slot_map, swa_cache, kv, 0,
+        )
+
+        starts = torch.empty((1024,), dtype=torch.int32)
+        ends = torch.empty((1024,), dtype=torch.int32)
+        meta = torch.ops.flare.sm103_mqa_logits_metadata(starts, ends, 2048, 32)
+        expected_words = ((3 * 148 + 1) // 2) * 2 + 2 * (1024 // (128 // 32))
+        assert tuple(meta.shape) == (expected_words,)
+        assert meta.dtype == torch.int32
+
+        q = torch.empty((1024, 32, 128), dtype=torch.float8_e4m3fn)
+        qs = torch.empty((1024, 32, 1), dtype=torch.float32)
+        k = torch.empty((2048, 128), dtype=torch.float8_e4m3fn)
+        ks_sf = torch.empty((2048, 1), dtype=torch.float32)
+        weights = torch.empty((1024, 32), dtype=torch.bfloat16)
+        logits = torch.ops.flare.sm103_index_dense_scheduled(
+            q, qs, k, ks_sf, weights, starts, ends, 2048, meta,
+        )
+        assert tuple(logits.shape) == (1024, 2048)
+        assert logits.dtype == torch.bfloat16
+    assert mhc._swa_kv_prefill_join is not None
+
+
+def test_sm103_prefill_caches_isolate_metadata_and_key_on_ks_ke_identity(monkeypatch):
+    import sys
+    import types
+    import torch
+    from hyperflare_recipes.components import sm103_mhc_overlap as mhc
+
+    # _CachedKvIndexPrefillAttn must not mutate input_metadata.mlp_relu_schedule_metadata.
+    cat_calls = []
+    attn_backend = types.ModuleType("deepinfer.model_executor.layers.attention_backend")
+    attn_backend.prefill_attn_varlen_sparse = lambda q_b, kv, kv_index, scale, **kw: (kv_index, None)
+    kv_index_mod = types.ModuleType("deepinfer.model_executor.layers.tilelang_ops.kv_index_cat")
+
+    def _fake_kv_index_cat(swa_idx, ca_idx, cached, cur):
+        cat_calls.append((swa_idx, ca_idx, cached, cur))
+        return torch.full((4,), len(cat_calls), dtype=torch.int32)
+
+    kv_index_mod.kv_index_cat = _fake_kv_index_cat
+    for name, mod in (
+        ("deepinfer", types.ModuleType("deepinfer")),
+        ("deepinfer.model_executor", types.ModuleType("deepinfer.model_executor")),
+        ("deepinfer.model_executor.layers", types.ModuleType("deepinfer.model_executor.layers")),
+        ("deepinfer.model_executor.layers.attention_backend", attn_backend),
+        ("deepinfer.model_executor.layers.tilelang_ops", types.ModuleType("deepinfer.model_executor.layers.tilelang_ops")),
+        ("deepinfer.model_executor.layers.tilelang_ops.kv_index_cat", kv_index_mod),
+    ):
+        monkeypatch.setitem(sys.modules, name, mod)
+
+    attn_stub = types.SimpleNamespace(
+        use_swa=True,
+        has_packed_kv=True,
+        is_sparse=True,
+        softmax_scale=1.0,
+        attn_sink_params=None,
+        _fused_norm_rope_cast_kwargs=lambda pos: {},
+    )
+    wrapper = mhc._CachedKvIndexPrefillAttn(attn_stub)
+    meta_sentinel = {"existing": 1}
+    im = types.SimpleNamespace(positions=torch.arange(4, dtype=torch.int32), mlp_relu_schedule_metadata=meta_sentinel)
+    ca_idx = torch.zeros((4, 2), dtype=torch.int32)
+    swa_idx = torch.zeros((4, 2), dtype=torch.int32)
+    out1 = wrapper(torch.zeros((4, 1)), torch.zeros((8, 1)), ca_idx, swa_idx, 128, 4, im)
+    out2 = wrapper(torch.zeros((4, 1)), torch.zeros((8, 1)), ca_idx, swa_idx, 128, 4, im)
+    assert len(cat_calls) == 1
+    assert torch.equal(out1, out2)
+    assert im.mlp_relu_schedule_metadata == {"existing": 1}
+
+    # _CachedMqaPrefillPSum must distinguish distinct ks/ke tensors and tolerate None cache.
+    meta_calls = []
+    monkeypatch.setattr(
+        mhc,
+        "_mqa_logits_metadata",
+        lambda ks, ke, num_kv, num_heads: (meta_calls.append((id(ks), id(ke))), torch.tensor([len(meta_calls)]))[1],
+    )
+    monkeypatch.setattr(
+        mhc,
+        "_index_dense_scheduled",
+        lambda q, qs, k, ksf, w, ks, ke, width, sched: sched,
+    )
+    idx_stub = types.SimpleNamespace(ratio_key="2", max_kv_len=2048)
+    psum = mhc._CachedMqaPrefillPSum(idx_stub)
+    q = (torch.zeros((1024, 32, 8)), torch.zeros((1024, 32, 1)))
+    kv = (torch.zeros((2048, 8)), torch.zeros((2048, 1)))
+    weights = torch.zeros((1024, 32))
+    chunk = slice(0, 1024)
+    clr = types.SimpleNamespace(candidate_mqa_schedule_metadata={})
+    im_enc = types.SimpleNamespace(ks={"2": torch.zeros(1024, dtype=torch.int32)}, ke={"2": torch.ones(1024, dtype=torch.int32)})
+    im_cons = types.SimpleNamespace(ks={"2": torch.zeros(1024, dtype=torch.int32)}, ke={"2": torch.ones(1024, dtype=torch.int32)})
+    r1 = psum(q, kv, weights, im_enc, chunk, None, 0, clr)
+    r2 = psum(q, kv, weights, im_enc, chunk, None, 0, clr)
+    r3 = psum(q, kv, weights, im_cons, chunk, None, 0, clr)
+    assert int(r1.item()) == int(r2.item()) == 1
+    assert int(r3.item()) == 2
+    assert len(meta_calls) == 2
+
+    # candidate_mqa_schedule_metadata=None computes metadata directly without raising.
+    clr_none = types.SimpleNamespace(candidate_mqa_schedule_metadata=None)
+    r4 = psum(q, kv, weights, im_enc, chunk, None, 0, clr_none)
+    assert int(r4.item()) == 3
+
+
+def test_sm103_prefill_8192_ladder_and_small_rows(options, tmp_path):
+    from ignition.parameters import SpeculationParameters
+    from hyperflare_recipes.components.sm103_projection import LOW_LATENCY_FP8_MAX_ROWS
+    from hyperflare_recipes.recipes.deepseek41.bootstrap import PreparationConfig
+
+    default_params = PreparationConfig().parameters
+    cfg = PreparationConfig(
+        devices=(0,),
+        sm103=options,
+        kernel_cache=tmp_path,
+        parameters=replace(
+            default_params,
+            max_concurrency=16,
+            prefill_chunk=8192,
+            speculation=SpeculationParameters(
+                draft_tokens=7,
+                max_draft_tokens=7,
+                token_capacity=192,
+                packed_verification=True,
+                draft_prefix_selection="gpu",
+                graph_budget=64,
+            ),
+        ),
+    )
+    assert cfg.prefill_capacities == (128, 256, 512, 1024, 2048, 3072, 4096, 5120, 6144, 7168, 8192)
+    assert 128 <= LOW_LATENCY_FP8_MAX_ROWS
+    target_small_rows = sorted({
+        *(r for r in cfg.batch_capacities if r <= LOW_LATENCY_FP8_MAX_ROWS),
+        *(r for r in cfg.prefill_capacities if r <= LOW_LATENCY_FP8_MAX_ROWS),
+    })
+    assert 128 in target_small_rows

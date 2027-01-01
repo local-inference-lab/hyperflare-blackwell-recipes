@@ -226,6 +226,14 @@ defaulting to thinking enabled with `high` effort (`low`, `high`, `xhigh`,
     DMA (`rs_only_dma=True`, `non_ar_packed_prefill_max_tokens=1024`) on TP2
     and TP3 resident profiles, and apply per-half resident Engram projection
     (`engram.projection_half`) and in-place prefill Engram residual mixing.
+- **SM103 GB300 reference preparation:** `SM103Config` (built programmatically
+  by `plan_deepseek41_sm103_config` with per-layer `min_slots_by_layer` floors
+  or loaded from JSON) supports lossless inline 1-bit CSF scale packing across
+  `legacy_csf`, `csf_32x2_v1`, and native UE8M0 checkpoints (`inline_csf=True`),
+  contiguous 8 KiB (`128x128`) TMA weight tiling (`tiled_weights=True`), and
+  zero-trimmed host-backed dynamic HBM expert cache slabs
+  (`zero_trim_hbm_cache=True`) that warm-fill from `host_tier` at boot while
+  retaining persistent HBM `csf_scales`.
 - **Integrated GPU preparation memory (`SM121` / unified memory):** On
   integrated CUDA GPUs, `deepseek41` releases clean file-backed OS page cache
   (`ignition.preparation.host_memory.release_page_cache`) for base and DFly2

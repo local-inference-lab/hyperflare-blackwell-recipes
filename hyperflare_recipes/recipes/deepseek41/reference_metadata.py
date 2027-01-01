@@ -177,9 +177,11 @@ class ReferencePrefillMetadata:
             mapping[key] = torch.zeros_like(compressed_rows)
             available = (end // ratio - page_rows * block).clamp(0, block)
             offset = page_rows * block
-            # Omit unused-page clear segments: neither FlashMLA nor MQA logits reads slots >= end // ratio.
-            loads[key] = torch.stack((torch.where(available > 0, source.page_table[0], -1),
-                                      torch.zeros_like(offset), available, offset), dim=1)
+            read = torch.stack((torch.where(available > 0, source.page_table[0], -1),
+                                torch.zeros_like(offset), available, offset), dim=1)
+            clear = torch.stack((torch.full_like(offset, -1), available,
+                                 torch.full_like(offset, block), offset + available), dim=1)
+            loads[key] = torch.stack((read, clear), dim=1).reshape(-1, 4)
             totals[key] = blocks * block
             visible = torch.where(valid, (position + 1) // ratio, 0)
             if ratio in self.dense_ratios:

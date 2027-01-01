@@ -82,7 +82,14 @@ def declare_reference_weights(model, *, zero_trim_layers=()):
         key = f"layers.{i}.ffn"
         w = model.experts.weights[key]
         if key in trimmed:
-            declared_layers.append(MegaMoeZeroTrimmedLayerWeights(shared=w.shared, host_tier=w.host_tier))
+            declared_layers.append(
+                MegaMoeZeroTrimmedLayerWeights(
+                    shared=w.shared,
+                    host_tier=w.host_tier,
+                    csf_scales=w.csf_scales,
+                    split_down=w.split_down,
+                )
+            )
         else:
             declared_layers.append(w)
     roots = ReferenceDeclaredWeights(

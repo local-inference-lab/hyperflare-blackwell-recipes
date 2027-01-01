@@ -2124,6 +2124,8 @@ def _seed_reference_deepgemm_workspaces(
                     _dg.get_sparse_mqa_logits_metadata(
                         _ks, _ke, 0, _sblk, torch.float8_e4m3fn, 16,
                     )
+                if hasattr(_dg, "get_mqa_logits_metadata"):
+                    _dg.get_mqa_logits_metadata(_ks, _ke, 128, 32)
         _seed_stream.synchronize()
     for _seed_stream in cublaslt_streams:
         with torch.cuda.stream(_seed_stream):
