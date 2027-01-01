@@ -6,6 +6,7 @@
 from __future__ import annotations
 
 from dataclasses import dataclass, fields
+from functools import partial
 from types import MappingProxyType
 
 from ignition.declaration import Checkpoint, RankCosts, RankUsage, Recipe, SamplingDefaults
@@ -60,25 +61,35 @@ def usage(prepared):
     return (RankUsage(0, prepared.memory_report["free_device_bytes"]),)
 
 
+def _match_nemotron_retrieval(
+    config_json: dict,
+    *,
+    mode: str,
+    max_hidden: int | None = None,
+    min_hidden: int | None = None,
+) -> bool:
+    if not matches_nemotron_retrieval_config(config_json):
+        return False
+    archs = [str(a) for a in (config_json.get("architectures") or ())]
+    is_rerank = any("SequenceClassification" in a for a in archs)
+    if (mode == "rerank") != is_rerank:
+        return False
+    h = int((config_json.get("text_config") or {}).get("hidden_size", 0))
+    if h <= 0:
+        return False
+    if max_hidden is not None and h > max_hidden:
+        return False
+    if min_hidden is not None and h < min_hidden:
+        return False
+    return True
+
+
 def _matcher(mode: str, max_hidden: int | None = None, min_hidden: int | None = None):
-    def _match(config_json: dict) -> bool:
-        if not matches_nemotron_retrieval_config(config_json):
-            return False
-        archs = [str(a) for a in (config_json.get("architectures") or ())]
-        is_rerank = any("SequenceClassification" in a for a in archs)
-        if (mode == "rerank") != is_rerank:
-            return False
-        h = int((config_json.get("text_config") or {}).get("hidden_size", 0))
-        if max_hidden is not None and h > max_hidden:
-            return False
-        if min_hidden is not None and h < min_hidden:
-            return False
-        return True
-
-    return _match
+    return partial(_match_nemotron_retrieval, mode=mode, max_hidden=max_hidden, min_hidden=min_hidden)
 
 
-_STATELESS_COSTS = MappingProxyType({1: RankCosts(0, 0, 2 << 30)})
+_STATELESS_COSTS_1B = MappingProxyType({1: RankCosts(0, 0, 2 << 30)})
+_STATELESS_COSTS_8B = MappingProxyType({1: RankCosts(0, 0, 4 << 30)})
 _DEFAULT_SAMPLING = SamplingDefaults(
     temperature=1.0,
     top_p=1.0,
@@ -117,8 +128,8 @@ EMBED_1B_RECIPE = Recipe(
     page_tokens=0,
     parameters=_PARAMS,
     verification_rows=0,
-    ranks=_STATELESS_COSTS,
-    plain_ranks=_STATELESS_COSTS,
+    ranks=_STATELESS_COSTS_1B,
+    plain_ranks=_STATELESS_COSTS_1B,
 )
 
 RERANK_1B_RECIPE = Recipe(
@@ -143,8 +154,8 @@ RERANK_1B_RECIPE = Recipe(
     page_tokens=0,
     parameters=_PARAMS,
     verification_rows=0,
-    ranks=_STATELESS_COSTS,
-    plain_ranks=_STATELESS_COSTS,
+    ranks=_STATELESS_COSTS_1B,
+    plain_ranks=_STATELESS_COSTS_1B,
 )
 
 EMBED_8B_RECIPE = Recipe(
@@ -169,8 +180,8 @@ EMBED_8B_RECIPE = Recipe(
     page_tokens=0,
     parameters=_PARAMS,
     verification_rows=0,
-    ranks=_STATELESS_COSTS,
-    plain_ranks=_STATELESS_COSTS,
+    ranks=_STATELESS_COSTS_8B,
+    plain_ranks=_STATELESS_COSTS_8B,
 )
 
 RERANK_8B_RECIPE = Recipe(
@@ -195,6 +206,6 @@ RERANK_8B_RECIPE = Recipe(
     page_tokens=0,
     parameters=_PARAMS,
     verification_rows=0,
-    ranks=_STATELESS_COSTS,
-    plain_ranks=_STATELESS_COSTS,
+    ranks=_STATELESS_COSTS_8B,
+    plain_ranks=_STATELESS_COSTS_8B,
 )

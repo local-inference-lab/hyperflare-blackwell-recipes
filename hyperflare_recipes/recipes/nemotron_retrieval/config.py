@@ -97,6 +97,8 @@ class NemotronRetrievalConfig:
     pad_token_id: int
     vision: NemotronVisionConfig
     served_model_name: str
+    rope_mscale: float = 1.0
+    rope_mscale_all_dim: float = 1.0
     num_labels: int = 1
 
     @property
@@ -158,8 +160,8 @@ class NemotronRetrievalConfig:
             spatial_merge_size=int(raw.get("spatial_merge_size", VISION_SPATIAL_MERGE_SIZE)),
             image_size=int(vc.get("image_size", 1540)),
             max_image_size=max_image_size,
-            rope_theta=float((vc.get("rope_parameters") or {}).get("rope_theta", 10000.0)),
-            norm_eps=float(tc.get("rms_norm_eps", 1e-5)),
+            rope_theta=float(vc.get("rope_theta", (vc.get("rope_parameters") or {}).get("rope_theta", 10000.0))),
+            norm_eps=float(vc.get("norm_eps", tc.get("rms_norm_eps", 1e-5))),
         )
 
         return cls(
@@ -181,6 +183,8 @@ class NemotronRetrievalConfig:
             rope_beta_slow=float(rp.get("beta_slow", 1.0)),
             rope_original_max_pos=int(rp.get("original_max_position_embeddings", 16384)),
             rope_apply_yarn_scaling=bool(rp.get("apply_yarn_scaling", False)),
+            rope_mscale=float(rp.get("mscale", 1.0)),
+            rope_mscale_all_dim=float(rp.get("mscale_all_dim", 1.0)),
             llama_4_scaling_beta=float(rp.get("llama_4_scaling_beta", 0.1)),
             image_token_id=int(raw.get("image_token_index", IMAGE_TOKEN_ID)),
             pad_token_id=PAD_TOKEN_ID,

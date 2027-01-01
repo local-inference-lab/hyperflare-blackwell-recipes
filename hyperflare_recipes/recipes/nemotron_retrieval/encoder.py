@@ -95,6 +95,60 @@ def _encode_vision_inject_fake(
     pass
 
 
+@triton.jit
+def _encode_mean_pool_kernel(
+    NormOut,
+    CuSeqlens,
+    Pooled,
+    HIDDEN: tl.constexpr,
+    BLOCK: tl.constexpr,
+):
+    row = tl.program_id(0).to(tl.int64)
+    col_block = tl.program_id(1).to(tl.int64)
+    cols = col_block * BLOCK + tl.arange(0, BLOCK)
+    mask = cols < HIDDEN
+    start = tl.load(CuSeqlens + row).to(tl.int64)
+    end = tl.load(CuSeqlens + row + 1).to(tl.int64)
+    length = end - start
+    acc = tl.zeros((BLOCK,), dtype=tl.float32)
+    for tok in range(start, end):
+        vals = tl.load(NormOut + tok * HIDDEN + cols, mask, other=0.0).to(tl.float32)
+        acc += vals
+    denom = tl.where(length > 0, length.to(tl.float32), 1.0)
+    tl.store(Pooled + row * HIDDEN + cols, acc / denom, mask)
+
+
+@torch.library.custom_op("flare::nemotron_encode_mean_pool", mutates_args=("pooled",))
+def _encode_mean_pool_op(
+    norm_out: torch.Tensor,
+    cu_seqlens: torch.Tensor,
+    pooled: torch.Tensor,
+    batch_cap: int,
+    hidden_size: int,
+) -> None:
+    block = 256
+    grid = (batch_cap, triton.cdiv(hidden_size, block))
+    with torch.cuda.device(norm_out.device):
+        _encode_mean_pool_kernel[grid](
+            norm_out,
+            cu_seqlens,
+            pooled,
+            HIDDEN=hidden_size,
+            BLOCK=block,
+        )
+
+
+@_encode_mean_pool_op.register_fake
+def _encode_mean_pool_fake(
+    norm_out: torch.Tensor,
+    cu_seqlens: torch.Tensor,
+    pooled: torch.Tensor,
+    batch_cap: int,
+    hidden_size: int,
+) -> None:
+    pass
+
+
 def _build_ministral3_rope_and_scale(
     cfg: NemotronRetrievalConfig,
     max_seq_len: int,
@@ -112,8 +166,8 @@ def _build_ministral3_rope_and_scale(
         "beta_slow": cfg.rope_beta_slow,
         "original_max_position_embeddings": cfg.rope_original_max_pos,
         "apply_yarn_scaling": cfg.rope_apply_yarn_scaling,
-        "mscale": 1.0,
-        "mscale_all_dim": 1.0,
+        "mscale": cfg.rope_mscale,
+        "mscale_all_dim": cfg.rope_mscale_all_dim,
     }
     hf_cfg = Ministral3Config(
         head_dim=cfg.head_dim,
@@ -216,6 +270,7 @@ class PreparedNemotronTextEncoder:
         self._gate_buf = torch.empty((max_tokens, inter), dtype=torch.bfloat16, device=device)
         self._up_buf = torch.empty((max_tokens, inter), dtype=torch.bfloat16, device=device)
         self._down_buf = torch.empty((max_tokens, h), dtype=torch.bfloat16, device=device)
+        self._pooled_buf = torch.zeros((max_batch, h), dtype=torch.float32, device=device)
         self._cu_seqlens = torch.zeros((max_batch + 1,), dtype=torch.int32, device=device)
         self._frame_ids = torch.arange(2, device=device, dtype=torch.long)
         self._rec_template = torch.tensor(
@@ -367,7 +422,8 @@ class PreparedNemotronTextEncoder:
             # Reuse attn_s as scratch for in-place RoPE on Q and K before attn_op writes attn_s
             _apply_rotary_inplace(q_s.view(token_cap, nh, hd), cos, sin, attn_s)
             q_s.view(token_cap, nh, hd).mul_(q_scale)
-            _apply_rotary_inplace(k_s.view(token_cap, nkv, hd), cos, sin, attn_s[:, :nkv, :])
+            k_rot_tmp = attn_s.view(-1)[: token_cap * nkv * hd].view(token_cap, nkv, hd)
+            _apply_rotary_inplace(k_s.view(token_cap, nkv, hd), cos, sin, k_rot_tmp)
             attn_op()
             o_op(attn_s.view(token_cap, nh * hd))
             hidden.add_(o_s)
@@ -383,12 +439,9 @@ class PreparedNemotronTextEncoder:
         # 5. Final RMSNorm into norm_s
         final_norm(hidden)
 
-        # 6. Mean pooling per row in FP32
-        hidden_f32 = torch.where(tok_live[:, None], norm_s.float(), 0.0)
-        pooled = torch.zeros((batch_cap, h), dtype=torch.float32, device=self.device)
-        pooled.index_add_(0, row_of_tok.long(), hidden_f32)
-        denom = lengths.float().clamp(min=1.0).unsqueeze(1)
-        pooled = pooled / denom
+        # 6. Segmented FP32 mean pooling directly from BF16 norm_s (zero [token_cap, H] FP32 temporary)
+        pooled = self._pooled_buf[:batch_cap]
+        torch.ops.flare.nemotron_encode_mean_pool(norm_s, cu, pooled, batch_cap, h)
 
         out_buf = io.bucket_outputs[batch_cap]
         if cfg.mode == "embed":

@@ -19,6 +19,7 @@ from ignition.preparation.encode import encode_server_config
 from ignition.preparation.execution import GraphSignature, OutputReadback
 from ignition.preparation.host_memory import release_unused
 from ignition.preparation.model import PreparedModel
+from ignition.preparation.rebuild_manifest import declare_weights
 from ignition.preparation.scratch import ScratchArena
 from ignition.preparation.tuning import RecordedPreparationSession, with_autotune_effort
 from ignition.progress import phase
@@ -410,7 +411,7 @@ def prepare(
         text_encoder._hidden_buf,
         text_encoder._norm_buf, text_encoder._q_buf, text_encoder._k_buf, text_encoder._v_buf,
         text_encoder._attn_out, text_encoder._o_buf, text_encoder._gate_buf, text_encoder._up_buf,
-        text_encoder._down_buf, text_encoder._cu_seqlens,
+        text_encoder._down_buf, text_encoder._pooled_buf, text_encoder._cu_seqlens,
         *vision_scratch.all_tensors(),
     ]
     if arena.tensor is not None:
@@ -448,6 +449,7 @@ def prepare(
     ]
 
     return PreparedModel(
+        rebuild_weights=declare_weights(weights, components=("vision", "embed_tokens", "norm", "score")),
         device=config.device,
         graphs=graphs,
         buffers=buffers,

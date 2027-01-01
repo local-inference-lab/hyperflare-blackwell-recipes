@@ -16,6 +16,7 @@ import torch
 from b12x.gemm.blockscaled import pack_weight
 from b12x.quantization import swizzle_block_scale
 from ignition.preparation.persistent import persistent_empty, persistent_zeros
+from ignition.preparation.rebuild_manifest import weight_container
 from ignition.preparation.tensor_metadata import record_numeric_tensor
 
 from .config import NemotronRetrievalConfig
@@ -159,6 +160,9 @@ def _load_linear(reader: _ShardedSafetensors, prefix: str, device: torch.device)
     return _to_persistent(raw_w.to(torch.bfloat16).contiguous(), device)
 
 
+@weight_container(
+    ("attention_norm", "q_proj", "k_proj", "v_proj", "o_proj", "ffn_norm", "gate_proj", "up_proj", "down_proj")
+)
 @dataclass(frozen=True)
 class VisionLayerWeights:
     attention_norm: torch.Tensor
@@ -172,6 +176,7 @@ class VisionLayerWeights:
     down_proj: Any
 
 
+@weight_container(("patch_conv", "ln_pre", "layers", "projector_norm", "patch_merger", "linear_1", "linear_2"))
 @dataclass(frozen=True)
 class VisionWeights:
     patch_conv: torch.Tensor  # [1024, 588] BF16
@@ -183,6 +188,19 @@ class VisionWeights:
     linear_2: Any  # NVFP4 [text_H, text_H]
 
 
+@weight_container(
+    (
+        "input_layernorm",
+        "q_proj",
+        "k_proj",
+        "v_proj",
+        "o_proj",
+        "post_attention_layernorm",
+        "gate_proj",
+        "up_proj",
+        "down_proj",
+    )
+)
 @dataclass(frozen=True)
 class TextLayerWeights:
     input_layernorm: torch.Tensor
@@ -196,6 +214,7 @@ class TextLayerWeights:
     down_proj: Any
 
 
+@weight_container(("vision", "embed_tokens", "layers", "norm", "score"))
 @dataclass(frozen=True)
 class NemotronRetrievalWeights:
     vision: VisionWeights
@@ -294,7 +313,19 @@ def _load_weights_from_reader(
     norm = _load_bf16(reader, f"{lm}.norm.weight", device)
     score = None
     if cfg.mode == "rerank":
-        score_key = "language_model.score.weight" if reader.has("language_model.score.weight") else f"{lm}.score.weight"
+        score_key = next(
+            (
+                k
+                for k in (
+                    "language_model.score.weight",
+                    f"{lm}.score.weight",
+                    "score.weight",
+                    "model.score.weight",
+                )
+                if reader.has(k)
+            ),
+            f"{lm}.score.weight",
+        )
         score = _load_bf16(reader, score_key, device)
 
     return NemotronRetrievalWeights(
