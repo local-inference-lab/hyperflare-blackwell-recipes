@@ -122,7 +122,8 @@ def test_offline_declarations_import_without_heavy_dependencies(tmp_path: Path) 
         "m1 = resolve('llada3.0-live'); m2 = resolve('llada3.0-live-talker'); "
         "assert m1.recipe is tr.RECIPE and m2.recipe is sr.RECIPE; "
         "from ignition.cli import parse_args; "
-        "parse_args(['export', 'llada3.0-live', '--quantization', 'mxfp8', '--max-audio-chunks', '4'], recipes=recipes()); "
+        "args_m = parse_args(['export', 'llada3.0-live', '--quantization', 'mxfp8', '--max-audio-chunks', '4', '--max-compute-sms', '62'], recipes=recipes()); "
+        "assert args_m.max_compute_sms == 62; "
         "args_t = parse_args(['export', 'llada3.0-live-talker', '--quantization', 'mxfp8', '--max-concurrency', '4'], recipes=recipes()); "
         "assert args_t.max_concurrency == 4; "
         "assert not ({'torch', 'transformers', 'b12x', 'flare_heliopause', 'safetensors'} & set(sys.modules))"
@@ -244,17 +245,40 @@ def test_offline_declarations_import_without_heavy_dependencies(tmp_path: Path) 
             )
         )
 
-    valid_sm_cap = dc_replace(THINKER_RECIPE.parameters, quantization="mxfp8", max_compute_sms=62)
-    valid_sm_cap.validate(
-        ParameterContext(
-            recipe=THINKER_RECIPE,
-            checkpoint=THINKER_RECIPE.checkpoints[0],
-            world_size=1,
-        )
+    from ignition.parameters import ParameterScope
+
+    p_ctx = ParameterContext(
+        recipe=THINKER_RECIPE,
+        checkpoint=THINKER_RECIPE.checkpoints[0],
+        world_size=1,
     )
+    valid_sm_cap = dc_replace(THINKER_RECIPE.parameters, quantization="mxfp8", max_compute_sms=62)
+    valid_sm_cap.validate(p_ctx)
     assert valid_sm_cap.max_compute_sms == 62
-    with pytest.raises((UsageError, ValueError), match="16"):
-        dc_replace(THINKER_RECIPE.parameters, max_compute_sms=8)
+    assert ("max_compute_sms", ParameterScope.DEPLOYMENT, 62) in valid_sm_cap.manifest_parameters(p_ctx)
+    repro_capped = valid_sm_cap.reproduction_args(p_ctx)
+    assert "--max-compute-sms" in repro_capped
+    idx_flag = repro_capped.index("--max-compute-sms")
+    assert repro_capped[idx_flag + 1] == "62"
+    assert all(
+        k != "max_compute_sms"
+        for k, _, _ in THINKER_RECIPE.parameters.manifest_parameters(p_ctx)
+    )
+    assert "--max-compute-sms" not in THINKER_RECIPE.parameters.reproduction_args(p_ctx)
+
+    for invalid_sms in (8, 513, True):
+        with pytest.raises(UsageError, match="--max-compute-sms"):
+            dc_replace(THINKER_RECIPE.parameters, max_compute_sms=invalid_sms).validate(  # type: ignore[arg-type]
+                ParameterContext(
+                    recipe=THINKER_RECIPE,
+                    checkpoint=THINKER_RECIPE.checkpoints[0],
+                    world_size=1,
+                )
+            )
+    from hyperflare_recipes.recipes.llada3_live.bootstrap import PreparationConfig as ThinkerPrepCfg
+
+    with pytest.raises(ValueError, match="max_compute_sms"):
+        ThinkerPrepCfg(parameters=dc_replace(THINKER_RECIPE.parameters, max_compute_sms=8))
 
     assert THINKER_RECIPE.sampling_defaults.as_dict() == {
         "seed": 0,
@@ -289,6 +313,129 @@ def test_offline_declarations_import_without_heavy_dependencies(tmp_path: Path) 
             "repetition_penalty": {"min": 1.0, "max": 2.0},
         },
     }
+
+
+def test_thinker_prepare_binds_active_sm_budget_and_separates_session_identity(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from contextlib import contextmanager
+    from dataclasses import replace as dc_replace
+    from types import SimpleNamespace
+    import hashlib
+    import torch
+
+    from hyperflare_recipes.recipes.llada3_live import bootstrap as tb
+
+    thinker_dir = tmp_path / "thinker"
+    thinker_dir.mkdir(parents=True, exist_ok=True)
+    cfg_bytes = json.dumps({"model_type": "llada3_live_thinker"}, sort_keys=True).encode("utf-8")
+    (thinker_dir / "config.json").write_bytes(cfg_bytes)
+    cfg_sha = hashlib.sha256(cfg_bytes).hexdigest()
+
+    fake_cfg = SimpleNamespace(
+        max_position_embeddings=2048,
+        layer_types=("kda", "kda", "kda", "mla"),
+        num_attention_heads=2,
+        head_dim=128,
+        short_conv_kernel_size=4,
+        hidden_size=256,
+        vocab_size=4096,
+    )
+    fake_weights = SimpleNamespace(config=fake_cfg, shard=None)
+
+    class _StopAfterSessionInit(RuntimeError):
+        pass
+
+    active_scope: list[tuple[object, object]] = []
+    bind_calls: list[tuple[object, object]] = []
+    observed_load_scopes: list[list[tuple[object, object]]] = []
+    observed_sessions: list[tuple[str, list[tuple[object, object]]]] = []
+    codec_budget_sentinel = SimpleNamespace(codec_sms=8)
+
+    @contextmanager
+    def fake_bind_active_sm_budget(device: object, budget: object):
+        entry = (device, budget)
+        bind_calls.append(entry)
+        active_scope.append(entry)
+        try:
+            yield
+        finally:
+            active_scope.pop()
+
+    def fake_load(_dir: Path, _device: object, *, quantization: str, progress: object = None):
+        del quantization, progress
+        observed_load_scopes.append(list(active_scope))
+        return fake_weights
+
+    def fake_session(**kwargs: object):
+        observed_sessions.append((str(kwargs["checkpoint"]), list(active_scope)))
+        raise _StopAfterSessionInit("session captured")
+
+    monkeypatch.setattr(tb.torch.cuda, "set_device", lambda _dev: None)
+    monkeypatch.setattr(tb.torch.cuda, "mem_get_info", lambda _dev=None: (16 << 30, 32 << 30))
+    monkeypatch.setattr(tb, "release_unused", lambda: None)
+    monkeypatch.setattr(tb, "active_codec_sm_budget", lambda _dev: codec_budget_sentinel)
+    monkeypatch.setattr(tb, "bind_active_sm_budget", fake_bind_active_sm_budget)
+    monkeypatch.setattr(tb.LLaDA3LiveWeights, "load", staticmethod(fake_load))
+    monkeypatch.setattr(tb.LLaDA3LivePool, "allocate", staticmethod(lambda *a, **kw: SimpleNamespace()))
+    monkeypatch.setattr(tb.DeviceRequestState, "allocate", staticmethod(lambda *a, **kw: SimpleNamespace()))
+    monkeypatch.setattr(tb.BatchInputs, "allocate", staticmethod(lambda *a, **kw: SimpleNamespace()))
+    monkeypatch.setattr(tb.AdmissionBuffers, "allocate", staticmethod(lambda *a, **kw: SimpleNamespace()))
+    monkeypatch.setattr(tb.StateCommands, "allocate", staticmethod(lambda *a, **kw: SimpleNamespace()))
+    monkeypatch.setattr(tb.CompletionOutputs, "allocate", staticmethod(lambda *a, **kw: SimpleNamespace()))
+    monkeypatch.setattr(tb, "attach_recipe_grammar_delivery", lambda *a, **kw: None)
+    monkeypatch.setattr(
+        tb.torch,
+        "zeros",
+        lambda shape, dtype=None, device=None: torch.empty(shape, dtype=dtype, device="cpu"),
+    )
+    monkeypatch.setattr(tb, "RecordedPreparationSession", fake_session)
+
+    uncapped_cfg = tb.PreparationConfig(
+        parameters=dc_replace(THINKER_RECIPE.parameters, quantization="mxfp8", max_audio_chunks=1, prefill_chunk=512),
+        device=0,
+        context=1024,
+    )
+    with pytest.raises(_StopAfterSessionInit):
+        tb.prepare(tmp_path, uncapped_cfg)
+    assert bind_calls == []
+    assert observed_load_scopes == [[]]
+    assert len(observed_sessions) == 1
+    uncapped_digest, uncapped_scope = observed_sessions[0]
+    assert uncapped_scope == []
+
+    capped_cfg = tb.PreparationConfig(
+        parameters=dc_replace(
+            THINKER_RECIPE.parameters,
+            quantization="mxfp8",
+            max_audio_chunks=1,
+            prefill_chunk=512,
+            max_compute_sms=62,
+        ),
+        device=0,
+        context=1024,
+    )
+    with pytest.raises(_StopAfterSessionInit):
+        tb.prepare(tmp_path, capped_cfg)
+    expected_entry = (torch.device("cuda", 0), (codec_budget_sentinel, 62))
+    assert bind_calls == [expected_entry]
+    assert active_scope == []
+    assert observed_load_scopes[-1] == [expected_entry]
+    capped_digest, capped_scope = observed_sessions[-1]
+    assert capped_scope == [expected_entry]
+    assert capped_digest != uncapped_digest
+    expected_payload = {
+        "config_sha256": cfg_sha,
+        "quantization": "mxfp8",
+        "max_audio_chunks": 1,
+        "context": 1024,
+        "prefill_chunk_size": 512,
+        "max_active": THINKER_RECIPE.parameters.max_concurrency,
+        "contract": "llada3_live.thinker.v1",
+        "max_compute_sms": 62,
+    }
+    assert capped_digest == hashlib.sha256(json.dumps(expected_payload, sort_keys=True).encode()).hexdigest()
 
 
 @requires_snapshot
@@ -1834,12 +1981,17 @@ def _assert_under_4gib_and_cleanup() -> None:
 
 
 @requires_cuda
-@pytest.mark.parametrize("quantization", ["bf16", "mxfp8"])
+@pytest.mark.parametrize(
+    ("quantization", "max_compute_sms"),
+    [("bf16", None), ("mxfp8", None), ("mxfp8", 62)],
+)
 def test_miniature_thinker_core_storage_graphs_inactive_rows_and_export(
     tmp_path: Path,
     quantization: str,
+    max_compute_sms: int | None,
 ) -> None:
-    mini_dir = write_miniature_thinker_checkpoint(tmp_path / f"mini_thinker_{quantization}")
+    tag = f"{quantization}_sm{max_compute_sms or 'auto'}"
+    mini_dir = write_miniature_thinker_checkpoint(tmp_path / f"mini_thinker_{tag}")
     script = """
 import json
 import sys
@@ -1860,6 +2012,7 @@ from ignition.preparation.rebuild_manifest import rebuild_weights_metadata
 mini_dir = Path(sys.argv[1])
 work_dir = Path(sys.argv[2])
 quantization = sys.argv[3]
+max_compute_sms = None if sys.argv[4] == "none" else int(sys.argv[4])
 
 torch.cuda.set_device(0)
 torch.cuda.reset_peak_memory_stats(0)
@@ -1867,7 +2020,7 @@ torch.cuda.reset_peak_memory_stats(0)
 params = LLaDA3LiveParameters(
     quantization=quantization,
     max_audio_chunks=1,
-    max_compute_sms=62 if quantization == "mxfp8" else None,
+    max_compute_sms=max_compute_sms,
     max_concurrency=2,
     prefill_chunk=512,
     autotune_effort="off",
@@ -1938,7 +2091,8 @@ with export_options(cache_dir), recorder:
         b["admission_max_new_tokens"].fill_(16)
         b["admission_eos_token_ids"].fill_(-1)
         cfg_obj = json.loads((mini_dir / "config.json").read_text())
-        eos_id = cfg_obj["thinker_config"]["text_config"]["eos_token_id"][0]
+        eos_raw = cfg_obj["thinker_config"]["text_config"]["eos_token_id"]
+        eos_id = int(eos_raw[0]) if isinstance(eos_raw, list) else int(eos_raw)
         audio_pad = cfg_obj["thinker_config"]["audio_token_id"]
         vocab_lim = int(cfg_obj["thinker_config"]["text_config"]["vocab_size"])
         b["admission_eos_token_ids"][0, 0] = eos_id
@@ -2095,12 +2249,34 @@ with export_options(cache_dir), recorder:
         assert int(b["completion_records"][1, 0, 6].item()) == 0, b["completion_records"][1, 0].tolist()
         assert torch.equal(b["cache.layer3.latent"][2, :32].cpu(), partial_page_expected)
 
-        if quantization == "mxfp8":
-            max_min_sms = max(
-                int(getattr(g, "_flare_min_compute_sms", 0) or 0)
-                for g in prepared.graphs.values()
+        from ignition.preparation.runtime_core import _graphs
+
+        encoded_graphs = _graphs(prepared.graphs, recorder=recorder)
+        graph_min_sms = {
+            str(entry["name"]): int(entry.get("min_compute_sms", 0))
+            for entry in encoded_graphs
+        }
+        assert len(graph_min_sms) == len(prepared.graphs) > 0
+        max_recorded_sms = max(graph_min_sms.values())
+        device_sms = torch.cuda.get_device_properties(0).multi_processor_count
+        if quantization == "bf16":
+            assert max_recorded_sms <= device_sms
+        elif max_compute_sms is not None:
+            assert 0 < graph_min_sms[prefill_name] <= max_compute_sms, (
+                f"Expected prefill min_compute_sms in 1..{max_compute_sms}, "
+                f"got {graph_min_sms[prefill_name]} ({graph_min_sms})"
             )
-            assert max_min_sms <= 62, f"Expected min_compute_sms <= 62 under max_compute_sms=62, got {max_min_sms}"
+            assert 0 < max_recorded_sms <= max_compute_sms, (
+                f"Expected max min_compute_sms in 1..{max_compute_sms}, "
+                f"got {max_recorded_sms} ({graph_min_sms})"
+            )
+        else:
+            assert max_recorded_sms > 0, f"Expected positive MXFP8 min_compute_sms, got {graph_min_sms}"
+            if device_sms > 70:
+                assert max_recorded_sms > 62, (
+                    f"Expected uncapped MXFP8 miniature MoE core on {device_sms}-SM GPU to exceed 62 SMs, "
+                    f"got {max_recorded_sms} ({graph_min_sms})"
+                )
 
         export_core(
             prepared,
@@ -2126,7 +2302,7 @@ with export_options(cache_dir), recorder:
             import pytest
             from hyperflare_recipes.recipes.llada3_live.weights import LLaDA3LiveWeights
 
-            assert prepared.memory_report["max_compute_sms"] == 62
+            assert prepared.memory_report["max_compute_sms"] == max_compute_sms
 
             bad_dir = work_dir / "bad_unaligned"
             bad_dir.mkdir(parents=True, exist_ok=True)
@@ -2140,7 +2316,13 @@ with export_options(cache_dir), recorder:
 peak = torch.cuda.max_memory_allocated(0)
 assert peak < 4 * (1 << 30), f"Peak VRAM {peak / (1 << 30):.3f} GiB >= 4 GiB"
 """
-    _run_isolated_cuda_subprocess(script, str(mini_dir), str(tmp_path / f"work_thinker_{quantization}"), quantization)
+    _run_isolated_cuda_subprocess(
+        script,
+        str(mini_dir),
+        str(tmp_path / f"work_thinker_{tag}"),
+        quantization,
+        "none" if max_compute_sms is None else str(max_compute_sms),
+    )
 
 
 @requires_cuda

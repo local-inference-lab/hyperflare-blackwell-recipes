@@ -255,12 +255,12 @@ class LLaDA3LiveParameters(RecipeParameters):
         value_type=int,
         min_value=MIN_MAX_COMPUTE_SMS,
         max_value=MAX_MAX_COMPUTE_SMS,
-        scope=ParameterScope.COMBINE,
+        scope=ParameterScope.DEPLOYMENT,
         group="capacity and compression",
         manifest_key="max_compute_sms",
         dict_key="max_compute_sms",
         default_label="device default",
-        help="upper bound on active compute SMs during kernel planning, tuning, and capture for cross-SKU SM120 portability (for example 62 for RTX 5070 Ti+ or 162 for RTX 5090+ with GPU KV codec headroom)",
+        help="upper bound on active compute SMs during Thinker kernel planning, tuning, and capture for cross-SKU SM120 portability (for example 62 for RTX 5070 Ti+ or 162 for RTX 5090+ with GPU KV codec headroom)",
         status_label=lambda v: f"<={v} SMs" if v is not None else None,
     )
     native_dense_activations: NativeDenseActivationsParameters = NativeDenseActivationsParameters()
@@ -271,7 +271,6 @@ class LLaDA3LiveParameters(RecipeParameters):
             raise ValueError(
                 f"unsupported LLaDA3.0-Live quantization {self.quantization!r}; expected one of {_VALID_QUANTIZATIONS}"
             )
-        validate_max_compute_sms(self.max_compute_sms)
 
     def validate(self, context: ParameterContext) -> None:
         if self.speculation is not None:

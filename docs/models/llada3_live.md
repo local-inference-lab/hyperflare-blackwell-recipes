@@ -39,6 +39,19 @@
     Serves `POST /v1/chat/completions` (`input_audio` + text),
     `POST /v1/responses`, `POST /v1/audio/transcriptions`, and
     `POST /v1/audio/translations` (`THINK_TAGS` + `QWEN_CODER`).
+  - **Optional Thinker SM-budget cap (`--max-compute-sms N`, `16..512`):**
+    Binds `ignition.preparation.kv_codec.bind_active_sm_budget` across the
+    Thinker `prepare()` scope (kernel planning, autotuning, spawned AOT forward
+    compilation, and CUDA graph capture) so online MXFP8 blockscaled
+    `b12x.moe.fused_moe` cooperative persistent grids record
+    `min_compute_sms <= N` instead of sizing against the export host's full SM
+    count (`180` SMs uncapped on a `188`-SM RTX PRO 6000 exceeds a `170`-SM RTX
+    5090 or `70`-SM RTX 5070 Ti; BF16 Thinker uses non-cooperative MoE kernels
+    with `min_compute_sms == 0`). Because the budget applies across the whole
+    Thinker preparation scope (including KDA, MLA, `AUDIO_ENCODE`, and dense
+    projections), capping SMs trades export-host peak prefill occupancy for
+    cross-SKU SM120 portability (`llada3_live_talker` contains no cooperative
+    MoE kernels and exposes no SM cap).
 - **Talker 24 kHz streaming speech synthesizer (`llada3_live_talker`):**
   - **28-layer Talker + 19-layer Temporal MTP + FeedbackRouter + FP32
     `Code2Wav`:** Dual-track `text_projection(text_embedding) + codec_embedding`
@@ -79,9 +92,16 @@
   - `llada3.0-live` (`Thinker`, `37` graphs): `BF16` (`15.98 GiB` core,
     `17.43 GiB` / `17,850 MiB` peak VRAM at `16,384` KV) completes a `400 ms`
     `16 kHz` `input_audio` duplex protocol turn in `52.1 ms` (`256.1 tok/s`
-    text decode); `MXFP8` (`8.57 GiB` core, `9.93 GiB` / `10,164 MiB` peak VRAM
-    at `8,192` KV) completes the same audio turn in `45.1 ms` (`282.7 tok/s`
-    text decode), matching Official PyTorch duplex state (`<listen>`).
+    text decode); uncapped `MXFP8` (`8.57 GiB` core, `9.93 GiB` / `10,164 MiB`
+    peak VRAM at `8,192` KV, `min_compute_sms=180` on a `188`-SM RTX PRO 6000)
+    completes the same audio turn in `45.1 ms` (`282.7 tok/s` text decode),
+    matching Official PyTorch duplex state (`<listen>`). Exporting `llada3.0-live
+    --quantization mxfp8 --max-compute-sms 62` produces an `8.57 GiB` signed
+    core (`gb202-tp1-202701010354`, `external_extents == []`) verified by
+    `flare inspect --json --graphs` to record `min_compute_sms == 62` across all
+    captured prefill and decode graphs (`<= 62` SMs fits `70`-SM RTX 5070 Ti,
+    `84`-SM RTX 5080, `170`-SM RTX 5090, and `188`-SM RTX PRO 6000 with 8-SM
+    GPU KV codec headroom).
   - `llada3.0-live-talker` (`24 kHz` Talker, `6` graphs): single-stream
     (`--max-concurrency 1`) `BF16` (`4.64 GiB` core, `6.26 GiB` / `6,412 MiB`
     peak VRAM) synthesizes `24,000 Hz` English and paralinguistic-instruct
