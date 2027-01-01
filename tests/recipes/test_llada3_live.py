@@ -244,6 +244,18 @@ def test_offline_declarations_import_without_heavy_dependencies(tmp_path: Path) 
             )
         )
 
+    valid_sm_cap = dc_replace(THINKER_RECIPE.parameters, quantization="mxfp8", max_compute_sms=62)
+    valid_sm_cap.validate(
+        ParameterContext(
+            recipe=THINKER_RECIPE,
+            checkpoint=THINKER_RECIPE.checkpoints[0],
+            world_size=1,
+        )
+    )
+    assert valid_sm_cap.max_compute_sms == 62
+    with pytest.raises((UsageError, ValueError), match="16"):
+        dc_replace(THINKER_RECIPE.parameters, max_compute_sms=8)
+
     assert THINKER_RECIPE.sampling_defaults.as_dict() == {
         "seed": 0,
         "temperature": 0.3,
@@ -1855,6 +1867,7 @@ torch.cuda.reset_peak_memory_stats(0)
 params = LLaDA3LiveParameters(
     quantization=quantization,
     max_audio_chunks=1,
+    max_compute_sms=62 if quantization == "mxfp8" else None,
     max_concurrency=2,
     prefill_chunk=512,
     autotune_effort="off",
@@ -2082,6 +2095,13 @@ with export_options(cache_dir), recorder:
         assert int(b["completion_records"][1, 0, 6].item()) == 0, b["completion_records"][1, 0].tolist()
         assert torch.equal(b["cache.layer3.latent"][2, :32].cpu(), partial_page_expected)
 
+        if quantization == "mxfp8":
+            max_min_sms = max(
+                int(getattr(g, "_flare_min_compute_sms", 0) or 0)
+                for g in prepared.graphs.values()
+            )
+            assert max_min_sms <= 62, f"Expected min_compute_sms <= 62 under max_compute_sms=62, got {max_min_sms}"
+
         export_core(
             prepared,
             recorder,
@@ -2105,6 +2125,8 @@ with export_options(cache_dir), recorder:
         if quantization == "mxfp8":
             import pytest
             from hyperflare_recipes.recipes.llada3_live.weights import LLaDA3LiveWeights
+
+            assert prepared.memory_report["max_compute_sms"] == 62
 
             bad_dir = work_dir / "bad_unaligned"
             bad_dir.mkdir(parents=True, exist_ok=True)

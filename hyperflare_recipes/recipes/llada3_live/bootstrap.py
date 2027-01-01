@@ -5,7 +5,7 @@
 
 from __future__ import annotations
 
-from contextlib import contextmanager
+from contextlib import ExitStack, contextmanager
 from dataclasses import dataclass, field
 import hashlib
 import json
@@ -47,6 +47,7 @@ from ignition.preparation.capture import capture_forwards
 from ignition.preparation.disposable import storage_ranges
 from ignition.preparation.execution import GraphSignature
 from ignition.preparation.host_memory import release_unused
+from ignition.preparation.kv_codec import active_codec_sm_budget, bind_active_sm_budget
 from ignition.preparation.model import PreparedModel
 from ignition.preparation.rebuild_manifest import declare_weights
 from ignition.preparation.scratch import ScratchArena
@@ -67,6 +68,7 @@ from .config import (
     audio_max_tokens,
     resolve_thinker_dir,
     validate_max_audio_chunks,
+    validate_max_compute_sms,
 )
 from .contract import prepare as prepare_contract
 from .decoder import PreparedLLaDA3LiveDecoder
@@ -137,6 +139,10 @@ class PreparationConfig(BasePreparationConfig):
         return self.parameters.max_audio_chunks
 
     @property
+    def max_compute_sms(self) -> int | None:
+        return self.parameters.max_compute_sms
+
+    @property
     def native_dense_activations(self) -> bool:
         return self.parameters.native_dense_activations.enabled
 
@@ -160,6 +166,7 @@ class PreparationConfig(BasePreparationConfig):
         if self.quantization not in ("bf16", "mxfp8"):
             raise ValueError(f"Unsupported quantization {self.quantization!r}; expected 'bf16' or 'mxfp8'")
         validate_max_audio_chunks(self.max_audio_chunks)
+        validate_max_compute_sms(self.max_compute_sms)
         request_capacity(self.max_active)
         if self.context < PAGE_TOKENS or self.context % PAGE_TOKENS != 0:
             raise ValueError(f"LLaDA3.0-Live context must be a positive multiple of {PAGE_TOKENS}")
@@ -392,564 +399,575 @@ def prepare(
     device = torch.device("cuda", device_id)
     torch.cuda.set_device(device)
 
-    with transient_storage_context(core_storage):
-        weights = LLaDA3LiveWeights.load(
-            thinker_dir,
-            device,
-            quantization=config.quantization,
-            progress=progress,
-        )
-    release_unused()
-
-    cfg = weights.config
-    effective_context = (min(config.context, cfg.max_position_embeddings) // PAGE_TOKENS) * PAGE_TOKENS
-    if effective_context < PAGE_TOKENS:
-        raise ValueError(f"Effective context {effective_context} must be at least {PAGE_TOKENS}")
-    if config.prefill_chunk_size > effective_context:
-        raise ValueError(
-            f"prefill_chunk_size={config.prefill_chunk_size} exceeds effective_context={effective_context}"
-        )
-    max_audio_toks = audio_max_tokens(config.max_audio_chunks)
-    if config.prefill_chunk_size < max_audio_toks:
-        raise ValueError(
-            f"LLaDA3.0-Live audio needs prefill_chunk_size >= {max_audio_toks} "
-            f"for max_audio_chunks={config.max_audio_chunks}, got {config.prefill_chunk_size}"
-        )
-    if max_audio_toks + PAGE_TOKENS > effective_context:
-        raise ValueError(
-            f"max_audio_chunks={config.max_audio_chunks} ({max_audio_toks} tokens) exceeds context={effective_context}"
-        )
-
-    layout = continuation_layout(
-        cfg.layer_types,
-        num_heads=cfg.num_attention_heads,
-        head_dim=cfg.head_dim,
-        conv_kernel=cfg.short_conv_kernel_size,
-        hidden_size=cfg.hidden_size,
-    )
-    snapshots = layout.snapshot_capacity(config.snapshot_budget_bytes)
-    if core_storage is None:
-        snapshots = min(snapshots, 64)
-    if snapshots < 1:
-        raise ValueError("snapshot_budget_bytes must hold at least one LLaDA3.0-Live continuation row")
-
-    slots = request_capacity(config.max_active)
-    blocks = effective_context // PAGE_TOKENS
-    tokens = config.token_capacity
-    state_rows = slots + snapshots
-    prep_pages = config.prefill_chunk_size // PAGE_TOKENS + 2 * slots
-    pages = max(prep_pages, config.minimum_pages)
-    initial_pages = prep_pages if core_storage is not None else pages
-    pbytes = page_bytes(cfg.layer_types)
-    total_memory = torch.cuda.mem_get_info(device)[1]
-
-    session = None
-    grammar_delivery = None
-
-    with _close_on_failure(lambda: (session, grammar_delivery)):
-        with phase(progress, "Allocate LLaDA3.0-Live model state"):
-            pool = LLaDA3LivePool.allocate(
-                cfg.layer_types,
-                state_rows + 1,
-                initial_pages,
-                device,
-                num_heads=cfg.num_attention_heads,
-                head_dim=cfg.head_dim,
-                hidden_size=cfg.hidden_size,
-                storage=core_storage,
-                maximum_pages=max(pages, total_memory // max(pbytes, 1)),
-                maximum_rows=max(state_rows + 1, total_memory // max(layout.row_bytes, 1)),
-                backed_slots=min(state_rows + 1, 1 + 2 * slots) if core_storage is not None else None,
-            )
-            vocabulary = cfg.vocab_size
-            requests = DeviceRequestState.allocate(device, vocab_size=vocabulary, capacity=slots)
-            inputs = BatchInputs.allocate(tokens, blocks, device, capacity=slots)
-            admission = AdmissionBuffers.allocate(device, vocab_size=vocabulary, capacity=slots)
-            commands = StateCommands.allocate(device, capacity=slots)
-            frame = torch.zeros(1, dtype=torch.int32, device=device)
-            sequence = torch.zeros(1, dtype=torch.int64, device=device)
-            completion = CompletionOutputs.allocate(
-                (2, slots, VECTOR_TOKENS_FIELD + 1),
-                device=device,
-            )
-            grammar_delivery = attach_recipe_grammar_delivery(
-                requests,
-                config,
-                completion,
-                frame=frame,
-                shard=weights.shard,
-            )
-
-            cfg_sha = hashlib.sha256((thinker_dir / "config.json").read_bytes()).hexdigest()
-            identity_payload = {
-                "config_sha256": cfg_sha,
-                "quantization": config.quantization,
-                "max_audio_chunks": config.max_audio_chunks,
-                "context": effective_context,
-                "prefill_chunk_size": config.prefill_chunk_size,
-                "max_active": config.max_active,
-                "contract": "llada3_live.thinker.v1",
-            }
-            identity = hashlib.sha256(json.dumps(identity_payload, sort_keys=True).encode()).hexdigest()
-
-            session = RecordedPreparationSession(
-                compile_workers=config.compile_workers,
-                autotune_effort=config.autotune_effort,
-                tuning_replica=config.tuning_replica,
-                native_dense_activations=config.native_dense_activations,
-                lock_gpu_clocks=config.lock_gpu_clocks,
-                device=device,
-                checkpoint=identity,
-                workload_schema="llada3_live",
-                numerical_policy="default",
-                coordinator=None,
-                headroom_bytes=config.headroom_bytes,
-                benchmark_storage=core_storage,
-            )
-            session.__enter__()
-            register_benchmark_state(
-                session,
-                pool.reserved_backing,
-                storage=pool.reserved_backing,
-                restore=pool.clear_for_preparation,
-            )
-            arena = ScratchArena(device)
-            session.register_scratch(arena)
-
-            audio_inputs = AudioInputs.allocate(device, max_chunks=config.max_audio_chunks)
-            audio_prefill = PrefillAudioInputs.allocate(slots, device)
-            audio_state = AudioState(
-                inputs,
-                audio_prefill,
-                requests,
-                audio_token_id=cfg.audio_token_id,
-                hidden=cfg.hidden_size,
-                feature_slots=slots,
-                max_chunks=config.max_audio_chunks,
-            )
-
-            buffers = dict(
-                inputs.buffers(),
-                **commands.buffers(),
-                **{name: getattr(admission, name) for name in admission.__dataclass_fields__},
-                state_pool=pool.backing,
-                memory_capacity=pool.memory_capacity,
-                request_pending_token=requests.pending_token,
-                sampling_grammar_mask=requests.grammar_mask,
-                frame_index=frame,
-                submission_sequence=sequence,
-                **completion.buffers(),
-                **audio_inputs.buffers(),
-                **audio_prefill.buffers(),
-                **{f"cache.{name}": tensor for name, tensor in pool.pages.items()},
-            )
-            scoring = PromptScoring.allocate(
-                config,
-                device,
-                buffers,
-                frame=frame,
-                group=None,
-                ipc=None if core_storage is None else core_storage.peer_storage,
-                runtime=None,
-                coordinator=None,
-            )
-
-        forwards, signatures = {}, {}
-        prefills = prefill_capacities(config.prefill_chunk_size)
-        batches = batch_capacities(config.max_active)
-        terminal_caps = set(
-            terminal_prefill_capacities(
-                prefills,
-                has_terminal_op=hasattr(contract_proto, "TERMINAL_PREFILL"),
-            )
-        )
-        total_prefill_graphs = prefill_graph_count(prefills, scoring, terminal=terminal_caps)
-        total_graphs = total_prefill_graphs + 5 * len(batches) + 1
-
-        forward_inputs = (*inputs.buffers(), "sampling_grammar_mask")
-        row_inputs = ("request_state_rows", "row_slot_ids", "row_generations", "live_rows")
-        prefill_validator = LLaDA3LivePrefillValidator(audio_state)
-
-        with phase(progress, "Construct LLaDA3.0-Live graph catalog", total=total_graphs) as stage:
-
-            def add(name, forward, kind, rows, tokens_count, fields, *, enabled=None):
-                forwards[name] = forward
-                signatures[name] = GraphSignature(
-                    kind,
-                    rows,
-                    tokens_count,
-                    tuple(fields),
-                    speculation_enabled=enabled,
-                )
-                stage.update(advance=1)
-
-            audio_encoder = PreparedLLaDA3LiveAudioEncoder(
-                weights.audio,
-                cfg,
-                max_chunks=config.max_audio_chunks,
-                device=device,
-                native_dense_activations=config.native_dense_activations,
-            )
-            if config.quantization == "mxfp8":
-                audio_encoder.warm_mxfp8()
-            audio_forward = PreparedAudioEncode(
-                audio_encoder,
-                audio_inputs,
-                audio_state,
-                completion,
-                frame,
-                sequence,
-            )
-            add(
-                "audio_encode",
-                audio_forward,
-                "audio_encode",
-                1,
-                1,
-                tuple(audio_inputs.buffers()),
-                enabled=None,
-            )
-
-            for kind, _mode, capacities in prefill_modes(prefills, (), scoring):
-                for capacity in capacities:
-                    for graph_kind, sample in prefill_variants(kind, capacity, terminal_caps):
-                        is_scored = graph_kind == "scored_prefill"
-                        name = f"{graph_kind}{capacity}"
-                        batch_m = BatchMetadata.allocate(capacity, 1, blocks, device)
-                        kda_m = KDAMetadata.allocate(1, device)
-                        step_m = StepMetadata.allocate(capacity, 1, blocks, device)
-                        src_decl = shared_decl(
-                            session,
-                            f"{name}.src",
-                            (capacity, cfg.hidden_size),
-                            torch.bfloat16,
-                            device,
-                        )
-                        decoder = PreparedLLaDA3LiveDecoder(
-                            weights,
-                            src_decl,
-                            pool.decoder,
-                            kda_m,
-                            step_m,
-                            mode="prefill",
-                            session=session,
-                            name=name,
-                            workspace=arena,
-                            sample_rows=1,
-                            sample=sample,
-                        )
-                        batch = PreparedBatch(
-                            inputs,
-                            requests,
-                            batch_m,
-                            mode="prefill",
-                            shard=weights.shard,
-                            pool=pool,
-                            page_tokens=PAGE_TOKENS,
-                            validate_prefill=prefill_validator,
-                        )
-                        step_fwd = _PreparedTextStep(
-                            "prefill",
-                            1,
-                            capacity,
-                            decoder,
-                            batch,
-                            kda_m,
-                            step_m,
-                            pool,
-                            completion,
-                            frame,
-                            sequence,
-                            sample=sample,
-                            audio_state=audio_state,
-                            session=session,
-                            name=f"{name}.step",
-                            scoring=scoring if is_scored else None,
-                            workspace=arena,
-                        )
-                        fwd_op = PreparedScoredPrefill(step_fwd, requests, inputs) if is_scored else step_fwd
-                        fields = (
-                            (*forward_inputs, "prompt_target_tokens", "audio_feature_slots")
-                            if is_scored
-                            else (*forward_inputs, "audio_feature_slots")
-                        )
-                        add(
-                            name,
-                            fwd_op,
-                            graph_kind,
-                            1,
-                            capacity,
-                            fields,
-                            enabled=False,
-                        )
-
-            for capacity in reversed(batches):
-                name = f"decode{capacity}"
-                batch_m = BatchMetadata.allocate(capacity, capacity, blocks, device)
-                kda_m = KDAMetadata.allocate(capacity, device)
-                step_m = StepMetadata.allocate(capacity, capacity, blocks, device)
-                src_decl = shared_decl(
-                    session,
-                    f"{name}.src",
-                    (capacity, cfg.hidden_size),
-                    torch.bfloat16,
+    with ExitStack() as sm_stack:
+        if config.max_compute_sms is not None:
+            sm_stack.enter_context(
+                bind_active_sm_budget(
                     device,
+                    (active_codec_sm_budget(device), config.max_compute_sms),
                 )
-                decoder = PreparedLLaDA3LiveDecoder(
-                    weights,
-                    src_decl,
-                    pool.decoder,
-                    kda_m,
-                    step_m,
-                    mode="decode",
-                    session=session,
-                    name=name,
-                    workspace=arena,
-                    sample_rows=capacity,
-                    sample=True,
+            )
+        with transient_storage_context(core_storage):
+            weights = LLaDA3LiveWeights.load(
+                thinker_dir,
+                device,
+                quantization=config.quantization,
+                progress=progress,
+            )
+        release_unused()
+
+        cfg = weights.config
+        effective_context = (min(config.context, cfg.max_position_embeddings) // PAGE_TOKENS) * PAGE_TOKENS
+        if effective_context < PAGE_TOKENS:
+            raise ValueError(f"Effective context {effective_context} must be at least {PAGE_TOKENS}")
+        if config.prefill_chunk_size > effective_context:
+            raise ValueError(
+                f"prefill_chunk_size={config.prefill_chunk_size} exceeds effective_context={effective_context}"
+            )
+        max_audio_toks = audio_max_tokens(config.max_audio_chunks)
+        if config.prefill_chunk_size < max_audio_toks:
+            raise ValueError(
+                f"LLaDA3.0-Live audio needs prefill_chunk_size >= {max_audio_toks} "
+                f"for max_audio_chunks={config.max_audio_chunks}, got {config.prefill_chunk_size}"
+            )
+        if max_audio_toks + PAGE_TOKENS > effective_context:
+            raise ValueError(
+                f"max_audio_chunks={config.max_audio_chunks} ({max_audio_toks} tokens) exceeds context={effective_context}"
+            )
+
+        layout = continuation_layout(
+            cfg.layer_types,
+            num_heads=cfg.num_attention_heads,
+            head_dim=cfg.head_dim,
+            conv_kernel=cfg.short_conv_kernel_size,
+            hidden_size=cfg.hidden_size,
+        )
+        snapshots = layout.snapshot_capacity(config.snapshot_budget_bytes)
+        if core_storage is None:
+            snapshots = min(snapshots, 64)
+        if snapshots < 1:
+            raise ValueError("snapshot_budget_bytes must hold at least one LLaDA3.0-Live continuation row")
+
+        slots = request_capacity(config.max_active)
+        blocks = effective_context // PAGE_TOKENS
+        tokens = config.token_capacity
+        state_rows = slots + snapshots
+        prep_pages = config.prefill_chunk_size // PAGE_TOKENS + 2 * slots
+        pages = max(prep_pages, config.minimum_pages)
+        initial_pages = prep_pages if core_storage is not None else pages
+        pbytes = page_bytes(cfg.layer_types)
+        total_memory = torch.cuda.mem_get_info(device)[1]
+
+        session = None
+        grammar_delivery = None
+
+        with _close_on_failure(lambda: (session, grammar_delivery)):
+            with phase(progress, "Allocate LLaDA3.0-Live model state"):
+                pool = LLaDA3LivePool.allocate(
+                    cfg.layer_types,
+                    state_rows + 1,
+                    initial_pages,
+                    device,
+                    num_heads=cfg.num_attention_heads,
+                    head_dim=cfg.head_dim,
+                    hidden_size=cfg.hidden_size,
+                    storage=core_storage,
+                    maximum_pages=max(pages, total_memory // max(pbytes, 1)),
+                    maximum_rows=max(state_rows + 1, total_memory // max(layout.row_bytes, 1)),
+                    backed_slots=min(state_rows + 1, 1 + 2 * slots) if core_storage is not None else None,
                 )
-                batch = PreparedBatch(
-                    inputs,
+                vocabulary = cfg.vocab_size
+                requests = DeviceRequestState.allocate(device, vocab_size=vocabulary, capacity=slots)
+                inputs = BatchInputs.allocate(tokens, blocks, device, capacity=slots)
+                admission = AdmissionBuffers.allocate(device, vocab_size=vocabulary, capacity=slots)
+                commands = StateCommands.allocate(device, capacity=slots)
+                frame = torch.zeros(1, dtype=torch.int32, device=device)
+                sequence = torch.zeros(1, dtype=torch.int64, device=device)
+                completion = CompletionOutputs.allocate(
+                    (2, slots, VECTOR_TOKENS_FIELD + 1),
+                    device=device,
+                )
+                grammar_delivery = attach_recipe_grammar_delivery(
                     requests,
-                    batch_m,
-                    mode="decode",
+                    config,
+                    completion,
+                    frame=frame,
                     shard=weights.shard,
-                    pool=pool,
-                    page_tokens=PAGE_TOKENS,
                 )
-                step_fwd = _PreparedTextStep(
-                    "decode",
-                    capacity,
-                    capacity,
-                    decoder,
-                    batch,
-                    kda_m,
-                    step_m,
-                    pool,
+
+                cfg_sha = hashlib.sha256((thinker_dir / "config.json").read_bytes()).hexdigest()
+                identity_payload = {
+                    "config_sha256": cfg_sha,
+                    "quantization": config.quantization,
+                    "max_audio_chunks": config.max_audio_chunks,
+                    "context": effective_context,
+                    "prefill_chunk_size": config.prefill_chunk_size,
+                    "max_active": config.max_active,
+                    "contract": "llada3_live.thinker.v1",
+                }
+                if config.max_compute_sms is not None:
+                    identity_payload["max_compute_sms"] = config.max_compute_sms
+                identity = hashlib.sha256(json.dumps(identity_payload, sort_keys=True).encode()).hexdigest()
+
+                session = RecordedPreparationSession(
+                    compile_workers=config.compile_workers,
+                    autotune_effort=config.autotune_effort,
+                    tuning_replica=config.tuning_replica,
+                    native_dense_activations=config.native_dense_activations,
+                    lock_gpu_clocks=config.lock_gpu_clocks,
+                    device=device,
+                    checkpoint=identity,
+                    workload_schema="llada3_live",
+                    numerical_policy="default",
+                    coordinator=None,
+                    headroom_bytes=config.headroom_bytes,
+                    benchmark_storage=core_storage,
+                )
+                session.__enter__()
+                register_benchmark_state(
+                    session,
+                    pool.reserved_backing,
+                    storage=pool.reserved_backing,
+                    restore=pool.clear_for_preparation,
+                )
+                arena = ScratchArena(device)
+                session.register_scratch(arena)
+
+                audio_inputs = AudioInputs.allocate(device, max_chunks=config.max_audio_chunks)
+                audio_prefill = PrefillAudioInputs.allocate(slots, device)
+                audio_state = AudioState(
+                    inputs,
+                    audio_prefill,
+                    requests,
+                    audio_token_id=cfg.audio_token_id,
+                    hidden=cfg.hidden_size,
+                    feature_slots=slots,
+                    max_chunks=config.max_audio_chunks,
+                )
+
+                buffers = dict(
+                    inputs.buffers(),
+                    **commands.buffers(),
+                    **{name: getattr(admission, name) for name in admission.__dataclass_fields__},
+                    state_pool=pool.backing,
+                    memory_capacity=pool.memory_capacity,
+                    request_pending_token=requests.pending_token,
+                    sampling_grammar_mask=requests.grammar_mask,
+                    frame_index=frame,
+                    submission_sequence=sequence,
+                    **completion.buffers(),
+                    **audio_inputs.buffers(),
+                    **audio_prefill.buffers(),
+                    **{f"cache.{name}": tensor for name, tensor in pool.pages.items()},
+                )
+                scoring = PromptScoring.allocate(
+                    config,
+                    device,
+                    buffers,
+                    frame=frame,
+                    group=None,
+                    ipc=None if core_storage is None else core_storage.peer_storage,
+                    runtime=None,
+                    coordinator=None,
+                )
+
+            forwards, signatures = {}, {}
+            prefills = prefill_capacities(config.prefill_chunk_size)
+            batches = batch_capacities(config.max_active)
+            terminal_caps = set(
+                terminal_prefill_capacities(
+                    prefills,
+                    has_terminal_op=hasattr(contract_proto, "TERMINAL_PREFILL"),
+                )
+            )
+            total_prefill_graphs = prefill_graph_count(prefills, scoring, terminal=terminal_caps)
+            total_graphs = total_prefill_graphs + 5 * len(batches) + 1
+
+            forward_inputs = (*inputs.buffers(), "sampling_grammar_mask")
+            row_inputs = ("request_state_rows", "row_slot_ids", "row_generations", "live_rows")
+            prefill_validator = LLaDA3LivePrefillValidator(audio_state)
+
+            with phase(progress, "Construct LLaDA3.0-Live graph catalog", total=total_graphs) as stage:
+
+                def add(name, forward, kind, rows, tokens_count, fields, *, enabled=None):
+                    forwards[name] = forward
+                    signatures[name] = GraphSignature(
+                        kind,
+                        rows,
+                        tokens_count,
+                        tuple(fields),
+                        speculation_enabled=enabled,
+                    )
+                    stage.update(advance=1)
+
+                audio_encoder = PreparedLLaDA3LiveAudioEncoder(
+                    weights.audio,
+                    cfg,
+                    max_chunks=config.max_audio_chunks,
+                    device=device,
+                    native_dense_activations=config.native_dense_activations,
+                )
+                if config.quantization == "mxfp8":
+                    audio_encoder.warm_mxfp8()
+                audio_forward = PreparedAudioEncode(
+                    audio_encoder,
+                    audio_inputs,
+                    audio_state,
                     completion,
                     frame,
                     sequence,
-                    sample=True,
-                    audio_state=None,
-                    session=session,
-                    name=f"{name}.step",
-                    workspace=arena,
                 )
-                decode_fields = tuple(
-                    field for field in forward_inputs if field not in ("token_ids", "query_lengths")
-                )
-                add(name, step_fwd, "decode", capacity, 1, decode_fields, enabled=False)
-
-            head_act_mode = projection_activation_mode(weights.head)
-            for capacity in reversed(batches):
-                res_name = f"resume{capacity}"
                 add(
-                    res_name,
-                    _PreparedLLaDA3Resume(
-                        weights,
-                        requests,
-                        pool,
-                        inputs,
-                        completion,
-                        frame,
-                        sequence,
-                        rows=capacity,
-                        runtime=None,
-                        vocabulary_runtime=None,
-                        coordinator=None,
-                        session=session,
-                        name=res_name,
-                        activation_mode=head_act_mode,
-                        workspace=arena,
-                        mask_token_id=cfg.mask_token_id,
-                        valid_vocab_size=cfg.valid_vocab_size,
-                    ),
-                    "resume",
-                    capacity,
+                    "audio_encode",
+                    audio_forward,
+                    "audio_encode",
                     1,
-                    (*row_inputs, "sampling_grammar_mask"),
-                    enabled=False,
+                    1,
+                    tuple(audio_inputs.buffers()),
+                    enabled=None,
                 )
-                for mode in ("init", "restore", "snapshot"):
-                    mname = f"{mode}{capacity}"
-                    fwd = PreparedMaintenance(
-                        mode,
-                        requests,
-                        pool,
-                        commands,
-                        inputs,
-                        completion,
-                        frame,
-                        sequence,
-                        runtime=None,
-                        coordinator=None,
+
+                for kind, _mode, capacities in prefill_modes(prefills, (), scoring):
+                    for capacity in capacities:
+                        for graph_kind, sample in prefill_variants(kind, capacity, terminal_caps):
+                            is_scored = graph_kind == "scored_prefill"
+                            name = f"{graph_kind}{capacity}"
+                            batch_m = BatchMetadata.allocate(capacity, 1, blocks, device)
+                            kda_m = KDAMetadata.allocate(1, device)
+                            step_m = StepMetadata.allocate(capacity, 1, blocks, device)
+                            src_decl = shared_decl(
+                                session,
+                                f"{name}.src",
+                                (capacity, cfg.hidden_size),
+                                torch.bfloat16,
+                                device,
+                            )
+                            decoder = PreparedLLaDA3LiveDecoder(
+                                weights,
+                                src_decl,
+                                pool.decoder,
+                                kda_m,
+                                step_m,
+                                mode="prefill",
+                                session=session,
+                                name=name,
+                                workspace=arena,
+                                sample_rows=1,
+                                sample=sample,
+                            )
+                            batch = PreparedBatch(
+                                inputs,
+                                requests,
+                                batch_m,
+                                mode="prefill",
+                                shard=weights.shard,
+                                pool=pool,
+                                page_tokens=PAGE_TOKENS,
+                                validate_prefill=prefill_validator,
+                            )
+                            step_fwd = _PreparedTextStep(
+                                "prefill",
+                                1,
+                                capacity,
+                                decoder,
+                                batch,
+                                kda_m,
+                                step_m,
+                                pool,
+                                completion,
+                                frame,
+                                sequence,
+                                sample=sample,
+                                audio_state=audio_state,
+                                session=session,
+                                name=f"{name}.step",
+                                scoring=scoring if is_scored else None,
+                                workspace=arena,
+                            )
+                            fwd_op = PreparedScoredPrefill(step_fwd, requests, inputs) if is_scored else step_fwd
+                            fields = (
+                                (*forward_inputs, "prompt_target_tokens", "audio_feature_slots")
+                                if is_scored
+                                else (*forward_inputs, "audio_feature_slots")
+                            )
+                            add(
+                                name,
+                                fwd_op,
+                                graph_kind,
+                                1,
+                                capacity,
+                                fields,
+                                enabled=False,
+                            )
+
+                for capacity in reversed(batches):
+                    name = f"decode{capacity}"
+                    batch_m = BatchMetadata.allocate(capacity, capacity, blocks, device)
+                    kda_m = KDAMetadata.allocate(capacity, device)
+                    step_m = StepMetadata.allocate(capacity, capacity, blocks, device)
+                    src_decl = shared_decl(
+                        session,
+                        f"{name}.src",
+                        (capacity, cfg.hidden_size),
+                        torch.bfloat16,
+                        device,
+                    )
+                    decoder = PreparedLLaDA3LiveDecoder(
+                        weights,
+                        src_decl,
+                        pool.decoder,
+                        kda_m,
+                        step_m,
+                        mode="decode",
                         session=session,
-                        name=mname,
-                        capacity=capacity,
-                        admission_buffers=admission,
-                        draft_state=False,
+                        name=name,
+                        workspace=arena,
+                        sample_rows=capacity,
+                        sample=True,
+                    )
+                    batch = PreparedBatch(
+                        inputs,
+                        requests,
+                        batch_m,
+                        mode="decode",
+                        shard=weights.shard,
+                        pool=pool,
                         page_tokens=PAGE_TOKENS,
                     )
-                    fields = (
-                        row_inputs
-                        if mode == "snapshot"
-                        else ("request_state_rows", *admission.__dataclass_fields__)
+                    step_fwd = _PreparedTextStep(
+                        "decode",
+                        capacity,
+                        capacity,
+                        decoder,
+                        batch,
+                        kda_m,
+                        step_m,
+                        pool,
+                        completion,
+                        frame,
+                        sequence,
+                        sample=True,
+                        audio_state=None,
+                        session=session,
+                        name=f"{name}.step",
+                        workspace=arena,
                     )
+                    decode_fields = tuple(
+                        field for field in forward_inputs if field not in ("token_ids", "query_lengths")
+                    )
+                    add(name, step_fwd, "decode", capacity, 1, decode_fields, enabled=False)
+
+                head_act_mode = projection_activation_mode(weights.head)
+                for capacity in reversed(batches):
+                    res_name = f"resume{capacity}"
                     add(
-                        mname,
-                        fwd,
-                        mode,
+                        res_name,
+                        _PreparedLLaDA3Resume(
+                            weights,
+                            requests,
+                            pool,
+                            inputs,
+                            completion,
+                            frame,
+                            sequence,
+                            rows=capacity,
+                            runtime=None,
+                            vocabulary_runtime=None,
+                            coordinator=None,
+                            session=session,
+                            name=res_name,
+                            activation_mode=head_act_mode,
+                            workspace=arena,
+                            mask_token_id=cfg.mask_token_id,
+                            valid_vocab_size=cfg.valid_vocab_size,
+                        ),
+                        "resume",
                         capacity,
                         1,
-                        (*fields, "page_tables", *commands.buffers()),
+                        (*row_inputs, "sampling_grammar_mask"),
                         enabled=False,
                     )
+                    for mode in ("init", "restore", "snapshot"):
+                        mname = f"{mode}{capacity}"
+                        fwd = PreparedMaintenance(
+                            mode,
+                            requests,
+                            pool,
+                            commands,
+                            inputs,
+                            completion,
+                            frame,
+                            sequence,
+                            runtime=None,
+                            coordinator=None,
+                            session=session,
+                            name=mname,
+                            capacity=capacity,
+                            admission_buffers=admission,
+                            draft_state=False,
+                            page_tokens=PAGE_TOKENS,
+                        )
+                        fields = (
+                            row_inputs
+                            if mode == "snapshot"
+                            else ("request_state_rows", *admission.__dataclass_fields__)
+                        )
+                        add(
+                            mname,
+                            fwd,
+                            mode,
+                            capacity,
+                            1,
+                            (*fields, "page_tables", *commands.buffers()),
+                            enabled=False,
+                        )
 
-        with phase(progress, "Prepare and tune LLaDA3.0-Live kernels") as stage, transient_storage_context(core_storage):
-            tuning = session.tune(show_progress=progress is not None, console=stage.console)
-        arena.release_preparation()
+            with phase(progress, "Prepare and tune LLaDA3.0-Live kernels") as stage, transient_storage_context(core_storage):
+                tuning = session.tune(show_progress=progress is not None, console=stage.console)
+            arena.release_preparation()
 
-        stream = torch.cuda.Stream(device=device)
-        graph_pool = torch.cuda.graph_pool_handle() if core_storage is None else core_storage.graph_pool.id
+            stream = torch.cuda.Stream(device=device)
+            graph_pool = torch.cuda.graph_pool_handle() if core_storage is None else core_storage.graph_pool.id
 
-        def materialize():
-            if core_storage is not None and pages > initial_pages:
-                core_storage.grow("KV_PAGES", pages)
-                pool.memory_capacity[1] = pages
-            pool.clear_for_preparation()
+            def materialize():
+                if core_storage is not None and pages > initial_pages:
+                    core_storage.grow("KV_PAGES", pages)
+                    pool.memory_capacity[1] = pages
+                pool.clear_for_preparation()
 
-        graphs, compiled = capture_forwards(
-            forwards,
-            signatures,
-            session=session,
-            device=device,
-            stream=stream,
-            pool=graph_pool,
-            collective=None,
-            coordinator=None,
-            compile_decoder=config.compile_decoder,
-            compile_options=pdl_compile_options(device),
-            progress=progress,
-            cache_root=config.kernel_cache,
-            retain_graphs=config.retain_graphs,
-            materialize=materialize,
-            warmup_storage=core_storage,
-            compile_kinds=(
-                "prefill",
-                "terminal_prefill",
-                "scored_prefill",
-                "decode",
-                "resume",
-                "init",
-                "restore",
-                "snapshot",
-            ),
-        )
-        session.freeze()
-        pool.clear_for_preparation()
-        torch.cuda.synchronize(device)
-        release_unused()
-
-        assets = runtime_assets(thinker_dir, cfg)
-        frontend = prepare_frontend_settings(thinker_dir, cfg)
-        rejected_tokens = resolve_rejected_visual_tokens(thinker_dir, vocabulary)
-        served_names = [RECIPE.served_model_name, "llada3.0-live"]
-        if config.quantization == "mxfp8":
-            served_names.append("llada3.0-live-mxfp8")
-
-        server_config = dict(
-            identity=identity,
-            model_id="inclusionAI/LLaDA3.0-Live",
-            served_names=served_names,
-            max_sequence_tokens=effective_context,
-            prefill_chunk_size=config.prefill_chunk_size,
-            pages=pages,
-            state_rows=state_rows,
-            snapshots=snapshots,
-            page_tokens=PAGE_TOKENS,
-            frontend=frontend,
-            sampling_defaults=RECIPE.sampling_defaults.as_dict(),
-            assets=assets,
-            model_contract=prepare_contract(
-                signatures,
-                buffers,
-                pool,
-                vocabulary=vocabulary,
-                audio_slots=slots,
-                max_audio_chunks=config.max_audio_chunks,
-                rejected_tokens=rejected_tokens,
-            ),
-        )
-
-        free, total = torch.cuda.mem_get_info(device)
-        memory = dict(
-            rank=0,
-            world_size=1,
-            device=device_id,
-            quantization=config.quantization,
-            weights_bytes=weights.allocated_bytes,
-            mapped_host_bytes=0,
-            offloaded_bytes=0,
-            continuation_bytes=pool.backing.nbytes,
-            state_rows=state_rows,
-            preparation_state_rows=int(pool.memory_capacity[0].item()),
-            preparation_state_bytes=int(pool.memory_capacity[0].item()) * layout.row_bytes,
-            pages=pages,
-            page_bytes=pbytes,
-            page_tokens=PAGE_TOKENS,
-            kv_bytes=pages * pbytes,
-            kv_dtype="bfloat16",
-            completion_output_bytes=completion.nbytes,
-            operator_scratch_bytes=arena.nbytes,
-            audio_feature_bytes=audio_state.arena.nbytes,
-            max_audio_chunks=config.max_audio_chunks,
-            graphs=len(graphs),
-            prefill_capacities=prefills,
-            free_device_bytes=free,
-            total_device_bytes=total,
-            headroom_bytes=config.headroom_bytes,
-            tuning=tuning,
-            compiled_decoder=config.compile_decoder,
-        )
-
-        return PreparedModel(
-            rebuild_weights=declare_weights(
-                weights,
-                components=("embedding", "norm", "head", "audio"),
-                aliases=(("weights.head", "weights.embedding"),) if weights.head is weights.embedding else (),
-            ),
-            device=device_id,
-            graphs=graphs,
-            buffers=buffers,
-            signatures={name: signatures[name] for name in graphs},
-            max_active=config.max_active,
-            grammar_delivery=grammar_delivery,
-            session=session,
-            server_config=server_config,
-            memory_report=memory,
-            export_zero_ranges=(
-                *storage_ranges([arena.tensor, *audio_state.zero_tensors()]),
-                *completion.zero_ranges(),
-                *(scoring.zero_ranges() if scoring is not None else ()),
-            ),
-            resources=(
-                weights,
-                pool,
-                requests,
-                inputs,
-                admission,
-                commands,
-                arena,
+            graphs, compiled = capture_forwards(
                 forwards,
-                compiled,
-                stream,
-                graph_pool,
-                session,
-                audio_inputs,
-                audio_prefill,
-                audio_state,
-                audio_encoder,
-                audio_forward,
-                completion,
-            ),
-        )
+                signatures,
+                session=session,
+                device=device,
+                stream=stream,
+                pool=graph_pool,
+                collective=None,
+                coordinator=None,
+                compile_decoder=config.compile_decoder,
+                compile_options=pdl_compile_options(device),
+                progress=progress,
+                cache_root=config.kernel_cache,
+                retain_graphs=config.retain_graphs,
+                materialize=materialize,
+                warmup_storage=core_storage,
+                compile_kinds=(
+                    "prefill",
+                    "terminal_prefill",
+                    "scored_prefill",
+                    "decode",
+                    "resume",
+                    "init",
+                    "restore",
+                    "snapshot",
+                ),
+            )
+            session.freeze()
+            pool.clear_for_preparation()
+            torch.cuda.synchronize(device)
+            release_unused()
+
+            assets = runtime_assets(thinker_dir, cfg)
+            frontend = prepare_frontend_settings(thinker_dir, cfg)
+            rejected_tokens = resolve_rejected_visual_tokens(thinker_dir, vocabulary)
+            served_names = [RECIPE.served_model_name, "llada3.0-live"]
+            if config.quantization == "mxfp8":
+                served_names.append("llada3.0-live-mxfp8")
+
+            server_config = dict(
+                identity=identity,
+                model_id="inclusionAI/LLaDA3.0-Live",
+                served_names=served_names,
+                max_sequence_tokens=effective_context,
+                prefill_chunk_size=config.prefill_chunk_size,
+                pages=pages,
+                state_rows=state_rows,
+                snapshots=snapshots,
+                page_tokens=PAGE_TOKENS,
+                frontend=frontend,
+                sampling_defaults=RECIPE.sampling_defaults.as_dict(),
+                assets=assets,
+                model_contract=prepare_contract(
+                    signatures,
+                    buffers,
+                    pool,
+                    vocabulary=vocabulary,
+                    audio_slots=slots,
+                    max_audio_chunks=config.max_audio_chunks,
+                    rejected_tokens=rejected_tokens,
+                ),
+            )
+
+            free, total = torch.cuda.mem_get_info(device)
+            memory = dict(
+                rank=0,
+                world_size=1,
+                device=device_id,
+                quantization=config.quantization,
+                max_compute_sms=config.max_compute_sms,
+                weights_bytes=weights.allocated_bytes,
+                mapped_host_bytes=0,
+                offloaded_bytes=0,
+                continuation_bytes=pool.backing.nbytes,
+                state_rows=state_rows,
+                preparation_state_rows=int(pool.memory_capacity[0].item()),
+                preparation_state_bytes=int(pool.memory_capacity[0].item()) * layout.row_bytes,
+                pages=pages,
+                page_bytes=pbytes,
+                page_tokens=PAGE_TOKENS,
+                kv_bytes=pages * pbytes,
+                kv_dtype="bfloat16",
+                completion_output_bytes=completion.nbytes,
+                operator_scratch_bytes=arena.nbytes,
+                audio_feature_bytes=audio_state.arena.nbytes,
+                max_audio_chunks=config.max_audio_chunks,
+                graphs=len(graphs),
+                prefill_capacities=prefills,
+                free_device_bytes=free,
+                total_device_bytes=total,
+                headroom_bytes=config.headroom_bytes,
+                tuning=tuning,
+                compiled_decoder=config.compile_decoder,
+            )
+
+            return PreparedModel(
+                rebuild_weights=declare_weights(
+                    weights,
+                    components=("embedding", "norm", "head", "audio"),
+                    aliases=(("weights.head", "weights.embedding"),) if weights.head is weights.embedding else (),
+                ),
+                device=device_id,
+                graphs=graphs,
+                buffers=buffers,
+                signatures={name: signatures[name] for name in graphs},
+                max_active=config.max_active,
+                grammar_delivery=grammar_delivery,
+                session=session,
+                server_config=server_config,
+                memory_report=memory,
+                export_zero_ranges=(
+                    *storage_ranges([arena.tensor, *audio_state.zero_tensors()]),
+                    *completion.zero_ranges(),
+                    *(scoring.zero_ranges() if scoring is not None else ()),
+                ),
+                resources=(
+                    weights,
+                    pool,
+                    requests,
+                    inputs,
+                    admission,
+                    commands,
+                    arena,
+                    forwards,
+                    compiled,
+                    stream,
+                    graph_pool,
+                    session,
+                    audio_inputs,
+                    audio_prefill,
+                    audio_state,
+                    audio_encoder,
+                    audio_forward,
+                    completion,
+                ),
+            )

@@ -37,12 +37,15 @@ from .config import (
     DEFAULT_MAX_AUDIO_CHUNKS,
     LATENT_PAGE_BYTES,
     MAX_MAX_AUDIO_CHUNKS,
+    MAX_MAX_COMPUTE_SMS,
     MIN_MAX_AUDIO_CHUNKS,
+    MIN_MAX_COMPUTE_SMS,
     PAGE_TOKENS,
     LLaDA3LiveConfig,
     audio_max_samples,
     audio_max_tokens,
     resolve_thinker_dir,
+    validate_max_compute_sms,
 )
 
 # Exact geometry verified against inclusionAI/LLaDA3.0-Live thinker/config.json
@@ -245,6 +248,21 @@ class LLaDA3LiveParameters(RecipeParameters):
         help="maximum 30-second 16 kHz audio chunks accepted per request (1..60; each chunk adds 480,000 samples / 390 tokens)",
         status_label=lambda v: f"{v}x30s audio" if v != DEFAULT_MAX_AUDIO_CHUNKS else None,
     )
+    max_compute_sms: int | None = param(
+        None,
+        flag="--max-compute-sms",
+        metavar="N",
+        value_type=int,
+        min_value=MIN_MAX_COMPUTE_SMS,
+        max_value=MAX_MAX_COMPUTE_SMS,
+        scope=ParameterScope.COMBINE,
+        group="capacity and compression",
+        manifest_key="max_compute_sms",
+        dict_key="max_compute_sms",
+        default_label="device default",
+        help="upper bound on active compute SMs during kernel planning, tuning, and capture for cross-SKU SM120 portability (for example 62 for RTX 5070 Ti+ or 162 for RTX 5090+ with GPU KV codec headroom)",
+        status_label=lambda v: f"<={v} SMs" if v is not None else None,
+    )
     native_dense_activations: NativeDenseActivationsParameters = NativeDenseActivationsParameters()
     prompt_logprobs: PromptLogprobsParameters = PromptLogprobsParameters()
 
@@ -253,11 +271,20 @@ class LLaDA3LiveParameters(RecipeParameters):
             raise ValueError(
                 f"unsupported LLaDA3.0-Live quantization {self.quantization!r}; expected one of {_VALID_QUANTIZATIONS}"
             )
+        validate_max_compute_sms(self.max_compute_sms)
 
     def validate(self, context: ParameterContext) -> None:
         if self.speculation is not None:
             raise UsageError(f"{context.alias}: multi-token speculation flags are not supported")
         super().validate(context)
+        if self.max_compute_sms is not None and (
+            type(self.max_compute_sms) is not int
+            or not (MIN_MAX_COMPUTE_SMS <= self.max_compute_sms <= MAX_MAX_COMPUTE_SMS)
+        ):
+            raise UsageError(
+                f"{context.alias}: --max-compute-sms must be an integer in "
+                f"[{MIN_MAX_COMPUTE_SMS}, {MAX_MAX_COMPUTE_SMS}], got {self.max_compute_sms!r}"
+            )
         if context.world_size is not None and context.world_size != 1:
             raise UsageError(f"{context.alias}: single-GPU preparation requires world_size=1, got {context.world_size}")
         if type(self.max_audio_chunks) is not int or not (

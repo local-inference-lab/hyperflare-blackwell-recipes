@@ -40,10 +40,25 @@ DEFAULT_MAX_AUDIO_CHUNKS = 2  # 60 s = 960,000 samples = 780 tokens
 MIN_MAX_AUDIO_CHUNKS = 1
 MAX_MAX_AUDIO_CHUNKS = 60
 
+MIN_MAX_COMPUTE_SMS = 16
+MAX_MAX_COMPUTE_SMS = 512
+
 DEFAULT_AUDIO_TOKEN_ID = 157_168
 DEFAULT_AUDIO_START_TOKEN_ID = 157_169
 DEFAULT_AUDIO_END_TOKEN_ID = 157_170
 DEFAULT_EOS_TOKEN_ID = 157_198
+
+
+def validate_max_compute_sms(max_compute_sms: int | None) -> int | None:
+    """Validate optional active compute SM cap for cross-SKU SM120 portability."""
+    if max_compute_sms is None:
+        return None
+    if type(max_compute_sms) is not int or not (MIN_MAX_COMPUTE_SMS <= max_compute_sms <= MAX_MAX_COMPUTE_SMS):
+        raise ValueError(
+            f"max_compute_sms must be None or an integer in [{MIN_MAX_COMPUTE_SMS}, {MAX_MAX_COMPUTE_SMS}], "
+            f"got {max_compute_sms!r}"
+        )
+    return max_compute_sms
 
 
 def validate_max_audio_chunks(max_chunks: int) -> int:
