@@ -9,9 +9,12 @@ from __future__ import annotations
 from dataclasses import dataclass, fields, replace
 import hashlib
 import json
+from functools import lru_cache
 from pathlib import Path
 from types import MappingProxyType
 from typing import Any
+
+from safetensors import SafetensorError
 
 from ignition import planning
 from ignition.declaration import (
@@ -41,6 +44,7 @@ from .config import (
     TEXT_GEOMETRY, replicated_attention_bytes, token_embedding_rows,
 )
 from .tp3_policy import (
+    DRAFT_EXPERT_LAYERS, DRAFT_EXPERTS,
     DeepSeek41TP3Policy,
     SUPPORTED_DCP_DEGREES,
     TRELLISMX_DUO_LAYOUTS,
@@ -65,6 +69,16 @@ def _steering_sidecar_fingerprint(path: str | Path | None) -> str | None:
 _TRELLISMX_HEADROOM_OVERHEAD = 4 << 30
 _STANDARD_HEADROOM_OVERHEAD = 8 << 30
 _DS41_WORLD_SIZES = (1, 2, 3, 4, 6)
+
+
+@lru_cache(maxsize=8)
+def _select_draft_experts(path: str, modified_ns: int, resident: int) -> tuple[tuple[int, ...], ...]:
+    from hyperflare_recipes.components.split_experts import load_expert_counts, select_resident_experts
+
+    counts = load_expert_counts(path)
+    if tuple(counts.shape) != (DRAFT_EXPERT_LAYERS, DRAFT_EXPERTS):
+        raise ValueError(f"expert_counts must have shape [{DRAFT_EXPERT_LAYERS}, {DRAFT_EXPERTS}]")
+    return select_resident_experts(counts, resident, top_k=3)
 
 
 def _rank_costs_table(
@@ -165,6 +179,28 @@ class DeepSeek41Parameters(RecipeParameters):
 
     native_dense_activations: NativeDenseActivationsParameters = NativeDenseActivationsParameters()
     stream_overlap: StreamOverlapParameters = StreamOverlapParameters()
+    offload_draft_resident_experts: int | None = param(
+        None,
+        flag="--offload-draft-resident-experts",
+        group="advanced options",
+        metavar="N",
+        value_type=int,
+        scope=ParameterScope.DRAFT_WEIGHT,
+        requires_speculation=True,
+        default_label="all",
+        help="keep the N most used of the 384 routed DSpark experts on the GPU and map the others in host memory; "
+             "drafts read those over PCIe (requires --offload-draft-expert-counts)",
+    )
+    offload_draft_expert_counts: str | None = param(
+        None,
+        flag="--offload-draft-expert-counts",
+        group="advanced options",
+        metavar="PATH",
+        value_type=str,
+        scope=ParameterScope.DEPLOYMENT,
+        requires_speculation=True,
+        help="safetensors file whose expert_counts tensor, shaped [3, 128], ranks the DSpark experts by use",
+    )
     expert_scale_compression: ExpertScaleCompressionParameters = _DeepSeek41ScaleCompressionParameters(
         encoding="csf", implicit_default=True,
     )
@@ -358,6 +394,8 @@ class DeepSeek41Parameters(RecipeParameters):
         )
 
     def __post_init__(self):
+        if self.offload_draft_resident_experts is not None and type(self.offload_draft_resident_experts) is not int:
+            raise TypeError("offload_draft_resident_experts must be an integer")
         if type(self.shard_embed_tokens) is not bool or type(self.zero_rep_attention) is not bool:
             raise TypeError("shard_embed_tokens and zero_rep_attention must be booleans")
         if type(self.row_shard_prefill) is not bool:
@@ -515,6 +553,7 @@ class DeepSeek41Parameters(RecipeParameters):
             is_roce=resolved_roce,
             is_discrete_sm120=is_discrete_sm120,
             tiered_offload=offload_enabled,
+            draft_resident_experts=self.draft_resident_experts(),
             shared_extents=shared_extents,
             multi_tp=multi_tp,
             lcm_shards=lcm_shards,
@@ -527,6 +566,19 @@ class DeepSeek41Parameters(RecipeParameters):
             resident_budget_bytes=resident_budget,
         )
         return self.embedding_placement(policy)
+
+    def draft_resident_experts(self) -> tuple[tuple[int, ...], ...] | None:
+        """Return the DSpark experts to keep on the GPU, per layer, or None to keep all of them."""
+        resident, path = self.offload_draft_resident_experts, self.offload_draft_expert_counts
+        if resident is None and path is None:
+            return None
+        if resident is None or path is None:
+            raise UsageError("--offload-draft-resident-experts and --offload-draft-expert-counts require each other")
+        source = Path(path).expanduser()
+        try:
+            return _select_draft_experts(str(source), source.stat().st_mtime_ns, resident)
+        except (OSError, SafetensorError, ValueError) as exc:
+            raise UsageError(f"cannot place DSpark experts from {source}: {exc}") from exc
 
     def embedding_placement(self, policy: DeepSeek41TP3Policy) -> DeepSeek41TP3Policy:
         """An explicit device shard replaces only the automatic host token table."""
@@ -573,6 +625,8 @@ class DeepSeek41Parameters(RecipeParameters):
 
     def filter_world_sizes(self, world_sizes: tuple[int, ...], context: ParameterContext) -> tuple[int, ...]:
         sizes = super().filter_world_sizes(world_sizes, context)
+        if self.offload_draft_resident_experts is not None:
+            sizes = tuple(size for size in sizes if size == 1)
         is_trellismx = _trellismx_sidecar_bytes(context.checkpoint) is not None
         is_exl3 = _is_exl3_checkpoint(context.checkpoint)
         is_sm103 = bool(context.gpus and all(gpu.capability == (10, 3) for gpu in context.gpus))
@@ -621,6 +675,19 @@ class DeepSeek41Parameters(RecipeParameters):
 
     def validate(self, context: ParameterContext) -> None:
         super().validate(context)
+        if self.draft_resident_experts() is not None:
+            offload, spec = self.tiered_moe_offload, self.speculation
+            if (
+                not offload.enabled or not offload.offload_only
+                or self.tensor_parallel not in (None, 1)
+                or context.world_size not in (None, 1)
+                or context.lcm_shards not in (None, 1)
+            ):
+                raise UsageError("--offload-draft-resident-experts requires single-GPU --enable-offload --offload-only")
+            if spec is None or spec.method not in (None, "dspark") or spec.draft_tokens < 1:
+                raise UsageError("--offload-draft-resident-experts requires positive DSpark draft depth")
+            if any(gpu.capability != (12, 0) for gpu in context.gpus):
+                raise UsageError("--offload-draft-resident-experts requires SM120")
         if self.engram_quantization == "nvfp4":
             # Mirror EXL3 mixed-host handling: allow single-GPU automatic selection probes on
             # SM103 to be disqualified in adjust_headroom_bytes so mixed hosts pick eligible
@@ -1255,6 +1322,8 @@ def prepare(snapshot, plan, *, compile_forwards, kernel_cache, progress, retain_
             "(not the SM103 reference path)"
         )
     tmx_source = None if is_exl3 else resolve_trellismx_source(snapshot, world_size=plan.world_size)
+    if tmx_source is None and plan.parameters.offload_draft_resident_experts is not None:
+        raise UsageError("--offload-draft-resident-experts requires a TrellisMX checkpoint")
     prep_kwargs = common_preparation_kwargs(
         plan, compile_forwards=compile_forwards, kernel_cache=kernel_cache, retain_graphs=retain_graphs,
     )

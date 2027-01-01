@@ -404,7 +404,8 @@ def test_a4_prefill_terms_reaches_execution_invocation_only_and_validates(monkey
 
 
 @pytest.mark.parametrize("has_csf", [False, True])
-def test_prequant_mxfp8_tuning_binds_prequant_buffers_and_separates_invocation(monkeypatch, has_csf):
+@pytest.mark.parametrize("host_mapped", [False, True])
+def test_prequant_mxfp8_tuning_binds_prequant_buffers_and_separates_invocation(monkeypatch, has_csf, host_mapped):
     source = torch.zeros((5, 64), dtype=torch.bfloat16)
     ids = torch.zeros((5, 6), dtype=torch.int32)
     weights = torch.zeros((5, 6), dtype=torch.float32)
@@ -460,13 +461,15 @@ def test_prequant_mxfp8_tuning_binds_prequant_buffers_and_separates_invocation(m
     operator = moe.PreparedRoutedExperts(
         source, experts, ids, weights, output,
         session=session, name="decode.layer3.experts", workspace=arena,
-        prequant_mxfp8=True,
+        prequant_mxfp8=True, host_mapped_weights=host_mapped,
     )
     arena.freeze()
     assert operator.prequant_mxfp8_tuning is True
     assert seen["exec_invocation"]["prequant_mxfp8"] is True
+    assert ("host_mapped_weights" in seen["exec_invocation"]) is host_mapped
     if has_csf:
         assert "prequant_mxfp8" not in seen["scale_invocation"]
+        assert "host_mapped_weights" not in seen["scale_invocation"]
         scale_state = SimpleNamespace(bind=lambda **kw: SimpleNamespace(run=lambda: None, **kw))
         scale_call = requests[0].benchmark_call(scale_state)
         assert scale_call.owners[-1].prequant_a_values is not None

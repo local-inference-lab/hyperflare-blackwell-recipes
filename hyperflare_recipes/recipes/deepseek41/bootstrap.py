@@ -185,6 +185,8 @@ def build_forward_namespace(
 ) -> dict[str, object]:
     """Return forward-only compilation namespace keys isolated from b12x kernel tuning."""
     ns: dict[str, object] = {}
+    if policy is not None and policy.memory.draft_resident_experts is not None:
+        ns["draft_resident_experts"] = policy.memory.draft_resident_experts
     steering = getattr(weights, "steering", None)
     if steering is not None:
         ns["steering"] = (tuple(sorted(steering.layers)), steering.sha256.hex())
@@ -1065,6 +1067,7 @@ class PreparationConfig(BasePreparationConfig):
                     is_roce=is_roce,
                     is_discrete_sm120=_devices_are_discrete_sm120(self.devices),
                     tiered_offload=self.tiered_moe_offload.enabled,
+                    draft_resident_experts=self.parameters.draft_resident_experts(),
                     shared_extents=bool(
                         not self.tiered_moe_offload.enabled and self.tiered_moe_offload.uses_shared_extents
                     ),
@@ -1135,6 +1138,7 @@ class PreparationConfig(BasePreparationConfig):
                 is_sm121=resolved_sm121,
                 is_roce=is_roce,
                 tiered_offload=self.tiered_moe_offload.enabled,
+                draft_resident_experts=self.parameters.draft_resident_experts(),
                 shared_extents=bool(
                     not self.tiered_moe_offload.enabled and self.tiered_moe_offload.uses_shared_extents
                 ),
@@ -3504,6 +3508,10 @@ def _prepare_rank_impl(
     if importer is not None:
         from .prepared_weights import load_prepared_model_weights, reconstruct_model_config
 
+        if config.parameters.offload_draft_resident_experts is not None:
+            raise ValueError(
+                "DeepSeek V4.1 prepared-weight rebuild does not support --offload-draft-resident-experts"
+            )
         if config.tiered_moe_offload.uses_shared_extents:
             raise ValueError(
                 "DeepSeek V4.1 prepared-weight rebuild does not support tiered MoE offload or --offload-extents-dir"
@@ -3622,6 +3630,14 @@ def _prepare_rank_impl(
                 error_cls=ValueError,
             )
         model_tag = trellismx_predictor_model_tag(tmx_source)
+        if config.parameters.offload_draft_resident_experts is not None and (
+            tmx_source is None or not offload_params.enabled or not offload_params.offload_only
+            or lcm_shards not in (None, 1) or shard.world_size != 1
+            or not config.dspark or config.is_dfly2
+            or torch.cuda.get_device_capability(device) != (12, 0)
+            or policy is None or policy.memory.draft_resident_experts is None
+        ):
+            raise ValueError("--offload-draft-resident-experts requires one SM120 TrellisMX offload rank with DSpark")
         if tmx_source is not None and offload_params.enabled:
             offload_params = replace(
                 offload_params,
@@ -4155,6 +4171,8 @@ def _prepare_rank_impl(
             tuning_payload["dcp_degree"] = config.dcp_degree
         tuning_identity = hashlib.sha256(json.dumps(tuning_payload, sort_keys=True).encode()).hexdigest()
         identity_payload = {**tuning_payload, **tiered.identity_fields()}
+        if policy is not None and policy.memory.draft_resident_experts is not None:
+            identity_payload["draft_resident_experts"] = policy.memory.draft_resident_experts
         if getattr(weights, "vision_host_region", None) is not None:
             identity_payload["host_vision_weights"] = True
         if config.engram_quantization != "fp8":
@@ -4916,6 +4934,7 @@ def _prepare_rank_impl(
         (weights.embedding_host_region.nbytes if getattr(weights, "embedding_host_region", None) is not None else 0)
         + (weights.vision_host_region.nbytes if getattr(weights, "vision_host_region", None) is not None else 0)
         + sum(r.nbytes for r in extra_host_regions if hasattr(r, "nbytes"))
+        + (0 if policy is None else policy.memory.draft_expert_host_bytes)
     )
     memory = {"rank": rank, "world_size": shard.world_size, "device": config.devices[rank],
         "catalog_operand_bytes": catalog_bytes,

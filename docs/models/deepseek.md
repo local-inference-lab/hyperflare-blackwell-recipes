@@ -149,6 +149,16 @@ defaulting to thinking enabled with `high` effort (`low`, `high`, `xhigh`,
     SM120/SM121 (enables TP1 and TP2 on standard checkpoints, and rate-grouped
     TrellisMX P8 offload / canonical multi-TP LCM sharing when a snapshot-local
     TrellisMX sidecar is present).
+  - `--offload-draft-resident-experts N` with `--offload-draft-expert-counts PATH`:
+    keep the N most used of the 384 routed DSpark experts on the GPU and map
+    the others in host memory. Requires a TrellisMX checkpoint on one SM120 GPU
+    with `--enable-offload --offload-only`. The safetensors file holds an
+    integer `expert_counts` tensor shaped `[3, 128]`, indexed by DSpark layer
+    and checkpoint expert ID. Count the draft steps that request each expert on
+    a representative workload. All layers share one ranking, and a split layer
+    needs at least three experts on each side. Each mapped expert moves
+    16.9 MiB of values; scales stay on the GPU. Drafts that select a mapped
+    expert read it over PCIe, so a set that misses often makes drafts slower.
   - `--trellismx-duo-layout local512`: share a weight layout across TrellisMX
     deployments by projecting Engram locally in chunks of up to 512 rows.
     Requires a TrellisMX checkpoint and discrete SM120 GPUs on one host. TP1

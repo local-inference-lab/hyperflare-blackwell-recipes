@@ -82,6 +82,7 @@ from hyperflare_recipes.components.moe import (
     RouterScratch,
 )
 from hyperflare_recipes.components.parallel import TensorParallelShard
+from hyperflare_recipes.components.split_experts import PreparedSplitRoutedExperts
 from hyperflare_recipes.components.persistent_decode import (
     EPILOGUE_FUSED_NEXT_PRE_ATTN,
     EPILOGUE_POST_ONLY,
@@ -6043,7 +6044,7 @@ class PreparedLayer:
                     )
                 self._overlap_owner = ConcurrentSharedExpert(
                     self.shared,
-                    parallel_plans=(self.router.plan, self.experts.plan),
+                    parallel_plans=(self.router.plan, *getattr(self.experts, "bank_plans", (self.experts.plan,))),
                     session=session,
                     workspace=workspace,
                     defer_launch=default_defer,
@@ -6220,6 +6221,7 @@ class PreparedLayer:
             getattr(weights.experts, "_is_offloaded_layer_scales", False)
             or getattr(self.experts, "_is_offloaded_layer_scales", False)
             or getattr(self.experts, "_is_tiered_routed_experts", False)
+            or isinstance(self.experts, PreparedSplitRoutedExperts)
             or self.hot_map is not None
         )
         if is_offloaded or getattr(self.experts, "prequantized_input", False):

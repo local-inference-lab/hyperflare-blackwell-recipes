@@ -1177,6 +1177,8 @@ def test_trial_and_bound_layer_use_same_fork_and_epilogue(schedule_layer, schedu
 @pytest.mark.parametrize("fused", [False, True], ids=["post-y", "allreduce-post-y"])
 @pytest.mark.parametrize("encoded", [False, True], ids=["bf16", "mxfp8"])
 def test_split_mhc_trial_matches_bound_expert_dispatch(monkeypatch, schedule_layer, fused, encoded):
+    # _expert_owner skips the constructor that registers these operators with torch.ops.
+    from b12x.moe.fused_moe import prepared_moe_out, prepared_moe_prequant_out  # noqa: F401
     from b12x.norm import mhc
     from torch.utils._python_dispatch import TorchDispatchMode
 

@@ -32,6 +32,8 @@ from typing import Any, ClassVar
 # DeepSeek-V4.1 physical byte sizes for host-offload planner accounting.
 EMBED_TOKENS_BYTES = 129_280 * 5120 * 2  # 1,323,827,200 B (~1.233 GiB BF16)
 MARKOV_EMBED_BYTES = 129_280 * 256 * 2  # 66,191,360 B (~63.1 MiB BF16)
+DRAFT_EXPERT_LAYERS, DRAFT_EXPERTS = 3, 128
+DRAFT_EXPERT_VALUE_BYTES = 3 * 5120 * 2304 // 2  # 17,694,720 B of MXFP4 values; scales stay on the GPU
 VISION_TOWER_BYTES = 970_506_240  # ~925.5 MiB BF16 (32 ViT blocks + patch + norm + aligner)
 VISION_ARENA_BYTES = 4 * 4096 * 5120 * 2  # 167,772,160 B (160 MiB at max_images=4)
 ENGRAM_STAGING_BYTES = 77_856_768  # ~74.25 MiB per rank across L1 + L14
@@ -287,6 +289,9 @@ class MemoryPlacementPolicy:
     # Host-mapped DSpark Markov embedding (-63 MiB) with per-step VRAM row staging.
     markov_embed_host: bool = False
     markov_stage_rows: bool = False
+    # Per DSpark layer, the routed experts kept in VRAM. The others are read from mapped host memory.
+    # None keeps every expert in VRAM.
+    draft_resident_experts: tuple[tuple[int, ...], ...] | None = None
 
     # Host-mapped Engram staging (-74 MiB) and admission histogram (-8 MiB).
     engram_staging_host: bool = False
@@ -327,6 +332,14 @@ class MemoryPlacementPolicy:
             raise ValueError(f"vision_stage_copy must be 'memcpy' or 'kernel', got {self.vision_stage_copy!r}")
         if self.markov_stage_rows and not self.markov_embed_host:
             raise ValueError("markov_stage_rows requires markov_embed_host=True")
+        if self.draft_resident_experts is not None and (
+            len(self.draft_resident_experts) != DRAFT_EXPERT_LAYERS
+            or any(
+                not kept or list(kept) != sorted(set(kept)) or kept[0] < 0 or kept[-1] >= DRAFT_EXPERTS
+                for kept in self.draft_resident_experts
+            )
+        ):
+            raise ValueError("draft_resident_experts requires ascending expert IDs for each DSpark layer")
         if self.embed_rows and not self.embed_host:
             raise ValueError("embed_rows requires embed_host=True")
         if self.shard_host_embed and not self.embed_rows:
@@ -339,9 +352,17 @@ class MemoryPlacementPolicy:
             raise ValueError(f"indexer_bench_mib must be positive, got {self.indexer_bench_mib!r}")
 
     @property
+    def draft_expert_host_bytes(self) -> int:
+        """Bytes of DSpark expert values parked in mapped host RAM."""
+        if self.draft_resident_experts is None:
+            return 0
+        resident = sum(map(len, self.draft_resident_experts))
+        return (DRAFT_EXPERT_LAYERS * DRAFT_EXPERTS - resident) * DRAFT_EXPERT_VALUE_BYTES
+
+    @property
     def host_offload_bytes(self) -> int:
         """Per-rank weight/arena bytes offloaded to mapped host RAM for planner accounting."""
-        total = 0
+        total = self.draft_expert_host_bytes
         if self.embed_host:
             total += EMBED_TOKENS_BYTES
         if self.markov_embed_host:
@@ -938,6 +959,7 @@ class DeepSeek41TP3Policy:
         is_roce: bool = False,
         is_discrete_sm120: bool = True,
         tiered_offload: bool = False,
+        draft_resident_experts: tuple[tuple[int, ...], ...] | None = None,
         shared_extents: bool = False,
         multi_tp: bool = False,
         lcm_shards: int | None = None,
@@ -1573,6 +1595,9 @@ class DeepSeek41TP3Policy:
                 zero_rep_attention=False,
                 rep_wob=False,
                 peer_slab=sharded,
+                draft_resident_experts=(
+                    draft_resident_experts if use_dspark_markov and not sharded and not is_sm121 else None
+                ),
                 scratch_pool_split=8,
                 examples_pool_flush_bytes=16 << 20,
             )
@@ -1678,9 +1703,10 @@ class DeepSeek41TP3Policy:
 
     def draft_weight_fingerprint_fields(self) -> dict[str, Any]:
         """Return TP-invariant draft-weight-layout fields for ``--reuse-weights`` & LCM combine checks."""
-        return {
-            "markov_embed_host": self.memory.markov_embed_host,
-        }
+        fields: dict[str, Any] = {"markov_embed_host": self.memory.markov_embed_host}
+        if self.memory.draft_resident_experts is not None:
+            fields["draft_resident_experts"] = self.memory.draft_resident_experts
+        return fields
 
     def has_non_legacy_target_weight_layout(self, *, steering_sidecar_sha256: str | None = None) -> bool:
         """Return True when target weight layout diverges from legacy default cores."""

@@ -557,6 +557,8 @@ class PreparedRoutedExperts:
 
     Recipes supply expert geometry and enforce their complete model contract.
     Reduction order follows the execution plan selected by b12x.
+    Pass ``host_mapped_weights=True`` for mapped expert values so execution
+    tunes separately while device-resident scales keep their tuning identity.
     """
 
     def __new__(cls, source=None, experts=None, *args, **kwargs):
@@ -565,9 +567,12 @@ class PreparedRoutedExperts:
         # Unpickling, as compiler workers do with a forward's metadata, creates the
         # instance without arguments.
         from hyperflare_recipes.components.moe_sm103 import Sm103Experts, Sm103RoutedExperts
+        from hyperflare_recipes.components.split_experts import PreparedSplitRoutedExperts, SplitExperts
 
         if isinstance(experts, Sm103Experts):
             return Sm103RoutedExperts(source, experts, *args, **kwargs)
+        if isinstance(experts, SplitExperts):
+            return PreparedSplitRoutedExperts(source, experts, *args, **kwargs)
         if getattr(experts, "_is_offloaded_layer_scales", False):
             from hyperflare_recipes.components.tiered_moe_offload import (
                 OffloadedLayerScales,
@@ -588,7 +593,7 @@ class PreparedRoutedExperts:
                  exact_reserve_sms: bool = False,
                  skip_zero_scatter: bool = False, async_csf_decode: bool = False,
                  moe_asym_csf: bool = False, prequant_mxfp8: bool = False,
-                 weight_pack: str | None = None):
+                 weight_pack: str | None = None, host_mapped_weights: bool = False):
         from b12x.moe.fused_moe import (
             materialize_scale_templates, prepared_moe_mxfp8_out, prepared_moe_out, prepared_moe_prequant_out,
         )
@@ -720,16 +725,16 @@ class PreparedRoutedExperts:
                 is_p8=is_p8,
             )
         )
-        invocation_entries = dict(scale_invocation)
+        execution_entries = {}
         if a4_prefill_terms is not None:
-            invocation_entries["a4_prefill_terms"] = a4_prefill_terms
+            execution_entries["a4_prefill_terms"] = a4_prefill_terms
         if self.prequant_mxfp8_tuning:
-            invocation_entries["prequant_mxfp8"] = True
-        invocation = (
-            scale_invocation
-            if a4_prefill_terms is None and not self.prequant_mxfp8_tuning
-            else FrozenMapping(invocation_entries)
-        )
+            execution_entries["prequant_mxfp8"] = True
+        if host_mapped_weights:
+            execution_entries["host_mapped_weights"] = True
+        invocation = scale_invocation
+        if execution_entries:
+            invocation = FrozenMapping({**scale_invocation, **execution_entries})
         self.p8_reserve_sms_active = bool(is_p8 and reserve_sms > 0 and _b12x_p8_supports_reserve_sms())
         capacity_kwargs = dict(
             max_tokens=source.shape[0], top_k=ids.shape[1],

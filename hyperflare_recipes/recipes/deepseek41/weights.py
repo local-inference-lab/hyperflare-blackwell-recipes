@@ -22,6 +22,7 @@ from hyperflare_recipes.components.dense_epilogues import should_pack_unpadded_k
 from hyperflare_recipes.components.embedding_partition import EmbeddingHeadPartition
 from hyperflare_recipes.components.vocabulary import mxfp8_draft_head, nvfp4_draft_head
 from hyperflare_recipes.components.markov_sampling import fp8_markov_head
+from hyperflare_recipes.components.split_experts import SplitExperts, bank_order
 from ignition.preparation.persistent import (
     active_core_storage,
     allocated_tensor_bytes,
@@ -29,6 +30,7 @@ from ignition.preparation.persistent import (
     persistent_empty,
     tensor_from_pointer,
 )
+from ignition.preparation.tensor_metadata import record_numeric_tensor
 
 from .config import (
     ModelConfig,
@@ -948,11 +950,43 @@ class DeepSeekWeightLoader(BlockFP8WeightLoader):
             and self.policy is not None
             and self.policy.memory.tight_vram_export
         )
-        return self.load_mxfp4_experts(prefixes, hidden_size=text["hidden_size"],
+        prepare = partial(self.load_mxfp4_experts, hidden_size=text["hidden_size"],
             intermediate_size=text["moe_intermediate_size"], intermediate_range=interval,
             swiglu_limit=text["swiglu_limit"], scale_name="scale", projection_names=("w3", "w1", "w2"),
             scale_compression=compression, scale_scratch=self._expert_scale_scratch,
             shared_columns=None if bypass_shared else self._shared_reads())
+        order, boundary = self._draft_bank_order(layer) if draft else (None, 0)
+        if order is None:
+            return prepare(prefixes)
+        if self._host_allocator is None:
+            raise ValueError("host-mapped DSpark experts require a host allocator")
+        banked = [prefixes[i] for i in order]
+        resident = prepare(banked[:boundary])
+        host = prepare(banked[boundary:], place_weights=lambda name, tensor: _park_on_host(
+            self._host_allocator, f"mtp.{layer}.ffn.experts.{name}", tensor))
+        return SplitExperts(resident=resident, host=host)
+
+    def _draft_bank_order(self, layer):
+        """Return a split DSpark layer's expert order and resident count, or ``(None, 0)`` when unsplit."""
+        policy = getattr(self, "policy", None)
+        placement = None if policy is None else policy.memory.draft_resident_experts
+        if placement is None:
+            return None, 0
+        if layer is None:
+            raise ValueError("host-mapped DSpark experts require a layer index")
+        kept = placement[layer]
+        if len(kept) == self.config.draft.experts:
+            return None, 0
+        return bank_order(kept, self.config.draft.experts), len(kept)
+
+    def _load_routing_tensor(self, name, order):
+        """Load a per-expert routing tensor, with its rows in ``order`` when the layer is split."""
+        if order is None:
+            return self.load_tensor(name)
+        source = self.load_tensor(name, temporary=True)
+        target = persistent_copy(source.index_select(0, torch.tensor(order, device=source.device)))
+        record_numeric_tensor(target)
+        return target
 
     def load_logical_experts(self, prefixes, interval):
         """Load raw packed logical MXFP4 expert slices ``(w3_u8, w1_u8, w2_u8)`` for canonical atom packing."""
@@ -1147,9 +1181,10 @@ class DeepSeekWeightLoader(BlockFP8WeightLoader):
             expert_trellis = None if rep_val is None else getattr(rep_val, "trellis", None)
             if expert_trellis is None:
                 raise ValueError(f"{ffn}: EXL3 MUL1 preparation did not retain TrellisWeightState")
-        routed = ExpertWeights(self.load_tensor(ffn + ".gate.weight"),
-            self.load_tensor(ffn + ".gate.bias"), experts, shared,
-            self.load_tensor(ffn + ".gate.bias_vl") if self.config.vision is not None else None,
+        order = self._draft_bank_order(layer)[0] if draft else None
+        routed = ExpertWeights(self._load_routing_tensor(ffn + ".gate.weight", order),
+            self._load_routing_tensor(ffn + ".gate.bias", order), experts, shared,
+            self._load_routing_tensor(ffn + ".gate.bias_vl", order) if self.config.vision is not None else None,
             expert_trellis=expert_trellis)
         residual = {name: self.load_tensor(prefix + "." + name) for name in (
             "hc_attn_fn", "hc_attn_base", "hc_attn_scale", "hc_ffn_fn", "hc_ffn_base", "hc_ffn_scale",
