@@ -23,6 +23,7 @@ Combines four components in a static-shape, zero-host-synchronization graph:
 from __future__ import annotations
 
 from collections.abc import Callable
+from contextlib import contextmanager
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
@@ -49,6 +50,18 @@ _SM64_MUL1 = -4658895280553007687  # 0xBF58476D1CE4E5B9
 _SM64_MUL2 = -7723592293110705685  # 0x94D049BB133111EB
 
 
+@contextmanager
+def _cpu_safe_conv_flags(device: torch.device):
+    """Disable cuDNN (for 44-bit CoreStorage addresses) and CPU OneDNN (depthwise Conv1d SIGFPE)."""
+    prev_mkldnn = torch.backends.mkldnn.enabled
+    if device.type == "cpu" and prev_mkldnn:
+        torch.backends.mkldnn.enabled = False
+    try:
+        with torch.backends.cudnn.flags(enabled=False):
+            yield
+    finally:
+        if device.type == "cpu" and prev_mkldnn:
+            torch.backends.mkldnn.enabled = prev_mkldnn
 def _u64_to_i64(val: int) -> int:
     masked = val & 0xFFFFFFFFFFFFFFFF
     return masked - (1 << 64) if masked >= (1 << 63) else masked
@@ -275,6 +288,32 @@ def _rotate_keys_interleaved_minus1_fp32(k: Tensor, cos_m1: Tensor, sin_m1: Tens
     return torch.stack((even * cos_m1 - odd * sin_m1, odd * cos_m1 + even * sin_m1), dim=-1).flatten(-2).to(k.dtype)
 
 
+def _resolve_slot_routing(
+    slot: Tensor | None,
+    commit: Tensor,
+    *,
+    batch_size: int,
+    num_slots: int,
+) -> tuple[Tensor, Tensor, Tensor]:
+    """Map batch rows ``0..B-1`` to physical slots ``0..S-1`` without inactive-row collisions.
+
+    Returns ``(slot_clamped [B], slot_commit [S], slot_row [S])`` so inactive batch rows
+    (``commit[b] == False``) with ``slot == 0`` never participate in ``slot_commit`` or
+    overwrite resident state in physical slot 0.
+    """
+    dev = commit.device
+    if slot is None:
+        slot_clamped = torch.arange(batch_size, device=dev, dtype=torch.int64).clamp(0, num_slots - 1)
+    else:
+        slot_clamped = slot.long().view(batch_size).clamp(0, num_slots - 1)
+    commit_1d = commit.view(batch_size).bool()
+    slot_ids = torch.arange(num_slots, device=dev, dtype=torch.int64)
+    match = commit_1d.unsqueeze(0) & (slot_clamped.unsqueeze(0) == slot_ids.unsqueeze(1))
+    slot_commit = match.any(dim=1)
+    slot_row = match.to(torch.int64).argmax(dim=1)
+    return slot_clamped, slot_commit, slot_row
+
+
 class TalkerResizeMLP(nn.Module):
     def __init__(self, input_size: int, intermediate_size: int, output_size: int) -> None:
         super().__init__()
@@ -341,26 +380,67 @@ class TalkerAttention(nn.Module):
         v_cache: Tensor,
         attn_mask: Tensor,
         commit: Tensor,
+        *,
+        slot: Tensor | None = None,
+        slot_commit: Tensor | None = None,
+        slot_row: Tensor | None = None,
     ) -> Tensor:
-        q = self.q_norm(self.q_proj(hidden_states).view(1, 1, self.num_heads, self.head_dim)).transpose(1, 2)
-        k = self.k_norm(self.k_proj(hidden_states).view(1, 1, self.num_kv_heads, self.head_dim)).transpose(1, 2)
-        v = self.v_proj(hidden_states).view(1, 1, self.num_kv_heads, self.head_dim).transpose(1, 2)
-        pos_2d = pos.view(1, 1)
+        bsz = hidden_states.shape[0]
+        num_slots = k_cache.shape[0]
+        max_ctx = k_cache.shape[2]
+        if slot_commit is None or slot_row is None:
+            slot_c, slot_commit, slot_row = _resolve_slot_routing(
+                slot,
+                commit,
+                batch_size=bsz,
+                num_slots=num_slots,
+            )
+        elif slot is None:
+            slot_c = torch.arange(bsz, device=hidden_states.device, dtype=torch.int64).clamp(0, num_slots - 1)
+        else:
+            slot_c = slot.long().view(bsz).clamp(0, num_slots - 1)
+
+        q = self.q_norm(self.q_proj(hidden_states).view(bsz, 1, self.num_heads, self.head_dim)).transpose(1, 2)
+        k = self.k_norm(self.k_proj(hidden_states).view(bsz, 1, self.num_kv_heads, self.head_dim)).transpose(1, 2)
+        v = self.v_proj(hidden_states).view(bsz, 1, self.num_kv_heads, self.head_dim).transpose(1, 2)
+        pos_2d = pos.view(bsz, 1).clamp(0, max_ctx - 1)
         q = _apply_rope_half_fp32(q, pos_2d, inv_freq)
         k = _apply_rope_half_fp32(k, pos_2d, inv_freq)
 
-        old_k = k_cache.index_select(2, pos)
-        old_v = v_cache.index_select(2, pos)
-        k_cache.index_copy_(2, pos, torch.where(commit.view(1, 1, 1, 1), k, old_k))
-        v_cache.index_copy_(2, pos, torch.where(commit.view(1, 1, 1, 1), v, old_v))
+        slot_pos = pos_2d.squeeze(1).index_select(0, slot_row)
+        scatter_idx = slot_pos.view(num_slots, 1, 1, 1).expand(num_slots, self.num_kv_heads, 1, self.head_dim)
+        old_k = k_cache.gather(2, scatter_idx)
+        old_v = v_cache.gather(2, scatter_idx)
+        cand_k = k.index_select(0, slot_row)
+        cand_v = v.index_select(0, slot_row)
+        commit_4d = slot_commit.view(num_slots, 1, 1, 1)
+        k_cache.scatter_(2, scatter_idx, torch.where(commit_4d, cand_k, old_k))
+        v_cache.scatter_(2, scatter_idx, torch.where(commit_4d, cand_v, old_v))
 
-        if self.num_kv_groups > 1:
-            k_eff = k_cache.repeat_interleave(self.num_kv_groups, dim=1)
-            v_eff = v_cache.repeat_interleave(self.num_kv_groups, dim=1)
+        if bsz == 1:
+            k_row = k_cache.index_select(0, slot_c)
+            v_row = v_cache.index_select(0, slot_c)
+            row_scatter = pos_2d.view(1, 1, 1, 1).expand(1, self.num_kv_heads, 1, self.head_dim)
+            k_row.scatter_(2, row_scatter, k)
+            v_row.scatter_(2, row_scatter, v)
+            if self.num_kv_groups > 1:
+                k_eff = k_row.repeat_interleave(self.num_kv_groups, dim=1)
+                v_eff = v_row.repeat_interleave(self.num_kv_groups, dim=1)
+            else:
+                k_eff, v_eff = k_row, v_row
+            out = F.scaled_dot_product_attention(q, k_eff, v_eff, attn_mask=attn_mask)
+            out = out.transpose(1, 2).contiguous().view(1, 1, self.num_heads * self.head_dim)
         else:
-            k_eff, v_eff = k_cache, v_cache
-        out = F.scaled_dot_product_attention(q, k_eff, v_eff, attn_mask=attn_mask)
-        out = out.transpose(1, 2).contiguous().view(1, 1, self.num_heads * self.head_dim)
+            q_slot = q.index_select(0, slot_row)
+            mask_slot = attn_mask.index_select(0, slot_row) if attn_mask.shape[0] == bsz else attn_mask
+            if self.num_kv_groups > 1:
+                k_eff = k_cache.repeat_interleave(self.num_kv_groups, dim=1)
+                v_eff = v_cache.repeat_interleave(self.num_kv_groups, dim=1)
+            else:
+                k_eff, v_eff = k_cache, v_cache
+            out_slot = F.scaled_dot_product_attention(q_slot, k_eff, v_eff, attn_mask=mask_slot)
+            out_slot = out_slot.transpose(1, 2).contiguous().view(num_slots, 1, self.num_heads * self.head_dim)
+            out = out_slot.index_select(0, slot_c)
         return self.o_proj(out)
 
 
@@ -406,21 +486,32 @@ class PreparedTalkerBackbone(nn.Module):
         kv_k: Tensor,
         kv_v: Tensor,
         commit: Tensor,
+        *,
+        slot: Tensor | None = None,
     ) -> Tensor:
-        """Run Talker over static padded ``header_embeds: [1, S_cap, H]`` valid up to ``valid_len: [1]``."""
-        s_cap = header_embeds.shape[1]
+        """Run Talker over static padded ``header_embeds: [B, S_cap, H]`` valid up to ``valid_len: [B]``."""
+        bsz, s_cap, _ = header_embeds.shape
+        num_slots = kv_k.shape[1]
         dev = header_embeds.device
+        _, slot_commit, slot_row = _resolve_slot_routing(
+            slot,
+            commit,
+            batch_size=bsz,
+            num_slots=num_slots,
+        )
         idx = torch.arange(s_cap, device=dev, dtype=torch.int64)
-        positions = idx.clamp(max=(valid_len - 1).clamp(min=0)).unsqueeze(0)  # [1, S_cap]
-        q_idx = idx.unsqueeze(1)
-        k_idx = idx.unsqueeze(0)
+        vlen = valid_len.view(bsz, 1)
+        positions = idx.unsqueeze(0).clamp(max=(vlen - 1).clamp(min=0))
+        q_idx = idx.view(1, s_cap, 1)
+        k_idx = idx.view(1, 1, s_cap)
         # Rows q < valid_len attend causally to k <= q; padded rows q >= valid_len attend to k == 0 so softmax stays finite.
-        causal_valid = (q_idx < valid_len.view(1, 1)) & (k_idx <= q_idx)
-        fallback_pad = (q_idx >= valid_len.view(1, 1)) & (k_idx == 0)
-        attn_mask = (causal_valid | fallback_pad).view(1, 1, s_cap, s_cap)
+        causal_valid = (q_idx < vlen.unsqueeze(-1)) & (k_idx <= q_idx)
+        fallback_pad = (q_idx >= vlen.unsqueeze(-1)) & (k_idx == 0)
+        attn_mask = (causal_valid | fallback_pad).unsqueeze(1)
 
         hidden = header_embeds
-        valid_k_mask = (idx < valid_len).view(1, 1, s_cap, 1)
+        valid_k_mask = (idx.unsqueeze(0) < vlen).view(bsz, 1, s_cap, 1)
+        commit_4d = slot_commit.view(num_slots, 1, 1, 1)
         for layer_idx, layer in enumerate(self.model.layers):
             attn_out, k_out, v_out = layer.self_attn.prefill(
                 layer.input_layernorm(hidden),
@@ -430,13 +521,13 @@ class PreparedTalkerBackbone(nn.Module):
             )
             hidden = hidden + attn_out
             hidden = hidden + layer.mlp(layer.post_attention_layernorm(hidden))
-            k_clean = torch.where(valid_k_mask, k_out, torch.zeros_like(k_out))
-            v_clean = torch.where(valid_k_mask, v_out, torch.zeros_like(v_out))
+            k_clean = torch.where(valid_k_mask, k_out, torch.zeros_like(k_out)).index_select(0, slot_row)
+            v_clean = torch.where(valid_k_mask, v_out, torch.zeros_like(v_out)).index_select(0, slot_row)
             kv_k[layer_idx, :, :, :s_cap, :].copy_(
-                torch.where(commit.view(1, 1, 1, 1), k_clean, kv_k[layer_idx, :, :, :s_cap, :])
+                torch.where(commit_4d, k_clean, kv_k[layer_idx, :, :, :s_cap, :])
             )
             kv_v[layer_idx, :, :, :s_cap, :].copy_(
-                torch.where(commit.view(1, 1, 1, 1), v_clean, kv_v[layer_idx, :, :, :s_cap, :])
+                torch.where(commit_4d, v_clean, kv_v[layer_idx, :, :, :s_cap, :])
             )
         return self.model.norm(hidden)
 
@@ -448,11 +539,22 @@ class PreparedTalkerBackbone(nn.Module):
         kv_k: Tensor,
         kv_v: Tensor,
         commit: Tensor,
+        *,
+        slot: Tensor | None = None,
     ) -> tuple[Tensor, Tensor]:
-        """Run one Talker step at ``pos: [1]``, updating ``kv_{k,v}`` when ``commit`` is true."""
+        """Run one Talker step across ``B`` batch rows at ``pos: [B]``, updating ``kv_{k,v}`` for committing slots."""
+        bsz = step_embed.shape[0]
+        num_slots = kv_k.shape[1]
         max_ctx = kv_k.shape[3]
+        slot_c, slot_commit, slot_row = _resolve_slot_routing(
+            slot,
+            commit,
+            batch_size=bsz,
+            num_slots=num_slots,
+        )
         idx = torch.arange(max_ctx, device=step_embed.device, dtype=torch.int64)
-        attn_mask = (idx <= pos).view(1, 1, 1, max_ctx)
+        pos_clamped = pos.view(bsz, 1).clamp(0, max_ctx - 1)
+        attn_mask = (idx.unsqueeze(0) <= pos_clamped).view(bsz, 1, 1, max_ctx)
         hidden = step_embed
         for layer_idx, layer in enumerate(self.model.layers):
             attn_out = layer.self_attn.decode_one(
@@ -463,6 +565,9 @@ class PreparedTalkerBackbone(nn.Module):
                 kv_v[layer_idx],
                 attn_mask,
                 commit,
+                slot=slot_c,
+                slot_commit=slot_commit,
+                slot_row=slot_row,
             )
             hidden = hidden + attn_out
             hidden = hidden + layer.mlp(layer.post_attention_layernorm(hidden))
@@ -532,24 +637,53 @@ class MTPTimeAttention(nn.Module):
         v_cache: Tensor,
         attn_mask: Tensor,
         commit: Tensor,
+        *,
+        slot: Tensor | None = None,
+        slot_commit: Tensor | None = None,
+        slot_row: Tensor | None = None,
     ) -> Tensor:
+        bsz = x.shape[0]
+        num_slots = k_cache.shape[0]
+        cache_cap = k_cache.shape[2]
+        if slot_commit is None or slot_row is None:
+            slot_c, slot_commit, slot_row = _resolve_slot_routing(
+                slot,
+                commit,
+                batch_size=bsz,
+                num_slots=num_slots,
+            )
+        elif slot is None:
+            slot_c = torch.arange(bsz, device=x.device, dtype=torch.int64).clamp(0, num_slots - 1)
+        else:
+            slot_c = slot.long().view(bsz).clamp(0, num_slots - 1)
+
         q, k, v, g = self._split_qkvg(x)
-        pos_2d = pos.view(1, 1)
+        pos_2d = pos.view(bsz, 1).clamp(0, cache_cap - 1)
         q = _apply_rope_interleaved_fp32(q, pos_2d, inv_freq)
         k = _apply_rope_interleaved_fp32(k, pos_2d, inv_freq)
 
-        old_k = k_cache.index_select(2, pos)
-        old_v = v_cache.index_select(2, pos)
-        k_cache.index_copy_(2, pos, torch.where(commit.view(1, 1, 1, 1), k, old_k))
-        v_cache.index_copy_(2, pos, torch.where(commit.view(1, 1, 1, 1), v, old_v))
+        slot_pos = pos_2d.squeeze(1).index_select(0, slot_row)
+        scatter_idx = slot_pos.view(num_slots, 1, 1, 1).expand(num_slots, self.num_kv_heads, 1, self.head_dim)
+        old_k = k_cache.gather(2, scatter_idx)
+        old_v = v_cache.gather(2, scatter_idx)
+        cand_k = k.index_select(0, slot_row)
+        cand_v = v.index_select(0, slot_row)
+        commit_4d = slot_commit.view(num_slots, 1, 1, 1)
+        k_cache.scatter_(2, scatter_idx, torch.where(commit_4d, cand_k, old_k))
+        v_cache.scatter_(2, scatter_idx, torch.where(commit_4d, cand_v, old_v))
 
+        k_row = k_cache.index_select(0, slot_c)
+        v_row = v_cache.index_select(0, slot_c)
+        row_scatter = pos_2d.view(bsz, 1, 1, 1).expand(bsz, self.num_kv_heads, 1, self.head_dim)
+        k_row.scatter_(2, row_scatter, k)
+        v_row.scatter_(2, row_scatter, v)
         if self.num_kv_groups > 1:
-            k_eff = k_cache.repeat_interleave(self.num_kv_groups, dim=1)
-            v_eff = v_cache.repeat_interleave(self.num_kv_groups, dim=1)
+            k_eff = k_row.repeat_interleave(self.num_kv_groups, dim=1)
+            v_eff = v_row.repeat_interleave(self.num_kv_groups, dim=1)
         else:
-            k_eff, v_eff = k_cache, v_cache
+            k_eff, v_eff = k_row, v_row
         res = F.scaled_dot_product_attention(q, k_eff, v_eff, attn_mask=attn_mask)
-        res = res.transpose(1, 2).contiguous().view(1, 1, self.q_width)
+        res = res.transpose(1, 2).contiguous().view(bsz, 1, self.q_width)
         if g is not None:
             res = res * g.sigmoid()
         return self.out(res)
@@ -606,17 +740,28 @@ class PreparedTemporalCodebookMTP(nn.Module):
         mtp_kv_k: Tensor,
         mtp_kv_v: Tensor,
         commit: Tensor,
+        *,
+        slot: Tensor | None = None,
     ) -> None:
-        s_cap = talker_hidden.shape[1]
+        bsz, s_cap, _ = talker_hidden.shape
+        num_slots = mtp_kv_k.shape[1]
         dev = talker_hidden.device
+        _, slot_commit, slot_row = _resolve_slot_routing(
+            slot,
+            commit,
+            batch_size=bsz,
+            num_slots=num_slots,
+        )
         idx = torch.arange(s_cap, device=dev, dtype=torch.int64)
-        positions = idx.clamp(max=(valid_len - 1).clamp(min=0)).unsqueeze(0)
-        q_idx = idx.unsqueeze(1)
-        k_idx = idx.unsqueeze(0)
-        causal_valid = (q_idx < valid_len.view(1, 1)) & (k_idx <= q_idx)
-        fallback_pad = (q_idx >= valid_len.view(1, 1)) & (k_idx == 0)
-        attn_mask = (causal_valid | fallback_pad).view(1, 1, s_cap, s_cap)
-        valid_k_mask = (idx < valid_len).view(1, 1, s_cap, 1)
+        vlen = valid_len.view(bsz, 1)
+        positions = idx.unsqueeze(0).clamp(max=(vlen - 1).clamp(min=0))
+        q_idx = idx.view(1, s_cap, 1)
+        k_idx = idx.view(1, 1, s_cap)
+        causal_valid = (q_idx < vlen.unsqueeze(-1)) & (k_idx <= q_idx)
+        fallback_pad = (q_idx >= vlen.unsqueeze(-1)) & (k_idx == 0)
+        attn_mask = (causal_valid | fallback_pad).unsqueeze(1)
+        valid_k_mask = (idx.unsqueeze(0) < vlen).view(bsz, 1, s_cap, 1)
+        commit_4d = slot_commit.view(num_slots, 1, 1, 1)
 
         h = self.hidden_projection(talker_hidden)
         zero_e = torch.zeros_like(h)
@@ -632,14 +777,17 @@ class PreparedTemporalCodebookMTP(nn.Module):
                 attn_mask,
             )
             h = layer._post_ffn(h + attn_out)
-            k_clean = torch.where(valid_k_mask, k_out, torch.zeros_like(k_out))
-            v_clean = torch.where(valid_k_mask, v_out, torch.zeros_like(v_out))
+            k_clean = torch.where(valid_k_mask, k_out, torch.zeros_like(k_out)).index_select(0, slot_row)
+            v_clean = torch.where(valid_k_mask, v_out, torch.zeros_like(v_out)).index_select(0, slot_row)
             mtp_kv_k[layer_idx, :, :, :s_cap, :].copy_(
-                torch.where(commit.view(1, 1, 1, 1), k_clean, mtp_kv_k[layer_idx, :, :, :s_cap, :])
+                torch.where(commit_4d, k_clean, mtp_kv_k[layer_idx, :, :, :s_cap, :])
             )
             mtp_kv_v[layer_idx, :, :, :s_cap, :].copy_(
-                torch.where(commit.view(1, 1, 1, 1), v_clean, mtp_kv_v[layer_idx, :, :, :s_cap, :])
+                torch.where(commit_4d, v_clean, mtp_kv_v[layer_idx, :, :, :s_cap, :])
             )
+            if mtp_kv_k.shape[3] > s_cap:
+                mtp_kv_k[layer_idx, :, :, s_cap:, :].masked_fill_(commit_4d, 0)
+                mtp_kv_v[layer_idx, :, :, s_cap:, :].masked_fill_(commit_4d, 0)
 
     def decode_frame(
         self,
@@ -660,17 +808,26 @@ class PreparedTemporalCodebookMTP(nn.Module):
         step_i64: Tensor,
         keep_recent_frames: int,
         commit: Tensor,
+        slot: Tensor | None = None,
     ) -> Tensor:
-        """Predict 15 residual RVQ codes for one frame and maintain the 32-frame temporal window."""
+        """Predict 15 residual RVQ codes across ``B`` rows and maintain per-slot 32-frame windows."""
+        bsz = talker_hidden_step.shape[0]
+        num_slots = mtp_kv_k.shape[1]
         cache_cap = mtp_kv_k.shape[3]
         dev = talker_hidden_step.device
-        write_pos = mtp_len.clamp(0, cache_cap - 1)
+        slot_c, slot_commit, slot_row = _resolve_slot_routing(
+            slot,
+            commit,
+            batch_size=bsz,
+            num_slots=num_slots,
+        )
+        write_pos = mtp_len.index_select(0, slot_c).clamp(0, cache_cap - 1)
         idx = torch.arange(cache_cap, device=dev, dtype=torch.int64)
-        attn_mask = (idx <= write_pos).view(1, 1, 1, cache_cap)
+        attn_mask = (idx.unsqueeze(0) <= write_pos.unsqueeze(1)).view(bsz, 1, 1, cache_cap)
 
-        h = self.hidden_projection(talker_hidden_step)  # [1, 1, dim]
+        h = self.hidden_projection(talker_hidden_step)  # [B, 1, dim]
         extra = self.detail_projection(detail)
-        c0_2d = codec0.view(1, 1).clamp(0, self.cfg.vocab_size - 1)
+        c0_2d = codec0.view(bsz, 1).clamp(0, self.cfg.vocab_size - 1)
         codes: list[Tensor] = [c0_2d]
 
         layer_cursor = 0
@@ -685,13 +842,18 @@ class PreparedTemporalCodebookMTP(nn.Module):
                 mtp_kv_v[layer_cursor],
                 attn_mask,
                 commit,
+                slot=slot_c,
+                slot_commit=slot_commit,
+                slot_row=slot_row,
             )
             h = layer._post_ffn(h + attn_out)
             layer_cursor += 1
 
         k_eff = min(int(top_k), self.cfg.vocab_size)
-        temp_clamped = temperature.float().clamp(min=1e-5).view(1, 1, 1)
-        use_greedy = (temperature.float() <= 0.0).view(1, 1)
+        temp_clamped = temperature.float().clamp(min=1e-5).view(bsz, 1, 1)
+        use_greedy = (temperature.float() <= 0.0).view(bsz, 1)
+        seed_1d = seed_i64.view(bsz)
+        step_1d = step_i64.view(bsz)
 
         for r_idx, (layer, head) in enumerate(zip(self.residual, self.heads)):
             e = layer.embedding(codes[-1])
@@ -704,25 +866,29 @@ class PreparedTemporalCodebookMTP(nn.Module):
                 mtp_kv_v[layer_cursor],
                 attn_mask,
                 commit,
+                slot=slot_c,
+                slot_commit=slot_commit,
+                slot_row=slot_row,
             )
             h = layer._post_ffn(h + attn_out)
             layer_cursor += 1
 
             head_in = layer.final_norm(h) if (self.residual_stream and layer.final_norm is not None) else h
-            logits = head(head_in).float()  # [1, 1, vocab_size]
-            greedy = logits.argmax(dim=-1)  # [1, 1]
+            logits = head(head_in).float()  # [B, 1, vocab_size]
+            greedy = logits.argmax(dim=-1)  # [B, 1]
             vals, top_idx = torch.topk(logits, k_eff, dim=-1)
             probs = F.softmax(vals / temp_clamped, dim=-1)
             cdf = probs.cumsum(dim=-1)
-            u = _splitmix64_uniform(seed_i64, step_i64, r_idx).view(1, 1, 1)
+            u = _splitmix64_uniform(seed_1d, step_1d, r_idx).view(bsz, 1, 1)
             pick = (cdf < u).to(torch.int64).sum(dim=-1, keepdim=True).clamp(0, k_eff - 1)
-            sampled = top_idx.gather(-1, pick).squeeze(-1)  # [1, 1]
+            sampled = top_idx.gather(-1, pick).squeeze(-1)  # [B, 1]
             chosen = torch.where(use_greedy, greedy, sampled)
             codes.append(chosen)
 
-        # Slide the recent MTP temporal KV window when next_len > mtp_plen + keep_recent_frames.
-        next_len = write_pos + 1
-        need_compact = commit & (keep_recent_frames > 0) & (next_len > (mtp_plen + keep_recent_frames))
+        # Slide each committing slot's recent MTP temporal KV window when slot_next_len > mtp_plen + keep_recent_frames.
+        slot_write_pos = mtp_len.clamp(0, cache_cap - 1)
+        slot_next_len = slot_write_pos + 1
+        need_compact = slot_commit & (keep_recent_frames > 0) & (slot_next_len > (mtp_plen + keep_recent_frames))
         shifted_idx = (idx + 1).clamp(max=cache_cap - 1)
         shifted_k = _rotate_keys_interleaved_minus1_fp32(
             mtp_kv_k.index_select(3, shifted_idx),
@@ -731,17 +897,22 @@ class PreparedTemporalCodebookMTP(nn.Module):
         )
         shifted_v = mtp_kv_v.index_select(3, shifted_idx)
 
-        in_prefix = (idx < mtp_plen).view(1, 1, 1, cache_cap, 1)
-        in_window = ((idx >= mtp_plen) & (idx < (mtp_plen + keep_recent_frames))).view(1, 1, 1, cache_cap, 1)
+        idx_row = idx.view(1, cache_cap)
+        plen_col = mtp_plen.view(num_slots, 1)
+        in_prefix = (idx_row < plen_col).view(1, num_slots, 1, cache_cap, 1)
+        in_window = ((idx_row >= plen_col) & (idx_row < (plen_col + keep_recent_frames))).view(
+            1, num_slots, 1, cache_cap, 1
+        )
         compacted_k = torch.where(in_prefix, mtp_kv_k, torch.where(in_window, shifted_k, torch.zeros_like(mtp_kv_k)))
         compacted_v = torch.where(in_prefix, mtp_kv_v, torch.where(in_window, shifted_v, torch.zeros_like(mtp_kv_v)))
 
-        mtp_kv_k.copy_(torch.where(need_compact.view(1, 1, 1, 1, 1), compacted_k, mtp_kv_k))
-        mtp_kv_v.copy_(torch.where(need_compact.view(1, 1, 1, 1, 1), compacted_v, mtp_kv_v))
-        updated_len = torch.where(need_compact, mtp_plen + keep_recent_frames, next_len)
-        mtp_len.copy_(torch.where(commit, updated_len, mtp_len))
+        compact_5d = need_compact.view(1, num_slots, 1, 1, 1)
+        mtp_kv_k.copy_(torch.where(compact_5d, compacted_k, mtp_kv_k))
+        mtp_kv_v.copy_(torch.where(compact_5d, compacted_v, mtp_kv_v))
+        updated_len = torch.where(need_compact, mtp_plen + keep_recent_frames, slot_next_len)
+        mtp_len.copy_(torch.where(slot_commit, updated_len, mtp_len))
 
-        return torch.stack(codes, dim=-1)  # [1, 1, 16]
+        return torch.stack(codes, dim=-1)  # [B, 1, 16]
 
 
 class PreparedFeedbackRouter(nn.Module):
@@ -811,13 +982,27 @@ class CausalConvNet(nn.Module):
         eff_k = (kernel_size - 1) * dilation + 1
         self.padding = eff_k - stride
 
-    def forward_stream(self, x: Tensor, state: Tensor, commit: Tensor) -> Tensor:
+    def forward_stream(
+        self,
+        x: Tensor,
+        state: Tensor,
+        commit: Tensor,
+        *,
+        slot_c: Tensor | None = None,
+        slot_commit: Tensor | None = None,
+        slot_row: Tensor | None = None,
+    ) -> Tensor:
         if self.padding <= 0:
             return self.conv(x)
-        full = torch.cat((state, x), dim=-1)
+        row_state = state if slot_c is None else state.index_select(0, slot_c)
+        full = torch.cat((row_state, x), dim=-1)
         out = self.conv(full)
         new_state = full[..., -self.padding :]
-        state.copy_(torch.where(commit.view(1, 1, 1), new_state, state))
+        if slot_commit is None or slot_row is None:
+            state.copy_(torch.where(commit.view(-1, 1, 1), new_state, state))
+        else:
+            cand_state = new_state.index_select(0, slot_row)
+            state.copy_(torch.where(slot_commit.view(state.shape[0], 1, 1), cand_state, state))
         return out
 
 
@@ -827,17 +1012,33 @@ class CausalTransConvNet(nn.Module):
         self.conv = nn.ConvTranspose1d(in_channels, out_channels, kernel_size, stride=stride)
         self.right_pad = int(kernel_size - stride)
 
-    def forward_stream(self, x: Tensor, overlap_state: Tensor | None, commit: Tensor) -> Tensor:
+    def forward_stream(
+        self,
+        x: Tensor,
+        overlap_state: Tensor | None,
+        commit: Tensor,
+        *,
+        slot_c: Tensor | None = None,
+        slot_commit: Tensor | None = None,
+        slot_row: Tensor | None = None,
+    ) -> Tensor:
         raw = self.conv(x)
         rp = self.right_pad
         if rp > 0 and overlap_state is not None:
-            head = raw[..., :rp] + overlap_state
+            row_overlap = overlap_state if slot_c is None else overlap_state.index_select(0, slot_c)
+            head = raw[..., :rp] + row_overlap
             body = raw[..., rp:-rp]
             out = torch.cat((head, body), dim=-1)
             new_overlap = raw[..., -rp:].clone()
             if self.conv.bias is not None:
                 new_overlap = new_overlap - self.conv.bias.view(1, -1, 1)
-            overlap_state.copy_(torch.where(commit.view(1, 1, 1), new_overlap, overlap_state))
+            if slot_commit is None or slot_row is None:
+                overlap_state.copy_(torch.where(commit.view(-1, 1, 1), new_overlap, overlap_state))
+            else:
+                cand_overlap = new_overlap.index_select(0, slot_row)
+                overlap_state.copy_(
+                    torch.where(slot_commit.view(overlap_state.shape[0], 1, 1), cand_overlap, overlap_state)
+                )
             return out
         return raw
 
@@ -851,9 +1052,25 @@ class Code2WavConvNeXtBlock(nn.Module):
         self.pwconv2 = nn.Linear(4 * dim, dim)
         self.gamma = nn.Parameter(1e-6 * torch.ones(dim))
 
-    def forward_stream(self, x: Tensor, conv_state: Tensor, commit: Tensor) -> Tensor:
+    def forward_stream(
+        self,
+        x: Tensor,
+        conv_state: Tensor,
+        commit: Tensor,
+        *,
+        slot_c: Tensor | None = None,
+        slot_commit: Tensor | None = None,
+        slot_row: Tensor | None = None,
+    ) -> Tensor:
         inp = x
-        h = self.dwconv.forward_stream(x, conv_state, commit)
+        h = self.dwconv.forward_stream(
+            x,
+            conv_state,
+            commit,
+            slot_c=slot_c,
+            slot_commit=slot_commit,
+            slot_row=slot_row,
+        )
         h = h.permute(0, 2, 1)
         h = self.norm(h)
         h = F.gelu(self.pwconv1(h))
@@ -869,12 +1086,35 @@ class Code2WavResidualUnit(nn.Module):
         self.act2 = SnakeBeta(dim)
         self.conv2 = CausalConvNet(dim, dim, kernel_size=1)
 
-    def forward_stream(self, x: Tensor, conv_state: Tensor, commit: Tensor) -> Tensor:
+    def forward_stream(
+        self,
+        x: Tensor,
+        conv_state: Tensor,
+        commit: Tensor,
+        *,
+        slot_c: Tensor | None = None,
+        slot_commit: Tensor | None = None,
+        slot_row: Tensor | None = None,
+    ) -> Tensor:
         res = x
         h = self.act1(x)
-        h = self.conv1.forward_stream(h, conv_state, commit)
+        h = self.conv1.forward_stream(
+            h,
+            conv_state,
+            commit,
+            slot_c=slot_c,
+            slot_commit=slot_commit,
+            slot_row=slot_row,
+        )
         h = self.act2(h)
-        h = self.conv2.forward_stream(h, conv_state, commit)
+        h = self.conv2.forward_stream(
+            h,
+            conv_state,
+            commit,
+            slot_c=slot_c,
+            slot_commit=slot_commit,
+            slot_row=slot_row,
+        )
         return res + h
 
 
@@ -997,21 +1237,31 @@ class PreparedCode2WavDecoder(nn.Module):
         dec_blocks.append(CausalConvNet(final_dim, 1, kernel_size=7))
         self.decoder = nn.ModuleList(dec_blocks)
 
-    def allocate_state(self, device: torch.device) -> Code2WavStaticState:
+    def allocate_state(self, device: torch.device, batch_size: int = 1) -> Code2WavStaticState:
+        if type(batch_size) is not int or batch_size < 1:
+            raise ValueError(f"Code2Wav batch_size must be a positive integer, got {batch_size!r}")
         cfg = self.cfg
         win = cfg.sliding_window
         dt = torch.float32
-        kv_k = torch.zeros((cfg.num_hidden_layers, 1, cfg.num_key_value_heads, win, cfg.head_dim), device=device, dtype=dt)
-        kv_v = torch.zeros((cfg.num_hidden_layers, 1, cfg.num_key_value_heads, win, cfg.head_dim), device=device, dtype=dt)
+        kv_k = torch.zeros(
+            (cfg.num_hidden_layers, batch_size, cfg.num_key_value_heads, win, cfg.head_dim),
+            device=device,
+            dtype=dt,
+        )
+        kv_v = torch.zeros(
+            (cfg.num_hidden_layers, batch_size, cfg.num_key_value_heads, win, cfg.head_dim),
+            device=device,
+            dtype=dt,
+        )
 
         conv_list: list[Tensor] = [
-            torch.zeros((1, cfg.codebook_dim, self.pre_conv.padding), device=device, dtype=dt),
+            torch.zeros((batch_size, cfg.codebook_dim, self.pre_conv.padding), device=device, dtype=dt),
         ]
         for up_pair in self.upsample:
             convnext: Code2WavConvNeXtBlock = up_pair[1]  # type: ignore[assignment]
-            conv_list.append(torch.zeros((1, cfg.latent_dim, convnext.dwconv.padding), device=device, dtype=dt))
+            conv_list.append(torch.zeros((batch_size, cfg.latent_dim, convnext.dwconv.padding), device=device, dtype=dt))
         first_dec: CausalConvNet = self.decoder[0]  # type: ignore[assignment]
-        conv_list.append(torch.zeros((1, cfg.latent_dim, first_dec.padding), device=device, dtype=dt))
+        conv_list.append(torch.zeros((batch_size, cfg.latent_dim, first_dec.padding), device=device, dtype=dt))
 
         trans_list: list[Tensor] = []
         num_stages = len(cfg.upsample_rates)
@@ -1019,21 +1269,21 @@ class PreparedCode2WavDecoder(nn.Module):
             blk: Code2WavDecoderBlock = self.decoder[1 + stage_idx]  # type: ignore[assignment]
             out_dim = cfg.decoder_dim // (2 ** (stage_idx + 1))
             trans: CausalTransConvNet = blk.block[1]  # type: ignore[assignment]
-            trans_list.append(torch.zeros((1, out_dim, trans.right_pad), device=device, dtype=dt))
+            trans_list.append(torch.zeros((batch_size, out_dim, trans.right_pad), device=device, dtype=dt))
             for ru_idx in range(3):
                 ru: Code2WavResidualUnit = blk.block[2 + ru_idx]  # type: ignore[assignment]
-                conv_list.append(torch.zeros((1, out_dim, ru.conv1.padding), device=device, dtype=dt))
+                conv_list.append(torch.zeros((batch_size, out_dim, ru.conv1.padding), device=device, dtype=dt))
 
         final_dim = cfg.decoder_dim // (2**num_stages)
         last_dec: CausalConvNet = self.decoder[1 + num_stages + 1]  # type: ignore[assignment]
-        conv_list.append(torch.zeros((1, final_dim, last_dec.padding), device=device, dtype=dt))
+        conv_list.append(torch.zeros((batch_size, final_dim, last_dec.padding), device=device, dtype=dt))
 
         return Code2WavStaticState(
             kv_k=kv_k,
             kv_v=kv_v,
             conv_states=tuple(conv_list),
             transconv_states=tuple(trans_list),
-            frame_index=torch.zeros(1, device=device, dtype=torch.int64),
+            frame_index=torch.zeros(batch_size, device=device, dtype=torch.int64),
         )
 
     def decode_frame(
@@ -1042,13 +1292,24 @@ class PreparedCode2WavDecoder(nn.Module):
         state: Code2WavStaticState,
         inv_freq: Tensor,
         commit: Tensor,
+        *,
+        slot: Tensor | None = None,
     ) -> Tensor:
-        """Causally decode one acoustic frame ``codes_step: [1, 16]`` -> ``[1, 1, 1920]`` FP32 PCM."""
+        """Causally decode acoustic frames ``codes_step: [B, 16]`` -> ``[B, 1, 1920]`` FP32 PCM."""
         cfg = self.cfg
-        codes_clamped = codes_step.long().clamp(0, cfg.codebook_size - 1)  # [1, Q]
+        bsz = codes_step.shape[0]
+        num_slots = state.frame_index.shape[0]
+        slot_c, slot_commit, slot_row = _resolve_slot_routing(
+            slot,
+            commit,
+            batch_size=bsz,
+            num_slots=num_slots,
+        )
+        codes_clamped = codes_step.long().clamp(0, cfg.codebook_size - 1)  # [B, Q]
+        stream_kw = {"slot_c": slot_c, "slot_commit": slot_commit, "slot_row": slot_row}
 
-        with torch.backends.cudnn.flags(enabled=False):
-            c0 = F.embedding(codes_clamped[:, 0:1], self.rvq_first_codebook).transpose(1, 2)  # [1, vq_dim, 1]
+        with _cpu_safe_conv_flags(codes_step.device):
+            c0 = F.embedding(codes_clamped[:, 0:1], self.rvq_first_codebook).transpose(1, 2)  # [B, vq_dim, 1]
             q_first = self.rvq_first_out(c0)
             q_rest_sum = torch.zeros_like(c0)
             for q_idx in range(cfg.num_quantizers - 1):
@@ -1056,61 +1317,65 @@ class PreparedCode2WavDecoder(nn.Module):
                     codes_clamped[:, q_idx + 1 : q_idx + 2],
                     self.rvq_rest_codebooks[q_idx],
                 ).transpose(1, 2)
-            hidden = q_first + self.rvq_rest_out(q_rest_sum)  # [1, codebook_dim, 1]
+            hidden = q_first + self.rvq_rest_out(q_rest_sum)  # [B, codebook_dim, 1]
 
             conv_cursor = 0
-            hidden = self.pre_conv.forward_stream(hidden, state.conv_states[conv_cursor], commit)
+            hidden = self.pre_conv.forward_stream(hidden, state.conv_states[conv_cursor], commit, **stream_kw)
             conv_cursor += 1
-            hidden = hidden.transpose(1, 2)  # [1, 1, latent_dim]
+            hidden = hidden.transpose(1, 2)  # [B, 1, latent_dim]
 
             pt = self.pre_transformer
             hidden = pt.input_proj(hidden)
-            pos_2d = state.frame_index.view(1, 1)
+            row_frame_idx = state.frame_index.index_select(0, slot_c)
+            pos_2d = row_frame_idx.view(bsz, 1)
 
             win = cfg.sliding_window
-            valid_count = (state.frame_index + 1).clamp(min=1, max=win)
-            slot_idx = torch.arange(win, device=hidden.device, dtype=torch.int64)
-            attn_mask = (slot_idx >= (win - valid_count)).view(1, 1, 1, win)
+            valid_count = (row_frame_idx + 1).clamp(min=1, max=win)
+            win_idx = torch.arange(win, device=hidden.device, dtype=torch.int64)
+            attn_mask = (win_idx.unsqueeze(0) >= (win - valid_count).unsqueeze(1)).view(bsz, 1, 1, win)
+            commit_4d = slot_commit.view(num_slots, 1, 1, 1)
 
             for layer_idx, layer in enumerate(pt.layers):
                 residual = hidden
                 h_norm = layer.input_layernorm(hidden)
                 attn = layer.self_attn
-                q = attn.q_proj(h_norm).view(1, 1, attn.num_heads, attn.head_dim).transpose(1, 2)
-                k = attn.k_proj(h_norm).view(1, 1, attn.num_kv_heads, attn.head_dim).transpose(1, 2)
-                v = attn.v_proj(h_norm).view(1, 1, attn.num_kv_heads, attn.head_dim).transpose(1, 2)
+                q = attn.q_proj(h_norm).view(bsz, 1, attn.num_heads, attn.head_dim).transpose(1, 2)
+                k = attn.k_proj(h_norm).view(bsz, 1, attn.num_kv_heads, attn.head_dim).transpose(1, 2)
+                v = attn.v_proj(h_norm).view(bsz, 1, attn.num_kv_heads, attn.head_dim).transpose(1, 2)
                 q = _apply_rope_half_fp32(q, pos_2d, inv_freq)
                 k = _apply_rope_half_fp32(k, pos_2d, inv_freq)
 
-                k_shifted = torch.cat((state.kv_k[layer_idx, :, :, 1:, :], k), dim=2)
-                v_shifted = torch.cat((state.kv_v[layer_idx, :, :, 1:, :], v), dim=2)
-                state.kv_k[layer_idx].copy_(torch.where(commit.view(1, 1, 1, 1), k_shifted, state.kv_k[layer_idx]))
-                state.kv_v[layer_idx].copy_(torch.where(commit.view(1, 1, 1, 1), v_shifted, state.kv_v[layer_idx]))
+                row_kv_k = state.kv_k[layer_idx].index_select(0, slot_c)
+                row_kv_v = state.kv_v[layer_idx].index_select(0, slot_c)
+                k_shifted = torch.cat((row_kv_k[:, :, 1:, :], k), dim=2)
+                v_shifted = torch.cat((row_kv_v[:, :, 1:, :], v), dim=2)
+                cand_k = k_shifted.index_select(0, slot_row)
+                cand_v = v_shifted.index_select(0, slot_row)
+                state.kv_k[layer_idx].copy_(torch.where(commit_4d, cand_k, state.kv_k[layer_idx]))
+                state.kv_v[layer_idx].copy_(torch.where(commit_4d, cand_v, state.kv_v[layer_idx]))
 
-                k_use = torch.where(commit.view(1, 1, 1, 1), state.kv_k[layer_idx], k_shifted)
-                v_use = torch.where(commit.view(1, 1, 1, 1), state.kv_v[layer_idx], v_shifted)
                 if attn.num_kv_groups > 1:
-                    k_eff = k_use.repeat_interleave(attn.num_kv_groups, dim=1)
-                    v_eff = v_use.repeat_interleave(attn.num_kv_groups, dim=1)
+                    k_eff = k_shifted.repeat_interleave(attn.num_kv_groups, dim=1)
+                    v_eff = v_shifted.repeat_interleave(attn.num_kv_groups, dim=1)
                 else:
-                    k_eff, v_eff = k_use, v_use
+                    k_eff, v_eff = k_shifted, v_shifted
 
                 attn_out = F.scaled_dot_product_attention(q, k_eff, v_eff, attn_mask=attn_mask)
-                attn_out = attn_out.transpose(1, 2).contiguous().view(1, 1, attn.num_heads * attn.head_dim)
+                attn_out = attn_out.transpose(1, 2).contiguous().view(bsz, 1, attn.num_heads * attn.head_dim)
                 hidden = residual + layer.self_attn_layer_scale(attn.o_proj(attn_out))
                 hidden = hidden + layer.mlp_layer_scale(layer.mlp(layer.post_attention_layernorm(hidden)))
 
-            hidden = pt.output_proj(pt.norm(hidden)).permute(0, 2, 1)  # [1, latent_dim, 1]
+            hidden = pt.output_proj(pt.norm(hidden)).permute(0, 2, 1)  # [B, latent_dim, 1]
 
             for up_pair in self.upsample:
                 transconv: CausalTransConvNet = up_pair[0]  # type: ignore[assignment]
                 convnext: Code2WavConvNeXtBlock = up_pair[1]  # type: ignore[assignment]
                 hidden = transconv.forward_stream(hidden, None, commit)
-                hidden = convnext.forward_stream(hidden, state.conv_states[conv_cursor], commit)
+                hidden = convnext.forward_stream(hidden, state.conv_states[conv_cursor], commit, **stream_kw)
                 conv_cursor += 1
 
             first_dec: CausalConvNet = self.decoder[0]  # type: ignore[assignment]
-            hidden = first_dec.forward_stream(hidden, state.conv_states[conv_cursor], commit)
+            hidden = first_dec.forward_stream(hidden, state.conv_states[conv_cursor], commit, **stream_kw)
             conv_cursor += 1
 
             num_stages = len(cfg.upsample_rates)
@@ -1119,18 +1384,19 @@ class PreparedCode2WavDecoder(nn.Module):
                 act0: SnakeBeta = blk.block[0]  # type: ignore[assignment]
                 trans: CausalTransConvNet = blk.block[1]  # type: ignore[assignment]
                 hidden = act0(hidden)
-                hidden = trans.forward_stream(hidden, state.transconv_states[stage_idx], commit)
+                hidden = trans.forward_stream(hidden, state.transconv_states[stage_idx], commit, **stream_kw)
                 for ru_idx in range(3):
                     ru: Code2WavResidualUnit = blk.block[2 + ru_idx]  # type: ignore[assignment]
-                    hidden = ru.forward_stream(hidden, state.conv_states[conv_cursor], commit)
+                    hidden = ru.forward_stream(hidden, state.conv_states[conv_cursor], commit, **stream_kw)
                     conv_cursor += 1
 
             final_act: SnakeBeta = self.decoder[1 + num_stages]  # type: ignore[assignment]
             final_conv: CausalConvNet = self.decoder[1 + num_stages + 1]  # type: ignore[assignment]
             hidden = final_act(hidden)
-            wav = final_conv.forward_stream(hidden, state.conv_states[conv_cursor], commit)
+            wav = final_conv.forward_stream(hidden, state.conv_states[conv_cursor], commit, **stream_kw)
 
-        state.frame_index.copy_(torch.where(commit, state.frame_index + 1, state.frame_index))
+        cand_frame_idx = (row_frame_idx + 1).index_select(0, slot_row)
+        state.frame_index.copy_(torch.where(slot_commit, cand_frame_idx, state.frame_index))
         return wav.clamp(min=-1.0, max=1.0).float()
 
 

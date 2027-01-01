@@ -260,6 +260,6 @@ architecture, quirks, and qualification status):
 | [OvisOCR3](models/ovis_ocr3.md) | `ovis_ocr3` (`ovis-ocr3`) | 1 | 32,768 (128) | 64 / 4096 / none | Y / N / N | `--online-mxfp8`, `--online-mxfp8-scope`, `--native-dense-activations` |
 | [Voxtral](models/voxtral.md) | `voxtral` (`voxtral-mini-3b-2507`, `voxtral-small-24b-2507`) | 1, 2, 4 | 32,768 (128) | 8 / 4096 / none | N (audio) / N / N | `--max-audio-chunks`, `--kv-cache-dtype`, `--native-dense-activations` |
 | [LLaDA3.0-Live](models/llada3_live.md) | `llada3_live` (`llada3.0-live`) | 1 | 32,768 (64) | 8 / 4096 / none | N (audio) / Y / N | `--quantization`, `--max-audio-chunks`, `--native-dense-activations` |
-| [LLaDA3.0-Live](models/llada3_live.md) | `llada3_live_talker` (`llada3.0-live-talker`) | 1 | 8,192 (64) | 1 / 256 / none | N (24 kHz TTS) / N / N | `--quantization`, `--native-dense-activations` |
+| [LLaDA3.0-Live](models/llada3_live.md) | `llada3_live_talker` (`llada3.0-live-talker`) | 1 | 8,192 (64) | 4 / 256 / none | N (24 kHz TTS) / N / N | `--quantization`, `--native-dense-activations` |
 
 `*` `deepseek41` native TP1/TP2 require `--enable-offload` (except resident TP2 with TrellisMX sidecars or explicit SM103 TP1), and `mistral5` (`nemochonk-flash`) TP1/TP2 require `--enable-offload`; EXL3 `mul1` checkpoints support resident TP1, TP2, TP3, and TP6 on SM120/SM121 (TP4 excluded by 128-channel Hadamard alignment; presently qualified on SM121 TP2). `LP` = `--prompt-logprobs`; `Bench` = `ignition bench` support.

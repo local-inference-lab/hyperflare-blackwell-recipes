@@ -123,7 +123,8 @@ def test_offline_declarations_import_without_heavy_dependencies(tmp_path: Path) 
         "assert m1.recipe is tr.RECIPE and m2.recipe is sr.RECIPE; "
         "from ignition.cli import parse_args; "
         "parse_args(['export', 'llada3.0-live', '--quantization', 'mxfp8', '--max-audio-chunks', '4'], recipes=recipes()); "
-        "parse_args(['export', 'llada3.0-live-talker', '--quantization', 'mxfp8'], recipes=recipes()); "
+        "args_t = parse_args(['export', 'llada3.0-live-talker', '--quantization', 'mxfp8', '--max-concurrency', '4'], recipes=recipes()); "
+        "assert args_t.max_concurrency == 4; "
         "assert not ({'torch', 'transformers', 'b12x', 'flare_heliopause', 'safetensors'} & set(sys.modules))"
     )
     res = subprocess.run(
@@ -139,13 +140,16 @@ def test_offline_declarations_import_without_heavy_dependencies(tmp_path: Path) 
     from dataclasses import replace as dc_replace
     from hyperflare_recipes.parameters import NativeDenseActivationsParameters
     from hyperflare_recipes.recipes.llada3_live_talker.bootstrap import PreparationConfig as TalkerPrepCfg
+    from hyperflare_recipes.recipes.llada3_live_talker.recipe import graph_bytes_for_concurrency
 
     assert THINKER_RECIPE.ranks[1].state_row_bytes == continuation_row_bytes_for_geometry()
     assert THINKER_RECIPE.ranks[1].page_bytes == 6 * 64 * 576 * 2
     assert THINKER_RECIPE.ranks[1].page_tokens == 64
+    assert TALKER_RECIPE.parameters.max_concurrency == 4
+    assert TALKER_RECIPE.parameters.max_concurrency_limit == 8
     assert TALKER_RECIPE.ranks[1].state_row_bytes == 512
     assert TALKER_RECIPE.ranks[1].page_bytes == 1024
-    assert TALKER_RECIPE.ranks[1].graph_bytes == 1536 << 20
+    assert TALKER_RECIPE.ranks[1].graph_bytes == graph_bytes_for_concurrency(4) == 4428 << 20
     assert TALKER_RECIPE.ranks[1].page_tokens == 64
     assert TALKER_RECIPE.parameters.native_dense_activations.enabled is False
     t_prep = TalkerPrepCfg(
@@ -155,13 +159,25 @@ def test_offline_declarations_import_without_heavy_dependencies(tmp_path: Path) 
         )
     )
     assert t_prep.native_dense_activations is True
+    assert t_prep.max_active == 4
+    assert TalkerPrepCfg(parameters=dc_replace(TALKER_RECIPE.parameters, max_concurrency=8)).max_active == 8
+    with pytest.raises(ValueError, match=r"max_active in \[1, 8\]"):
+        TalkerPrepCfg(parameters=dc_replace(TALKER_RECIPE.parameters, max_concurrency=9))
 
-    # Talker single-slot concurrency validation and dense KV budget check.
+    # Talker multi-slot concurrency validation (1..8) and per-slot dense KV budget check.
     from ignition.errors import UsageError
     from ignition.parameters import ParameterContext
 
-    with pytest.raises(UsageError, match="must be 1 through 1"):
-        dc_replace(TALKER_RECIPE.parameters, max_concurrency=2).validate(
+    for valid_mc in (1, 4, 8):
+        dc_replace(TALKER_RECIPE.parameters, max_concurrency=valid_mc).validate(
+            ParameterContext(
+                recipe=TALKER_RECIPE,
+                checkpoint=TALKER_RECIPE.checkpoints[0],
+                world_size=1,
+            )
+        )
+    with pytest.raises(UsageError, match="must be 1 through 8"):
+        dc_replace(TALKER_RECIPE.parameters, max_concurrency=9).validate(
             ParameterContext(
                 recipe=TALKER_RECIPE,
                 checkpoint=TALKER_RECIPE.checkpoints[0],
@@ -169,7 +185,8 @@ def test_offline_declarations_import_without_heavy_dependencies(tmp_path: Path) 
             )
         )
     dense_8k_kv_bytes = 28 * 2 * 8 * 8192 * 128 * 2
-    assert TALKER_RECIPE.ranks[1].graph_bytes > dense_8k_kv_bytes
+    assert TALKER_RECIPE.ranks[1].graph_bytes > 4 * dense_8k_kv_bytes
+    assert graph_bytes_for_concurrency(8) > 8 * dense_8k_kv_bytes
 
     # Thinker unaligned MoE replacement rejects --quantization mxfp8 instead of falling back to BF16.
     unaligned_dir = tmp_path / "unaligned_thinker"
@@ -506,6 +523,7 @@ def test_talker_lifecycle_invariants_and_single_mxfp8_guard(tmp_path: Path) -> N
         )
     )
     assert _session_identity(cfg_dir, p_off) != _session_identity(cfg_dir, p_on)
+    assert '"llada3_live_talker.v2"' in source
 
     lin_a8 = TalkerMxfp8Linear(
         torch.zeros((32, 32), dtype=torch.float8_e4m3fn),
@@ -522,6 +540,95 @@ def test_talker_lifecycle_invariants_and_single_mxfp8_guard(tmp_path: Path) -> N
         REPO_ROOT / "hyperflare_recipes" / "recipes" / "llada3_live" / "weights.py"
     ).read_text(encoding="utf-8")
     assert weights_src.count("128-aligned hidden_size and moe_intermediate_size") == 1
+
+
+def test_talker_memory_planning_fits_32gib_mxfp8_and_96gib_bf16() -> None:
+    from dataclasses import replace as dc_replace
+
+    from hyperflare_recipes.recipes import recipes
+    from hyperflare_recipes.recipes.llada3_live_talker.recipe import graph_bytes_for_concurrency
+    from ignition import planning
+
+    ckpt = TALKER_RECIPE.checkpoints[0]
+    gpu_32g = (
+        planning.Gpu(
+            index=0,
+            name="NVIDIA GeForce RTX 5090",
+            uuid="GPU-32G-SM120",
+            total_bytes=32 << 30,
+            free_bytes=30 << 30,
+            capability=(12, 0),
+        ),
+    )
+    gpu_96g = (
+        planning.Gpu(
+            index=0,
+            name="NVIDIA RTX PRO 6000 Blackwell",
+            uuid="GPU-96G-SM120",
+            total_bytes=96 << 30,
+            free_bytes=95 << 30,
+            capability=(12, 0),
+        ),
+    )
+
+    mxfp8_plan = planning.fit(
+        TALKER_RECIPE,
+        ckpt,
+        gpu_32g,
+        parameters=dc_replace(TALKER_RECIPE.parameters, quantization="mxfp8", max_concurrency=4),
+        reserve_bytes=2 << 30,
+    )
+    assert mxfp8_plan.fits is True
+    assert mxfp8_plan.concurrency == 4
+    assert mxfp8_plan.context == 8_192
+    assert mxfp8_plan.guaranteed_tokens == 8_192
+    assert mxfp8_plan.weights_bytes == 3_190_497_540
+    assert mxfp8_plan.graph_bytes == graph_bytes_for_concurrency(4)
+
+    bf16_plan = planning.fit(
+        TALKER_RECIPE,
+        ckpt,
+        gpu_96g,
+        parameters=dc_replace(TALKER_RECIPE.parameters, quantization="bf16", max_concurrency=4),
+        reserve_bytes=2 << 30,
+    )
+    assert bf16_plan.fits is True
+    assert bf16_plan.concurrency == 4
+    assert bf16_plan.context == 8_192
+    assert bf16_plan.guaranteed_tokens == 8_192
+    assert bf16_plan.weights_bytes == 4_971_208_964
+    assert bf16_plan.graph_bytes == graph_bytes_for_concurrency(4)
+
+    # Max concurrency limit (8) also scales graph_bytes and fits on both targets.
+    mxfp8_max_plan = planning.fit(
+        TALKER_RECIPE,
+        ckpt,
+        gpu_32g,
+        parameters=dc_replace(TALKER_RECIPE.parameters, quantization="mxfp8", max_concurrency=8),
+        reserve_bytes=2 << 30,
+    )
+    assert mxfp8_max_plan.fits is True
+    assert mxfp8_max_plan.graph_bytes == graph_bytes_for_concurrency(8)
+
+    # CLI help for llada3.0-live-talker exposes --max-concurrency with default 4 and max 8.
+    help_proc = subprocess.run(
+        [
+            sys.executable,
+            "-c",
+            (
+                "from hyperflare_recipes.recipes import recipes\n"
+                "from ignition.cli import parse_args\n"
+                "parse_args(['export', 'llada3.0-live-talker', '--help'], recipes=recipes())\n"
+            ),
+        ],
+        cwd=REPO_ROOT,
+        check=False,
+        capture_output=True,
+        text=True,
+    )
+    assert help_proc.returncode == 0, help_proc.stderr
+    assert "--max-concurrency" in help_proc.stdout
+    assert len(recipes()) > 0
 
 
 # =============================================================================
@@ -905,6 +1012,881 @@ def write_miniature_talker_checkpoint(dst: Path) -> Path:
 
     save_file(tensors, str(dst / "model.safetensors"))
     return dst
+
+
+# =============================================================================
+# 2b. CPU Multi-Slot Parity, Inactive-Row Isolation & Helios Audio PCM Contract
+# =============================================================================
+
+
+class _CpuPreparedAdmission:
+    """CPU reference matching ``PreparedAdmission`` validation and slot scatter rules."""
+
+    def __init__(self, state, buffers, completion, frame_index, submission_sequence, *, capacity: int) -> None:
+        import torch
+
+        self.state = state
+        self.buffers = buffers
+        self.completion = completion
+        self.frame_index = frame_index
+        self.submission_sequence = submission_sequence
+        self.capacity = capacity
+        self.errors = torch.zeros(state.capacity, dtype=torch.int32, device=state.generation.device)
+
+    def validate(self):
+        import torch
+
+        b = self.buffers
+        s = self.state
+        slots_cap = s.capacity
+        vocab = s.vocab_size
+        self.errors.zero_()
+        count = int(b.admission_count[0].item())
+        limit = min(max(count, 0), slots_cap)
+        for row in range(limit):
+            slot = int(b.admission_slots[row].item())
+            epoch = int(b.admission_generations[row].item())
+            slot_valid = 0 <= slot < slots_cap
+            valid = slot_valid and (count <= self.capacity) and (epoch > 0)
+            if slot_valid:
+                valid = valid and (epoch > int(s.generation[slot].item()))
+            params = b.admission_parameters[row]
+            valid = valid and bool(torch.isfinite(params).all().item())
+            temp, top_p, min_p, rep = (float(params[i].item()) for i in range(4))
+            tiny = torch.finfo(torch.float32).tiny
+            valid = valid and temp >= tiny and top_p >= tiny and top_p <= 1.0
+            valid = valid and 0.0 <= min_p <= 1.0 and rep >= tiny
+            k = int(b.admission_top_k[row].item())
+            budget = int(b.admission_max_new_tokens[row].item())
+            valid = valid and (-1 <= k <= vocab) and (0 <= budget <= 2_147_483_647)
+            eos_cnt = int(b.admission_eos_count[row].item())
+            valid = valid and (0 <= eos_cnt <= 8)
+            if valid and eos_cnt > 0:
+                eos_vals = b.admission_eos_token_ids[row, :eos_cnt]
+                valid = valid and bool(((eos_vals >= 0) & (eos_vals < vocab)).all().item())
+            gen_en = int(b.admission_grammar_enabled[row].item())
+            valid = valid and gen_en in (0, 1)
+            valid = valid and bool((b.admission_histogram[row] >= 0).all().item())
+            dup_cnt = sum(
+                1
+                for r2 in range(min(count, self.capacity))
+                if int(b.admission_slots[r2].item()) == slot
+            )
+            err = (0 if valid else 1) | (2 if dup_cnt > 1 else 0)
+            self.errors[row] = err
+        return self.errors
+
+    def apply(self) -> None:
+        b = self.buffers
+        s = self.state
+        slots_cap = s.capacity
+        count = int(b.admission_count[0].item())
+        frame = int((self.frame_index[0] & 1).item())
+        seq = int(self.submission_sequence[0].item())
+        rec_plane = self.completion.records[frame]
+        rec_plane.zero_()
+        rec_plane[:, 4] = -1
+        rec_plane[:, 12] = -1
+        rec_plane[:, 15] = 1
+        rec_plane[:, 16:] = -1
+
+        for slot in range(slots_cap):
+            matches = [
+                r
+                for r in range(min(max(count, 0), self.capacity))
+                if int(b.admission_slots[r].item()) == slot
+            ]
+            if not matches:
+                continue
+            row = matches[0]
+            epoch = int(b.admission_generations[row].item())
+            err = int(self.errors[row].item())
+            consumed = int(s.consumed_tokens[slot].item())
+            if err == 0:
+                s.histogram[slot].copy_(b.admission_histogram[row])
+                s.grammar_mask[slot].copy_(b.admission_grammar_mask[row])
+                s.parameters[slot].copy_(b.admission_parameters[row])
+                s.eos_token_ids[slot].copy_(b.admission_eos_token_ids[row])
+                s.eos_count[slot] = b.admission_eos_count[row]
+                s.generation[slot] = epoch
+                s.seed[slot : slot + 1].copy_(b.admission_seed_bits[row : row + 1].view(s.seed.dtype))
+                s.rng_counter[slot] = 0
+                s.top_k[slot] = b.admission_top_k[row]
+                budget = int(b.admission_max_new_tokens[row].item())
+                s.max_new_tokens[slot] = budget
+                s.grammar_enabled[slot] = b.admission_grammar_enabled[row]
+                s.generated_tokens[slot] = 0
+                s.pending_token[slot] = -1
+                status = 1 if budget > 0 else 2
+                s.status[slot] = status
+                s.error_code[slot] = 0
+                code = 0
+            else:
+                status = 3
+                code = 4 if (err & 2) != 0 else 5
+            rec_plane[slot, 0] = epoch
+            rec_plane[slot, 1] = seq
+            rec_plane[slot, 2] = consumed
+            rec_plane[slot, 3] = 0
+            rec_plane[slot, 4] = -1
+            rec_plane[slot, 5] = status
+            rec_plane[slot, 6] = code
+            rec_plane[slot, 7] = 0
+            rec_plane[slot, 13] = max(consumed - 1, 0)
+
+
+class _CpuPreparedSampling:
+    """Slot-invariant CPU Philox4x32-10 reference matching ``PreparedSampling``."""
+
+    def __init__(
+        self,
+        logits,
+        state,
+        row_slot_ids,
+        row_generations,
+        live_rows,
+        completion,
+        frame_index,
+        submission_sequence,
+        *,
+        sample_enabled,
+    ) -> None:
+        self.logits = logits
+        self.state = state
+        self.slots = row_slot_ids
+        self.generations = row_generations
+        self.live_rows = live_rows
+        self.completion = completion
+        self.frame_index = frame_index
+        self.submission_sequence = submission_sequence
+        self.sample_enabled = sample_enabled
+
+    def __call__(self) -> None:
+        import torch
+        from ignition.components.sampling import philox4x32_reference
+
+        s = self.state
+        rows, vocab = self.logits.shape
+        live = int(self.live_rows[0].item())
+        frame = int((self.frame_index[0] & 1).item())
+        seq = int(self.submission_sequence[0].item())
+        rec_plane = self.completion.records[frame]
+        rec_plane.zero_()
+        rec_plane[:, 4] = -1
+        rec_plane[:, 12] = -1
+        rec_plane[:, 15] = 1
+        rec_plane[:, 16:] = -1
+
+        for slot in range(s.capacity):
+            epoch = int(s.generation[slot].item())
+            matches = [
+                r
+                for r in range(min(rows, max(live, 0)))
+                if int(self.slots[r].item()) == slot and int(self.generations[r].item()) == epoch
+            ]
+            state_val = int(s.status[slot].item())
+            code_val = int(s.error_code[slot].item())
+            token = -1
+            generated = int(s.generated_tokens[slot].item())
+
+            if len(matches) > 1:
+                state_val, code_val = 3, 4
+                s.status[slot] = state_val
+                s.error_code[slot] = code_val
+            elif len(matches) == 1:
+                row = matches[0]
+                if state_val == 1 and int(self.sample_enabled[row].item()) != 0:
+                    if int(s.pending_token[slot].item()) >= 0:
+                        state_val, code_val = 3, 2
+                    elif generated >= int(s.max_new_tokens[slot].item()):
+                        state_val = 2
+                    else:
+                        x = self.logits[row].float().clone()
+                        temp, top_p, min_p, rep, pres, freq = (
+                            float(s.parameters[slot, i].item()) for i in range(6)
+                        )
+                        if not (rep == 1.0 and pres == 0.0 and freq == 0.0):
+                            counts = s.histogram[slot].float()
+                            seen = counts > 0
+                            penalized = torch.where(x > 0.0, x / rep, x * rep) - pres
+                            x = torch.where(seen, penalized, x) - freq * counts
+                        x = x / temp
+                        top_k = int(s.top_k[slot].item())
+                        if 0 < top_k < vocab:
+                            kth = torch.topk(x, top_k).values[-1]
+                            x = torch.where(x >= kth, x, torch.full_like(x, float("-inf")))
+                        probs = torch.softmax(x, dim=-1)
+                        if top_p < 1.0:
+                            sorted_p, _ = torch.sort(probs, descending=True)
+                            cum = torch.cumsum(sorted_p, dim=-1)
+                            cutoff_mask = (cum - sorted_p) >= top_p
+                            cutoff_mask[0] = False
+                            kept_thresh = sorted_p[~cutoff_mask][-1]
+                            probs = torch.where(probs >= kept_thresh, probs, torch.zeros_like(probs))
+                        if min_p > 0.0:
+                            p_max = probs.max()
+                            probs = torch.where(probs >= min_p * p_max, probs, torch.zeros_like(probs))
+                        probs = probs / probs.sum()
+
+                        seed_u64 = int(s.seed[slot].item())
+                        ctr_u64 = int(s.rng_counter[slot].item())
+                        w0, _, _, _ = philox4x32_reference(seed_u64, ctr_u64)
+                        u = (w0 + 0.5) / 4294967296.0
+                        cdf = torch.cumsum(probs, dim=-1)
+                        token = int(torch.searchsorted(cdf, torch.tensor(u, dtype=torch.float32)).clamp(0, vocab - 1).item())
+                        generated += 1
+                        s.pending_token[slot] = token
+                        s.generated_tokens[slot] = generated
+                        s.rng_counter[slot] = ctr_u64 + 1
+                        s.histogram[slot, token] += 1
+                        eos_cnt = int(s.eos_count[slot].item())
+                        eos_hit = eos_cnt > 0 and bool((s.eos_token_ids[slot, :eos_cnt] == token).any().item())
+                        state_val = 2 if (eos_hit or generated >= int(s.max_new_tokens[slot].item())) else 1
+                    s.status[slot] = state_val
+                    s.error_code[slot] = code_val
+
+            consumed = int(s.consumed_tokens[slot].item())
+            active = len(matches) > 0
+            if active:
+                rec_plane[slot, 0] = epoch
+                rec_plane[slot, 1] = seq
+                rec_plane[slot, 2] = consumed
+                rec_plane[slot, 3] = generated
+                rec_plane[slot, 4] = token
+                rec_plane[slot, 5] = state_val
+                rec_plane[slot, 6] = code_val
+                rec_plane[slot, 7] = 0
+                rec_plane[slot, 8] = 1 if token >= 0 else 0
+                rec_plane[slot, 13] = max(consumed - 1, 0)
+                rec_plane[slot, 16] = token
+
+
+def _build_cpu_talker_harness(mini_dir: Path, *, max_concurrency: int, fp32_backbone: bool = True):
+    import torch
+
+    from hyperflare_recipes.recipes.llada3_live_talker.bootstrap import (
+        PreparationConfig,
+        build_talker_runtime,
+    )
+    from hyperflare_recipes.recipes.llada3_live_talker.config import (
+        PAGE_TOKENS,
+        LLaDA3LiveTalkerConfig,
+    )
+    from hyperflare_recipes.recipes.llada3_live_talker.model import PreparedLLaDA3LiveTalker
+    from hyperflare_recipes.recipes.llada3_live_talker.recipe import LLaDA3LiveTalkerParameters
+    from ignition.components.capacity import request_capacity
+    from ignition.components.completion import CompletionOutputs
+    from ignition.components.sampling import AdmissionBuffers, DeviceRequestState
+
+    device = torch.device("cpu")
+    cfg = LLaDA3LiveTalkerConfig.from_snapshot(mini_dir)
+    params = LLaDA3LiveTalkerParameters(
+        quantization="bf16",
+        max_concurrency=max_concurrency,
+        prefill_chunk=64,
+        autotune_effort="off",
+    )
+    prep_cfg = PreparationConfig(parameters=params, device=0, context=256)
+    slots = request_capacity(prep_cfg.max_active)
+    total_pages = slots * (prep_cfg.max_context // PAGE_TOKENS)
+
+    model = PreparedLLaDA3LiveTalker.empty_on_meta(cfg)
+    model.load_from_safetensors(mini_dir / "model.safetensors", device=device, quantization="bf16")
+    if fp32_backbone:
+        # Promote Talker & MTP weights to FP32 so M=1 vs M=4 CPU GEMMs match within FP32 precision.
+        model.to(dtype=torch.float32)
+
+    state_pool = torch.zeros((slots + 1, 512), device=device, dtype=torch.uint8)
+    kv_pages = torch.zeros((total_pages, 1024), device=device, dtype=torch.uint8)
+
+    # Wire CPU admission & sampling shims to a runtime bundle by binding its buffers after creation.
+    # Build dummy shims first, then rebind to the runtime's allocated tensors.
+    dummy_state = DeviceRequestState.allocate(device, vocab_size=cfg.talker.vocab_size, capacity=slots)
+    dummy_admit = AdmissionBuffers.allocate(device, vocab_size=cfg.talker.vocab_size, capacity=slots)
+    dummy_comp = CompletionOutputs.allocate((2, slots, 24), device=device)
+    dummy_i32 = torch.zeros(1, dtype=torch.int32)
+    dummy_i64 = torch.zeros(1, dtype=torch.int64)
+    dummy_logits = torch.zeros((slots, cfg.talker.vocab_size), dtype=torch.float32)
+
+    adm = _CpuPreparedAdmission(dummy_state, dummy_admit, dummy_comp, dummy_i32, dummy_i64, capacity=slots)
+    samp_pre = _CpuPreparedSampling(
+        dummy_logits[:1], dummy_state, dummy_i32, dummy_i64, dummy_i32, dummy_comp, dummy_i32, dummy_i64, sample_enabled=dummy_i32
+    )
+    samp_dec = _CpuPreparedSampling(
+        dummy_logits, dummy_state, dummy_i32, dummy_i64, dummy_i32, dummy_comp, dummy_i32, dummy_i64, sample_enabled=dummy_i32
+    )
+    samp_res = _CpuPreparedSampling(
+        dummy_logits, dummy_state, dummy_i32, dummy_i64, dummy_i32, dummy_comp, dummy_i32, dummy_i64, sample_enabled=dummy_i32
+    )
+
+    rt = build_talker_runtime(
+        model,
+        cfg,
+        mini_dir,
+        prep_cfg,
+        device=device,
+        state_pool=state_pool,
+        kv_pages=kv_pages,
+        prepared_admission=adm,
+        prepared_prefill_sampling=samp_pre,
+        prepared_sampling=samp_dec,
+        prepared_resume_sampling=samp_res,
+    )
+
+    b = rt.buffers
+    adm.state = rt.req_state
+    adm.buffers = rt.admit_bufs
+    adm.completion = rt.completion
+    adm.frame_index = b["frame_index"]
+    adm.submission_sequence = b["submission_sequence"]
+
+    for s_obj, l_buf, r_slots, r_gens, s_en in (
+        (samp_pre, rt.prefill_logits_buf, b["row_slot_ids"][:1], b["row_generations"][:1], b["sample_enabled"][:1]),
+        (samp_dec, rt.logits_buf, b["row_slot_ids"], b["row_generations"], b["sample_enabled"]),
+        (samp_res, rt.logits_buf, b["row_slot_ids"], b["row_generations"], rt.resume_sample_enabled),
+    ):
+        s_obj.logits = l_buf
+        s_obj.state = rt.req_state
+        s_obj.slots = r_slots
+        s_obj.generations = r_gens
+        s_obj.live_rows = b["live_rows"]
+        s_obj.completion = rt.completion
+        s_obj.frame_index = b["frame_index"]
+        s_obj.submission_sequence = b["submission_sequence"]
+        s_obj.sample_enabled = s_en
+
+    return rt
+
+
+def test_cpu_talker_multislot_parity_inactive_row_isolation_and_audio_pcm_contract(
+    tmp_path: Path,
+) -> None:
+    import torch
+    from ignition.components.sampling import RequestAdmission
+
+    mini_dir = write_miniature_talker_checkpoint(tmp_path / "mini_talker_cpu_multislot")
+
+    # 1. Verify BF16 multi-slot graph signatures, buffer geometry, kv_pages scaling, and contracts.
+    rt_bf16 = _build_cpu_talker_harness(mini_dir, max_concurrency=4, fp32_backbone=False)
+    assert rt_bf16.max_active == 4
+    assert rt_bf16.total_pages == 4 * (256 // 64) == 16
+    assert tuple(rt_bf16.buffers["kv_pages"].shape) == (16, 1024)
+    assert rt_bf16.buffers["memory_capacity"].tolist() == [5, 16]
+    assert tuple(rt_bf16.buffers["audio_pcm"].shape) == (4, 1, SAMPLES_PER_STEP)
+    assert tuple(rt_bf16.buffers["audio_pcm_prefill"].shape) == (1, 1, SAMPLES_PER_STEP)
+    assert rt_bf16.signatures["prefill_64"].batch_capacity == 1
+    assert rt_bf16.signatures["prefill_64"].output_bindings[0].buffer_name == "audio_pcm_prefill"
+    for batched_graph in ("init", "restore", "snapshot", "resume", "decode_1"):
+        assert rt_bf16.signatures[batched_graph].batch_capacity == 4
+    assert rt_bf16.signatures["decode_1"].output_bindings[0].buffer_name == "audio_pcm"
+    assert rt_bf16.signatures["resume"].output_bindings[0].buffer_name == "audio_pcm"
+
+    # Exercise BF16 multi-slot init -> prefill -> decode -> fail-closed snapshot/restore -> invalid resume (error 33).
+    b_bf16 = rt_bf16.buffers
+    rt_bf16.admit_bufs.admission_slots.fill_(-1)
+    rt_bf16.admit_bufs.stage(0, 1, RequestAdmission(generation=1, seed=7, temperature=0.7, top_p=0.9), [1])
+    rt_bf16.admit_bufs.stage(1, 3, RequestAdmission(generation=2, seed=9, temperature=0.7, top_p=0.9), [1])
+    rt_bf16.admit_bufs.admission_count.fill_(2)
+    b_bf16["frame_index"].fill_(0)
+    b_bf16["submission_sequence"].fill_(1)
+    rt_bf16.forwards["init"]()
+    assert rt_bf16.talker_kv_k.dtype == torch.bfloat16 and rt_bf16.mtp_kv_k.dtype == torch.bfloat16
+
+    for bf_slot, bf_gen in ((1, 1), (3, 2)):
+        b_bf16["row_slot_ids"].fill_(-1)
+        b_bf16["row_slot_ids"][0] = bf_slot
+        b_bf16["row_generations"].fill_(bf_gen)
+        b_bf16["live_rows"].fill_(1)
+        b_bf16["query_lengths"].fill_(5)
+        b_bf16["sample_enabled"].fill_(1)
+        b_bf16["token_ids"].zero_()
+        b_bf16["token_ids"][:5].copy_(torch.tensor([11, 12, 13, 14, 15], dtype=torch.int32))
+        b_bf16["frame_index"].fill_(1)
+        b_bf16["submission_sequence"].fill_(2 + bf_slot)
+        rt_bf16.forwards["prefill_64"]()
+        assert torch.isfinite(b_bf16["audio_pcm_prefill"]).all()
+
+    b_bf16["row_slot_ids"].copy_(torch.tensor([3, 1, 0, -1], dtype=torch.int32))
+    b_bf16["row_generations"].copy_(torch.tensor([2, 1, 0, 0], dtype=torch.int64))
+    b_bf16["live_rows"].fill_(2)
+    b_bf16["query_lengths"].fill_(1)
+    b_bf16["sample_enabled"].fill_(1)
+    b_bf16["frame_index"].fill_(0)
+    b_bf16["submission_sequence"].fill_(10)
+    rt_bf16.forwards["decode_1"]()
+    assert torch.isfinite(b_bf16["audio_pcm"][:2]).all()
+    assert int(b_bf16["completion_records"][0, 1, 7].item()) == SAMPLES_PER_STEP
+    assert int(b_bf16["completion_records"][0, 3, 7].item()) == SAMPLES_PER_STEP
+    assert int(b_bf16["completion_records"][0, 0, 7].item()) == 0
+    assert int(b_bf16["completion_records"][0, 2, 7].item()) == 0
+
+    # Fail-closed multi-slot snapshot and restore emit ERROR=3, INVALID_ADMISSION=5 on targeted slots only.
+    b_bf16["frame_index"].fill_(1)
+    b_bf16["submission_sequence"].fill_(11)
+    rt_bf16.forwards["snapshot"]()
+    assert int(b_bf16["completion_records"][1, 1, 5].item()) == 3
+    assert int(b_bf16["completion_records"][1, 1, 6].item()) == 5
+    assert int(b_bf16["completion_records"][1, 3, 5].item()) == 3
+    assert int(b_bf16["completion_records"][1, 3, 6].item()) == 5
+    assert int(b_bf16["completion_records"][1, 0, 5].item()) == 0
+    assert int(rt_bf16.req_state.status[1].item()) == 1 and int(rt_bf16.req_state.status[3].item()) == 1
+
+    b_bf16["frame_index"].fill_(0)
+    b_bf16["submission_sequence"].fill_(12)
+    rt_bf16.forwards["restore"]()
+    assert int(b_bf16["completion_records"][0, 1, 5].item()) == 3
+    assert int(b_bf16["completion_records"][0, 3, 5].item()) == 3
+    assert int(rt_bf16.req_state.status[1].item()) == 1 and int(rt_bf16.req_state.status[3].item()) == 1
+
+    # Invalid resume on slot 3 (pending_token >= 0) rejects slot 3 with error 33 without mutating slot 1!
+    b_bf16["row_slot_ids"].copy_(torch.tensor([3, 0, 0, 0], dtype=torch.int32))
+    b_bf16["row_generations"].copy_(torch.tensor([2, 0, 0, 0], dtype=torch.int64))
+    b_bf16["live_rows"].fill_(1)
+    b_bf16["frame_index"].fill_(1)
+    b_bf16["submission_sequence"].fill_(13)
+    rt_bf16.forwards["resume"]()
+    assert int(b_bf16["completion_records"][1, 3, 5].item()) == 3
+    assert int(b_bf16["completion_records"][1, 3, 6].item()) == 33
+    assert int(b_bf16["completion_records"][1, 3, 7].item()) == 0
+    assert int(rt_bf16.req_state.status[1].item()) == 1
+    del rt_bf16
+
+    # 2. Run 3 independent single-slot (max_concurrency=1) reference trajectories across 10 decode
+    #    frames (crossing both mtp_keep_recent_frames=4 compaction and sliding_seen=8 eviction).
+    slot_specs = {
+        0: {
+            "admission": RequestAdmission(
+                generation=1,
+                seed=101,
+                max_new_tokens=32,
+                temperature=0.7,
+                top_k=30,
+                top_p=0.9,
+                repetition_penalty=1.15,
+            ),
+            "chunks": [[11, 12, 13, 14, 15, 16]],
+            "lang": -1,
+        },
+        2: {
+            "admission": RequestAdmission(
+                generation=3,
+                seed=202,
+                max_new_tokens=32,
+                temperature=0.8,
+                top_k=25,
+                top_p=0.95,
+                repetition_penalty=1.10,
+            ),
+            "chunks": [[10, 198, 21, 22, 23, 24, 25]],  # Instruction prefix -> distinct mtp_plen
+            "lang": 1,
+        },
+        3: {
+            "admission": RequestAdmission(
+                generation=5,
+                seed=303,
+                max_new_tokens=32,
+                temperature=0.6,
+                top_k=20,
+                top_p=0.85,
+                repetition_penalty=1.05,
+            ),
+            "chunks": [[31, 32, 33], [34, 35, 36, 37]],  # 2-chunk prefill (sample_enabled=0 -> 1)
+            "lang": 0,
+        },
+    }
+    num_decode_steps = 10
+    ref_tokens: dict[int, list[int]] = {}
+    ref_pcms: dict[int, list[torch.Tensor]] = {}
+    ref_final_state: dict[int, dict[str, torch.Tensor]] = {}
+
+    for slot_id, spec in slot_specs.items():
+        rt1 = _build_cpu_talker_harness(mini_dir, max_concurrency=1, fp32_backbone=True)
+        b1 = rt1.buffers
+        rt1.admit_bufs.admission_slots.fill_(-1)
+        rt1.admit_bufs.stage(0, 0, spec["admission"], [1])
+        rt1.admit_bufs.admission_count.fill_(1)
+        b1["frame_index"].fill_(0)
+        b1["submission_sequence"].fill_(1)
+        rt1.forwards["init"]()
+
+        seq_no = 2
+        toks: list[int] = []
+        pcms: list[torch.Tensor] = []
+        chunks = spec["chunks"]
+        for c_idx, chunk in enumerate(chunks):
+            is_last = c_idx == len(chunks) - 1
+            b1["row_slot_ids"].fill_(0)
+            b1["row_generations"].fill_(spec["admission"].generation)
+            b1["live_rows"].fill_(1)
+            b1["query_lengths"].fill_(len(chunk))
+            b1["sample_enabled"].fill_(1 if is_last else 0)
+            b1["language_indices"].fill_(spec["lang"])
+            b1["token_ids"].zero_()
+            b1["token_ids"][: len(chunk)].copy_(torch.tensor(chunk, dtype=torch.int32))
+            f_idx = seq_no & 1
+            b1["frame_index"].fill_(f_idx)
+            b1["submission_sequence"].fill_(seq_no)
+            seq_no += 1
+            rt1.forwards["prefill_64"]()
+            if is_last:
+                toks.append(int(b1["request_pending_token"][0].item()))
+                assert int(b1["completion_records"][f_idx, 0, 7].item()) == SAMPLES_PER_STEP
+                pcms.append(b1["audio_pcm"][0].clone())
+            else:
+                assert int(b1["completion_records"][f_idx, 0, 7].item()) == 0
+
+        for step_idx in range(num_decode_steps):
+            b1["row_slot_ids"].fill_(0)
+            b1["row_generations"].fill_(spec["admission"].generation)
+            b1["live_rows"].fill_(1)
+            b1["query_lengths"].fill_(1)
+            # Exercise deferred decode(sample_enabled=0) -> resume on step 4 for every reference run.
+            if step_idx == 4:
+                b1["sample_enabled"].fill_(0)
+                f_idx = seq_no & 1
+                b1["frame_index"].fill_(f_idx)
+                b1["submission_sequence"].fill_(seq_no)
+                seq_no += 1
+                rt1.forwards["decode_1"]()
+                assert int(b1["completion_records"][f_idx, 0, 7].item()) == 0
+                f_idx = seq_no & 1
+                b1["frame_index"].fill_(f_idx)
+                b1["submission_sequence"].fill_(seq_no)
+                seq_no += 1
+                rt1.forwards["resume"]()
+            else:
+                b1["sample_enabled"].fill_(1)
+                f_idx = seq_no & 1
+                b1["frame_index"].fill_(f_idx)
+                b1["submission_sequence"].fill_(seq_no)
+                seq_no += 1
+                rt1.forwards["decode_1"]()
+            toks.append(int(b1["request_pending_token"][0].item()))
+            assert int(b1["completion_records"][f_idx, 0, 7].item()) == SAMPLES_PER_STEP
+            pcms.append(b1["audio_pcm"][0].clone())
+
+        ref_tokens[slot_id] = toks
+        ref_pcms[slot_id] = pcms
+        ref_final_state[slot_id] = {
+            "talker_kv_k": rt1.talker_kv_k[:, 0].clone(),
+            "talker_kv_v": rt1.talker_kv_v[:, 0].clone(),
+            "mtp_kv_k": rt1.mtp_kv_k[:, 0].clone(),
+            "mtp_kv_v": rt1.mtp_kv_v[:, 0].clone(),
+            "mtp_plen": rt1.mtp_plen[0].clone(),
+            "mtp_len": rt1.mtp_len[0].clone(),
+            "c2w_kv_k": rt1.c2w_state.kv_k[:, 0].clone(),
+            "c2w_kv_v": rt1.c2w_state.kv_v[:, 0].clone(),
+            "c2w_conv0": rt1.c2w_state.conv_states[0][0].clone(),
+            "c2w_trans0": rt1.c2w_state.transconv_states[0][0].clone(),
+            "c2w_frame": rt1.c2w_state.frame_index[0].clone(),
+            "seen_ring": rt1.seen_ring[0].clone(),
+            "histogram": rt1.req_state.histogram[0].clone(),
+            "pos_cursor": rt1.pos_cursor[0].clone(),
+            "frame_step": rt1.frame_step[0].clone(),
+        }
+
+    # 3. Execute multi-slot (max_concurrency=4) interleaved prefill, batched decode, permuted rows,
+    #    deferred resume, inactive padding rows with row_slot_ids=0, and mid-stream run_init.
+    rt4 = _build_cpu_talker_harness(mini_dir, max_concurrency=4, fp32_backbone=True)
+    b4 = rt4.buffers
+    seq4 = 1
+
+    # Admit slots 0 and 2 together in one packed init batch; leave unused rows pointing at slot 0
+    # to verify run_init's admission_count bound never clobbers admitted slot 0.
+    rt4.admit_bufs.admission_slots.fill_(0)
+    rt4.admit_bufs.stage(0, 0, slot_specs[0]["admission"], [1])
+    rt4.admit_bufs.stage(1, 2, slot_specs[2]["admission"], [1])
+    rt4.admit_bufs.admission_count.fill_(2)
+    b4["frame_index"].fill_(seq4 & 1)
+    b4["submission_sequence"].fill_(seq4)
+    seq4 += 1
+    rt4.forwards["init"]()
+    assert int(rt4.req_state.status[0].item()) == 1
+    assert int(rt4.req_state.status[1].item()) == 0
+    assert int(rt4.req_state.status[2].item()) == 1
+
+    got_tokens: dict[int, list[int]] = {0: [], 2: [], 3: []}
+    got_pcms: dict[int, list[torch.Tensor]] = {0: [], 2: [], 3: []}
+
+    # Prefill slot 0 and slot 2 (with inactive trailing rows set to slot 0!).
+    for s_id in (0, 2):
+        chunk = slot_specs[s_id]["chunks"][0]
+        b4["row_slot_ids"].fill_(0)
+        b4["row_slot_ids"][0] = s_id
+        b4["row_generations"].fill_(slot_specs[0]["admission"].generation)
+        b4["row_generations"][0] = slot_specs[s_id]["admission"].generation
+        b4["live_rows"].fill_(1)
+        b4["query_lengths"].fill_(1)
+        b4["query_lengths"][0] = len(chunk)
+        b4["sample_enabled"].fill_(1)
+        b4["language_indices"].fill_(-1)
+        b4["language_indices"][0] = slot_specs[s_id]["lang"]
+        b4["token_ids"].zero_()
+        b4["token_ids"][: len(chunk)].copy_(torch.tensor(chunk, dtype=torch.int32))
+        f_idx = seq4 & 1
+        b4["frame_index"].fill_(f_idx)
+        b4["submission_sequence"].fill_(seq4)
+        seq4 += 1
+        rt4.forwards["prefill_64"]()
+        got_tokens[s_id].append(int(b4["request_pending_token"][s_id].item()))
+        got_pcms[s_id].append(b4["audio_pcm_prefill"][0].clone())
+        assert int(b4["completion_records"][f_idx, s_id, 7].item()) == SAMPLES_PER_STEP
+        for other_s in range(4):
+            if other_s != s_id:
+                assert int(b4["completion_records"][f_idx, other_s, 7].item()) == 0
+
+    def _snapshot_slot0() -> dict[str, torch.Tensor]:
+        return {
+            "talker_kv_k": rt4.talker_kv_k[:, 0].clone(),
+            "talker_kv_v": rt4.talker_kv_v[:, 0].clone(),
+            "mtp_kv_k": rt4.mtp_kv_k[:, 0].clone(),
+            "mtp_kv_v": rt4.mtp_kv_v[:, 0].clone(),
+            "mtp_plen": rt4.mtp_plen[0].clone(),
+            "mtp_len": rt4.mtp_len[0].clone(),
+            "c2w_kv_k": rt4.c2w_state.kv_k[:, 0].clone(),
+            "c2w_kv_v": rt4.c2w_state.kv_v[:, 0].clone(),
+            "c2w_conv": tuple(t[0].clone() for t in rt4.c2w_state.conv_states),
+            "c2w_trans": tuple(t[0].clone() for t in rt4.c2w_state.transconv_states),
+            "c2w_frame": rt4.c2w_state.frame_index[0].clone(),
+            "staged_tokens": rt4.staged_tokens[0].clone(),
+            "staged_len": rt4.staged_len[0].clone(),
+            "body_tokens": rt4.body_tokens[0].clone(),
+            "body_len": rt4.body_len[0].clone(),
+            "pos_cursor": rt4.pos_cursor[0].clone(),
+            "frame_step": rt4.frame_step[0].clone(),
+            "last_feedback": rt4.last_feedback[0].clone(),
+            "last_detail": rt4.last_detail[0].clone(),
+            "seen_ring": rt4.seen_ring[0].clone(),
+            "pending": rt4.req_state.pending_token[0].clone(),
+            "consumed": rt4.req_state.consumed_tokens[0].clone(),
+            "generated": rt4.req_state.generated_tokens[0].clone(),
+            "histogram": rt4.req_state.histogram[0].clone(),
+        }
+
+    def _assert_slot0_unchanged(before: dict[str, torch.Tensor]) -> None:
+        after = _snapshot_slot0()
+        for key, prev_val in before.items():
+            cur_val = after[key]
+            if isinstance(prev_val, tuple):
+                for p_sub, c_sub in zip(prev_val, cur_val, strict=True):
+                    assert torch.equal(p_sub, c_sub), f"Slot 0 {key} mutated by inactive row!"
+            else:
+                assert torch.equal(prev_val, cur_val), f"Slot 0 {key} mutated by inactive row!"
+
+    # 4. Dedicated Helios OutputReadback contract check:
+    #    row=0 serves slot=2 (live_rows=1), while inactive rows 1..3 carry row_slot_ids=0 and
+    #    slot 0's active generation. Verify audio_pcm[0] receives slot 2's PCM, completion word 7
+    #    is set on slot 2 (and 0 on slot 0, 1, 3), and slot 0 experiences ZERO state mutation!
+    slot0_before = _snapshot_slot0()
+    b4["row_slot_ids"].copy_(torch.tensor([2, 0, 0, 0], dtype=torch.int32))
+    b4["row_generations"].copy_(
+        torch.tensor(
+            [
+                slot_specs[2]["admission"].generation,
+                slot_specs[0]["admission"].generation,
+                slot_specs[0]["admission"].generation,
+                slot_specs[0]["admission"].generation,
+            ],
+            dtype=torch.int64,
+        )
+    )
+    b4["live_rows"].fill_(1)
+    b4["query_lengths"].fill_(1)
+    b4["sample_enabled"].fill_(1)
+    f_idx = seq4 & 1
+    b4["frame_index"].fill_(f_idx)
+    b4["submission_sequence"].fill_(seq4)
+    seq4 += 1
+    rt4.forwards["decode_1"]()
+
+    _assert_slot0_unchanged(slot0_before)
+    assert int(b4["completion_records"][f_idx, 2, 7].item()) == SAMPLES_PER_STEP
+    assert int(b4["completion_records"][f_idx, 0, 7].item()) == 0
+    assert int(b4["completion_records"][f_idx, 1, 7].item()) == 0
+    assert int(b4["completion_records"][f_idx, 3, 7].item()) == 0
+    assert torch.allclose(b4["audio_pcm"][0], ref_pcms[2][1], atol=1e-5)
+    assert float(b4["audio_pcm"][1:].abs().max().item()) == 0.0
+    got_tokens[2].append(int(b4["request_pending_token"][2].item()))
+    got_pcms[2].append(b4["audio_pcm"][0].clone())
+
+    # 5. Mid-stream admission of slot 3 (plus rejected duplicate admission on slot 0) while slots 0
+    #    and 2 are active: slot 0 must remain bit-identical!
+    slot0_before_init = _snapshot_slot0()
+    rt4.admit_bufs.admission_slots.copy_(torch.tensor([3, 0, 0, 0], dtype=torch.int32))
+    rt4.admit_bufs.stage(0, 3, slot_specs[3]["admission"], [1])
+    rt4.admit_bufs.admission_count.fill_(1)
+    b4["frame_index"].fill_(seq4 & 1)
+    b4["submission_sequence"].fill_(seq4)
+    seq4 += 1
+    rt4.forwards["init"]()
+    _assert_slot0_unchanged(slot0_before_init)
+    assert int(rt4.req_state.status[3].item()) == 1
+
+    # Duplicate-slot admission targeting slot 0 must fail validation without resetting slot 0!
+    rt4.admit_bufs.stage(
+        0, 0, RequestAdmission(generation=99, seed=1, temperature=0.7, top_p=0.9), [1]
+    )
+    rt4.admit_bufs.stage(
+        1, 0, RequestAdmission(generation=100, seed=2, temperature=0.7, top_p=0.9), [1]
+    )
+    rt4.admit_bufs.admission_count.fill_(2)
+    f_idx = seq4 & 1
+    b4["frame_index"].fill_(f_idx)
+    b4["submission_sequence"].fill_(seq4)
+    seq4 += 1
+    rt4.forwards["init"]()
+    _assert_slot0_unchanged(slot0_before_init)
+    assert int(b4["completion_records"][f_idx, 0, 5].item()) == 3
+    assert int(b4["completion_records"][f_idx, 0, 6].item()) == 4
+
+    # 2-chunk prefill of slot 3 while slots 0 and 2 remain active.
+    for c_idx, chunk in enumerate(slot_specs[3]["chunks"]):
+        is_last = c_idx == len(slot_specs[3]["chunks"]) - 1
+        b4["row_slot_ids"].copy_(torch.tensor([3, 0, 0, 0], dtype=torch.int32))
+        b4["row_generations"].fill_(slot_specs[3]["admission"].generation)
+        b4["live_rows"].fill_(1)
+        b4["query_lengths"].fill_(len(chunk))
+        b4["sample_enabled"].fill_(1 if is_last else 0)
+        b4["language_indices"].fill_(slot_specs[3]["lang"])
+        b4["token_ids"].zero_()
+        b4["token_ids"][: len(chunk)].copy_(torch.tensor(chunk, dtype=torch.int32))
+        f_idx = seq4 & 1
+        b4["frame_index"].fill_(f_idx)
+        b4["submission_sequence"].fill_(seq4)
+        seq4 += 1
+        rt4.forwards["prefill_64"]()
+        _assert_slot0_unchanged(slot0_before_init)
+        if is_last:
+            got_tokens[3].append(int(b4["request_pending_token"][3].item()))
+            got_pcms[3].append(b4["audio_pcm_prefill"][0].clone())
+            assert int(b4["completion_records"][f_idx, 3, 7].item()) == SAMPLES_PER_STEP
+            assert int(b4["completion_records"][f_idx, 0, 7].item()) == 0
+
+    # First decode step for slots 0 and 3 together (so all 3 slots reach decode step 1), with
+    # row 0 -> slot 3, row 1 -> slot 0, and inactive rows 2, 3 -> slot 0!
+    b4["row_slot_ids"].copy_(torch.tensor([3, 0, 0, 0], dtype=torch.int32))
+    b4["row_generations"].copy_(
+        torch.tensor(
+            [
+                slot_specs[3]["admission"].generation,
+                slot_specs[0]["admission"].generation,
+                slot_specs[0]["admission"].generation,
+                0,
+            ],
+            dtype=torch.int64,
+        )
+    )
+    b4["live_rows"].fill_(2)
+    b4["query_lengths"].fill_(1)
+    b4["sample_enabled"].fill_(1)
+    f_idx = seq4 & 1
+    b4["frame_index"].fill_(f_idx)
+    b4["submission_sequence"].fill_(seq4)
+    seq4 += 1
+    rt4.forwards["decode_1"]()
+    assert int(b4["completion_records"][f_idx, 3, 7].item()) == SAMPLES_PER_STEP
+    assert int(b4["completion_records"][f_idx, 0, 7].item()) == SAMPLES_PER_STEP
+    assert int(b4["completion_records"][f_idx, 1, 7].item()) == 0
+    assert int(b4["completion_records"][f_idx, 2, 7].item()) == 0
+    got_tokens[3].append(int(b4["request_pending_token"][3].item()))
+    got_pcms[3].append(b4["audio_pcm"][0].clone())  # row 0 served slot 3!
+    got_tokens[0].append(int(b4["request_pending_token"][0].item()))
+    got_pcms[0].append(b4["audio_pcm"][1].clone())  # row 1 served slot 0!
+
+    # Remaining decode steps 1..9 across all 3 active slots {0, 2, 3} simultaneously with permuted
+    # row orderings and inactive row 3 carrying row_slot_ids=0; step 4 uses deferred sample -> resume
+    # on a DIFFERENT row permutation!
+    permutations = [
+        [0, 2, 3],
+        [2, 3, 0],
+        [3, 0, 2],
+        [2, 0, 3],
+    ]
+    for step_idx in range(1, num_decode_steps):
+        order = permutations[step_idx % len(permutations)]
+        b4["row_slot_ids"].copy_(torch.tensor([*order, 0], dtype=torch.int32))
+        b4["row_generations"].copy_(
+            torch.tensor(
+                [*(slot_specs[s]["admission"].generation for s in order), slot_specs[0]["admission"].generation],
+                dtype=torch.int64,
+            )
+        )
+        b4["live_rows"].fill_(3)
+        b4["query_lengths"].fill_(1)
+        if step_idx == 4:
+            b4["sample_enabled"].fill_(0)
+            f_idx = seq4 & 1
+            b4["frame_index"].fill_(f_idx)
+            b4["submission_sequence"].fill_(seq4)
+            seq4 += 1
+            rt4.forwards["decode_1"]()
+            for s in range(4):
+                assert int(b4["completion_records"][f_idx, s, 7].item()) == 0
+
+            # Resume in REVERSED row order to verify per-slot deferred state routing!
+            res_order = list(reversed(order))
+            b4["row_slot_ids"].copy_(torch.tensor([*res_order, 0], dtype=torch.int32))
+            b4["row_generations"].copy_(
+                torch.tensor(
+                    [*(slot_specs[s]["admission"].generation for s in res_order), slot_specs[0]["admission"].generation],
+                    dtype=torch.int64,
+                )
+            )
+            b4["live_rows"].fill_(3)
+            f_idx = seq4 & 1
+            b4["frame_index"].fill_(f_idx)
+            b4["submission_sequence"].fill_(seq4)
+            seq4 += 1
+            rt4.forwards["resume"]()
+            emit_order = res_order
+        else:
+            b4["sample_enabled"].fill_(1)
+            f_idx = seq4 & 1
+            b4["frame_index"].fill_(f_idx)
+            b4["submission_sequence"].fill_(seq4)
+            seq4 += 1
+            rt4.forwards["decode_1"]()
+            emit_order = order
+
+        assert int(b4["completion_records"][f_idx, 1, 7].item()) == 0
+        assert float(b4["audio_pcm"][3].abs().max().item()) == 0.0
+        for row_idx, s_id in enumerate(emit_order):
+            assert int(b4["completion_records"][f_idx, s_id, 7].item()) == SAMPLES_PER_STEP
+            got_tokens[s_id].append(int(b4["request_pending_token"][s_id].item()))
+            got_pcms[s_id].append(b4["audio_pcm"][row_idx].clone())
+
+    # 6. Assert exact parity across all 3 concurrent slots against independent single-slot runs!
+    for s_id in (0, 2, 3):
+        assert got_tokens[s_id] == ref_tokens[s_id], (
+            f"Slot {s_id} codec_0 mismatch: {got_tokens[s_id]} != {ref_tokens[s_id]}"
+        )
+        assert len(got_pcms[s_id]) == len(ref_pcms[s_id]) == 1 + num_decode_steps
+        for frame_i, (got_w, ref_w) in enumerate(zip(got_pcms[s_id], ref_pcms[s_id], strict=True)):
+            max_diff = float((got_w - ref_w).abs().max().item())
+            assert max_diff <= 1e-5, f"Slot {s_id} frame {frame_i} PCM max_diff={max_diff} > 1e-5"
+
+        ref_st = ref_final_state[s_id]
+        assert torch.equal(rt4.mtp_plen[s_id], ref_st["mtp_plen"])
+        assert torch.equal(rt4.mtp_len[s_id], ref_st["mtp_len"])
+        assert torch.equal(rt4.c2w_state.frame_index[s_id], ref_st["c2w_frame"])
+        assert torch.equal(rt4.seen_ring[s_id], ref_st["seen_ring"])
+        assert torch.equal(rt4.req_state.histogram[s_id], ref_st["histogram"])
+        assert torch.equal(rt4.pos_cursor[s_id], ref_st["pos_cursor"])
+        assert torch.equal(rt4.frame_step[s_id], ref_st["frame_step"])
+        assert torch.allclose(rt4.talker_kv_k[:, s_id], ref_st["talker_kv_k"], atol=1e-5)
+        assert torch.allclose(rt4.talker_kv_v[:, s_id], ref_st["talker_kv_v"], atol=1e-5)
+        assert torch.allclose(rt4.mtp_kv_k[:, s_id], ref_st["mtp_kv_k"], atol=1e-5)
+        assert torch.allclose(rt4.mtp_kv_v[:, s_id], ref_st["mtp_kv_v"], atol=1e-5)
+        assert torch.allclose(rt4.c2w_state.kv_k[:, s_id], ref_st["c2w_kv_k"], atol=1e-5)
+        assert torch.allclose(rt4.c2w_state.kv_v[:, s_id], ref_st["c2w_kv_v"], atol=1e-5)
+        assert torch.allclose(rt4.c2w_state.conv_states[0][s_id], ref_st["c2w_conv0"], atol=1e-5)
+        assert torch.allclose(rt4.c2w_state.transconv_states[0][s_id], ref_st["c2w_trans0"], atol=1e-5)
+
+    # Unused slot 1 must remain completely untouched (all zeros / idle).
+    assert int(rt4.req_state.status[1].item()) == 0
+    assert float(rt4.talker_kv_k[:, 1].abs().max().item()) == 0.0
+    assert float(rt4.mtp_kv_k[:, 1].abs().max().item()) == 0.0
+    assert int(rt4.c2w_state.frame_index[1].item()) == 0
 
 
 def _assert_under_4gib_and_cleanup() -> None:

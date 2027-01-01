@@ -9,8 +9,8 @@
   - `llada3.0-live-talker` -> `inclusionAI/LLaDA3.0-Live@b7a2ee16` (`talker/`:
     `4,974,588,948 B` stored safetensors; `4.63 GiB` BF16 Talker/MTP + FP32
     `Code2Wav`, or `2.97 GiB` online `b12x` MXFP8 Talker/MTP + FP32 `Code2Wav`;
-    single-GPU TP1; 8,192-token context, 64-token KV pages, single-stream
-    concurrency 1, 256-token prefill chunks).
+    single-GPU TP1; 8,192-token context, 64-token KV pages, default concurrency 4
+    up to 8, 256-token prefill chunks).
 - **Thinker hybrid architecture and audio encoder (`llada3_live`):**
   - **24-layer BiKDA + MLA + 128-expert MoE backbone:** `hidden_size=1536`,
     `vocab_size=157248`, untied `word_embeddings` and `lm_head`, logit masking
@@ -50,16 +50,19 @@
     `FeedbackRouter`, and 1-frame causal FP32 `Code2Wav` (`SplitRVQ` -> causal
     `pre_conv` -> 8-layer 72-frame sliding `pre_transformer` -> 2x ConvNeXt ->
     4x `SnakeBeta` `[8, 5, 4, 3]` upsampler) emitting `[1, 1, 1920]`
-    `AUDIO_PCM_F32` samples (`80 ms` @ `24,000 Hz`) per `DECODE` step over
+    `AUDIO_PCM_F32` samples on `PREFILL` (`batch_capacity=1`) and
+    `[max_active, 1, 1920]` batch-row-indexed `AUDIO_PCM_F32` samples (`80 ms` @
+    `24,000 Hz`) on `DECODE` and `RESUME` (`batch_capacity=max_active`) over
     `POST /v1/audio/speech` across 10 languages (`chinese`, `english`, `french`,
     `german`, `italian`, `japanese`, `korean`, `portuguese`, `russian`,
     `spanish`) with `supports_instructions=True`. Validated `INIT` admissions
-    reset all Talker, MTP, and `Code2Wav` state in-place via `masked_fill_`
-    (`0 B` `graph_pool` temporary allocation) while rejected admissions and
-    fail-closed `SNAPSHOT`/`RESTORE` (`snapshots=0`) preserve resident request
-    and acoustic state; `RESUME` samples and emits at most one deferred
-    `DECODE` (`sample_enabled=0`) frame and rejects invalid invocations with
-    error code `33`.
+    compute a duplicate-safe per-slot `reset_mask` and reset Talker, MTP, and
+    `Code2Wav` caches in-place via `masked_fill_` (`0 B` `graph_pool` temporary
+    allocation) without touching active sibling slots, while rejected admissions
+    and fail-closed `SNAPSHOT`/`RESTORE` (`snapshots=0`) preserve resident
+    request and acoustic state; `RESUME` samples and emits at most one deferred
+    `DECODE` (`sample_enabled=0`) frame per slot and rejects invalid invocations
+    with error code `33`.
 - **Qualification:** Qualified at TP1 on SM120 (`NVIDIA RTX PRO 6000 Blackwell
   Server Edition`, `hyperflare-inference` `457614a1`) across offline CPU
   contract/planning/CLI/frontend suites (`499 passed, 70 skipped`), `< 4 GiB`
@@ -78,13 +81,17 @@
     text decode); `MXFP8` (`8.57 GiB` core, `9.93 GiB` / `10,164 MiB` peak VRAM
     at `8,192` KV) completes the same audio turn in `45.1 ms` (`282.7 tok/s`
     text decode), matching Official PyTorch duplex state (`<listen>`).
-  - `llada3.0-live-talker` (`24 kHz` Talker, `6` graphs): `BF16` (`4.64 GiB`
-    core, `6.26 GiB` / `6,412 MiB` peak VRAM) synthesizes `24,000 Hz` English
-    and paralinguistic-instruct Mandarin speech at `2.62x–2.63x` real-time
-    factor (`1.06x–1.61x` faster than Official PyTorch); `MXFP8` (`3.04 GiB`
-    core, `4.66 GiB` / `4,772 MiB` peak VRAM) synthesizes at `2.82x–2.84x`
-    real-time factor (`1.31x–1.71x` faster than Official PyTorch), with
-    matching `whisper-large-v3-turbo` ASR transcripts.
+  - `llada3.0-live-talker` (`24 kHz` Talker, `6` graphs): single-stream
+    (`--max-concurrency 1`) `BF16` (`4.64 GiB` core, `6.26 GiB` / `6,412 MiB`
+    peak VRAM) synthesizes `24,000 Hz` English and paralinguistic-instruct
+    Mandarin speech at `2.62x–2.63x` real-time factor (`1.06x–1.61x` faster than
+    Official PyTorch); single-stream `MXFP8` (`3.04 GiB` core, `4.66 GiB` /
+    `4,772 MiB` peak VRAM) synthesizes at `2.82x–2.84x` real-time factor
+    (`1.31x–1.71x` faster than Official PyTorch), with matching
+    `whisper-large-v3-turbo` ASR transcripts. Multi-stream batched execution
+    (`max_concurrency=4`, limit `8`) is verified on CPU for numerical parity and
+    inactive-row isolation; SM120 GPU export and live multi-stream serving at
+    `max_concurrency > 1` are pending hardware qualification.
   - Co-resident `MXFP8` Thinker (`8,192` KV) + `MXFP8` Talker (`4,096` KV) on a
     single SM120 RTX PRO 6000 GPU occupies `14.58 GiB` (`14,932 MiB`) combined
     peak VRAM (expected to fit within a `32 GB` RTX 5090 with `> 17 GiB`

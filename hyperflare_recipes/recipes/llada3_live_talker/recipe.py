@@ -35,12 +35,25 @@ _STORED_BYTES = 4_974_588_948
 _BF16_DEVICE_BYTES = 4_971_208_964
 _MXFP8_DEVICE_BYTES = 3_190_497_540
 
-# Matches bootstrap.py CoreStorage pools: `kv_pages = (max_ctx // PAGE_TOKENS, 1024)` uint8
-# and `state_pool = (max_active + 1, 512)` uint8; dense 28-layer Talker KV (939.5 MB @ 8,192 ctx),
-# 19-layer MTP KV, Code2Wav state, and CUDA graph pool reside in `_GRAPH_BYTES`.
+# Matches bootstrap.py CoreStorage pools: `kv_pages = (max_active * (max_ctx // PAGE_TOKENS), 1024)`
+# uint8 and `state_pool = (max_active + 1, 512)` uint8; per-slot dense 28-layer Talker KV
+# (939.5 MB @ 8,192 ctx), 19-layer MTP KV (15.3 MB), FP32 Code2Wav streaming state, and the
+# CUDA graph capture pool reside in `graph_bytes_for_concurrency(max_concurrency)`.
 _TALKER_PAGE_BYTES = 1024
 _TALKER_STATE_ROW_BYTES = 512
-_GRAPH_BYTES = 1536 << 20
+_BASE_GRAPH_BYTES = 572 << 20
+_SLOT_STATE_BYTES = 964 << 20
+_DEFAULT_MAX_CONCURRENCY = 4
+_MAX_CONCURRENCY_LIMIT = 8
+
+
+def graph_bytes_for_concurrency(max_concurrency: int) -> int:
+    """Device bytes for CUDA graphs, scratch workspaces, and per-slot Talker/MTP/Code2Wav caches."""
+    slots = request_capacity(max_concurrency)
+    return _BASE_GRAPH_BYTES + slots * _SLOT_STATE_BYTES
+
+
+_GRAPH_BYTES = graph_bytes_for_concurrency(_DEFAULT_MAX_CONCURRENCY)
 _VALID_QUANTIZATIONS = ("bf16", "mxfp8")
 _SUPPORTED_CAPABILITIES = ((12, 0), (12, 1))
 _PLAIN_RANKS = MappingProxyType(
@@ -108,6 +121,10 @@ class LLaDA3LiveTalkerParameters(RecipeParameters):
             if "mxfp8" in qmap:
                 return int(qmap["mxfp8"])
         return base
+
+    def adjust_rank_costs(self, costs: RankCosts, context: ParameterContext) -> RankCosts:
+        costs = super().adjust_rank_costs(costs, context)
+        return replace(costs, graph_bytes=graph_bytes_for_concurrency(self.max_concurrency))
 
 
 def _shard_names(snapshot: Path) -> tuple[str, ...] | None:
@@ -209,8 +226,8 @@ RECIPE = Recipe(
     page_tokens=PAGE_TOKENS,
     verification_rows=0,
     parameters=LLaDA3LiveTalkerParameters(
-        max_concurrency=1,
-        max_concurrency_limit=1,
+        max_concurrency=_DEFAULT_MAX_CONCURRENCY,
+        max_concurrency_limit=_MAX_CONCURRENCY_LIMIT,
         prefill_chunk=DEFAULT_PREFILL_CHUNK,
     ),
     ranks=_PLAIN_RANKS,
