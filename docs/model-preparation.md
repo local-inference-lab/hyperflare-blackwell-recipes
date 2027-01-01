@@ -222,7 +222,7 @@ alongside universal `ignition` flags (`--max-concurrency`,
 
 ## Official recipe catalog
 
-All 30 recipes registered in
+All 31 recipes registered in
 [`hyperflare_recipes/recipes/__init__.py`](../hyperflare_recipes/recipes/__init__.py)
 (context limits, default capacities, and links to family notes with
 architecture, quirks, and qualification status):
@@ -259,5 +259,6 @@ architecture, quirks, and qualification status):
 | [Dots.OCR](models/dots_ocr.md) | `dots_ocr` (`dots-ocr`) | 1 | 16,384 (128) | 32 / 4096 / none | Y / N / N | `--online-mxfp8`, `--online-mxfp8-scope`, `--language-model-only`, `--image-concurrency`, `--native-dense-activations` |
 | [OvisOCR3](models/ovis_ocr3.md) | `ovis_ocr3` (`ovis-ocr3`) | 1 | 32,768 (128) | 64 / 4096 / none | Y / N / N | `--online-mxfp8`, `--online-mxfp8-scope`, `--native-dense-activations` |
 | [Voxtral](models/voxtral.md) | `voxtral` (`voxtral-mini-3b-2507`, `voxtral-small-24b-2507`) | 1, 2, 4 | 32,768 (128) | 8 / 4096 / none | N (audio) / N / N | `--max-audio-chunks`, `--kv-cache-dtype`, `--native-dense-activations` |
+| [Qwen3 Embedding](models/qwen3_embedding.md) | `qwen3_embedding` (`qwen3-embedding-4b`) | 1 | 32,768 (0; `--max-sequence-tokens` to 40,960) | 16 / 32768 / none (`ENCODE`) | N / N / N | `--quantization {bf16,mxfp8}`, `--max-sequence-tokens`, `--native-dense-activations` |
 
 `*` `deepseek41` native TP1/TP2 require `--enable-offload` (except resident TP2 with TrellisMX sidecars or explicit SM103 TP1), and `mistral5` (`nemochonk-flash`) TP1/TP2 require `--enable-offload`; EXL3 `mul1` checkpoints support resident TP1, TP2, TP3, and TP6 on SM120/SM121 (TP4 excluded by 128-channel Hadamard alignment; presently qualified on SM121 TP2). `LP` = `--prompt-logprobs`; `Bench` = `ignition bench` support.
