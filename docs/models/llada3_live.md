@@ -113,13 +113,18 @@
     (`max_concurrency=4`, limit `8`, with 4:2 GQA `enable_gqa` and layer-by-layer
     MTP compaction) is verified on CPU and SM120 miniature `CoreStorage` CUDA
     graph capture/export (`bf16`, `mxfp8`, and `mxfp8 --native-dense-activations`);
-    full-checkpoint SM120 GPU export and live multi-stream serving at
-    `max_concurrency > 1` are pending hardware qualification.
+    the full-checkpoint `mxfp8` export (`--max-concurrency 4`,
+    `gb202-tp1-202701011413`) serves four concurrent `/v1/audio/speech` streams
+    on an RTX PRO 6000 Blackwell Workstation Edition (`1.50-1.61 s` each,
+    `3.2-3.44 s` audio) and on a 16 GB 70-SM RTX 5070 Ti (`1.83-1.96 s` each).
   - Co-resident `MXFP8` Thinker (`8,192` KV) + `MXFP8` Talker (`4,096` KV) on a
     single SM120 RTX PRO 6000 GPU occupies `14.58 GiB` (`14,932 MiB`) combined
-    peak VRAM (expected to fit within a `32 GB` RTX 5090 with `> 17 GiB`
-    headroom vs `36.41 GiB` for Official PyTorch; physical RTX 5090 untested)
-    and serves `400 ms` duplex frames at `47.32 ms` p50 (`48.56 ms` mean vs
-    `51.98 ms` in-process Official PyTorch).
+    peak VRAM and serves `400 ms` duplex frames at `47.32 ms` p50 (`48.56 ms`
+    mean vs `51.98 ms` in-process Official PyTorch); on a physical 32 GB RTX
+    5090 the same pair occupies `17,601 MiB` of `32,607 MiB`, serves a `400 ms`
+    duplex turn in `51 ms`, and completes four concurrent Talker streams
+    (`2.64-2.88 s` each). The `--max-compute-sms 62` Thinker core also serves
+    on the 70-SM RTX 5070 Ti (`48 ms` duplex turn) and the 170-SM RTX 5090
+    (`54 ms`), confirming the capped export on both physical SKUs.
   - Multi-GPU tensor parallelism, block-diffusion preview/verify speculation,
     SM121, and SM103 are untested on hardware.
