@@ -153,3 +153,9 @@ text encoder + 24-layer Pixtral vision tower), serving `/v1/embeddings` and
   projected vision features at `[IMG]` positions, run YaRN RoPE + Llama-4
   Q-scaling + `PreparedRMSNorm` + `PreparedVarlenAttention`, and compute FP32
   mean-pooled L2-normalized embeddings or linear relevance logits on GPU.
+- **Qualification:** Implemented and verified at TP1 on SM120 (RTX PRO 6000
+  Blackwell) across Layer 1 CPU tests, Layer 2 CUDA AOT capture/replay and HF
+  parity (`Embed-1B`, `Rerank-1B`, `Embed-8B`); full Layer 3 `ignition export`,
+  `qualify/disposable_replay.py`, live `flare run`, `Rerank-8B` GPU parity, and
+  SM121/SM103 runs remain open pending companion contract approval
+  (`NVIDIA/hyperflare-inference#1654`).

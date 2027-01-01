@@ -460,14 +460,15 @@ class PreparedNemotronTextEncoder:
         frame = io.frame_index.long() & 1
         max_active = io.completion_records.shape[1]
         pad_rows = max_active - batch_cap
+        clamped_lengths = (cu[1:] - cu[:-1]).to(torch.int64)
         if pad_rows > 0:
             full_active = F.pad(active_row, (0, pad_rows), value=False)
             full_gen = F.pad(io.row_generations[:batch_cap], (0, pad_rows), value=0)
-            full_len = F.pad(lengths.to(torch.int64), (0, pad_rows), value=0)
+            full_len = F.pad(clamped_lengths, (0, pad_rows), value=0)
         else:
             full_active = active_row
             full_gen = io.row_generations[:batch_cap]
-            full_len = lengths.to(torch.int64)
+            full_len = clamped_lengths
         base = self._rec_template.unsqueeze(0).expand(max_active, 17)
         rows = torch.where(self._col_gen.unsqueeze(0), full_gen.unsqueeze(1), base)
         rows = torch.where(self._col_seq.unsqueeze(0), io.submission_sequence.view(1, 1), rows)

@@ -188,28 +188,55 @@ def test_catalog_resolution_and_config_matching(tmp_path: Path):
 
 def test_declare_weights_and_load_linear_scale_validation():
     import torch
-    from ignition.preparation.rebuild_manifest import declare_weights
+    from ignition.preparation.rebuild_manifest import declare_weights, declared_views
     from hyperflare_recipes.recipes.nemotron_retrieval import weights as nr_weights
 
-    # 1. Verify declare_weights works for both embed (score=None) and rerank weights.
+    # 1. Verify declare_weights + declared_views traverse vision/text layers for embed (score=None) and rerank.
     dummy_t = torch.zeros((2, 2), dtype=torch.bfloat16)
+    v_layer = nr_weights.VisionLayerWeights(
+        attention_norm=dummy_t,
+        q_proj=dummy_t,
+        k_proj=dummy_t,
+        v_proj=dummy_t,
+        o_proj=dummy_t,
+        ffn_norm=dummy_t,
+        gate_proj=dummy_t,
+        up_proj=dummy_t,
+        down_proj=dummy_t,
+    )
+    t_layer = nr_weights.TextLayerWeights(
+        input_layernorm=dummy_t,
+        q_proj=dummy_t,
+        k_proj=dummy_t,
+        v_proj=dummy_t,
+        o_proj=dummy_t,
+        post_attention_layernorm=dummy_t,
+        gate_proj=dummy_t,
+        up_proj=dummy_t,
+        down_proj=dummy_t,
+    )
     v_weights = nr_weights.VisionWeights(
         patch_conv=dummy_t,
         ln_pre=dummy_t,
-        layers=(),
+        layers=(v_layer,),
         projector_norm=dummy_t,
         patch_merger=dummy_t,
         linear_1=dummy_t,
         linear_2=dummy_t,
     )
     embed_w = nr_weights.NemotronRetrievalWeights(
-        vision=v_weights, embed_tokens=dummy_t, layers=(), norm=dummy_t, score=None
+        vision=v_weights, embed_tokens=dummy_t, layers=(t_layer,), norm=dummy_t, score=None
     )
     rerank_w = nr_weights.NemotronRetrievalWeights(
-        vision=v_weights, embed_tokens=dummy_t, layers=(), norm=dummy_t, score=dummy_t
+        vision=v_weights, embed_tokens=dummy_t, layers=(t_layer,), norm=dummy_t, score=dummy_t
     )
-    assert declare_weights(embed_w, components=("vision", "embed_tokens", "norm", "score")) is not None
-    assert declare_weights(rerank_w, components=("vision", "embed_tokens", "norm", "score")) is not None
+    embed_decl = declare_weights(embed_w, components=("vision", "embed_tokens", "norm", "score"))
+    rerank_decl = declare_weights(rerank_w, components=("vision", "embed_tokens", "norm", "score"))
+    embed_views = list(declared_views(embed_decl))
+    rerank_views = list(declared_views(rerank_decl))
+    # 6 vision non-layer + 9 vision layer + 1 embed_tokens + 9 text layer + 1 norm = 26 (rerank +1 score = 27)
+    assert len(embed_views) == 26
+    assert len(rerank_views) == 27
 
     # 2. Verify _load_linear rejects invalid NVFP4 / MXFP8 scale dtypes, shapes, and non-finite values.
     class _FakeReader:
