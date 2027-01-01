@@ -69,42 +69,6 @@ def _gpu_32gb() -> tuple[planning.Gpu, ...]:
     )
 
 
-def _json_spaced(value: Any) -> str:
-    return json.dumps(value, ensure_ascii=False)
-
-
-def _value_text(value: Any) -> tuple[str, str]:
-    as_json = _json_spaced(value)
-    if isinstance(value, str):
-        as_text = value
-    elif value is None:
-        as_text = ""
-    else:
-        as_text = as_json
-    return as_json, as_text
-
-
-def _option_label(value: Any) -> str:
-    if isinstance(value, str):
-        return value
-    if isinstance(value, bool):
-        return "true" if value else "false"
-    if isinstance(value, (int, float)):
-        return str(value)
-    return _json_spaced(value)
-
-
-def _score_level_text(description: Any, fallback_text: str) -> str:
-    if (
-        isinstance(description, dict)
-        and len(description) == 2
-        and isinstance(description.get("label"), str)
-        and isinstance(description.get("description"), str)
-    ):
-        return f"{description['label']}: {description['description']}"
-    return fallback_text
-
-
 def _build_helios_decision_context(
     *,
     name: str,
@@ -715,6 +679,24 @@ def test_ministral_yarn_llama4_scale_and_readout_parity() -> None:
     idle_expected = [0, 0, 0, 0, -1, 0, 0, 0, 0, 0, 0, 0, -1, 0, 0, 0, -1]
     assert records[1, 2].tolist() == idle_expected
     assert records[1, 3].tolist() == idle_expected
+
+    # Live rows rejected by valid_encode_rows (e.g. zero query length or exceeding batch_cap)
+    # emit terminal STATUS_ERROR (3) with ERROR_INVALID_ADMISSION (5) rather than silent idle (0).
+    err_records = torch.zeros((2, 4, nem_model_mod.COMPLETION_RECORD_WORDS), dtype=torch.int64)
+    nem_model_mod.publish_encode_completion(
+        frame_index=torch.tensor([0], dtype=torch.int32),
+        submission_sequence=torch.tensor([77], dtype=torch.int64),
+        live_rows=torch.tensor([3], dtype=torch.int32),
+        row_generations=torch.tensor([201, 202, 203, 204], dtype=torch.int64),
+        query_lengths=torch.tensor([5, 0, 4, 0], dtype=torch.int32),
+        completion_records=err_records,
+        cu_seqlens=torch.tensor([0, 5, 5, 9, 9], dtype=torch.int32),
+        batch_cap=2,
+    )
+    assert err_records[0, 0, 5].item() == 2 and err_records[0, 0, 6].item() == 0
+    assert err_records[0, 1].tolist() == [202, 77, 0, 0, -1, 3, 5, 0, 0, 0, 0, 0, -1, 0, 0, 0, -1]
+    assert err_records[0, 2].tolist() == [203, 77, 0, 0, -1, 3, 5, 0, 0, 0, 0, 0, -1, 0, 0, 0, -1]
+    assert err_records[0, 3].tolist() == idle_expected
 
 
 def test_qwen35_zero_centered_norm_and_partial_rotary_gate_unpack() -> None:

@@ -19,6 +19,8 @@ if TYPE_CHECKING:
 COMPLETION_FRAMES = 2
 COMPLETION_RECORD_WORDS = 17
 STATUS_COMPLETED = 2
+STATUS_ERROR = 3
+ERROR_INVALID_ADMISSION = 5
 
 BASE_ENCODE_BUCKETS_8K: tuple[tuple[int, int, int], ...] = (
     (1, 128, 128),
@@ -239,20 +241,30 @@ def publish_encode_completion(
             query_lengths[:eff_cap].to(torch.int32) > 0
         )
     if eff_cap < request_slots:
-        active = torch.cat(
+        valid = torch.cat(
             (valid_head, torch.zeros((request_slots - eff_cap,), dtype=torch.bool, device=device)),
             dim=0,
         )
     else:
-        active = valid_head
+        valid = valid_head
 
-    gen = torch.where(active, row_generations[:request_slots].to(torch.int64), 0)
-    seq = torch.where(active, submission_sequence.reshape(1).to(torch.int64), 0)
-    consumed = torch.where(active, query_lengths[:request_slots].to(torch.int64), 0)
+    slot_ids = torch.arange(request_slots, device=device, dtype=torch.int32)
+    live_slot = slot_ids < live_rows.reshape(1).to(torch.int32)
+    failed = live_slot & (~valid)
+    present = valid | failed
+
+    gen = torch.where(present, row_generations[:request_slots].to(torch.int64), 0)
+    seq = torch.where(present, submission_sequence.reshape(1).to(torch.int64), 0)
+    consumed = torch.where(valid, query_lengths[:request_slots].to(torch.int64), 0)
     zeros = torch.zeros_like(gen)
     neg_one = torch.full_like(gen, -1)
-    status = torch.where(active, STATUS_COMPLETED, 0)
-    ver_width = torch.where(active, 1, 0)
+    status = torch.where(
+        valid,
+        STATUS_COMPLETED,
+        torch.where(failed, STATUS_ERROR, 0),
+    )
+    error_code = torch.where(failed, ERROR_INVALID_ADMISSION, 0)
+    ver_width = torch.where(valid, 1, 0)
 
     frame_words = torch.stack(
         (
@@ -262,7 +274,7 @@ def publish_encode_completion(
             zeros,
             neg_one,
             status,
-            zeros,
+            error_code,
             zeros,
             zeros,
             zeros,

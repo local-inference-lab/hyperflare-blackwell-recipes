@@ -15,8 +15,6 @@ import torch
 import torch.nn.functional as F
 
 from hyperflare_recipes.components.decision_encode import (
-    COMPLETION_RECORD_WORDS,
-    STATUS_COMPLETED,
     EncodeIOBuffers,
     build_cu_seqlens,
     publish_encode_completion,
