@@ -291,3 +291,12 @@ defaulting to thinking enabled with `high` effort (`low`, `high`, `xhigh`,
   decode latency) remains open in [docs/TODO.txt](../TODO.txt).
 - **Flags:** `--draft-head-quantization`, `--markov-head-quantization`, and
   `--no-stream-overlap`.
+- **Draft head calibration:** With `--draft-head-quantization nvfp4`,
+  `--draft-head-calibration PATH` fits a WSP alignment and folds SmoothQuant
+  scales into the DSpark draft norm and its sole consumer, the draft head,
+  before packing. Supply the same safetensors bytes on every rank. The file
+  must contain paired post-norm `quantized_states` and `reference_states`
+  floating-point matrices of shape `[rows, hidden_size]`. Optional `ridge`
+  and `alpha` values may each be a scalar floating-point tensor or a float
+  string in `__metadata__`, not both. Real-checkpoint SM120 serving acceptance
+  and peak export memory remain unqualified (see [docs/TODO.txt](../TODO.txt)).

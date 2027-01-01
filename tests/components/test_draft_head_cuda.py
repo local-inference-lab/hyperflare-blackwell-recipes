@@ -59,6 +59,88 @@ def test_nvfp4_vocabulary_shard_keeps_target_weights(rows, hidden):
         graph.reset()
 
 
+@torch.no_grad()
+def test_nvfp4_realigned_draft_head_streams_through_vocabulary_projection():
+    from hyperflare_recipes.components.draft_wsp_realign import (
+        DraftHeadCalibration,
+        fit_wsp_alignment,
+        realign_nvfp4_draft_head,
+    )
+
+    device = torch.device("cuda:0")
+    torch.manual_seed(2026)
+    rows, vocab, hidden = 8, 1024, 512
+    target = torch.randn((vocab, hidden), device=device, dtype=torch.bfloat16) * 0.02
+    original = target.clone()
+    norm_weight = (0.5 + torch.rand(hidden, device=device)).bfloat16()
+    norm_saved = norm_weight.clone()
+    normalized = torch.nn.functional.rms_norm(
+        torch.randn((256, hidden), device=device, dtype=torch.float32), (hidden,), eps=1e-6
+    ).bfloat16()
+    quantized_states = normalized * norm_weight
+    reference_states = quantized_states.roll(1, dims=1)
+    calibration = DraftHeadCalibration(
+        quantized=quantized_states,
+        reference=reference_states,
+        ridge=0.01,
+        alpha=0.5,
+    )
+    alignment = fit_wsp_alignment(quantized_states, reference_states, ridge=0.01)
+    folded_norm, packed_head = realign_nvfp4_draft_head(
+        norm_weight, target, calibration, rows_per_chunk=128
+    )
+    assert torch.equal(target, original)
+    assert torch.equal(norm_weight, norm_saved)
+    assert folded_norm.dtype == norm_weight.dtype
+    assert not torch.allclose(folded_norm, norm_weight)
+
+    source_normed = torch.nn.functional.rms_norm(
+        torch.randn((rows, hidden), device=device, dtype=torch.float32), (hidden,), eps=1e-6
+    ).bfloat16()
+    source = (source_normed * folded_norm).contiguous()
+    local = torch.empty((rows, vocab), device=device, dtype=torch.bfloat16)
+    logits = torch.empty_like(local)
+    with RecordedPreparationSession(
+        device=device,
+        checkpoint="draft-vocabulary-realigned",
+        workload_schema="nvfp4-a16-realigned",
+        numerical_policy="nvfp4",
+        compile_workers=4,
+    ) as session:
+        operation = PreparedVocabularyProjection(
+            source, packed_head, local, logits,
+            runtime=None, coordinator=None, session=session, name="realigned-draft-head",
+        )
+        session.tune(show_progress=False)
+        compiled = compile_forward(lambda: operation(source))
+        compiled()
+        torch.cuda.synchronize()
+        graph = torch.cuda.CUDAGraph()
+        with session.capture(), torch.cuda.graph(graph):
+            compiled()
+        try:
+            for factor in (1.0, -0.5):
+                source_normed.mul_(factor)
+                source.copy_(source_normed * folded_norm)
+                expected = torch.nn.functional.linear(
+                    ((source_normed * norm_weight).double() @ alignment).float(),
+                    original.float(),
+                )
+                operation(source)
+                eager = logits.clone()
+                logits.fill_(float("nan"))
+                allocated = torch.cuda.memory_stats()["allocation.all.allocated"]
+                graph.replay()
+                torch.cuda.synchronize()
+                assert torch.cuda.memory_stats()["allocation.all.allocated"] == allocated
+                torch.testing.assert_close(logits, eager, atol=0, rtol=0)
+                assert torch.isfinite(logits).all()
+                assert (logits.float() - expected).norm() / expected.norm() < 0.15
+                assert torch.equal(target, original)
+        finally:
+            graph.reset()
+
+
 @pytest.mark.parametrize("rows", [1, 7, 8, 32, 4096])
 @torch.no_grad()
 def test_mxfp8_vocabulary_shard_replays_changed_inputs_without_target_mutation(rows):

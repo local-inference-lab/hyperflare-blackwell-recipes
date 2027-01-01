@@ -39,6 +39,7 @@ class DeepSeek4Parameters(RecipeParameters):
     stream_overlap: StreamOverlapParameters = StreamOverlapParameters()
     draft_quantization: DraftQuantizationParameters = DraftQuantizationParameters(
         draft_head_choices=("nvfp4",),
+        draft_head_calibration_enabled=True,
         markov_head_choices=("nvfp4",),
     )
 

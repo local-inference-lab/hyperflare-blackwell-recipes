@@ -278,7 +278,7 @@ def _validate_channel_importance(channel_importance: torch.Tensor | None, column
     return weights.reshape(1, columns // 16, 16)
 
 
-def _quantize_nvfp4_blocks(
+def _quantize_nvfp4_tensors(
     rows: int,
     columns: int,
     *,
@@ -289,7 +289,7 @@ def _quantize_nvfp4_blocks(
     channel_importance: torch.Tensor | None = None,
     _col_weights: torch.Tensor | None = None,
 ):
-    """Pack chunk-dequantized FP32 [chunk, columns] rows into an NVFP4LinearWeight.
+    """Quantize chunk-dequantized FP32 [chunk, columns] rows into NVFP4 nibbles, E4M3 scales, and gain.
 
     Selects each 16-element block scale by searching candidate multipliers around
     amax / 6.0 and keeping the E4M3 scale with minimal (optionally channel-weighted) MSE.
@@ -299,9 +299,6 @@ def _quantize_nvfp4_blocks(
         if _col_weights is not None
         else _validate_channel_importance(channel_importance, columns, device)
     )
-    from b12x.gemm.blockscaled import pack_weight
-    from b12x.quantization import swizzle_block_scale
-
     global_scale = (6.0 * 448.0) / max_abs.float().clamp_min(1e-8)
     values = persistent_empty((rows, columns // 2), dtype=torch.uint8, device=device)
     scales = torch.empty((rows, columns // 16), dtype=torch.float8_e4m3fn, device=device)
@@ -342,8 +339,93 @@ def _quantize_nvfp4_blocks(
         scales[start:end] = best_scale.view(-1, columns // 16)
     gain = persistent_empty((1,), dtype=torch.float32, device=device)
     gain.copy_((1.0 / global_scale).reshape(1).float())
+    return values, scales, gain
+
+
+def _quantize_nvfp4_blocks(
+    rows: int,
+    columns: int,
+    *,
+    device,
+    rows_per_chunk: int,
+    max_abs: torch.Tensor,
+    read_chunk,
+    channel_importance: torch.Tensor | None = None,
+    _col_weights: torch.Tensor | None = None,
+):
+    """Pack chunk-dequantized FP32 [chunk, columns] rows into an NVFP4LinearWeight."""
+    from b12x.gemm.blockscaled import pack_weight
+    from b12x.quantization import swizzle_block_scale
+
+    values, scales, gain = _quantize_nvfp4_tensors(
+        rows, columns, device=device, rows_per_chunk=rows_per_chunk, max_abs=max_abs, read_chunk=read_chunk,
+        channel_importance=channel_importance, _col_weights=_col_weights,
+    )
     return pack_weight(values, swizzle_block_scale(scales, allocate=persistent_empty), recipe="nvfp4",
                        global_scale=gain, global_scale_kind="multiplier", allocate=persistent_empty)
+
+
+@torch.no_grad()
+def _nvfp4_draft_head_tensors(
+    weight: torch.Tensor,
+    *,
+    rows_per_chunk: int = 1024,
+    alignment: torch.Tensor | None = None,
+    channel_scale: torch.Tensor | None = None,
+    max_abs: torch.Tensor | None = None,
+    channel_importance: torch.Tensor | None = None,
+):
+    if type(rows_per_chunk) is not int or rows_per_chunk < 1:
+        raise ValueError("NVFP4 draft head conversion requires a positive chunk size")
+    # Swizzled scales pad rows to 128; a TP4 vocabulary shard holds 38,720.
+    if (
+        weight.ndim != 2
+        or not weight.numel()
+        or weight.dtype != torch.bfloat16
+        or weight.shape[1] % 128
+        or weight.shape[0] % 64
+        or not weight.is_contiguous()
+    ):
+        raise ValueError("NVFP4 draft head requires a contiguous BF16 head of 64-aligned rows and 128-aligned columns")
+    rows, columns = weight.shape
+    col_weights = _validate_channel_importance(channel_importance, columns, weight.device)
+    if max_abs is not None:
+        if not isinstance(max_abs, torch.Tensor) or max_abs.ndim != 0 or max_abs.device != weight.device:
+            raise ValueError("NVFP4 draft head max_abs must be a scalar tensor on the weight device")
+        max_abs = max_abs.float()
+        if not max_abs.isfinite() or max_abs.item() < 0:
+            raise ValueError("transformed NVFP4 draft head weights must be finite")
+    if alignment is None and channel_scale is None:
+        if max_abs is None:
+            max_abs = torch.zeros((), dtype=weight.dtype, device=weight.device)
+            for start in range(0, rows, rows_per_chunk):
+                max_abs = torch.maximum(max_abs, weight[start:start + rows_per_chunk].abs().amax())
+        return _quantize_nvfp4_tensors(
+            rows, columns, device=weight.device, rows_per_chunk=rows_per_chunk, max_abs=max_abs,
+            read_chunk=lambda start, end: weight[start:end].float(),
+            _col_weights=col_weights,
+        )
+    from .draft_wsp_realign import transform_weight_chunk, validate_weight_transform
+
+    alignment_t, scale = validate_weight_transform(
+        columns, device=weight.device, alignment=alignment, channel_scale=channel_scale,
+    )
+    if max_abs is None:
+        max_abs = torch.zeros((), dtype=torch.float32, device=weight.device)
+        for start in range(0, rows, rows_per_chunk):
+            transformed = transform_weight_chunk(
+                weight[start:start + rows_per_chunk], alignment_t=alignment_t, channel_scale=scale,
+            )
+            max_abs = torch.maximum(max_abs, transformed.abs().amax())
+        if not max_abs.isfinite():
+            raise ValueError("transformed NVFP4 draft head weights must be finite")
+    return _quantize_nvfp4_tensors(
+        rows, columns, device=weight.device, rows_per_chunk=rows_per_chunk, max_abs=max_abs,
+        read_chunk=lambda start, end: transform_weight_chunk(
+            weight[start:end], alignment_t=alignment_t, channel_scale=scale,
+        ),
+        _col_weights=col_weights,
+    )
 
 
 @torch.no_grad()
@@ -352,30 +434,33 @@ def nvfp4_draft_head(
     *,
     rows_per_chunk: int = 1024,
     channel_importance: torch.Tensor | None = None,
+    alignment: torch.Tensor | None = None,
+    channel_scale: torch.Tensor | None = None,
+    max_abs: torch.Tensor | None = None,
 ):
     """Quantize a BF16 [vocab, hidden] head or vocabulary shard to NVFP4 for draft proposals.
 
     E4M3 scales cover 16 values (selected per block to minimize weighted MSE) and one
     amax-derived FP32 gain covers the shard. A proposal distribution only has to be
     the q that generated it, so verification keeps the BF16 head and stays exact.
+    Optional export-time ``alignment`` and ``channel_scale`` transforms stream per
+    chunk without materializing a dense copy of the vocabulary head. Pass a
+    precomputed scalar ``max_abs`` when the caller already reduced transformed
+    per-channel maxima for this shard.
     """
-    if rows_per_chunk < 1:
-        raise ValueError("NVFP4 draft head conversion requires a positive chunk size")
-    if weight.ndim != 2:
-        raise ValueError("NVFP4 draft head requires a contiguous BF16 head of 64-aligned rows and 128-aligned columns")
-    rows, columns = weight.shape
-    # Swizzled scales pad rows to 128; a TP4 vocabulary shard holds 38,720.
-    if weight.dtype != torch.bfloat16 or columns % 128 or rows % 64 or not weight.is_contiguous():
-        raise ValueError("NVFP4 draft head requires a contiguous BF16 head of 64-aligned rows and 128-aligned columns")
-    col_weights = _validate_channel_importance(channel_importance, columns, weight.device)
-    max_abs = torch.zeros((), dtype=weight.dtype, device=weight.device)
-    for start in range(0, rows, rows_per_chunk):
-        max_abs = torch.maximum(max_abs, weight[start:start + rows_per_chunk].abs().amax())
-    return _quantize_nvfp4_blocks(
-        rows, columns, device=weight.device, rows_per_chunk=rows_per_chunk, max_abs=max_abs,
-        read_chunk=lambda start, end: weight[start:end].float(),
-        _col_weights=col_weights,
+    from b12x.gemm.blockscaled import pack_weight
+    from b12x.quantization import swizzle_block_scale
+
+    values, scales, gain = _nvfp4_draft_head_tensors(
+        weight,
+        rows_per_chunk=rows_per_chunk,
+        alignment=alignment,
+        channel_scale=channel_scale,
+        max_abs=max_abs,
+        channel_importance=channel_importance,
     )
+    return pack_weight(values, swizzle_block_scale(scales, allocate=persistent_empty), recipe="nvfp4",
+                       global_scale=gain, global_scale_kind="multiplier", allocate=persistent_empty)
 
 
 @torch.no_grad()
