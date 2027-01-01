@@ -100,6 +100,7 @@ def _encode_mean_pool_kernel(
     NormOut,
     CuSeqlens,
     Pooled,
+    TOKEN_CAP: tl.constexpr,
     HIDDEN: tl.constexpr,
     BLOCK: tl.constexpr,
 ):
@@ -107,8 +108,8 @@ def _encode_mean_pool_kernel(
     col_block = tl.program_id(1).to(tl.int64)
     cols = col_block * BLOCK + tl.arange(0, BLOCK)
     mask = cols < HIDDEN
-    start = tl.load(CuSeqlens + row).to(tl.int64)
-    end = tl.load(CuSeqlens + row + 1).to(tl.int64)
+    start = tl.minimum(tl.maximum(tl.load(CuSeqlens + row).to(tl.int64), 0), TOKEN_CAP)
+    end = tl.minimum(tl.maximum(tl.load(CuSeqlens + row + 1).to(tl.int64), start), TOKEN_CAP)
     length = end - start
     acc = tl.zeros((BLOCK,), dtype=tl.float32)
     for tok in range(start, end):
@@ -124,6 +125,7 @@ def _encode_mean_pool_op(
     cu_seqlens: torch.Tensor,
     pooled: torch.Tensor,
     batch_cap: int,
+    token_cap: int,
     hidden_size: int,
 ) -> None:
     block = 256
@@ -133,6 +135,7 @@ def _encode_mean_pool_op(
             norm_out,
             cu_seqlens,
             pooled,
+            TOKEN_CAP=token_cap,
             HIDDEN=hidden_size,
             BLOCK=block,
         )
@@ -144,6 +147,7 @@ def _encode_mean_pool_fake(
     cu_seqlens: torch.Tensor,
     pooled: torch.Tensor,
     batch_cap: int,
+    token_cap: int,
     hidden_size: int,
 ) -> None:
     pass
@@ -357,19 +361,19 @@ class PreparedNemotronTextEncoder:
 
         attn_op, layer_ops, final_norm = self._bucket_ops[(token_cap, batch_cap, seq_cap)]
 
-        # 1. Build cu_seqlens[0..batch_cap+1] from live_rows and query_lengths
+        # 1. Build bounded cu_seqlens[0..batch_cap+1] clamped to [0, seq_cap] / [0, token_cap]
         row_idx = torch.arange(batch_cap, device=self.device, dtype=torch.int32)
         active_row = row_idx < io.live_rows
-        lengths = torch.where(active_row, io.query_lengths[:batch_cap], 0)
+        lengths = torch.where(active_row, io.query_lengths[:batch_cap].clamp(0, seq_cap), 0)
         cu = self._cu_seqlens[: batch_cap + 1]
         cu[:1].zero_()
-        cu[1:].copy_(torch.cumsum(lengths, dim=0, dtype=torch.int32))
+        cu[1:].copy_(torch.cumsum(lengths, dim=0, dtype=torch.int32).clamp(0, token_cap))
         total_live = cu[batch_cap : batch_cap + 1]
 
-        # 2. Embed tokens & fuse projected vision features at [IMG] token positions
+        # 2. Embed tokens in-place & fuse projected vision features at [IMG] token positions
         tok_ids = io.token_ids[:token_cap].long().clamp(0, cfg.vocab_size - 1)
         hidden = self._hidden_buf[:token_cap]
-        hidden.copy_(F.embedding(tok_ids, w.embed_tokens))  # [token_cap, H] bf16
+        torch.index_select(w.embed_tokens, 0, tok_ids, out=hidden)  # [token_cap, H] bf16
 
         # Map each packed token index to its row index [0..batch_cap-1]
         tok_pos_global = torch.arange(token_cap, device=self.device, dtype=torch.int32)
@@ -441,7 +445,7 @@ class PreparedNemotronTextEncoder:
 
         # 6. Segmented FP32 mean pooling directly from BF16 norm_s (zero [token_cap, H] FP32 temporary)
         pooled = self._pooled_buf[:batch_cap]
-        torch.ops.flare.nemotron_encode_mean_pool(norm_s, cu, pooled, batch_cap, h)
+        torch.ops.flare.nemotron_encode_mean_pool(norm_s, cu, pooled, batch_cap, token_cap, h)
 
         out_buf = io.bucket_outputs[batch_cap]
         if cfg.mode == "embed":

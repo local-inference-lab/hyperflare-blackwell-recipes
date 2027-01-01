@@ -143,6 +143,9 @@ def _load_linear(reader: _ShardedSafetensors, prefix: str, device: torch.device)
             raise ValueError(
                 f"{prefix}: expected MXFP8 weight_scale dtype uint8 or float8_e8m0fnu, got {raw_s.dtype}"
             )
+        raw_s_u8 = raw_s.view(torch.uint8)
+        if bool((raw_s_u8 == 0xFF).any().item()):
+            raise ValueError(f"{prefix}: non-finite E8M0 (0xFF) MXFP8 weight_scale")
         stored_k = ((logical_k + 127) // 128) * 128
         values = persistent_zeros((n, stored_k), dtype=torch.float8_e4m3fn, device=device)
         values[:, :logical_k].copy_(raw_w.to(device=device, non_blocking=False))
@@ -313,20 +316,20 @@ def _load_weights_from_reader(
     norm = _load_bf16(reader, f"{lm}.norm.weight", device)
     score = None
     if cfg.mode == "rerank":
-        score_key = next(
-            (
-                k
-                for k in (
-                    "language_model.score.weight",
-                    f"{lm}.score.weight",
-                    "score.weight",
-                    "model.score.weight",
-                )
-                if reader.has(k)
-            ),
+        candidates = (
             f"{lm}.score.weight",
+            "language_model.score.weight",
+            "score.weight",
+            "model.score.weight",
         )
+        score_key = next((k for k in candidates if reader.has(k)), None)
+        if score_key is None:
+            raise ValueError(f"missing rerank score head weight; tried {candidates}")
         score = _load_bf16(reader, score_key, device)
+        if tuple(score.shape) != (cfg.num_labels, cfg.hidden_size):
+            raise ValueError(
+                f"expected rerank score weight shape {(cfg.num_labels, cfg.hidden_size)}, got {tuple(score.shape)}"
+            )
 
     return NemotronRetrievalWeights(
         vision=vision_weights,

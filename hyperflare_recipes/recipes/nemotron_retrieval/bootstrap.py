@@ -148,6 +148,11 @@ def prepare(
         raise ValueError(f"max_active must be positive, got {max_active}")
     buckets = tuple((p, min(b, max_active), s) for p, b, s in raw_buckets)
     vision_caps = tuple(config.vision_capacities)
+    max_patches_needed = cfg.vision.max_patches_per_side ** 2
+    if max_patches_needed > max(vision_caps):
+        raise ValueError(
+            f"vision_capacities max ({max(vision_caps)}) is smaller than checkpoint max patches ({max_patches_needed})"
+        )
     max_tokens = max(p for p, _, _ in buckets)
     max_batch = max(b for _, b, _ in buckets)
     out_dim = cfg.out_dim

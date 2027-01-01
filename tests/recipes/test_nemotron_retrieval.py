@@ -184,3 +184,86 @@ def test_catalog_resolution_and_config_matching(tmp_path: Path):
     shard.write_bytes(len(header2).to_bytes(8, "little") + header2 + b"\x00\x00")
     id2 = bootstrap._snapshot_identity(tmp_path)
     assert id1 != id2
+
+
+def test_declare_weights_and_load_linear_scale_validation():
+    import torch
+    from ignition.preparation.rebuild_manifest import declare_weights
+    from hyperflare_recipes.recipes.nemotron_retrieval import weights as nr_weights
+
+    # 1. Verify declare_weights works for both embed (score=None) and rerank weights.
+    dummy_t = torch.zeros((2, 2), dtype=torch.bfloat16)
+    v_weights = nr_weights.VisionWeights(
+        patch_conv=dummy_t,
+        ln_pre=dummy_t,
+        layers=(),
+        projector_norm=dummy_t,
+        patch_merger=dummy_t,
+        linear_1=dummy_t,
+        linear_2=dummy_t,
+    )
+    embed_w = nr_weights.NemotronRetrievalWeights(
+        vision=v_weights, embed_tokens=dummy_t, layers=(), norm=dummy_t, score=None
+    )
+    rerank_w = nr_weights.NemotronRetrievalWeights(
+        vision=v_weights, embed_tokens=dummy_t, layers=(), norm=dummy_t, score=dummy_t
+    )
+    assert declare_weights(embed_w, components=("vision", "embed_tokens", "norm", "score")) is not None
+    assert declare_weights(rerank_w, components=("vision", "embed_tokens", "norm", "score")) is not None
+
+    # 2. Verify _load_linear rejects invalid NVFP4 / MXFP8 scale dtypes, shapes, and non-finite values.
+    class _FakeReader:
+        def __init__(self, tensors: dict[str, torch.Tensor]) -> None:
+            self._t = tensors
+
+        def has(self, name: str) -> bool:
+            return name in self._t
+
+        def get(self, name: str) -> torch.Tensor:
+            return self._t[name]
+
+    cpu = torch.device("cpu")
+    # Wrong NVFP4 scale dtype
+    with pytest.raises(ValueError, match="float8_e4m3fn"):
+        nr_weights._load_linear(
+            _FakeReader({
+                "p.weight_packed": torch.zeros((4, 8), dtype=torch.uint8),
+                "p.weight_scale": torch.ones((4, 1), dtype=torch.bfloat16),
+                "p.weight_global_scale": torch.tensor(1.0),
+                "p.input_global_scale": torch.tensor(1.0),
+            }),
+            "p",
+            cpu,
+        )
+    # Zero NVFP4 global scale
+    with pytest.raises(ValueError, match="weight_global_scale"):
+        nr_weights._load_linear(
+            _FakeReader({
+                "p.weight_packed": torch.zeros((4, 8), dtype=torch.uint8),
+                "p.weight_scale": torch.ones((4, 1), dtype=torch.float8_e4m3fn),
+                "p.weight_global_scale": torch.tensor(0.0),
+                "p.input_global_scale": torch.tensor(1.0),
+            }),
+            "p",
+            cpu,
+        )
+    # Wrong MXFP8 scale dtype
+    with pytest.raises(ValueError, match="uint8 or float8_e8m0fnu"):
+        nr_weights._load_linear(
+            _FakeReader({
+                "p.weight": torch.zeros((4, 32), dtype=torch.float8_e4m3fn),
+                "p.weight_scale": torch.ones((4, 1), dtype=torch.float8_e4m3fn),
+            }),
+            "p",
+            cpu,
+        )
+    # Non-finite MXFP8 E8M0 (0xFF) scale
+    with pytest.raises(ValueError, match="0xFF"):
+        nr_weights._load_linear(
+            _FakeReader({
+                "p.weight": torch.zeros((4, 32), dtype=torch.float8_e4m3fn),
+                "p.weight_scale": torch.full((4, 1), 0xFF, dtype=torch.uint8),
+            }),
+            "p",
+            cpu,
+        )
