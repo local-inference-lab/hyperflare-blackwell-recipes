@@ -6,6 +6,7 @@
 
 from __future__ import annotations
 
+import contextlib
 from dataclasses import dataclass, field, replace
 import hashlib
 import json
@@ -50,8 +51,14 @@ from ignition.preparation.capture import capture_forwards
 from ignition.preparation.checkpoint import inspect_indexed_checkpoint
 from ignition.preparation.collectives import CollectivePreparation, create_roce_runtime
 from ignition.preparation.disposable import storage_ranges
+from ignition.preparation.compile_pool import worker_device_bytes_override
 from ignition.preparation.execution import GraphSignature
-from ignition.preparation.host_memory import release_unused
+from ignition.preparation.host_memory import (
+    integrated_headroom_bytes_override,
+    release_page_cache,
+    release_unused,
+    tuning_growth_bytes_override,
+)
 from ignition.preparation.model import PreparedModel
 from ignition.preparation.rank_group import minimum_across_ranks
 from ignition.preparation.rebuild_manifest import declare_weights
@@ -61,10 +68,49 @@ from ignition.progress import phase
 
 from .contract import prepare as prepare_contract
 from .decoder import PreparedDecoder, Scratch
+from .exl3 import ergoq2_shard_names
 from .frontend import prepare_frontend, runtime_assets
 from .pool import ContinuationPool, PAGE_TOKENS, continuation_layout, page_bytes
 from .recipe import ErgoParameters, RECIPE
 from .weights import ModelWeights
+
+
+_TIGHT_INTEGRATED_COMPILE_WORKER_DEVICE_BYTES = 256 << 20
+_TIGHT_INTEGRATED_HEADROOM_BYTES = 1 << 30
+
+
+def _is_tight_integrated_preparation(device, *, allocated_bytes: int, total_memory: int) -> bool:
+    """True on unified-memory GPUs whose resident weights consume >=75% of device memory."""
+    return bool(
+        torch.cuda.get_device_properties(device).is_integrated
+        and total_memory > 0
+        and allocated_bytes * 4 >= total_memory * 3
+    )
+
+
+def _roce_gather_bytes(
+    config,
+    *,
+    world_size: int,
+    drafting: bool,
+    vocabulary_rows: int,
+    local_vocab: int,
+    tokens: int,
+    slots: int,
+    draft_block: int,
+) -> int:
+    """Size RoCE gather buffers for target logits, prefill embeddings, and draft logits."""
+    local_draft_vocab = (
+        config.draft.draft_vocab_size // world_size
+        if drafting and config.draft.has_pruned_vocab
+        else local_vocab
+    )
+    # FP32 logits occupy 4 bytes per element (2x BF16 lanes); FP32 embeddings occupy 2x BF16 columns.
+    return max(
+        vocabulary_rows * local_vocab * 4,
+        min(tokens, 128) * (config.hidden // world_size) * 4,
+        slots * draft_block * local_draft_vocab * 2 if drafting else 0,
+    )
 
 
 def _default_parameters() -> ErgoParameters:
@@ -80,6 +126,7 @@ class PreparationConfig(BasePreparationConfig):
     minimum_pages: int = 8
     draft_checkpoint: str | None = None
     draft_is_embedded: bool = False
+    draft_allow_hub_fallback: bool | None = None
 
     @property
     def kv_cache_dtype(self) -> str:
@@ -160,6 +207,8 @@ class PreparationConfig(BasePreparationConfig):
             raise ValueError("snapshot budget must be positive and headroom nonnegative")
         if self.draft_checkpoint is not None and self.parameters.speculation is None:
             raise ValueError("draft_checkpoint requires enabled speculation")
+        if self.draft_allow_hub_fallback is not None and type(self.draft_allow_hub_fallback) is not bool:
+            raise TypeError("draft_allow_hub_fallback must be None or bool")
         if self.mtp_only and (
             not self.drafting
             or max(self.speculative_widths, default=1) <= 1
@@ -228,13 +277,23 @@ def prepare_rank(snapshot, config: PreparationConfig, *, rank=0, group=None, pro
         raise ValueError("Ergo --kv-cache-dtype nvfp4 requires SM120 or SM121 GPUs")
 
     with phase(progress, "Inspect checkpoint"):
-        manifest = inspect_indexed_checkpoint(snapshot)
+        shard_names = ergoq2_shard_names(snapshot)
+        manifest = (
+            inspect_indexed_checkpoint(snapshot)
+            if shard_names is None
+            else inspect_indexed_checkpoint(snapshot, shard_names=shard_names)
+        )
         headers = [s.header_sha256 for s in manifest.shards]
     draft_snapshot = None
     if config.drafting:
         from hyperflare_recipes.components.draft_snapshot import resolve_draft_snapshot
         from .dspark_config import DRAFT_DIRECTORY, DSPARK_ALLOW_PATTERNS, DSPARK_REPOSITORY, DSPARK_REVISION
 
+        allow_hub_fallback = (
+            config.draft_checkpoint is None
+            if config.draft_allow_hub_fallback is None
+            else config.draft_allow_hub_fallback
+        )
         draft_snapshot = resolve_draft_snapshot(
             config.draft_checkpoint,
             repository=DSPARK_REPOSITORY,
@@ -245,6 +304,7 @@ def prepare_rank(snapshot, config: PreparationConfig, *, rank=0, group=None, pro
             allow_sharded=True,
             local_subdir=snapshot / DRAFT_DIRECTORY,
             expect_local_subdir=config.draft_is_embedded,
+            allow_hub_fallback=allow_hub_fallback,
         ).resolve()
     weights = ModelWeights.load(
         manifest,
@@ -255,8 +315,11 @@ def prepare_rank(snapshot, config: PreparationConfig, *, rank=0, group=None, pro
         draft_snapshot=draft_snapshot,
         steering_sidecar=config.steering_sidecar,
     )
+    if torch.cuda.get_device_properties(device).is_integrated:
+        release_page_cache(manifest.shard_paths)
     del manifest
     release_unused()
+    torch.cuda.empty_cache()
 
     effective_context = min(config.context, weights.config.text["max_position_embeddings"])
     effective_context = (effective_context // PAGE_TOKENS) * PAGE_TOKENS
@@ -319,17 +382,21 @@ def prepare_rank(snapshot, config: PreparationConfig, *, rank=0, group=None, pro
         draft_block = weights.config.draft.block_size if config.drafting else 0
 
         if coordinator is not None and coordinator.spans_hosts:
-            # FP32 logits occupy 4 bytes per element (2x BF16 lanes); FP32 embeddings occupy 2x BF16 columns.
-            gather_bytes = max(
-                vocabulary_rows * local_vocab * 4,
-                min(tokens, 128) * (weights.config.hidden // shard.world_size) * 4,
-                slots * draft_block * local_vocab * 2 if config.drafting else 0,
+            gather_bytes = _roce_gather_bytes(
+                weights.config,
+                world_size=shard.world_size,
+                drafting=config.drafting,
+                vocabulary_rows=vocabulary_rows,
+                local_vocab=local_vocab,
+                tokens=tokens,
+                slots=slots,
+                draft_block=draft_block,
             )
             collective = prefill_collective = vocabulary_collective = embedding_collective = create_roce_runtime(
                 group,
                 device,
                 max_tokens=decode_reduce_tokens,
-                pipe_tokens=tokens,
+                pipe_tokens=min(tokens, 512),
                 hidden_size=routed_width,
                 gather_bytes=gather_bytes,
                 ring=config.roce_ring,
@@ -362,16 +429,31 @@ def prepare_rank(snapshot, config: PreparationConfig, *, rank=0, group=None, pro
                 context_collective = create_all_gather_runtime(
                     group, device, max_rows=min(tokens, 128), columns=weights.config.hidden, ipc=ipc
                 )
+                draft_vocab_cols = (
+                    weights.config.draft.draft_vocab_size
+                    if weights.config.draft.has_pruned_vocab
+                    else local_vocab * shard.world_size
+                )
                 draft_vocabulary_collective = create_all_gather_runtime(
                     group,
                     device,
                     max_rows=slots * draft_block,
-                    columns=local_vocab * shard.world_size,
+                    columns=draft_vocab_cols,
                     ipc=ipc,
                 )
 
         kv_dtype_label = "nvfp4_4o6k" if config.kv_cache_dtype == "nvfp4" else "float8_e4m3fn"
         identity = _checkpoint_identity(weights, headers, kv_dtype_label)
+        tight_integrated = _is_tight_integrated_preparation(
+            device,
+            allocated_bytes=weights.allocated_bytes,
+            total_memory=total_memory,
+        )
+        session_headroom_bytes = (
+            min(config.headroom_bytes, _TIGHT_INTEGRATED_HEADROOM_BYTES)
+            if tight_integrated
+            else config.headroom_bytes
+        )
         session = RecordedPreparationSession(
             compile_workers=config.compile_workers,
             autotune_effort=config.autotune_effort,
@@ -383,7 +465,7 @@ def prepare_rank(snapshot, config: PreparationConfig, *, rank=0, group=None, pro
             workload_schema="ergo",
             numerical_policy="default",
             coordinator=coordinator,
-            headroom_bytes=config.headroom_bytes,
+            headroom_bytes=session_headroom_bytes,
             benchmark_storage=core_storage,
         )
         session.__enter__()
@@ -604,8 +686,16 @@ def prepare_rank(snapshot, config: PreparationConfig, *, rank=0, group=None, pro
 
     if speculation is not None:
         speculation.release_examples()
+    release_unused()
+    torch.cuda.empty_cache()
+    tuning_headroom_scope = (
+        integrated_headroom_bytes_override(_TIGHT_INTEGRATED_HEADROOM_BYTES)
+        if tight_integrated
+        else contextlib.nullcontext()
+    )
+    tuning_scope = tuning_growth_bytes_override(0) if tight_integrated else contextlib.nullcontext()
     transient_tune = transient_storage_context(core_storage)
-    with phase(progress, "Prepare and tune kernels") as stage, transient_tune:
+    with phase(progress, "Prepare and tune kernels") as stage, transient_tune, tuning_headroom_scope, tuning_scope:
         tuning = session.tune(show_progress=progress is not None and rank == 0, console=stage.console)
     torch.cuda.synchronize(device)
     _tune_shared_expert_schedules(
@@ -614,6 +704,8 @@ def prepare_rank(snapshot, config: PreparationConfig, *, rank=0, group=None, pro
     )
     arena.release_preparation()
     examples.clear()
+    release_unused()
+    torch.cuda.empty_cache()
 
     stream = torch.cuda.Stream(device=device)
     graph_pool = torch.cuda.graph_pool_handle() if core_storage is None else core_storage.graph_pool.id
@@ -623,24 +715,35 @@ def prepare_rank(snapshot, config: PreparationConfig, *, rank=0, group=None, pro
 
     from hyperflare_recipes.components.pdl_compile import pdl_compile_options
 
-    graphs, compiled = capture_forwards(
-        forwards,
-        signatures,
-        session=session,
-        device=device,
-        stream=stream,
-        pool=graph_pool,
-        collective=collective,
-        coordinator=coordinator,
-        compile_decoder=config.compile_decoder,
-        progress=progress,
-        cache_root=config.kernel_cache,
-        retain_graphs=config.retain_graphs,
-        materialize=materialize,
-        warmup_storage=core_storage,
-        compile_options=pdl_compile_options(device),
-        compile_kinds=("prefill", "terminal_prefill", "scored_prefill", "decode", "resume", "speculative"),
+    compile_headroom_scope = (
+        integrated_headroom_bytes_override(_TIGHT_INTEGRATED_HEADROOM_BYTES)
+        if tight_integrated
+        else contextlib.nullcontext()
     )
+    compile_scope = (
+        worker_device_bytes_override(_TIGHT_INTEGRATED_COMPILE_WORKER_DEVICE_BYTES)
+        if tight_integrated
+        else contextlib.nullcontext()
+    )
+    with compile_headroom_scope, compile_scope:
+        graphs, compiled = capture_forwards(
+            forwards,
+            signatures,
+            session=session,
+            device=device,
+            stream=stream,
+            pool=graph_pool,
+            collective=collective,
+            coordinator=coordinator,
+            compile_decoder=config.compile_decoder,
+            progress=progress,
+            cache_root=config.kernel_cache,
+            retain_graphs=config.retain_graphs,
+            materialize=materialize,
+            warmup_storage=core_storage,
+            compile_options=pdl_compile_options(device),
+            compile_kinds=("prefill", "terminal_prefill", "scored_prefill", "decode", "resume", "speculative"),
+        )
     session.freeze()
     pool.clear_for_preparation()
     torch.cuda.synchronize(device)

@@ -74,6 +74,7 @@ def resolve_draft_snapshot(
     allow_sharded: bool = False,
     local_subdir: Path | str | None = None,
     expect_local_subdir: bool = False,
+    allow_hub_fallback: bool = True,
     repo_subdir: str | None = None,
 ) -> Path:
     """Return a readable local draft checkpoint directory on this rank.
@@ -119,6 +120,11 @@ def resolve_draft_snapshot(
         )
     if has_draft_checkpoint_files(local, allow_sharded=allow_sharded):
         return local
+    if not allow_hub_fallback:
+        raise FileNotFoundError(
+            f"peer rank {rank} requires an explicit local draft checkpoint at {local}; "
+            "refusing to fall back to the Hugging Face Hub snapshot"
+        )
     from huggingface_hub import snapshot_download
 
     resolved_cache = cache_dir if cache_dir is not None else os.environ.get("HF_HUB_CACHE")

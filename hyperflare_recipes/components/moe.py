@@ -153,12 +153,34 @@ def record_routed_expert_tensors(experts) -> None:
             "micro_w13_global_scale", "micro_w2_global_scale", "gate_suh", "up_suh",
             "intermediate_rotations", "intermediate_sign_table",
             "intermediate_sign_patterns", "down_svh", "fc1_trellis_pair_modes",
-            "fc2_trellis_pair_modes",
+            "fc2_trellis_pair_modes", "global_to_combined", "descriptor_map",
         ):
             tensor = getattr(representation.value, field, None)
             if tensor is not None and not tensor.is_meta:
                 record_numeric_tensor(tensor)
-        if getattr(representation.value, "trellis", None) is not None:
+        trellis_state = getattr(representation.value, "trellis", None)
+        if trellis_state is not None:
+            for field in (
+                "gate_suh", "up_suh", "intermediate_rotations", "intermediate_sign_table",
+                "intermediate_sign_patterns", "down_svh", "fc1_pair_modes", "fc2_pair_modes",
+            ):
+                tensor = getattr(trellis_state, field, None)
+                if tensor is not None and not tensor.is_meta:
+                    record_numeric_tensor(tensor)
+        rotations = getattr(representation.value, "rotations", None)
+        if rotations is not None:
+            for field in ("intermediate", "gate_suh", "up_suh", "down_svh"):
+                tensor = getattr(rotations, field, None)
+                if tensor is not None and not tensor.is_meta:
+                    record_numeric_tensor(tensor)
+        tiers = getattr(representation.value, "tiers", None)
+        if isinstance(tiers, (tuple, list)):
+            for tier in tiers:
+                for field in ("w13_global_scale", "w2_global_scale"):
+                    tensor = getattr(tier, field, None)
+                    if tensor is not None and not tensor.is_meta:
+                        record_numeric_tensor(tensor)
+        if trellis_state is not None or tiers is not None:
             from b12x.quantization import (
                 lut_e4m3_direct_table_resident,
                 lut_e4m3_value_table_resident,

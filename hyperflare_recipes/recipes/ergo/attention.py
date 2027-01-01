@@ -13,8 +13,7 @@ import triton
 import triton.language as tl
 from triton.language.extra.cuda import libdevice
 
-from hyperflare_recipes.components.collectives import PreparedChunkedAllReduce
-from hyperflare_recipes.components.linear import UnquantizedProjection
+from hyperflare_recipes.components.linear import prepare_projection
 from hyperflare_recipes.components.paged_attention import PreparedPagedAttention, PreparedPagedKVWriter
 from hyperflare_recipes.components.window_attention import commit_window, stage_windows
 from ignition.preparation.examples import declaration_tensor
@@ -22,6 +21,7 @@ from ignition.preparation.persistent import persistent_copy, persistent_empty
 from ignition.preparation.tensor_metadata import record_numeric_tensor
 from ignition.preparation.triton import launch_triton, prepare_triton
 
+from .moe import prepare_ring_or_chunked_all_reduce
 from .pool import KV_DTYPE, PAGE_TOKENS
 
 
@@ -237,8 +237,8 @@ class PreparedAttention(torch.nn.Module):
         partial_ex = example("partial", (tokens, config.hidden))
         reduced_ex = example("reduced", (tokens, config.hidden))
 
-        self.qkv_proj = UnquantizedProjection(
-            source, weights.wqkv, qkv_ex, session=session, name=name + ".wqkv"
+        self.qkv_proj = prepare_projection(
+            source, weights.wqkv, qkv_ex, session=session, name=name + ".wqkv", workspace=workspace
         ).functional(session=session)
         self.qk_norm_rope = PreparedQKNormRoPE(
             qkv_ex,
@@ -253,21 +253,25 @@ class PreparedAttention(torch.nn.Module):
             global_attention_scale=geometry.global_attention_scale,
             examples=examples,
         )
-        self.o_proj = UnquantizedProjection(
+        self.o_proj = prepare_projection(
             attended_ex.view(tokens, self.heads * self.dim),
             weights.wo,
             partial_ex,
             session=session,
             name=name + ".wo",
+            workspace=workspace,
         ).functional(session=session)
-        self.reduce = PreparedChunkedAllReduce(
+        self.reduce = prepare_ring_or_chunked_all_reduce(
             partial_ex,
             reduced_ex,
+            shard=shard,
             runtime=runtime,
             coordinator=coordinator,
             session=session,
             name=name + ".reduce",
-        ).functional(session=session)
+            examples=examples,
+            role="ergo.attn.reduce",
+        )
 
         self.key_cache = pool.cache(layer, "key")
         self.value_cache = pool.cache(layer, "value")

@@ -11,7 +11,11 @@ import math
 
 import torch
 
-from hyperflare_recipes.components.collectives import PreparedChunkedAllReduce
+from hyperflare_recipes.components.collectives import (
+    PreparedChunkedAllReduce,
+    PreparedGatherShards,
+    PreparedReduceScatter,
+)
 from hyperflare_recipes.components.expert_overlap import (
     SHARED_EXPERT_SCHEDULE_SERIAL,
     ConcurrentSharedExpert,
@@ -32,6 +36,53 @@ from hyperflare_recipes.components.mlp import PreparedUngatedMLP
 from hyperflare_recipes.components.moe import PreparedRoutedExperts, PreparedRouter, RouterScratch
 from hyperflare_recipes.components.route_finalizer import PreparedPerExpertRouteFinalizer
 from ignition.preparation.examples import declaration_tensor
+from ignition.preparation.persistent import persistent_copy
+from ignition.preparation.tensor_metadata import record_numeric_tensor
+
+
+class _RingAllReduce(torch.nn.Module):
+    """Rank-invariant ReduceScatter followed by GatherShards for large prefill reductions."""
+
+    def __init__(self, reduce_scatter, gather):
+        super().__init__()
+        self.reduce_scatter = reduce_scatter
+        self.gather = gather
+
+    def forward(self, source: torch.Tensor) -> torch.Tensor:
+        return self.gather(self.reduce_scatter(source))
+
+
+def prepare_ring_or_chunked_all_reduce(
+    source: torch.Tensor,
+    output: torch.Tensor,
+    *,
+    shard,
+    runtime,
+    coordinator,
+    session,
+    name: str,
+    examples,
+    role: str,
+):
+    """Use closed-ring RS+AG for >=512-row prefill reductions when supported, else chunked AllReduce."""
+    if shard.world_size > 1 and source.shape[0] >= 512 and source.shape[0] % shard.world_size == 0:
+        local_rows = source.shape[0] // shard.world_size
+        local_ex = declaration_tensor(
+            examples, role + ".rs_local", (local_rows, source.shape[1]), source.dtype, source.device
+        )
+        if PreparedReduceScatter.fits(runtime, source, local_ex) and PreparedGatherShards.fits(
+            runtime, local_ex, output
+        ):
+            rs = PreparedReduceScatter(
+                source, local_ex, runtime=runtime, coordinator=coordinator, session=session, name=name + ".rs"
+            ).functional(session=session)
+            ag = PreparedGatherShards(
+                local_ex, output, runtime=runtime, coordinator=coordinator, session=session, name=name + ".ag"
+            ).functional(session=session)
+            return _RingAllReduce(rs, ag)
+    return PreparedChunkedAllReduce(
+        source, output, runtime=runtime, coordinator=coordinator, session=session, name=name
+    ).functional(session=session)
 
 
 class PreparedDenseMLP(torch.nn.Module):
@@ -76,22 +127,33 @@ class PreparedDenseMLP(torch.nn.Module):
             name=name + ".mlp",
             workspace=workspace,
         ).functional(session=session)
-        self.reduce = PreparedChunkedAllReduce(
+        self.reduce = prepare_ring_or_chunked_all_reduce(
             partial_ex,
             reduced_ex,
+            shard=shard,
             runtime=runtime,
             coordinator=coordinator,
             session=session,
             name=name + ".reduce",
-        ).functional(session=session)
+            examples=examples,
+            role="ergo.dense.reduce",
+        )
 
     def forward(self, hidden: torch.Tensor) -> torch.Tensor:
         return self.reduce(self.mlp(hidden))
 
 
-# Bound per-call MoE token rows during large prefill so b12x's FP32 raw-route workspace
-# and [T, top_k, hidden] route buffers stay small instead of scaling with full prefill_chunk_size.
-MOE_MAX_CHUNK_TOKENS = 512
+# Run routed MoE GEMMs over 4096-token chunks so expert weights stream once per 4096-token prefill,
+# while keeping RoCE route collectives bounded to 512-token (64 MiB) slices.
+MOE_EXPERT_CHUNK_TOKENS = 4096
+MOE_REDUCE_CHUNK_TOKENS = 512
+
+
+def _moe_chunk_sizes(tokens: int) -> tuple[int, int]:
+    """Return (expert_chunk, reduce_chunk) caps, supporting a masked final partial chunk."""
+    expert_chunk = min(tokens, MOE_EXPERT_CHUNK_TOKENS)
+    reduce_chunk = min(expert_chunk, MOE_REDUCE_CHUNK_TOKENS)
+    return expert_chunk, reduce_chunk
 
 
 class _ErgoScheduleForward:
@@ -250,8 +312,8 @@ class PreparedMoE(torch.nn.Module):
     ):
         super().__init__()
         tokens, device = source.shape[0], source.device
-        chunk = tokens if tokens <= MOE_MAX_CHUNK_TOKENS else math.gcd(tokens, MOE_MAX_CHUNK_TOKENS)
-        chunk_source = source if chunk == tokens else source[:chunk]
+        expert_chunk, reduce_chunk = _moe_chunk_sizes(tokens)
+        chunk_source = source if expert_chunk == tokens else source[:expert_chunk]
         hidden = config.hidden
         top_k = config.top_k
         num_experts = config.num_experts
@@ -268,11 +330,9 @@ class PreparedMoE(torch.nn.Module):
         def example(role, shape, dtype=torch.bfloat16):
             return declaration_tensor(examples, "ergo.moe." + role, shape, dtype, device)
 
-        router_logits_ex = example("router_logits", (chunk, num_experts), torch.float32)
-        routes_scratch = RouterScratch.allocate(chunk, device, experts=num_experts, top_k=top_k)
-        raw_routes_ex = example("raw_routes", (chunk, top_k, hidden))
-        reduced_routes_ex = example("reduced_routes", (chunk, top_k, hidden))
-        routed_out_ex = example("routed_out", (chunk, hidden))
+        router_logits_ex = example("router_logits", (expert_chunk, num_experts), torch.float32)
+        routes_scratch = RouterScratch.allocate(expert_chunk, device, experts=num_experts, top_k=top_k)
+        raw_routes_ex = example("raw_routes", (expert_chunk, top_k, hidden))
 
         self.router_proj = UnquantizedProjection(
             chunk_source,
@@ -305,24 +365,68 @@ class PreparedMoE(torch.nn.Module):
         ).functional(session=session)
 
         route_width = top_k * hidden
-        self.route_reduce = PreparedChunkedAllReduce(
-            raw_routes_ex.view(chunk, route_width),
-            reduced_routes_ex.view(chunk, route_width),
-            runtime=route_runtime,
-            coordinator=coordinator,
-            session=session,
-            name=name + ".route_reduce",
-        ).functional(session=session)
-        self.finalize = PreparedPerExpertRouteFinalizer(
-            reduced_routes_ex,
-            weights.expert_output_norm,
-            routes_scratch.weights,
-            routes_scratch.ids,
-            metadata.live_counts[:1],
-            routed_out_ex,
-            eps=config.eps,
-            num_experts=num_experts,
-        ).functional()
+        raw_reduce_2d = raw_routes_ex[:reduce_chunk].view(reduce_chunk, route_width)
+        routed_slice_ex = example("routed_out", (reduce_chunk, hidden))
+        use_rs = False
+        if shard.world_size > 1 and reduce_chunk >= 64 and reduce_chunk % shard.world_size == 0:
+            local_reduce_chunk = reduce_chunk // shard.world_size
+            reduced_local_ex = example("reduced_routes_local", (local_reduce_chunk, top_k, hidden))
+            routed_local_ex = example("routed_out_local", (local_reduce_chunk, hidden))
+            use_rs = PreparedReduceScatter.fits(
+                route_runtime, raw_reduce_2d, reduced_local_ex.view(local_reduce_chunk, route_width)
+            ) and PreparedGatherShards.fits(route_runtime, routed_local_ex, routed_slice_ex)
+        self.use_reduce_scatter = use_rs
+        if use_rs:
+            self.route_reduce_scatter = PreparedReduceScatter(
+                raw_reduce_2d,
+                reduced_local_ex.view(local_reduce_chunk, route_width),
+                runtime=route_runtime,
+                coordinator=coordinator,
+                session=session,
+                name=name + ".route_rs",
+            ).functional(session=session)
+            self.route_reduce = None
+            self.finalize = PreparedPerExpertRouteFinalizer(
+                reduced_local_ex,
+                weights.expert_output_norm,
+                routes_scratch.weights[:local_reduce_chunk],
+                routes_scratch.ids[:local_reduce_chunk],
+                metadata.live_counts[:1],
+                routed_local_ex,
+                eps=config.eps,
+                num_experts=num_experts,
+            ).functional()
+            self.route_gather = PreparedGatherShards(
+                routed_local_ex,
+                routed_slice_ex,
+                runtime=route_runtime,
+                coordinator=coordinator,
+                session=session,
+                name=name + ".route_ag",
+            ).functional(session=session)
+        else:
+            local_reduce_chunk = reduce_chunk
+            reduced_routes_ex = example("reduced_routes", (reduce_chunk, top_k, hidden))
+            self.route_reduce_scatter = None
+            self.route_gather = None
+            self.route_reduce = PreparedChunkedAllReduce(
+                raw_reduce_2d,
+                reduced_routes_ex.view(reduce_chunk, route_width),
+                runtime=route_runtime,
+                coordinator=coordinator,
+                session=session,
+                name=name + ".route_reduce",
+            ).functional(session=session)
+            self.finalize = PreparedPerExpertRouteFinalizer(
+                reduced_routes_ex,
+                weights.expert_output_norm,
+                routes_scratch.weights[:reduce_chunk],
+                routes_scratch.ids[:reduce_chunk],
+                metadata.live_counts[:1],
+                routed_slice_ex,
+                eps=config.eps,
+                num_experts=num_experts,
+            ).functional()
 
         shared_up_ex = example("shared_up", (tokens, local_shared))
         shared_act_ex = example("shared_act", (tokens, local_shared))
@@ -340,8 +444,17 @@ class PreparedMoE(torch.nn.Module):
             name=name + ".shared",
             workspace=workspace,
         )
+        from hyperflare_recipes.components.weights import TrellisLinearWeight
+
         # Larger batches keep the GPU busy without reserving parallel scratch.
-        if overlap and tokens <= 256:
+        # EXL3 trellis shared experts run sequentially to avoid duplicating cooperative SM/scratch usage.
+        can_overlap = (
+            overlap
+            and tokens <= 256
+            and not isinstance(weights.shared_up, TrellisLinearWeight)
+            and not isinstance(weights.shared_down, TrellisLinearWeight)
+        )
+        if can_overlap:
             self._overlap_owner = ConcurrentSharedExpert(
                 shared_mlp,
                 parallel_plans=(self.router_proj.plan, self.experts.plan),
@@ -385,17 +498,38 @@ class PreparedMoE(torch.nn.Module):
                     plan_signature=self._schedule_plan_digest,
                 )
 
-        self.shared_reduce = PreparedChunkedAllReduce(
+        self.shared_reduce = prepare_ring_or_chunked_all_reduce(
             shared_partial_ex,
             shared_reduced_ex,
+            shard=shard,
             runtime=runtime,
             coordinator=coordinator,
             session=session,
             name=name + ".shared_reduce",
-        ).functional(session=session)
+            examples=examples,
+            role="ergo.moe.shared_reduce",
+        )
 
         self.tokens = tokens
-        self.chunk = chunk
+        self.expert_chunk = expert_chunk
+        self.reduce_chunk = reduce_chunk
+        self.local_reduce_chunk = local_reduce_chunk
+        if use_rs:
+            row_start = shard.rank * local_reduce_chunk
+            # Store rank-local row offsets as persistent tensors so torch.compile guards do not
+            # specialize on Python ``shard.rank`` across TP ranks.
+            self.local_row_offset = persistent_copy(
+                torch.tensor([row_start], dtype=torch.int32, device=device)
+            )
+            self.local_row_indices = persistent_copy(
+                torch.arange(row_start, row_start + local_reduce_chunk, dtype=torch.int64, device=device)
+            )
+            record_numeric_tensor(self.local_row_offset)
+            record_numeric_tensor(self.local_row_indices)
+        else:
+            self.local_row_offset = None
+            self.local_row_indices = None
+        self.chunk = expert_chunk
         self.top_k = top_k
         self.hidden = hidden
 
@@ -522,31 +656,125 @@ class PreparedMoE(torch.nn.Module):
         )
         return partial_routes, shared_partial
 
-    def _forward_routed_chunk(self, hidden: torch.Tensor, live_count: torch.Tensor) -> torch.Tensor:
+    def _reduce_and_finalize(
+        self,
+        partial_routes: torch.Tensor,
+        routes_weights: torch.Tensor,
+        routes_ids: torch.Tensor,
+        chunk_live: torch.Tensor,
+        routed: torch.Tensor | None = None,
+    ) -> torch.Tensor:
+        route_width = self.top_k * self.hidden
+        if routed is not None and (
+            tuple(routed.shape) != (self.expert_chunk, self.hidden)
+            or routed.dtype != partial_routes.dtype
+            or routed.device != partial_routes.device
+            or not routed.is_contiguous()
+        ):
+            raise ValueError("routed MoE output must match the declared contiguous expert-chunk buffer")
+        if self.reduce_chunk == self.expert_chunk:
+            r_partial = partial_routes.view(self.reduce_chunk, route_width)
+            if self.use_reduce_scatter:
+                reduced_local = self.route_reduce_scatter(r_partial).view(
+                    self.local_reduce_chunk, self.top_k, self.hidden
+                )
+                l_live = (chunk_live - self.local_row_offset).clamp(0, self.local_reduce_chunk).to(chunk_live.dtype)
+                routed_local = self.finalize.run(
+                    reduced_local,
+                    routes_weights.index_select(0, self.local_row_indices),
+                    routes_ids.index_select(0, self.local_row_indices),
+                    l_live,
+                )
+                return self.route_gather(routed_local, output=routed)
+            reduced = self.route_reduce(r_partial).view(self.reduce_chunk, self.top_k, self.hidden)
+            return self.finalize.run(reduced, routes_weights, routes_ids, chunk_live, output=routed)
+        if routed is None:
+            routed = torch.empty(
+                (self.expert_chunk, self.hidden),
+                dtype=partial_routes.dtype,
+                device=partial_routes.device,
+            )
+        for r_start in range(0, self.expert_chunk, self.reduce_chunk):
+            r_len = min(self.reduce_chunk, self.expert_chunk - r_start)
+            r_end = r_start + r_len
+            if r_len == self.reduce_chunk:
+                r_partial = partial_routes[r_start:r_end].contiguous().view(self.reduce_chunk, route_width)
+                r_weights = routes_weights[r_start:r_end]
+                r_ids = routes_ids[r_start:r_end]
+                r_out = routed[r_start:r_end]
+            else:
+                pad = self.reduce_chunk - r_len
+                r_partial = torch.nn.functional.pad(
+                    partial_routes[r_start:r_end].contiguous(), (0, 0, 0, 0, 0, pad)
+                ).view(self.reduce_chunk, route_width)
+                r_weights = torch.nn.functional.pad(routes_weights[r_start:r_end], (0, 0, 0, pad))
+                r_ids = torch.nn.functional.pad(routes_ids[r_start:r_end], (0, 0, 0, pad))
+                r_out = torch.empty((self.reduce_chunk, self.hidden), dtype=routed.dtype, device=routed.device)
+            if self.use_reduce_scatter:
+                reduced_local = self.route_reduce_scatter(r_partial).view(
+                    self.local_reduce_chunk, self.top_k, self.hidden
+                )
+                l_live = (
+                    (chunk_live - (self.local_row_offset + r_start))
+                    .clamp(0, self.local_reduce_chunk)
+                    .to(chunk_live.dtype)
+                )
+                routed_local = self.finalize.run(
+                    reduced_local,
+                    r_weights.index_select(0, self.local_row_indices),
+                    r_ids.index_select(0, self.local_row_indices),
+                    l_live,
+                )
+                self.route_gather(routed_local, output=r_out)
+            else:
+                reduced = self.route_reduce(r_partial).view(self.reduce_chunk, self.top_k, self.hidden)
+                r_live = (chunk_live - r_start).clamp(0, r_len).to(chunk_live.dtype)
+                self.finalize.run(
+                    reduced,
+                    r_weights,
+                    r_ids,
+                    r_live,
+                    output=r_out,
+                )
+            if r_len < self.reduce_chunk:
+                routed[r_start:r_end].copy_(r_out[:r_len])
+        return routed
+
+    def _forward_routed_chunk(
+        self, hidden: torch.Tensor, live_count: torch.Tensor, routed: torch.Tensor
+    ) -> torch.Tensor:
         router_logits = self.router_proj(hidden)
         routes = self.router(router_logits, num_valid_tokens=live_count)
         partial_routes = self.experts(hidden, routes.ids, routes.weights)
-        reduced_routes = self.route_reduce(partial_routes.view(self.chunk, self.top_k * self.hidden)).view(
-            self.chunk, self.top_k, self.hidden
-        )
-        return self.finalize.run(reduced_routes, routes.weights, routes.ids, live_count)
+        return self._reduce_and_finalize(partial_routes, routes.weights, routes.ids, live_count, routed)
 
     def forward(self, hidden: torch.Tensor, metadata) -> tuple[torch.Tensor, torch.Tensor]:
         live = metadata.live_counts[:1]
-        if self.chunk == self.tokens:
+        if self.expert_chunk == self.tokens:
             routes, partial_routes, shared_partial = self._run_local(
                 hidden, overlap=self.concurrent_shared, launch_order=None, live=live
             )
-            reduced_routes = self.route_reduce(partial_routes.view(self.chunk, self.top_k * self.hidden)).view(
-                self.chunk, self.top_k, self.hidden
-            )
-            routed = self.finalize.run(reduced_routes, routes.weights, routes.ids, live)
+            routed = self._reduce_and_finalize(partial_routes, routes.weights, routes.ids, live, None)
             shared = self.shared_reduce(shared_partial)
             return routed, shared
-        routed_parts = []
-        for start in range(0, self.tokens, self.chunk):
-            slice_live = (live - start).clamp(0, self.chunk).to(live.dtype)
-            routed_parts.append(self._forward_routed_chunk(hidden[start : start + self.chunk], slice_live))
-        routed = torch.cat(routed_parts, dim=0)
+        routed = torch.empty((self.tokens, self.hidden), dtype=hidden.dtype, device=hidden.device)
+        for start in range(0, self.tokens, self.expert_chunk):
+            chunk_len = min(self.expert_chunk, self.tokens - start)
+            slice_live = (live - start).clamp(0, chunk_len).to(live.dtype)
+            if chunk_len == self.expert_chunk:
+                self._forward_routed_chunk(
+                    hidden[start : start + chunk_len],
+                    slice_live,
+                    routed[start : start + chunk_len],
+                )
+            else:
+                padded_hidden = torch.nn.functional.pad(
+                    hidden[start : start + chunk_len], (0, 0, 0, self.expert_chunk - chunk_len)
+                )
+                padded_out = torch.empty(
+                    (self.expert_chunk, self.hidden), dtype=hidden.dtype, device=hidden.device
+                )
+                self._forward_routed_chunk(padded_hidden, slice_live, padded_out)
+                routed[start : start + chunk_len].copy_(padded_out[:chunk_len])
         shared = self.shared_reduce(self.shared_mlp(hidden))
         return routed, shared
