@@ -942,6 +942,7 @@ class DeepSeek41TP3Policy:
         multi_tp: bool = False,
         lcm_shards: int | None = None,
         trellismx: bool = False,
+        is_fitq2: bool = False,
         is_exl3: bool = False,
         dcp: bool = False,
         dcp_degree: int | None = None,
@@ -990,6 +991,7 @@ class DeepSeek41TP3Policy:
             and not is_roce
             and not tiered_offload
             and not trellismx
+            and not is_fitq2
         )
         # Keep TP=3 host-offload + zero-rep-attention strictly for standalone MXFP4 TP=3 resident
         # so unified shared-extent multi-TP exports never diverge in target weight layout.
@@ -1001,6 +1003,7 @@ class DeepSeek41TP3Policy:
             and not is_sm103
             and not tiered_offload
             and not trellismx
+            and not is_fitq2
             and world in (3, 4)
         )
         is_roce_sm121_trellismx = bool(
@@ -1011,6 +1014,15 @@ class DeepSeek41TP3Policy:
             and trellismx
             and world == 2
         )
+        is_roce_sm121_fitq2 = bool(
+            is_roce
+            and is_sm121
+            and not is_sm103
+            and not tiered_offload
+            and is_fitq2
+            and world == 2
+        )
+        is_roce_sm121_tight_tp2 = is_roce_sm121_trellismx or is_roce_sm121_fitq2
         is_trellismx_pcie = not is_sm103 and not is_roce and bool(trellismx)
         is_trellismx_resident = is_trellismx_pcie and not tiered_offload
         is_trellismx_offload = is_trellismx_pcie and bool(tiered_offload)
@@ -1310,11 +1322,11 @@ class DeepSeek41TP3Policy:
                 dcp_degree=dcp_degree,
             )
 
-        if is_roce_sm121_resident or is_roce_sm121_trellismx:
+        if is_roce_sm121_resident or is_roce_sm121_tight_tp2:
             use_dspark_markov = bool(dspark and not is_dfly2)
             use_vp = bool(vocabulary_parallel_sampling)
             tight_roce_export = bool(
-                (is_roce_sm121_resident and world == 3) or is_roce_sm121_trellismx
+                (is_roce_sm121_resident and world == 3) or is_roce_sm121_tight_tp2
             )
             memory = MemoryPlacementPolicy(
                 embed_host=False,
@@ -1367,8 +1379,8 @@ class DeepSeek41TP3Policy:
                 index_side_prefill=True,
                 prefill_shared_overlap=True,
                 prefill_shared_preinit_scatter=True,
-                prefill_strided_ffn_a=not is_roce_sm121_trellismx,
-                async_csf_decode=not is_roce_sm121_trellismx,
+                prefill_strided_ffn_a=not is_roce_sm121_tight_tp2,
+                async_csf_decode=not is_roce_sm121_tight_tp2,
                 wo_micro_chunk=True,
                 roce_asym_half_attn=bool(row_shard_prefill and row_shard_attention),
                 packed_prefill_candidates=roce_packed_candidates,

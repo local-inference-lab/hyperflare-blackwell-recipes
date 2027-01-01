@@ -739,8 +739,14 @@ class PreparationConfig(BasePreparationConfig):
     lcm_shards: int | None = None
     trellismx_sidecar_sha256: str | None = None
     trellismx_source: object | None = None
+    fitq2_sidecar_sha256: str | None = None
+    fitq2_source: object | None = None
     is_exl3: bool = False
     policy: DeepSeek41TP3Policy | None = None
+
+    @property
+    def fitq2_a16_decode(self) -> bool:
+        return bool(getattr(self.parameters, "fitq2_a16_decode", False))
 
     @property
     def native_dense_activations(self) -> bool:
@@ -991,11 +997,19 @@ class PreparationConfig(BasePreparationConfig):
                 raise ValueError("DeepSeek V4.1 EXL3 checkpoints do not support SM103 preparation")
             if self.trellismx_source is not None or self.trellismx_sidecar_sha256 is not None:
                 raise ValueError("DeepSeek V4.1 EXL3 checkpoints do not support TrellisMX sidecars")
+        if self.fitq2_source is not None or self.fitq2_sidecar_sha256 is not None:
+            if self.tiered_moe_offload.uses_shared_extents:
+                raise ValueError(
+                    "DeepSeek V4.1 FITQ 2.0 sidecars do not support tiered MoE offload or --offload-extents-dir"
+                )
+            if self.sm103 is not None:
+                raise ValueError("DeepSeek V4.1 FITQ 2.0 sidecars do not support SM103 preparation")
         has_trellismx = self.trellismx_sidecar_sha256 is not None or self.trellismx_source is not None
+        has_fitq2 = self.fitq2_sidecar_sha256 is not None or self.fitq2_source is not None
         worlds = (
             (1,) if self.sm103 is not None
             else (
-                (1, 2, 3, 6) if self.is_exl3
+                (1, 2, 3, 6) if (self.is_exl3 or has_fitq2)
                 else (
                     (1, 2, 3, 4, 6) if self.tiered_moe_offload.enabled
                     else ((2, 3, 4, 6) if has_trellismx else (3, 4, 6))
@@ -1141,6 +1155,7 @@ class PreparationConfig(BasePreparationConfig):
                 multi_tp=bool(self.lcm_shards is not None and int(self.lcm_shards) != len(self.devices)),
                 lcm_shards=self.lcm_shards,
                 trellismx=has_trellismx,
+                is_fitq2=has_fitq2,
                 is_exl3=self.is_exl3,
                 dcp=self.dcp,
                 dcp_degree=self.dcp_degree if self.dcp else None,
@@ -2893,6 +2908,7 @@ def _resolve_resident_canonical_offload_params(
     lcm_shards: int | None,
     lcm_atom_dir: Path | None,
     tmx_source: object | None,
+    fitq2_source: object | None = None,
     device_capability: tuple[int, int] | Callable[[], tuple[int, int]] | None,
     is_exl3: bool = False,
     tuning_replica: object | None = None,
@@ -2910,6 +2926,7 @@ def _resolve_resident_canonical_offload_params(
         or offload_params.extents_dir is not None
         or is_exl3
         or tmx_source is not None
+        or fitq2_source is not None
         or lcm_shards is None
         or int(lcm_shards) <= 1
         or lcm_atom_dir is None
@@ -3140,12 +3157,12 @@ _TIGHT_INTEGRATED_COMPILE_WORKER_DEVICE_BYTES = 256 << 20
 
 
 def _is_tight_integrated_preparation(
-    device, *, is_exl3: bool, world_size: int, is_trellismx: bool = False
+    device, *, is_exl3: bool, world_size: int, is_trellismx: bool = False, is_fitq2: bool = False
 ) -> bool:
     """True on unified-memory GPUs whose resident DeepSeek V4.1 shards need tight preparation budgets."""
     return bool(
         torch.cuda.get_device_properties(device).is_integrated
-        and (is_exl3 or (is_trellismx and world_size == 2) or world_size == 3)
+        and (is_exl3 or ((is_trellismx or is_fitq2) and world_size == 2) or world_size == 3)
     )
 
 
@@ -3155,10 +3172,10 @@ def _is_resident_trellismx(tmx_source, tiered_moe_offload) -> bool:
 
 
 def _declaration_scratch_pools(core_storage, *, world_size, total_memory, spans_hosts,
-                               offload_params, is_exl3, tmx_source, vision):
+                               offload_params, is_exl3, tmx_source, vision, fitq2_source=None):
     """Defer disposable scratch only for standalone, memory-constrained resident TP3."""
     if (world_size != 3 or total_memory > (100 << 30) or spans_hosts
-            or offload_params.uses_shared_extents or is_exl3 or tmx_source is not None):
+            or offload_params.uses_shared_extents or is_exl3 or tmx_source is not None or fitq2_source is not None):
         return (), None
     decoder_scratch_pools = (core_storage.scratch_pool(), core_storage.scratch_pool())
     vision_scratch_pool = core_storage.scratch_pool() if vision else None
@@ -3197,11 +3214,12 @@ def _tuning_growth_scope(
     is_exl3: bool,
     world_size: int,
     is_trellismx: bool = False,
+    is_fitq2: bool = False,
     tight_tp3_resident=False,
     tuning_growth_mib=None,
 ):
     if _is_tight_integrated_preparation(
-        device, is_exl3=is_exl3, world_size=world_size, is_trellismx=is_trellismx
+        device, is_exl3=is_exl3, world_size=world_size, is_trellismx=is_trellismx, is_fitq2=is_fitq2
     ):
         return tuning_growth_bytes_override(0)
     if tuning_growth_mib is not None:
@@ -3215,10 +3233,10 @@ _TIGHT_INTEGRATED_TRELLISMX_HEADROOM_BYTES = 2 << 30
 
 
 def _compile_worker_scope(
-    device, *, is_exl3: bool, world_size: int, is_trellismx: bool = False
+    device, *, is_exl3: bool, world_size: int, is_trellismx: bool = False, is_fitq2: bool = False
 ):
     if _is_tight_integrated_preparation(
-        device, is_exl3=is_exl3, world_size=world_size, is_trellismx=is_trellismx
+        device, is_exl3=is_exl3, world_size=world_size, is_trellismx=is_trellismx, is_fitq2=is_fitq2
     ):
         return worker_device_bytes_override(_TIGHT_INTEGRATED_COMPILE_WORKER_DEVICE_BYTES)
     return contextlib.nullcontext()
@@ -3226,14 +3244,14 @@ def _compile_worker_scope(
 
 @contextlib.contextmanager
 def _tuning_headroom_scope(
-    device, *, world_size: int, is_trellismx: bool = False
+    device, *, world_size: int, is_trellismx: bool = False, is_fitq2: bool = False
 ):
-    """Cap Ignition's integrated host headroom at 2 GiB during tuning and compile for resident TP=2 TrellisMX."""
+    """Cap Ignition's integrated host headroom at 2 GiB during tuning and compile for resident TP=2 TrellisMX/FITQ2."""
     props = torch.cuda.get_device_properties(device)
     if not (
         props.is_integrated
         and getattr(props, "total_memory", 0) > (64 << 30)
-        and is_trellismx
+        and (is_trellismx or is_fitq2)
         and world_size == 2
     ):
         yield
@@ -3603,6 +3621,25 @@ def _prepare_rank_impl(
                 else resolve_trellismx_source(manifest.snapshot, world_size=shard.world_size)
             )
         )
+        from .fitq2 import resolve_fitq2_source
+
+        fitq2_source = (
+            None
+            if (is_exl3 or tmx_source is not None)
+            else (
+                config.fitq2_source
+                if config.fitq2_source is not None
+                else resolve_fitq2_source(manifest.snapshot, world_size=shard.world_size)
+            )
+        )
+        if fitq2_source is not None:
+            if is_sm103(device):
+                raise ValueError(
+                    "DeepSeek V4.1 FITQ 2.0 sidecars are not supported on SM103; select SM120 or SM121 GPUs"
+                )
+            from hyperflare_recipes.components.fitq2_moe_kernel import initialize as init_fitq2_kernel
+
+            init_fitq2_kernel(config.kernel_cache)
         if duo_layout is not None:
             validate_trellismx_duo_layout(
                 trellismx_duo_layout=duo_layout,
@@ -3636,6 +3673,7 @@ def _prepare_rank_impl(
                 lcm_shards=lcm_shards,
                 lcm_atom_dir=None if export_opts is None else getattr(export_opts, "lcm_atom_dir", None),
                 tmx_source=tmx_source,
+                fitq2_source=fitq2_source,
                 device_capability=lambda: torch.cuda.get_device_capability(device),
                 is_exl3=is_exl3,
                 tuning_replica=config.tuning_replica,
@@ -3687,6 +3725,9 @@ def _prepare_rank_impl(
                                         steering_sidecar=config.steering_sidecar,
                                         lcm_shards=lcm_shards,
                                         trellismx_source=tmx_source,
+                                        fitq2_source=fitq2_source,
+                                        fitq2_a16_decode=config.fitq2_a16_decode,
+                                        fitq2_kernel_cache=config.kernel_cache,
                                         host_allocator=None if core_storage is None else getattr(core_storage, "host_allocate", None),
                                         policy=policy,
                                         peers=peers)
@@ -4125,6 +4166,7 @@ def _prepare_rank_impl(
             share_expert_slabs=tiered.shares_resident_slabs,
             lcm_shards=lcm_shards,
             trellismx=tmx_source is not None,
+            fitq2=fitq2_source is not None,
         )
         if importer is not None:
             tuning_payload = _preparation_identity_payload(
@@ -4151,6 +4193,9 @@ def _prepare_rank_impl(
                 embedding_rows=weights.embedding.shape[0] if config.parameters.shard_embed_tokens else None,
                 zero_rep_attention=config.parameters.zero_rep_attention,
             )
+        if fitq2_source is not None:
+            tuning_payload["fitq2_weights_sha256"] = fitq2_source.weights_sha256
+            tuning_payload["fitq2_a16_decode"] = bool(config.fitq2_a16_decode)
         if config.dcp_degree > 1:
             tuning_payload["dcp_degree"] = config.dcp_degree
         tuning_identity = hashlib.sha256(json.dumps(tuning_payload, sort_keys=True).encode()).hexdigest()
@@ -4259,7 +4304,8 @@ def _prepare_rank_impl(
         decoder_scratch_pools, deferred_vision_pool = _declaration_scratch_pools(
             core_storage, world_size=shard.world_size, total_memory=total_memory,
             spans_hosts=coordinator is not None and coordinator.spans_hosts,
-            offload_params=offload_params, is_exl3=weights.config.is_exl3, tmx_source=tmx_source, vision=has_vision,
+            offload_params=offload_params, is_exl3=weights.config.is_exl3, tmx_source=tmx_source,
+            fitq2_source=fitq2_source, vision=has_vision,
         )
         decoder_storage = Scratch.allocate(
             config.decode_tokens, verification_samples, shard.world_size, device,
@@ -4693,9 +4739,11 @@ def _prepare_rank_impl(
             torch.cuda.empty_cache()
 
         is_trellismx = _is_resident_trellismx(tmx_source, config.tiered_moe_offload)
+        is_fitq2 = fitq2_source is not None
         growth_scope = _tuning_growth_scope(
             device, is_exl3=weights.config.is_exl3, world_size=shard.world_size,
             is_trellismx=is_trellismx,
+            is_fitq2=is_fitq2,
             tight_tp3_resident=bool(decoder_scratch_pools),
             tuning_growth_mib=policy.memory.tuning_growth_mib if tight_tp3_resident else None,
         )
@@ -4705,12 +4753,14 @@ def _prepare_rank_impl(
             compile_scope = partial(
                 _compile_worker_scope, device, is_exl3=weights.config.is_exl3, world_size=shard.world_size,
                 is_trellismx=is_trellismx,
+                is_fitq2=is_fitq2,
             )
         headroom_scope = partial(
             _tuning_headroom_scope,
             device,
             world_size=shard.world_size,
             is_trellismx=is_trellismx,
+            is_fitq2=is_fitq2,
         )
         with _defer_declaration_scratch(device, decoder_scratch_pools, deferred_vision_pool), growth_scope:
             with (

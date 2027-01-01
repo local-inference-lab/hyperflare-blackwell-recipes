@@ -98,6 +98,12 @@ flare run CACHE_ENTRY --gpus 0
 - **[MiniMax M3](models/minimax_m3.md) TP4 cache precision:** Export with
   `--kv-cache-dtype nvfp4` to pack target keys and values while retaining
   FP8 sparse index and draft caches. The default is `fp8`.
+- **FITQ 2.0 sidecar loading (`deepseek41`):** When a snapshot contains `fitq2_experts/fitq_manifest.json`,
+  preparation validates the FITQ 2.0 manifest SHA-256 integrity digests (`meta.signature`,
+  `meta.weights_sha256`) and referenced shards and loads native FITQ 2.0
+  routed-expert slabs for TP1, TP2, TP3, or TP6 on SM120/SM121 (SM103 and tiered offload rejected).
+  `--fitq2-a16-decode` opts into A16 decode activations. See
+  [DeepSeek](models/deepseek.md#deepseek41-deepseek-v41-flash-deepseek-v41-flash-1214).
 - **Unified multi-TP export and relocation:** `--tp N[,N...]` exports multiple
   tensor-parallel sizes into one signed core sharing canonical LCM weight shards
   (`--fail-on-divergence` rejects per-TP byte divergence).

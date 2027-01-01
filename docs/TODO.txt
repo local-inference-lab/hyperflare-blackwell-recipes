@@ -70,6 +70,11 @@
     checkpoints are available. Close when exported-core serving completes
     without numerical or decode-latency regression.
 
+[ ] Qualify remaining DeepSeek V4.1 FITQ 2.0 sidecar topologies beyond the
+    completed 2x GB10 (SM121) resident TP2 exported-core serving pass: TP1,
+    TP3, TP6, discrete SM120, `--fitq2-a16-decode`, and `--vocabulary-parallel-sampling`
+    / DFly2 exports. FITQ 2.0 tiered MoE offload and SM103 remain unsupported.
+
 [ ] Qualify standalone resident `deepseek-v4.1-flash` TP3 end to end with
     at most 100 GiB per rank: export the core and serve it with `flare run`.
 

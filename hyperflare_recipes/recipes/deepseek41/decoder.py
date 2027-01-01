@@ -154,6 +154,7 @@ from .steering import (
     steering_scale_views,
 )
 from .tp3_policy import DeepSeek41TP3Policy, compute_row_shard_splits
+from hyperflare_recipes.components.fitq2_experts import has_fitq2_experts
 from .trellismx import has_trellismx_p8_attachment
 
 _mxfp8_scale_mma = pack_mxfp8_scale_mma
@@ -4682,6 +4683,7 @@ class PreparedLayer:
                     and isinstance(weights.experts.shared.gate_up, MXFP8LinearWeight)
                     and "w4a8_mx" in quant_modes
                     and not has_trellismx_p8_attachment(weights.experts.experts)
+                    and not has_fitq2_experts(weights.experts.experts)
                 ):
                     from b12x.quantization import mxfp8
 
@@ -5393,6 +5395,7 @@ class PreparedLayer:
                     and isinstance(weights.experts.shared.gate_up, MXFP8LinearWeight)
                     and "w4a8_mx" in quant_modes
                     and not has_trellismx_p8_attachment(weights.experts.experts)
+                    and not has_fitq2_experts(weights.experts.experts)
                 ):
                     from b12x.quantization import mxfp8
 

@@ -568,6 +568,10 @@ class PreparedRoutedExperts:
 
         if isinstance(experts, Sm103Experts):
             return Sm103RoutedExperts(source, experts, *args, **kwargs)
+        if getattr(experts, "_is_fitq2_experts", False):
+            from hyperflare_recipes.components.fitq2_experts import PreparedFitq2RoutedExperts
+
+            return PreparedFitq2RoutedExperts(source, experts, *args, **kwargs)
         if getattr(experts, "_is_offloaded_layer_scales", False):
             from hyperflare_recipes.components.tiered_moe_offload import (
                 OffloadedLayerScales,

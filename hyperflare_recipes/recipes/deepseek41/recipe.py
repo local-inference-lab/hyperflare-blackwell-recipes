@@ -85,9 +85,10 @@ def _rank_costs_table(
 
 @dataclass(frozen=True)
 class DeepSeek41Checkpoint(Checkpoint):
-    """DeepSeek V4.1 checkpoint carrying authoritative TrellisMX, EXL3, or pre-encoded MXFP4 CSF metadata."""
+    """DeepSeek V4.1 checkpoint carrying authoritative TrellisMX, FITQ 2.0, EXL3, or pre-encoded MXFP4 CSF metadata."""
 
     trellismx_sidecar_bytes: int | None = None
+    fitq2_sidecar_bytes: int | None = None
     preencoded_mxfp4_csf: bool = False
     exl3_codebook: str | None = None
     exl3_replicated_bytes: int = 0
@@ -97,6 +98,10 @@ class DeepSeek41Checkpoint(Checkpoint):
 
 def _trellismx_sidecar_bytes(checkpoint: Checkpoint | None) -> int | None:
     return getattr(checkpoint, "trellismx_sidecar_bytes", None)
+
+
+def _fitq2_sidecar_bytes(checkpoint: Checkpoint | None) -> int | None:
+    return getattr(checkpoint, "fitq2_sidecar_bytes", None)
 
 
 def _is_exl3_checkpoint(checkpoint: Checkpoint | None) -> bool:
@@ -257,6 +262,16 @@ class DeepSeek41Parameters(RecipeParameters):
         scope=ParameterScope.COMBINE,
         help="path to a JSON manifest mapping DeepSeek V4.1 Engram layers and canonical LCM buckets to pre-sharded blob spans (omitting unsharded Engram shards)",
         status_label=lambda v: f"pre-sharded Engram ({Path(v).name})" if v else None,
+    )
+    fitq2_a16_decode: bool = param(
+        False,
+        flag="--fitq2-a16-decode",
+        boolean_optional=True,
+        group="advanced options",
+        scope=ParameterScope.COMBINE,
+        default_label="A8 decode",
+        help="use FP32 rotated activations (A16) instead of block-128 INT8 (A8) during FITQ 2.0 routed-expert decode",
+        status_label=lambda v: "FITQ 2.0 A16 decode" if v else None,
     )
     packed_prefill: bool = param(
         False,
@@ -450,6 +465,7 @@ class DeepSeek41Parameters(RecipeParameters):
         *,
         world_size: int | None = None,
         trellismx: bool | None = None,
+        fitq2: bool | None = None,
         is_sm121: bool | None = None,
         is_roce: bool | None = None,
     ) -> DeepSeek41TP3Policy:
@@ -487,6 +503,16 @@ class DeepSeek41Parameters(RecipeParameters):
                 and _trellismx_sidecar_bytes(context.checkpoint) is not None
             )
         )
+        is_fitq2 = (
+            bool(fitq2)
+            if fitq2 is not None
+            else bool(
+                not is_trellismx
+                and context is not None
+                and not _is_exl3_checkpoint(context.checkpoint)
+                and _fitq2_sidecar_bytes(context.checkpoint) is not None
+            )
+        )
         if self.trellismx_duo_layout is not None and not is_trellismx:
             raise UsageError("--trellismx-duo-layout requires a TrellisMX checkpoint")
         resident_budget = min((gpu.total_bytes for gpu in gpus), default=None)
@@ -519,6 +545,7 @@ class DeepSeek41Parameters(RecipeParameters):
             multi_tp=multi_tp,
             lcm_shards=lcm_shards,
             trellismx=is_trellismx,
+            is_fitq2=is_fitq2,
             is_exl3=bool(context is not None and _is_exl3_checkpoint(context.checkpoint)),
             dcp=self.dcp_enabled,
             dcp_degree=self.dcp_degree,
@@ -574,8 +601,20 @@ class DeepSeek41Parameters(RecipeParameters):
     def filter_world_sizes(self, world_sizes: tuple[int, ...], context: ParameterContext) -> tuple[int, ...]:
         sizes = super().filter_world_sizes(world_sizes, context)
         is_trellismx = _trellismx_sidecar_bytes(context.checkpoint) is not None
+        is_fitq2 = _fitq2_sidecar_bytes(context.checkpoint) is not None
         is_exl3 = _is_exl3_checkpoint(context.checkpoint)
         is_sm103 = bool(context.gpus and all(gpu.capability == (10, 3) for gpu in context.gpus))
+        if is_fitq2:
+            # FITQ 2.0 128-channel Hadamard blocks require moe_intermediate_size (2304) % (size * 128) == 0.
+            sizes = tuple(size for size in sizes if 2304 % (size * 128) == 0)
+            if context.gpus:
+                eligible_gpus = tuple(gpu for gpu in context.gpus if gpu.capability != (10, 3))
+                if not eligible_gpus:
+                    raise UsageError(
+                        "DeepSeek V4.1 FITQ 2.0 sidecars are not supported on SM103; select SM120 or SM121 GPUs"
+                    )
+                if len(eligible_gpus) < len(context.gpus):
+                    sizes = self._filter_mixed_sm103_world_sizes(context, sizes, eligible_gpus)
         if is_exl3:
             # EXL3 MUL1 Hadamard blocks (128 channels) require moe_intermediate_size (2304) % (size * 128) == 0.
             sizes = tuple(size for size in sizes if 2304 % (size * 128) == 0)
@@ -588,9 +627,9 @@ class DeepSeek41Parameters(RecipeParameters):
                 if len(eligible_gpus) < len(context.gpus):
                     sizes = self._filter_mixed_sm103_world_sizes(context, sizes, eligible_gpus)
         if not self.tiered_moe_offload.enabled:
-            if not is_sm103 and not is_exl3:
+            if not is_sm103 and not is_exl3 and not is_fitq2:
                 sizes = tuple(size for size in sizes if size != 1)
-            if not is_trellismx and not is_exl3:
+            if not is_trellismx and not is_exl3 and not is_fitq2:
                 sizes = tuple(size for size in sizes if size != 2)
         if self.engram_quantization == "nvfp4" and context.gpus:
             eligible_gpus = tuple(gpu for gpu in context.gpus if gpu.capability != (10, 3))
@@ -621,6 +660,24 @@ class DeepSeek41Parameters(RecipeParameters):
 
     def validate(self, context: ParameterContext) -> None:
         super().validate(context)
+        if _fitq2_sidecar_bytes(context.checkpoint) is not None:
+            if (
+                any(gpu.capability == (10, 3) for gpu in context.gpus)
+                and not self._is_single_gpu_probe(context.gpus)
+            ):
+                raise UsageError(
+                    "DeepSeek V4.1 FITQ 2.0 sidecars are not supported on SM103; select SM120 or SM121 GPUs"
+                )
+            if self.tiered_moe_offload.enabled:
+                raise UsageError("--enable-offload is not supported for DeepSeek V4.1 FITQ 2.0 sidecars")
+            if self.tiered_moe_offload.extents_dir is not None:
+                raise UsageError("--offload-extents-dir is not supported for DeepSeek V4.1 FITQ 2.0 sidecars")
+            fitq2_world = self.tensor_parallel if self.tensor_parallel is not None else context.world_size
+            if fitq2_world is not None and 2304 % (fitq2_world * 128) != 0:
+                raise UsageError(
+                    f"DeepSeek V4.1 FITQ 2.0 requires world size dividing moe_intermediate_size/128 "
+                    f"(got TP={fitq2_world}; supported: 1, 2, 3, 6)"
+                )
         if self.engram_quantization == "nvfp4":
             # Mirror EXL3 mixed-host handling: allow single-GPU automatic selection probes on
             # SM103 to be disqualified in adjust_headroom_bytes so mixed hosts pick eligible
@@ -855,6 +912,7 @@ class DeepSeek41Parameters(RecipeParameters):
             and self.expert_scale_compression.encoding == "csf"
             and not _is_exl3_checkpoint(getattr(context, "checkpoint", None))
             and _trellismx_sidecar_bytes(getattr(context, "checkpoint", None)) is None
+            and _fitq2_sidecar_bytes(getattr(context, "checkpoint", None)) is None
         )
 
     def unified_export_entries(
@@ -922,7 +980,11 @@ class DeepSeek41Parameters(RecipeParameters):
     def adjust_headroom_bytes(self, headroom_bytes: int, context: ParameterContext) -> int:
         headroom_bytes = super().adjust_headroom_bytes(headroom_bytes, context)
         if (
-            (_is_exl3_checkpoint(context.checkpoint) or self.engram_quantization == "nvfp4")
+            (
+                _is_exl3_checkpoint(context.checkpoint)
+                or _fitq2_sidecar_bytes(context.checkpoint) is not None
+                or self.engram_quantization == "nvfp4"
+            )
             and any(gpu.capability == (10, 3) for gpu in context.gpus)
         ):
             # Mark SM103 probes non-fitting during automatic selection on mixed hosts.
@@ -930,7 +992,10 @@ class DeepSeek41Parameters(RecipeParameters):
         if (
             not self.tiered_moe_offload.enabled
             and context.world_size == 2
-            and _trellismx_sidecar_bytes(context.checkpoint) is not None
+            and (
+                _trellismx_sidecar_bytes(context.checkpoint) is not None
+                or _fitq2_sidecar_bytes(context.checkpoint) is not None
+            )
         ):
             # TP=2 resident 2.35 bpw TrellisMX keeps ~1.95 GiB free before tuning on 96 GiB
             # discrete GPUs, where _TUNING_GROWTH_BYTES (1 GiB) reserves physical headroom; on
@@ -945,6 +1010,7 @@ class DeepSeek41Parameters(RecipeParameters):
             and context.world_size == 3
             and self.expert_scale_compression.encoding == "csf"
             and _trellismx_sidecar_bytes(context.checkpoint) is None
+            and _fitq2_sidecar_bytes(context.checkpoint) is None
             and self.resolve_policy(context).memory.tight_vram_export
         ):
             # TP=3 all-resident (HOT=384) CSF MXFP4 with tight_vram_export (96 GiB SM120
@@ -1173,6 +1239,7 @@ def _build_preparation_config(
     prep_kwargs: dict,
     ranks,
     trellismx: bool,
+    fitq2: bool = False,
     draft_checkpoint=None,
     draft_is_embedded: bool = False,
     extra_config: dict | None = None,
@@ -1201,6 +1268,7 @@ def _build_preparation_config(
         param_ctx,
         world_size=plan.world_size,
         trellismx=trellismx,
+        fitq2=fitq2,
         is_sm121=is_sm121,
         is_roce=(
             is_dcp_roce_topology(
@@ -1237,6 +1305,7 @@ def prepare(snapshot, plan, *, compile_forwards, kernel_cache, progress, retain_
     else:
         draft_checkpoint, draft_is_embedded = None, False
     from .exl3 import is_exl3_quantization
+    from .fitq2 import resolve_fitq2_source
     from .trellismx import resolve_trellismx_source, trellismx_predictor_model_tag
 
     is_exl3 = _is_exl3_checkpoint(plan.checkpoint)
@@ -1255,6 +1324,15 @@ def prepare(snapshot, plan, *, compile_forwards, kernel_cache, progress, retain_
             "(not the SM103 reference path)"
         )
     tmx_source = None if is_exl3 else resolve_trellismx_source(snapshot, world_size=plan.world_size)
+    fitq2_source = (
+        None
+        if (is_exl3 or tmx_source is not None)
+        else resolve_fitq2_source(snapshot, world_size=plan.world_size)
+    )
+    if fitq2_source is not None and any(gpu.capability == (10, 3) for gpu in plan.gpus):
+        raise UsageError(
+            "DeepSeek V4.1 FITQ 2.0 sidecars are not supported on SM103; select SM120 or SM121 GPUs"
+        )
     prep_kwargs = common_preparation_kwargs(
         plan, compile_forwards=compile_forwards, kernel_cache=kernel_cache, retain_graphs=retain_graphs,
     )
@@ -1282,13 +1360,21 @@ def prepare(snapshot, plan, *, compile_forwards, kernel_cache, progress, retain_
             "trellismx_source": tmx_source,
         }
         if tmx_source is not None
-        else ({"is_exl3": True} if is_exl3 else {})
+        else (
+            {
+                "fitq2_sidecar_sha256": fitq2_source.weights_sha256,
+                "fitq2_source": fitq2_source,
+            }
+            if fitq2_source is not None
+            else ({"is_exl3": True} if is_exl3 else {})
+        )
     )
     config = _build_preparation_config(
         plan,
         prep_kwargs=prep_kwargs,
         ranks=ranks,
         trellismx=(tmx_source is not None),
+        fitq2=(fitq2_source is not None),
         draft_checkpoint=draft_checkpoint,
         draft_is_embedded=draft_is_embedded,
         extra_config=extra_config,
@@ -1316,6 +1402,12 @@ def rebuild(importer, plan, *, compile_forwards, kernel_cache, progress, retain_
         raise UsageError("DeepSeek V4.1 prepared-weight rebuild does not support --engram-presharded")
     if plan.parameters.trellismx_duo_layout is not None:
         raise UsageError("DeepSeek V4.1 prepared-weight rebuild does not support --trellismx-duo-layout")
+    if _fitq2_sidecar_bytes(plan.checkpoint) is not None or bool(
+        getattr(plan.parameters, "fitq2_a16_decode", False)
+    ):
+        raise UsageError(
+            "DeepSeek V4.1 prepared-weight rebuild does not support FITQ 2.0 cores or --fitq2-a16-decode"
+        )
     prep_kwargs = common_preparation_kwargs(
         plan, compile_forwards=compile_forwards, kernel_cache=kernel_cache, retain_graphs=retain_graphs,
     )
@@ -1366,11 +1458,30 @@ def _inspect_trellismx_replacement(metadata: Path, replacement: Checkpoint) -> C
     exl3 = _inspect_exl3_replacement(metadata, replacement)
     if exl3 is not None:
         return exl3
+    from .fitq2 import resolve_fitq2_source
     from .trellismx import resolve_trellismx_source
 
     source = resolve_trellismx_source(metadata)
     base_fields = {item.name: getattr(replacement, item.name) for item in fields(Checkpoint)}
     if source is None:
+        fitq2_src = resolve_fitq2_source(metadata)
+        if fitq2_src is not None:
+            non_moe_bytes = max(
+                0,
+                replacement.device_bytes - RECIPE.parameters.tiered_moe_offload.offloaded_expert_bytes,
+            )
+            device_bytes = fitq2_src.total_sidecar_bytes + non_moe_bytes
+            base_fields.update(
+                device_bytes=device_bytes,
+                draft_bytes=replacement.draft_bytes,
+                scale_compressed_device_bytes={"csf": device_bytes},
+                ranks=_rank_costs_table(3_043_840, low_overhead_worlds=(1, 2), worlds=(1, 2, 3, 6)),
+                plain_ranks=_rank_costs_table(2_841_088, low_overhead_worlds=(1, 2), worlds=(1, 2, 3, 6)),
+            )
+            return DeepSeek41Checkpoint(
+                **base_fields,
+                fitq2_sidecar_bytes=fitq2_src.total_sidecar_bytes,
+            )
         config_path = Path(metadata) / "config.json"
         if config_path.is_file():
             try:

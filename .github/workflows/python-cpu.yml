@@ -163,6 +163,7 @@ jobs:
           HF_HUB_OFFLINE: "1"
         run: |
           .venv/bin/python -m pytest -q -ra \
+            tests/test_fitq2_sm121_parity.py \
             tests/components/test_bpe_shadow_guard.py \
             tests/recipes/test_kimi3_bpe_shadow_guard.py \
             tests/components/test_megamoe_contracts.py \
@@ -366,6 +367,7 @@ jobs:
             tests/recipes/test_deepseek41_p2p_stream_wait.py \
             tests/recipes/test_deepseek41_dcp3.py \
             tests/recipes/test_deepseek41_exl3.py \
+            tests/recipes/test_deepseek41_fitq2.py \
             tests/recipes/test_deepseek41_prefill_inplace_steering.py \
             tests/recipes/test_deepseek41_shared_expert_inplace_steering.py \
             tests/recipes/test_deepseek41_steering_scale_views.py \

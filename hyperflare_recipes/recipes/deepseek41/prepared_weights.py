@@ -52,6 +52,7 @@ _VISION_GEOMETRY = {
 }
 
 _EXL3_VIEW_MARKERS = (".gate_suh", ".up_suh", ".down_svh", ".intermediate_rotations", ".trellis")
+_FITQ2_VIEW_MARKERS = (".stream_slab", ".s_row_slab", ".signs_slab", ".descs", ".fitq2")
 
 
 def _validate_supported_source_catalog(catalog) -> None:
@@ -63,6 +64,8 @@ def _validate_supported_source_catalog(catalog) -> None:
     view_names = catalog.views
     if any(any(marker in name for marker in _EXL3_VIEW_MARKERS) for name in view_names):
         raise ValueError("DeepSeek V4.1 prepared-weight rebuild does not support EXL3 cores")
+    if any(any(marker in name for marker in _FITQ2_VIEW_MARKERS) for name in view_names):
+        raise ValueError("DeepSeek V4.1 prepared-weight rebuild does not support FITQ 2.0 cores")
     has_draft_views = any(name.startswith("weights.draft.") for name in view_names)
     if has_draft_views and "weights.draft.main_projection.weight.values" not in view_names:
         raise ValueError(

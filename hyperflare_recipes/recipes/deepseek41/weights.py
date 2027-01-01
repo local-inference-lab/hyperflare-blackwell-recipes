@@ -68,9 +68,10 @@ def bypasses_backbone_scale_compression(
     share_expert_slabs: bool = False,
     lcm_shards: int | None = None,
     trellismx: bool = False,
+    fitq2: bool = False,
 ) -> bool:
     """True when backbone routed experts bypass CSF scale compression and load native scales."""
-    if trellismx or offload_enabled:
+    if trellismx or fitq2 or offload_enabled:
         return True
     is_canonical_lcm = lcm_shards is not None and int(lcm_shards) > 1
     return bool(share_expert_slabs and not is_canonical_lcm)
@@ -83,6 +84,7 @@ def effective_backbone_scale_compression(
     share_expert_slabs: bool = False,
     lcm_shards: int | None = None,
     trellismx: bool = False,
+    fitq2: bool = False,
 ) -> str | None:
     """Return the effective backbone routed-expert scale compression encoding."""
     if bypasses_backbone_scale_compression(
@@ -90,6 +92,7 @@ def effective_backbone_scale_compression(
         share_expert_slabs=share_expert_slabs,
         lcm_shards=lcm_shards,
         trellismx=trellismx,
+        fitq2=fitq2,
     ):
         return None
     return expert_scale_compression
@@ -424,6 +427,7 @@ class ModelWeights:
              row_shard_attention=False, zero_rep_attention=False, shard_embed_tokens=False,
              tiered_packer=None, share_expert_slabs=False,
              steering_sidecar=None, lcm_shards=None, trellismx_source=_UNSET,
+             fitq2_source=_UNSET, fitq2_a16_decode=False, fitq2_kernel_cache="",
              host_allocator=None, policy=None, peers=None):
         config = ModelConfig.load(manifest.metadata_path)
         if row_shard_attention and shard.world_size > 1:
@@ -440,6 +444,9 @@ class ModelWeights:
                                  share_expert_slabs=share_expert_slabs,
                                  lcm_shards=lcm_shards,
                                  trellismx_source=trellismx_source,
+                                 fitq2_source=fitq2_source,
+                                 fitq2_a16_decode=fitq2_a16_decode,
+                                 fitq2_kernel_cache=fitq2_kernel_cache,
                                  host_allocator=host_allocator,
                                  policy=policy,
                                  row_shard_attention=row_shard_attention,
@@ -539,6 +546,7 @@ class DeepSeekWeightLoader(BlockFP8WeightLoader):
     def __init__(self, manifest, device, *, shard, progress=None, prefixes=None, dspark=False,
                  expert_scale_compression=None, engram_full_projection=None, tiered_packer=None,
                  share_expert_slabs=False, lcm_shards=None, trellismx_source=_UNSET,
+                 fitq2_source=_UNSET, fitq2_a16_decode=False, fitq2_kernel_cache="",
                  host_allocator=None, policy=None, row_shard_attention=False, peers=None):
         if expert_scale_compression not in (None, "csf"):
             raise ValueError("DeepSeek V4.1 expert scale compression must be None or 'csf'")
@@ -549,12 +557,26 @@ class DeepSeekWeightLoader(BlockFP8WeightLoader):
         self.expert_scale_compression = expert_scale_compression
         if self.config.is_exl3:
             self.trellismx_source = None
-        elif trellismx_source is _UNSET:
-            from .trellismx import resolve_trellismx_source
-
-            self.trellismx_source = resolve_trellismx_source(manifest.snapshot, world_size=shard.world_size)
+            self.fitq2_source = None
         else:
-            self.trellismx_source = trellismx_source
+            if trellismx_source is _UNSET:
+                from .trellismx import resolve_trellismx_source
+
+                self.trellismx_source = resolve_trellismx_source(manifest.snapshot, world_size=shard.world_size)
+            else:
+                self.trellismx_source = trellismx_source
+            if fitq2_source is _UNSET:
+                from .fitq2 import resolve_fitq2_source
+
+                self.fitq2_source = (
+                    None
+                    if self.trellismx_source is not None
+                    else resolve_fitq2_source(manifest.snapshot, world_size=shard.world_size)
+                )
+            else:
+                self.fitq2_source = fitq2_source
+        self.fitq2_a16_decode = bool(fitq2_a16_decode)
+        self.fitq2_kernel_cache = fitq2_kernel_cache
         self.tiered_packer = tiered_packer
         self.share_expert_slabs = bool(share_expert_slabs)
         self.lcm_shards = lcm_shards
@@ -640,7 +662,7 @@ class DeepSeekWeightLoader(BlockFP8WeightLoader):
             group, peer_storage = self.peers
             c = self.config.text
             tight_tmx = (
-                self.trellismx_source is not None
+                (self.trellismx_source is not None or self.fitq2_source is not None)
                 and self.policy is not None
                 and self.policy.memory.tight_vram_export
             )
@@ -921,6 +943,25 @@ class DeepSeekWeightLoader(BlockFP8WeightLoader):
                 layer=layer,
                 draft=draft,
             )
+        if not draft and self.fitq2_source is not None:
+            if layer is None:
+                raise ValueError("load_experts requires layer index when loading FITQ 2.0 sidecars")
+            from .fitq2 import load_ds41_fitq2_experts
+
+            return load_ds41_fitq2_experts(
+                self.fitq2_source,
+                layer=layer,
+                rank=self.shard.rank,
+                world_size=self.shard.world_size,
+                hidden_size=text["hidden_size"],
+                global_intermediate_size=text["moe_intermediate_size"],
+                num_experts=text["n_routed_experts"],
+                top_k=text["num_experts_per_tok"],
+                swiglu_limit=text["swiglu_limit"],
+                device=self.device,
+                use_a16_decode=self.fitq2_a16_decode,
+                kernel_cache=self.fitq2_kernel_cache,
+            )
         if not draft and self.trellismx_source is not None:
             if layer is None:
                 raise ValueError("load_experts requires layer index when loading TrellisMX sidecars")
@@ -944,7 +985,7 @@ class DeepSeekWeightLoader(BlockFP8WeightLoader):
         # experts at TP=2) so load_fp4_experts does not exceed the 32 MiB staging cap.
         bypass_shared = bool(
             draft
-            and self.trellismx_source is not None
+            and (self.trellismx_source is not None or self.fitq2_source is not None)
             and self.policy is not None
             and self.policy.memory.tight_vram_export
         )
@@ -972,7 +1013,7 @@ class DeepSeekWeightLoader(BlockFP8WeightLoader):
                     or name in ("embed.weight", "norm.weight", "head.weight",
                                 "head.trellis", "head.suh", "head.svh", "head.mul1"))
                 and ".engram.embed." not in name
-                and not (self.trellismx_source is not None
+                and not ((self.trellismx_source is not None or self.fitq2_source is not None)
                          and name.startswith("layers.") and ".ffn.experts." in name)}
 
     def load_replicated_attention_sinks(self, layer):
@@ -1125,6 +1166,7 @@ class DeepSeekWeightLoader(BlockFP8WeightLoader):
                 share_expert_slabs=self.share_expert_slabs,
                 lcm_shards=self.lcm_shards,
                 trellismx=self.trellismx_source is not None,
+                fitq2=self.fitq2_source is not None,
             )
             experts = self.load_experts(
                 [f"{ffn}.experts.{i}" for i in range(self.config.draft.experts if draft else text["n_routed_experts"])],

@@ -1651,9 +1651,13 @@ class SplitLaggedMHC:
         if self.experts is not None and not getattr(
             self.experts, "integrated_routing", False
         ):
+            accepts_prequant_dx = getattr(self.experts, "accepts_prequant_mxfp8", None)
             self.emit_mxfp8 = bool(
                 self.emit_mxfp8
-                or supports_prequant_mxfp8(self.experts.plan, self.tokens)
+                or (
+                    accepts_prequant_dx is not False
+                    and supports_prequant_mxfp8(self.experts.plan, self.tokens)
+                )
             )
         self.experts = None
         if (
@@ -2131,9 +2135,13 @@ class PreparedFusedMhcAllReducePostYNorm:
         if self.experts is not None and not getattr(
             self.experts, "integrated_routing", False
         ):
+            accepts_prequant_dx = getattr(self.experts, "accepts_prequant_mxfp8", None)
             self.emit_mxfp8 = bool(
                 self.emit_mxfp8
-                or supports_prequant_mxfp8(self.experts.plan, self.tokens)
+                or (
+                    accepts_prequant_dx is not False
+                    and supports_prequant_mxfp8(self.experts.plan, self.tokens)
+                )
             )
         self.experts = None
         if (

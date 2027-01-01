@@ -50,6 +50,19 @@ defaulting to thinking enabled with `high` effort (`low`, `high`, `xhigh`,
   `w13_layout="w31"` fall back cleanly to unshared resident weights; remaining
   multi-GPU topologies and `--enable-offload` coexistence smoke are tracked in
   `docs/TODO.txt`).
+- **FITQ 2.0 sidecars (`fitq2_experts/`):** A snapshot-local `fitq2_experts/fitq_manifest.json`
+  (integrity-checked via unkeyed SHA-256 `meta.signature` and `meta.weights_sha256` digests,
+  `a8_block_size=128`) plus its referenced safetensors shards provides native FITQ 2.0
+  routed-expert weights. Routed-expert-only sidecars may omit unreferenced shards (for example
+  Engram tables) while keeping the manifest integrity digests intact; validation checks only the
+  shards referenced by routed-expert tensors and their `sign_in`/`sign_out` vectors. Supported tensor
+  kinds for routed experts are `packed` (15 FITQ 2.0 codes) and `plain8`; unsupported kinds fail
+  closed. Supported tensor-parallel topologies are TP1, TP2, TP3, and TP6 on SM120/SM121
+  (SM103 is rejected; tiered MoE offload and `--offload-extents-dir` are unsupported).
+  `--fitq2-a16-decode` selects FP32 rotated activations (A16) instead of block-128 INT8 (A8) for
+  decode. Status: implemented on SM120/SM121 and qualified on 2x GB10 (SM121) resident TP2
+  exported-core serving; TP1/TP3/TP6, discrete SM120, and non-FITQ2 stock MXFP4 re-runs remain
+  tracked in [docs/TODO.txt](../TODO.txt).
 - **Engram tables:** Stored once in the core in checkpoint row order — 188.8 GiB
   with the default `--engram-quantization fp8` (`FP8_E4M3_E8M0`, 264 B/row) or
   103.0 GiB with opt-in `--engram-quantization nvfp4` (`NVFP4_E4M3_GLOBAL`,
