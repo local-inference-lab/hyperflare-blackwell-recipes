@@ -32,15 +32,18 @@ from .config import (
     matches_qwen3_embedding_config,
 )
 
-# Measured SM120 non-weight VRAM peak at default 16,384-token packed ENCODE capacity is ~4.52 GiB
+# Measured SM120 non-weight VRAM peak at 16,384-token packed ENCODE capacity is ~4.52 GiB
 # (12,190 MiB total BF16 peak minus 7,670.9 MiB BF16 weights; 9,086 MiB MXFP8 peak minus 4,422.5 MiB
 # MXFP8 weights), covering EncodeScratch, b12x ScratchArena, graph-pool eager FP32 RMSNorm/RoPE
-# temporaries, and 16 captured CUDA graph executables. Budget 5.0 GiB baseline plus 192 KiB per
-# additional packed token beyond 16,384.
-_DEFAULT_PACKED_TOKENS = 16_384
+# temporaries, and 16 captured CUDA graph executables. Budget 5.0 GiB up through 16,384 packed tokens
+# plus 192 KiB per additional packed token above 16,384 (8.0 GiB at default 32,768; 9.5 GiB at 40,960).
+_BASELINE_PACKED_TOKENS_16K = 16_384
+_BASELINE_GRAPH_BYTES_16K = 5 << 30  # 5.0 GiB
 _EXTRA_PACKED_TOKEN_BYTES = 196_608  # 192 KiB/token (scratch + graph-pool FP32 temporaries)
-_GRAPH_BYTES = 5 << 30  # 5.0 GiB
-_STATELESS_RANKS = MappingProxyType({1: RankCosts(state_row_bytes=0, page_bytes=0, graph_bytes=_GRAPH_BYTES)})
+_DEFAULT_GRAPH_BYTES = (
+    _BASELINE_GRAPH_BYTES_16K + (DEFAULT_CONTEXT - _BASELINE_PACKED_TOKENS_16K) * _EXTRA_PACKED_TOKEN_BYTES
+)  # 8.0 GiB at 32,768 default packed capacity
+_STATELESS_RANKS = MappingProxyType({1: RankCosts(state_row_bytes=0, page_bytes=0, graph_bytes=_DEFAULT_GRAPH_BYTES)})
 
 
 @dataclass(frozen=True)
@@ -150,11 +153,12 @@ class Qwen3EmbeddingParameters(RecipeParameters):
         effective_ctx = self.adjust_context(DEFAULT_CONTEXT, context)
         eff_conc = self.max_concurrency if type(self.max_concurrency) is int and self.max_concurrency >= 1 else DEFAULT_MAX_CONCURRENCY
         max_packed = max(p for _, _, p in encode_buckets_for(effective_ctx, min(eff_conc, 64)))
-        if max_packed <= _DEFAULT_PACKED_TOKENS:
+        extra_tokens = max(0, max_packed - _BASELINE_PACKED_TOKENS_16K)
+        target_graph_bytes = _BASELINE_GRAPH_BYTES_16K + extra_tokens * _EXTRA_PACKED_TOKEN_BYTES
+        delta_bytes = target_graph_bytes - _DEFAULT_GRAPH_BYTES
+        if delta_bytes == 0:
             return costs
-        extra_tokens = max_packed - _DEFAULT_PACKED_TOKENS
-        extra_bytes = extra_tokens * _EXTRA_PACKED_TOKEN_BYTES
-        return replace(costs, graph_bytes=costs.graph_bytes + extra_bytes)
+        return replace(costs, graph_bytes=costs.graph_bytes + delta_bytes)
 
 
 def _inspect_replacement(metadata: Path, replacement: Checkpoint) -> Checkpoint | None:

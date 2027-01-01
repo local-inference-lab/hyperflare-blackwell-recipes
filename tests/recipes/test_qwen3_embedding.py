@@ -200,9 +200,10 @@ def test_recipe_declaration_and_checkpoint_resolution(tmp_path):
     assert RECIPE.page_tokens == 0
     assert RECIPE.verification_rows == 0
     assert RECIPE.tensor_parallel == (1,)
-    assert RECIPE.context == DEFAULT_CONTEXT == 8192
+    assert RECIPE.context == DEFAULT_CONTEXT == 32_768
     assert RECIPE.concurrency == DEFAULT_MAX_CONCURRENCY == 16
     assert RECIPE.max_concurrency == 64
+    assert RECIPE.ranks[1].graph_bytes == 8 << 30
 
     local = _write_qwen3_embedding_fixture(tmp_path / "valid_local")
     local_resolved = resolve(str(local))
@@ -262,6 +263,7 @@ def test_parameters_cli_manifest_and_stateless_memory_planning(tmp_path):
         defaults=RECIPE.parameters,
     )
     sm120_32gb = (planning.Gpu(0, "NVIDIA RTX 5090", "GPU-0000", 32 << 30, 31 << 30, (12, 0)),)
+    sm120_96gb = (planning.Gpu(0, "NVIDIA RTX PRO 6000 Blackwell", "GPU-0001", 96 << 30, 95 << 30, (12, 0)),)
 
     default_params = _parse_params()
     assert default_params.quantization == "bf16"
@@ -272,16 +274,39 @@ def test_parameters_cli_manifest_and_stateless_memory_planning(tmp_path):
     assert "--quantization" not in default_repro
     assert "--max-sequence-tokens" not in default_repro
 
-    bf16_plan = planning.fit(RECIPE, checkpoint, sm120_32gb, parameters=default_params, reserve_bytes=0)
+    bf16_plan = planning.fit(RECIPE, checkpoint, sm120_96gb, parameters=default_params, reserve_bytes=0)
+    assert bf16_plan.fits is True
     assert bf16_plan.world_size == 1
     assert bf16_plan.pages == 0
     assert bf16_plan.tokens == 0
     assert bf16_plan.cache_states == 0
-    assert bf16_plan.context == 8192
+    assert bf16_plan.context == 32_768
     assert bf16_plan.weights_bytes == BF16_DEVICE_BYTES
-    assert bf16_plan.graph_bytes == 5 << 30
+    assert bf16_plan.graph_bytes == 8 << 30
 
-    # Short-context replacement checkpoint (max_position_embeddings=2048) fits cleanly with default CLI args.
+    bf16_40k_plan = planning.fit(
+        RECIPE,
+        checkpoint,
+        sm120_96gb,
+        parameters=_parse_params("--max-sequence-tokens", "40960"),
+        reserve_bytes=0,
+    )
+    assert bf16_40k_plan.fits is True
+    assert bf16_40k_plan.context == 40_960
+    assert bf16_40k_plan.graph_bytes == 19 << 29  # 9.5 GiB
+
+    bf16_8k_plan = planning.fit(
+        RECIPE,
+        checkpoint,
+        sm120_32gb,
+        parameters=_parse_params("--max-sequence-tokens", "8192"),
+        reserve_bytes=0,
+    )
+    assert bf16_8k_plan.fits is True
+    assert bf16_8k_plan.context == 8192
+    assert bf16_8k_plan.graph_bytes == 5 << 30
+
+    # Short-context replacement checkpoint (max_position_embeddings=2048) scales down to 5.0 GiB graph_bytes.
     short_dir = _write_qwen3_embedding_fixture(
         tmp_path / "short_2048",
         config_overrides={"max_position_embeddings": 2048},
@@ -295,59 +320,75 @@ def test_parameters_cli_manifest_and_stateless_memory_planning(tmp_path):
         parameters=default_params,
         reserve_bytes=0,
     )
+    assert short_plan.fits is True
     assert short_plan.context == 2048
+    assert short_plan.graph_bytes == 5 << 30
 
-    # Mid-context replacement checkpoint (max_position_embeddings=16384) keeps default 8,192 context
-    # and 5.0 GiB graph budget under default CLI flags, expands cleanly under explicit 16,384, and
-    # rejects explicit --max-sequence-tokens 32768 during planning.fit.
+    # Mid-context replacement checkpoint (max_position_embeddings=36864, between DEFAULT_CONTEXT=32768
+    # and MAX_POSITION_EMBEDDINGS=40960) keeps default 32,768 context and 8.0 GiB graph budget under
+    # default CLI flags, expands cleanly under explicit 36,864, and rejects explicit 40,960.
     mid_dir = _write_qwen3_embedding_fixture(
-        tmp_path / "mid_16384",
-        config_overrides={"max_position_embeddings": 16384},
+        tmp_path / "mid_36864",
+        config_overrides={"max_position_embeddings": 36864},
     )
     mid_resolved = resolve(str(mid_dir))
-    assert mid_resolved.checkpoint.context == 16384
+    assert mid_resolved.checkpoint.context == 36864
     mid_default_plan = planning.fit(
         RECIPE,
         mid_resolved.checkpoint,
-        sm120_32gb,
+        sm120_96gb,
         parameters=default_params,
         reserve_bytes=0,
     )
-    assert mid_default_plan.context == 8192
-    assert mid_default_plan.graph_bytes == 5 << 30
-    mid_16k_plan = planning.fit(
+    assert mid_default_plan.context == 32_768
+    assert mid_default_plan.graph_bytes == 8 << 30
+    mid_36k_plan = planning.fit(
         RECIPE,
         mid_resolved.checkpoint,
-        sm120_32gb,
-        parameters=_parse_params("--max-sequence-tokens", "16384"),
+        sm120_96gb,
+        parameters=_parse_params("--max-sequence-tokens", "36864"),
         reserve_bytes=0,
     )
-    assert mid_16k_plan.context == 16384
-    assert mid_16k_plan.graph_bytes > (5 << 30)
-    too_long_for_mid = _parse_params("--max-sequence-tokens", "32768")
+    assert mid_36k_plan.context == 36_864
+    assert mid_36k_plan.graph_bytes > (8 << 30)
+    too_long_for_mid = _parse_params("--max-sequence-tokens", "40960")
     with pytest.raises(UsageError, match="exceeds"):
         planning.fit(
             RECIPE,
             mid_resolved.checkpoint,
-            sm120_32gb,
+            sm120_96gb,
             parameters=too_long_for_mid,
             reserve_bytes=0,
         )
 
-    # 16K context at concurrency 16 expands max_packed_tokens to 32,768 and increases graph_bytes.
+    # 16K context at concurrency 16 expands max_packed_tokens to 32,768 (8.0 GiB graph_bytes).
     params_16k = _parse_params("--max-sequence-tokens", "16384")
     plan_16k = planning.fit(RECIPE, checkpoint, sm120_32gb, parameters=params_16k, reserve_bytes=0)
-    assert plan_16k.graph_bytes > bf16_plan.graph_bytes
+    assert plan_16k.graph_bytes == (8 << 30) > bf16_8k_plan.graph_bytes
+
+    mxfp8_default_params = _parse_params("--quantization", "mxfp8", "--native-dense-activations")
+    mxfp8_default_plan = planning.fit(
+        RECIPE,
+        checkpoint,
+        sm120_32gb,
+        parameters=mxfp8_default_params,
+        reserve_bytes=0,
+    )
+    assert mxfp8_default_plan.fits is True
+    assert mxfp8_default_plan.weights_bytes == MXFP8_DEVICE_BYTES
+    assert mxfp8_default_plan.weights_bytes < bf16_plan.weights_bytes
+    assert mxfp8_default_plan.context == 32_768
+    assert mxfp8_default_plan.graph_bytes == 8 << 30
 
     mxfp8_params = _parse_params(
         "--quantization",
         "mxfp8",
         "--max-sequence-tokens",
-        "32768",
+        "8192",
         "--native-dense-activations",
     )
     assert mxfp8_params.quantization == "mxfp8"
-    assert mxfp8_params.max_sequence_tokens == 32768
+    assert mxfp8_params.max_sequence_tokens == 8192
     assert mxfp8_params.native_dense_activations.enabled is True
     repro = mxfp8_params.reproduction_args(ctx)
     assert "--quantization" in repro
@@ -357,18 +398,19 @@ def test_parameters_cli_manifest_and_stateless_memory_planning(tmp_path):
         {k: v for k, _scope, v in mxfp8_params.manifest_parameters(ctx)}
     )
     assert hydrated.quantization == "mxfp8"
-    assert hydrated.max_sequence_tokens == 32768
-    assert mxfp8_params.to_dict(ctx)["max_sequence_tokens"] == 32768
+    assert hydrated.max_sequence_tokens == 8192
+    assert mxfp8_params.to_dict(ctx)["max_sequence_tokens"] == 8192
 
-    mxfp8_plan = planning.fit(RECIPE, checkpoint, sm120_32gb, parameters=mxfp8_params, reserve_bytes=0)
-    assert mxfp8_plan.weights_bytes == MXFP8_DEVICE_BYTES
-    assert mxfp8_plan.weights_bytes < bf16_plan.weights_bytes
-    assert mxfp8_plan.context == 32768
-    assert mxfp8_plan.graph_bytes == plan_16k.graph_bytes > bf16_plan.graph_bytes
+    mxfp8_8k_plan = planning.fit(RECIPE, checkpoint, sm120_32gb, parameters=mxfp8_params, reserve_bytes=0)
+    assert mxfp8_8k_plan.fits is True
+    assert mxfp8_8k_plan.context == 8192
+    assert mxfp8_8k_plan.graph_bytes == 5 << 30
 
     params_40k = _parse_params("--quantization", "mxfp8", "--max-sequence-tokens", "40960")
     plan_40k = planning.fit(RECIPE, checkpoint, sm120_32gb, parameters=params_40k, reserve_bytes=0)
-    assert plan_40k.graph_bytes > mxfp8_plan.graph_bytes
+    assert plan_40k.fits is True
+    assert plan_40k.context == 40_960
+    assert plan_40k.graph_bytes == (19 << 29) > mxfp8_default_plan.graph_bytes
 
     for bad_args in (
         ("--max-sequence-tokens", "100"),
@@ -383,6 +425,7 @@ def test_parameters_cli_manifest_and_stateless_memory_planning(tmp_path):
     "context,max_active",
     [
         (8192, 16),
+        (32768, 16),
         (40960, 16),
         (8192, 64),
         (4096, 6),
@@ -396,6 +439,18 @@ def test_encode_bucket_catalog_and_contract_validation(tmp_path, context, max_ac
     assert buckets
     assert max(t for _, t, _ in buckets) == context
     assert max(b for b, _, _ in buckets) == max_active
+
+    if (context, max_active) == (8192, 16):
+        assert len(buckets) == 16
+        assert sorted({p for _, _, p in buckets}) == [128, 512, 1024, 2048, 4096, 8192, 16384]
+    elif (context, max_active) == (32768, 16):
+        assert len(buckets) == 20
+        assert sorted({p for _, _, p in buckets}) == [128, 512, 1024, 2048, 4096, 8192, 16384, 32768]
+        assert {(1, 16384, 16384), (4, 16384, 32768), (1, 32768, 32768), (4, 32768, 32768)}.issubset(buckets)
+    elif (context, max_active) == (40960, 16):
+        assert len(buckets) == 22
+        assert sorted({p for _, _, p in buckets}) == [128, 512, 1024, 2048, 4096, 8192, 16384, 32768, 40960]
+        assert {(1, 40960, 40960), (4, 40960, 40960)}.issubset(buckets)
 
     for batch_cap, seq_cap, packed_cap in buckets:
         assert 1 <= batch_cap <= max_active <= 64

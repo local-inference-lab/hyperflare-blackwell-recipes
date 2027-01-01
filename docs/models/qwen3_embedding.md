@@ -7,7 +7,7 @@
     TP1).
   - Stateless zero-KV `GraphOperation::ENCODE` core (`page_tokens=0`,
     `pages=0`, `state_rows=0`, `snapshots=0`, `vocabulary=0`,
-    `input_vocabulary=151,665`, `sampling_defaults=None`), default `8,192`-token
+    `input_vocabulary=151,665`, `sampling_defaults=None`), default `32,768`-token
     context configurable from `64` through `40,960` tokens via
     `--max-sequence-tokens`, and default concurrency `16` (up to `64`).
 - **Backbone, causal varlen attention, and last-token pooling:**
@@ -41,12 +41,17 @@
     `embedding[..dimensions]` with `f64`-accumulated L2 renormalization when
     `"dimensions"` in `1..2,559` (such as `1,536`) is requested.
 - **Multi-bucket graph catalog and precision flags:**
-  - Default `--max-sequence-tokens 8192 --max-concurrency 16` captures `16`
+  - Default `--max-sequence-tokens 32768 --max-concurrency 16` captures `20`
     `(batch_capacity, token_capacity, packed_token_capacity)` `ENCODE` graphs
-    spanning `B in {1, 4, 8, 16}` up to `16,384` packed tokens across seven
+    spanning `B in {1, 4, 8, 16}` up to `32,768` packed tokens across eight
     shared projection row capacities (`128`, `512`, `1,024`, `2,048`, `4,096`,
-    `8,192`, `16,384`). Higher `--max-sequence-tokens` (up to `40,960`) or
-    `--max-concurrency` (up to `64`) extends the bucket ladder monotonically.
+    `8,192`, `16,384`, `32,768`), planning `8.0 GiB` `graph_bytes`. Passing
+    `--max-sequence-tokens 40960` captures `22` graphs across nine projection
+    row capacities up to `40,960` packed tokens (`9.5 GiB` `graph_bytes`), while
+    `--max-sequence-tokens 8192` captures `16` graphs across seven projection
+    row capacities up to `16,384` packed tokens (`5.0 GiB` `graph_bytes`).
+    Higher `--max-concurrency` (up to `64`) extends the batch ladder
+    monotonically.
   - `--quantization {bf16,mxfp8}` defaults to lossless `bf16`. `--quantization
     mxfp8` converts all 36 layers' linear weights (`qkv`, `o_proj`, `gate_up`,
     `down`) to blockscaled MXFP8 while retaining BF16 `embed_tokens`, RMSNorms,
@@ -67,10 +72,10 @@
     numerical parity (`cosine > 0.99999` vs left-padded 2D `Qwen3Model`), packed
     cross-item isolation, Matryoshka projection parity, and two-frame
     `CompletionRecord` publication.
-  - Exported via `ignition export qwen3-embedding-4b --gpus 0` (and
-    `--quantization mxfp8`) and live-served via zero-flag `flare run <CORE>` on
-    a single NVIDIA RTX PRO 6000 Blackwell (`SM120`, `gb202-tp1`, default
-    `8,192`-token context and concurrency `16`, `16` captured `ENCODE` CUDA
+  - Exported via `ignition export qwen3-embedding-4b --max-sequence-tokens 8192 --gpus 0`
+    (and `--quantization mxfp8`) and live-served via zero-flag `flare run <CORE>`
+    on a single NVIDIA RTX PRO 6000 Blackwell (`SM120`, `gb202-tp1`,
+    `8,192`-token sequence cap and concurrency `16`, `16` captured `ENCODE` CUDA
     graphs) across a 40-document corpus (`19,255` prompt tokens, `12` to `5,604`
     tokens per document) against full-precision FP32 `Qwen3Model` reference
     vectors computed with identical Text Embeddings Inference (TEI)
@@ -90,5 +95,11 @@
       drift across 36 quantized transformer blocks; workloads requiring
       `median >= 0.999` and `min >= 0.995` parity with FP32/BF16 reference
       embeddings must use the default `--quantization bf16` core).
+  - The `32,768`-token default (`20` graphs, `8.0 GiB` planned `graph_bytes`)
+    and `40,960`-token ceiling (`22` graphs, `9.5 GiB` planned `graph_bytes`)
+    are verified on CPU for bucket catalog construction, `ModelContract`
+    serialization, and `32 GiB` (`mxfp8`) / `96 GiB` (`bf16`) memory planning;
+    SM120 CUDA graph capture and long-sequence (`> 8,192` tokens) numerical
+    parity have not yet been executed on hardware.
   - Tensor-parallel execution (`TP > 1`) and non-Blackwell (`SM89` / `SM80` /
     `SM86`) targets are not supported by `b12x` SM120 operators in this recipe.
