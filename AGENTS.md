@@ -6,7 +6,7 @@ fixtures, numerical references, qualification drivers, and model test suites for
 [Hyperflare](https://github.com/NVIDIA/hyperflare-inference) (Flare / Helios).
 Repository layout:
 
-- `hyperflare_recipes/recipes/`: 31 official model recipes across 26 packages
+- `hyperflare_recipes/recipes/`: 32 official model recipes across 27 packages
   (`deepseek4`, `deepseek41`, `dots_ocr`, `ergo`, `ergo_parallax`, `gemma4`,
   `glm53`, `glm54`, `inkling2` including `inkling2_mini`, `inkling2_parallax`,
   `kimi3`, `kimi31`, `ling33`, `mimo_v2`, `minicpm5_moe`, `minicpmo`,

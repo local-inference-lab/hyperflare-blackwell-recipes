@@ -11,6 +11,7 @@ import torch
 import torch.nn.functional as F
 
 from hyperflare_recipes.components.bf16_experts import BF16ExpertScratch, PreparedBF16Experts
+from hyperflare_recipes.components.linear import linear_geometry
 from hyperflare_recipes.components.mlp import MLPScratch, PreparedMLP
 from hyperflare_recipes.components.moe import PreparedRoutedExperts, PreparedRouter, RouterScratch
 from hyperflare_recipes.components.weights import MLPWeights
@@ -92,14 +93,6 @@ class MiniCPM5MoeScratch:
         )
 
 
-def _linear_geometry(weight) -> tuple[int, int]:
-    if isinstance(weight, torch.Tensor):
-        if weight.ndim != 2:
-            raise ValueError("expected rank-2 linear weight tensor")
-        return int(weight.shape[0]), int(weight.shape[1])
-    return int(weight.out_features), int(weight.in_features)
-
-
 class PreparedMiniCPM5Moe(torch.nn.Module):
     """Execute ``MiniCPM5MoeMoE`` with FP32 sigmoid + correction-bias routing and BF16 or NVFP4 routed experts."""
 
@@ -131,9 +124,9 @@ class PreparedMiniCPM5Moe(torch.nn.Module):
             raise ValueError(f"MiniCPM5-MoE router weight must have shape ({num_experts}, {hidden})")
         if tuple(weights.correction.shape) != (num_experts,) or weights.correction.dtype != torch.float32:
             raise ValueError(f"MiniCPM5-MoE correction bias must be FP32 ({num_experts},)")
-        if _linear_geometry(weights.shared.gate_up) != (2 * shared_inter, hidden):
+        if linear_geometry(weights.shared.gate_up) != (2 * shared_inter, hidden):
             raise ValueError("MiniCPM5-MoE shared gate_up geometry disagrees with config")
-        if _linear_geometry(weights.shared.down) != (hidden, shared_inter):
+        if linear_geometry(weights.shared.down) != (hidden, shared_inter):
             raise ValueError("MiniCPM5-MoE shared down geometry disagrees with config")
 
         self._is_bf16_experts = isinstance(weights.experts, BF16ExpertWeights)

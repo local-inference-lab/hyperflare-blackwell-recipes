@@ -38,10 +38,6 @@ from ignition.preparation.bootstrap import common_preparation_kwargs
 
 from .config import ARCHITECTURE, MODEL_ID, PAGE_TOKENS, REVISION
 
-_CHECKPOINT_SUPPORTS_ONLINE_QUANTIZED_BYTES = any(
-    item.name == "online_quantized_device_bytes" for item in fields(Checkpoint)
-)
-
 # 28 full-attention layers, each with two 128-channel K/V heads over 128-token pages.
 FP8_PAGE_BYTES = 28 * 2 * PAGE_TOKENS * 2 * 128  # 1,835,008
 BF16_PAGE_BYTES = FP8_PAGE_BYTES * 2  # 3,670,016
@@ -62,12 +58,6 @@ class MiniCPM5MoECheckpoint(Checkpoint):
     """MiniCPM5-MoE checkpoint carrying online NVFP4 expert byte savings."""
 
     expert_nvfp4_saved_bytes: int = 0
-
-
-def _online_mxfp8_kwargs(quantized_device_bytes: int) -> dict[str, Any]:
-    if not _CHECKPOINT_SUPPORTS_ONLINE_QUANTIZED_BYTES:
-        return {}
-    return {"online_quantized_device_bytes": MappingProxyType({"all": quantized_device_bytes})}
 
 
 def _estimate_device_bytes(config) -> int:
@@ -178,12 +168,10 @@ def _inspect_replacement(metadata: Path, replacement: Checkpoint) -> Checkpoint 
     graph_bytes = (1 << 30) if replacement.stored_bytes <= (4 << 30) else _GRAPH_BYTES
     ranks = MappingProxyType({1: RankCosts(row, page, graph_bytes)})
     device_bytes = min(replacement.stored_bytes, _estimate_device_bytes(config))
-    online_quant_kwargs: dict[str, Any] = {}
-    if _CHECKPOINT_SUPPORTS_ONLINE_QUANTIZED_BYTES:
-        q_base = _online_mxfp8_device_bytes(config, device_bytes)
-        online_quant_kwargs["online_quantized_device_bytes"] = (
-            MappingProxyType({"all": q_base}) if q_base is not None else {}
-        )
+    q_base = _online_mxfp8_device_bytes(config, device_bytes)
+    online_quantized_device_bytes = (
+        MappingProxyType({"all": q_base}) if q_base is not None else {}
+    )
     nvfp4_saved = _expert_nvfp4_savings(config)
     base_kwargs = {f.name: getattr(replacement, f.name) for f in fields(Checkpoint)}
     base_kwargs.update(
@@ -193,7 +181,7 @@ def _inspect_replacement(metadata: Path, replacement: Checkpoint) -> Checkpoint 
         ranks=ranks,
         plain_ranks=ranks,
         context=context,
-        **online_quant_kwargs,
+        online_quantized_device_bytes=online_quantized_device_bytes,
     )
     updated = MiniCPM5MoECheckpoint(**base_kwargs, expert_nvfp4_saved_bytes=nvfp4_saved)
     return None if updated == replacement else updated
@@ -324,7 +312,7 @@ RECIPE = Recipe(
             device_bytes=DEVICE_BYTES,
             draft_bytes=0,
             expansion_bytes=0,
-            **_online_mxfp8_kwargs(ONLINE_MXFP8_DEVICE_BYTES),
+            online_quantized_device_bytes=MappingProxyType({"all": ONLINE_MXFP8_DEVICE_BYTES}),
             ranks=_RANKS,
             plain_ranks=_RANKS,
             expert_nvfp4_saved_bytes=NVFP4_EXPERTS_SAVED_BYTES,

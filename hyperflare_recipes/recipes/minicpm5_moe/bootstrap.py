@@ -540,7 +540,7 @@ def prepare(snapshot, config: PreparationConfig, *, progress=None, core_storage)
                 fields = row_inputs if mode == "snapshot" else ("request_state_rows", *admission.__dataclass_fields__)
                 add(name, forward, mode, capacity, 1, (*fields, "page_tables", *commands.buffers()))
 
-    del prefill_storage, decode_storage
+    del prefill_storage, decode_storage, m, scratch
     with phase(progress, "Prepare and tune kernels") as stage, core_storage.transient():
         tuning = session.tune(show_progress=progress is not None, console=stage.console)
     arena.release_preparation()

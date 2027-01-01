@@ -61,6 +61,15 @@ def pack_persistent_flags(
     return tensors, indices
 
 
+def linear_geometry(weight) -> tuple[int, int]:
+    """Return ``(out_features, in_features)`` for a rank-2 tensor or prepared linear weight."""
+    if isinstance(weight, torch.Tensor):
+        if weight.ndim != 2:
+            raise ValueError("expected rank-2 linear weight tensor")
+        return int(weight.shape[0]), int(weight.shape[1])
+    return int(weight.out_features), int(weight.in_features)
+
+
 def slice_linear_weight_rows(weight, row_start: int, row_end: int):
     """Return a zero-copy ``[row_start:row_end]`` row slice of a BF16 or MXFP8 linear weight, or ``None`` if unsupported."""
     if row_start < 0 or row_end <= row_start:

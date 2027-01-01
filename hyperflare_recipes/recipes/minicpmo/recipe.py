@@ -50,10 +50,6 @@ from .config import (
     vision_tower_bytes,
 )
 
-_CHECKPOINT_SUPPORTS_ONLINE_QUANTIZED_BYTES = any(
-    item.name == "online_quantized_device_bytes" for item in fields(Checkpoint)
-)
-
 
 @dataclass(frozen=True)
 class MiniCPMOCheckpoint(Checkpoint):
@@ -108,12 +104,6 @@ def _expert_nvfp4_savings(config) -> int:
     bf16_layer = config.num_experts * 3 * config.hidden * config.moe_intermediate * 2
     nvfp4_layer = config.num_experts * 3 * config.hidden * padded * 9 // 16 + config.num_experts * 8
     return len(config.layers) * max(0, bf16_layer - nvfp4_layer)
-
-
-def _online_mxfp8_kwargs(quantized_device_bytes: int) -> dict[str, Any]:
-    if not _CHECKPOINT_SUPPORTS_ONLINE_QUANTIZED_BYTES:
-        return {}
-    return {"online_quantized_device_bytes": MappingProxyType({"all": quantized_device_bytes})}
 
 
 def _online_mxfp8_device_bytes(config, base_device_bytes: int) -> int | None:
@@ -270,12 +260,10 @@ def _inspect_replacement(metadata: Path, replacement: Checkpoint) -> Checkpoint 
 
     estimated_llm = _estimate_llm_device_bytes(config)
     device_bytes = min(replacement.stored_bytes, estimated_llm) if not config.quantization else replacement.stored_bytes
-    online_quant_kwargs: dict[str, Any] = {}
-    if _CHECKPOINT_SUPPORTS_ONLINE_QUANTIZED_BYTES:
-        quantized_base = _online_mxfp8_device_bytes(config, device_bytes)
-        online_quant_kwargs["online_quantized_device_bytes"] = (
-            MappingProxyType({"all": quantized_base}) if quantized_base is not None else {}
-        )
+    quantized_base = _online_mxfp8_device_bytes(config, device_bytes)
+    online_quantized_device_bytes = (
+        MappingProxyType({"all": quantized_base}) if quantized_base is not None else {}
+    )
     audio_hidden = config.hidden if supports_audio_config(config) else None
     nvfp4_saved = _expert_nvfp4_savings(config) if not config.quantization else 0
     if isinstance(replacement, MiniCPMOCheckpoint):
@@ -289,7 +277,7 @@ def _inspect_replacement(metadata: Path, replacement: Checkpoint) -> Checkpoint 
             context=context,
             audio_hidden=audio_hidden,
             expert_nvfp4_saved_bytes=nvfp4_saved,
-            **online_quant_kwargs,
+            online_quantized_device_bytes=online_quantized_device_bytes,
         )
     else:
         base_kwargs = {f.name: getattr(replacement, f.name) for f in fields(Checkpoint)}
@@ -302,7 +290,7 @@ def _inspect_replacement(metadata: Path, replacement: Checkpoint) -> Checkpoint 
             context=context,
             audio_hidden=audio_hidden,
             expert_nvfp4_saved_bytes=nvfp4_saved,
-            **online_quant_kwargs,
+            online_quantized_device_bytes=online_quantized_device_bytes,
         )
         updated = MiniCPMOCheckpoint(**base_kwargs)
     return None if updated == replacement else updated
@@ -556,7 +544,7 @@ RECIPE = Recipe(
             device_bytes=LLM_DEVICE_BYTES,
             draft_bytes=0,
             expansion_bytes=0,
-            **_online_mxfp8_kwargs(ONLINE_MXFP8_DEVICE_BYTES),
+            online_quantized_device_bytes=MappingProxyType({"all": ONLINE_MXFP8_DEVICE_BYTES}),
             ranks=_RANKS,
             plain_ranks=_RANKS,
             audio_hidden=2048,
