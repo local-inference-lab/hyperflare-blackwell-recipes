@@ -11,6 +11,8 @@ import math
 from ignition.preparation import contract as c
 from ignition.preparation import runtime_core_pb2 as p
 
+from hyperflare_recipes.components.sampling_grammar import bind_sampling_grammar_contract
+
 from .config import (
     INDEX_POOLS_PER_PAGE,
     INDEX_RECORD_BYTES,
@@ -150,6 +152,7 @@ def prepare(
     inputs = {
         kind: c.text_inputs(kind) for kind in {s.kind for s in signatures.values()}
     }
+    bind_sampling_grammar_contract(inputs)
 
     continuation = c.state_view("state_pool", pool.layout.row_bytes)
     pending = c.state_view("request_pending_token", 8)

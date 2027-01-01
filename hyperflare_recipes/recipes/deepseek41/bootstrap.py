@@ -23,6 +23,7 @@ from hyperflare_recipes.components.prefill_capacity import (
     aligned_prefill_capacities,
     row_shard_prefill_alignment,
 )
+from hyperflare_recipes.components.sampling_grammar import SAMPLING_GRAMMAR_INPUTS
 from hyperflare_recipes.components.prompt_logprobs import (
     PreparedScoredPrefill, PromptScoring, prefill_graph_count, prefill_modes,
     terminal_prefill_capacities,
@@ -2418,7 +2419,7 @@ def _assemble_reference_prepared_model(model, *, config, metadata_path, snapshot
         buffers = dict(inputs.buffers(), **delivery.buffers(), **commands.buffers(), **{
             name: getattr(admission, name) for name in admission.__dataclass_fields__},
             state_pool=pool.backing, memory_capacity=pool.memory_capacity,
-            sampling_grammar_mask=requests.grammar_mask, frame_index=frame,
+            sampling_grammar_mask=requests.grammar_mask, sampling_grammar_enabled=requests.grammar_enabled, frame_index=frame,
             submission_sequence=sequence, **completion.buffers())
         if vision_state is not None:
             buffers.update(vision_inputs.buffers(), **vision_prefill.buffers())
@@ -2503,7 +2504,7 @@ def _assemble_reference_prepared_model(model, *, config, metadata_path, snapshot
             catalog_previous = allocated
             stage.update(advance=1)
 
-        forward_inputs = (*inputs.buffers(), "sampling_grammar_mask")
+        forward_inputs = (*inputs.buffers(), *SAMPLING_GRAMMAR_INPUTS)
         for enabled in modes:
             suffix = "-no-mtp" if config.dspark and not enabled else ""
             for kind, mode, capacities in prefill_modes(
@@ -2586,7 +2587,7 @@ def _assemble_reference_prepared_model(model, *, config, metadata_path, snapshot
         draft_excluded = (tuple(f"layer{model.cfg.num_hidden_layers + i}.window"
                                 for i in range(len(model.draft.layers)))
                           if model.draft is not None else ())
-        resume_inputs = (*row_inputs, *(("steering_scales",) if has_steering else ()), "sampling_grammar_mask")
+        resume_inputs = (*row_inputs, *(("steering_scales",) if has_steering else ()), *SAMPLING_GRAMMAR_INPUTS)
         for enabled in modes:
             suffix = "-no-mtp" if config.dspark and not enabled else ""
             for capacity in config.batch_capacities:
@@ -4304,7 +4305,7 @@ def _prepare_rank_impl(
         buffers = dict(inputs.buffers(), **tables.buffers(), **commands.buffers(), **{
             name: getattr(admission, name) for name in admission.__dataclass_fields__},
             state_pool=pool.backing, memory_capacity=pool.memory_capacity,
-            sampling_grammar_mask=requests.grammar_mask, frame_index=frame,
+            sampling_grammar_mask=requests.grammar_mask, sampling_grammar_enabled=requests.grammar_enabled, frame_index=frame,
             submission_sequence=sequence, **completion.buffers())
         tiered.register_buffers(buffers)
         lookahead_inputs = (
@@ -4421,7 +4422,7 @@ def _prepare_rank_impl(
             catalog_previous = allocated
             stage.update(advance=1)
 
-        forward_inputs = (*inputs.buffers(), "sampling_grammar_mask")
+        forward_inputs = (*inputs.buffers(), *SAMPLING_GRAMMAR_INPUTS)
         glue_pass2 = bool(policy is not None and policy.decode.glue_pass2)
         for enabled in modes:
             suffix = "-no-mtp" if config.dspark and not enabled else ""
@@ -4599,7 +4600,7 @@ def _prepare_rank_impl(
                 add(name, PreparedVisionGeneration(encoder, vision_state, completion, frame, sequence),
                     "vision", 1, capacity, (*vision_inputs.buffers(), "vision_feature_slot"))
         row_inputs = ("request_state_rows", "row_slot_ids", "row_generations", "live_rows")
-        resume_inputs = (*row_inputs, *(("steering_scales",) if has_steering else ()), "sampling_grammar_mask")
+        resume_inputs = (*row_inputs, *(("steering_scales",) if has_steering else ()), *SAMPLING_GRAMMAR_INPUTS)
         for enabled in modes:
             suffix = "-no-mtp" if config.dspark and not enabled else ""
             mode_weights = weights if enabled else replace(weights, draft=None)

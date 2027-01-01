@@ -23,6 +23,7 @@ from hyperflare_recipes.components.paged_batch import (
     prepare_batch,
 )
 from hyperflare_recipes.components.recurrent import DeltaMetadata
+from hyperflare_recipes.components.sampling_grammar import SAMPLING_GRAMMAR_INPUTS
 
 
 def mixed_token_capacity(batch: int, width: int, prefill: int) -> int:
@@ -62,14 +63,14 @@ def non_mixed_forward_inputs(inputs, *, exclude: tuple[str, ...] = (), extra: tu
     skip = {"prefill_row", *exclude}
     return (
         *(name for name in inputs.buffers() if name not in skip),
-        "sampling_grammar_mask",
+        *SAMPLING_GRAMMAR_INPUTS,
         *extra,
     )
 
 
 def mixed_forward_inputs(inputs, *, extra: tuple[str, ...] = ()) -> tuple[str, ...]:
     """Graph input names for `MIXED` graphs, including `prefill_row`."""
-    return (*inputs.buffers(), "sampling_grammar_mask", *extra)
+    return (*inputs.buffers(), *SAMPLING_GRAMMAR_INPUTS, *extra)
 
 
 def mixed_contract_inputs(

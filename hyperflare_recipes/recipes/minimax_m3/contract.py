@@ -9,6 +9,8 @@ from hyperflare_recipes.components.paged_state import validate_kv_cache_dtype
 from ignition.preparation import contract as c
 from ignition.preparation import runtime_core_pb2 as p
 
+from hyperflare_recipes.components.sampling_grammar import bind_sampling_grammar_contract
+
 from .config import PAGE_TOKENS
 
 
@@ -23,6 +25,7 @@ def checkpoint_encoding(name, dtype, shape, *, kv_cache_dtype="fp8"):
 def prepare(signatures, buffers, pool, *, vocabulary, frontend, image_slots=4, dspark=False):
     kinds = {signature.kind for signature in signatures.values()}
     inputs = {kind: c.text_inputs(kind) for kind in kinds if kind != "vision"}
+    bind_sampling_grammar_contract(inputs)
     if "vision" in kinds:
         inputs["vision"] = c.vision_inputs({field for signature in signatures.values()
             if signature.kind == "vision" for field in signature.inputs})

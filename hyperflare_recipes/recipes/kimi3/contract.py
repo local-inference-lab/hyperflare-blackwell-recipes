@@ -7,6 +7,7 @@
 from ignition.preparation import contract as c
 from ignition.preparation import runtime_core_pb2 as p
 
+from hyperflare_recipes.components.sampling_grammar import bind_sampling_grammar_contract
 from hyperflare_recipes.components.steering import bind_steering_contract
 from .config import PAGE_TOKENS
 from .vision import PATCH_CAPACITIES, FEATURES
@@ -65,6 +66,7 @@ def prepare(signatures, buffers, pool, *, image_slots=4, vocabulary, page_tokens
         maximum=KIMI31_STEERING_MAX_SCALE,
         parameter_name=KIMI31_CALIBRATION_PARAMETER,
     )
+    bind_sampling_grammar_contract(inputs)
     inputs["vision"] = c.vision_inputs({field for s in signatures.values() if s.kind == "vision" for field in s.inputs})
     continuation = c.state_view("state_pool", pool.layout.row_bytes)
     consumed = pool.layout.region("consumed_tokens")

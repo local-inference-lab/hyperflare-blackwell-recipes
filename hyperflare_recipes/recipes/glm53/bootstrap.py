@@ -13,6 +13,7 @@ from pathlib import Path
 import torch
 
 from hyperflare_recipes.components.grammar_delivery import attach_recipe_grammar_delivery
+from hyperflare_recipes.components.sampling_grammar import SAMPLING_GRAMMAR_INPUTS
 from ignition.components.completion import CompletionOutputs, VECTOR_TOKENS_FIELD
 from hyperflare_recipes.components.prefill_capacity import (
     aligned_prefill_capacities,
@@ -764,7 +765,7 @@ def prepare_rank(snapshot: Path, config: PreparationConfig, *, rank, group, prog
         forwards, signatures, decoders, scratch, metadata = {}, {}, {}, {}, {}
         buffers = dict(inputs.buffers(), **commands.buffers(), **{
             name: getattr(admission, name) for name in admission.__dataclass_fields__},
-            state_pool=pool.backing, memory_capacity=pool.memory_capacity, sampling_grammar_mask=requests.grammar_mask, frame_index=frame,
+            state_pool=pool.backing, memory_capacity=pool.memory_capacity, sampling_grammar_mask=requests.grammar_mask, sampling_grammar_enabled=requests.grammar_enabled, frame_index=frame,
             submission_sequence=sequence, **completion.buffers())
         tiered.register_buffers(buffers)
         vision_state = vision_inputs = vision_prefill = vision_storage = None
@@ -776,7 +777,7 @@ def prepare_rank(snapshot: Path, config: PreparationConfig, *, rank, group, prog
                 features=FEATURES, hidden=4096, image_slots=config.image_concurrency)
             vision_storage = VisionScratch.allocate(max(PATCH_CAPACITIES), device)
             buffers.update(vision_inputs.buffers(), **vision_prefill.buffers())
-        forward_inputs = (*inputs.buffers(), "sampling_grammar_mask")
+        forward_inputs = (*inputs.buffers(), *SAMPLING_GRAMMAR_INPUTS)
         context = None
         tune_context = False
         if config.context_parallel and group is not None:
@@ -975,7 +976,7 @@ def prepare_rank(snapshot: Path, config: PreparationConfig, *, rank, group, prog
                 resume_inputs = (
                     *row_inputs,
                     *(("steering_scales",) if has_steering else ()),
-                    "sampling_grammar_mask",
+                    *SAMPLING_GRAMMAR_INPUTS,
                 )
                 add(name, resume, "resume", capacity, 1, resume_inputs, enabled=enabled)
                 for mode in ("init", "restore", "snapshot"):

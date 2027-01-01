@@ -1459,6 +1459,7 @@ def test_bootstrap_races_after_kernel_binding_before_scratch_release(
         share_token_map: bool = False
         prefetch_mailboxes = None
         grammar_mask = None
+        grammar_enabled = None
         timings = None
         geometry = SimpleNamespace(layer_ids=())
 

@@ -18,6 +18,8 @@ from hyperflare_recipes.components.mixed_batch import mixed_contract_inputs
 from ignition.preparation import contract as c
 from ignition.preparation import runtime_core_pb2 as p
 
+from hyperflare_recipes.components.sampling_grammar import bind_sampling_grammar_contract
+
 from .config import (
     AUDIO_CHANNELS,
     AUDIO_MAX_SAMPLES,
@@ -155,6 +157,7 @@ def prepare(
         inputs["audio_encode"] = c.audio_encode_inputs(
             {field for s in audio_encode_sigs for field in s.inputs}
         )
+    bind_sampling_grammar_contract(inputs)
     mixed_contract_inputs(inputs, world_size=world_size)
     continuation = c.state_view("state_pool", pool.layout.row_bytes)
     consumed = pool.layout.region("consumed_tokens")

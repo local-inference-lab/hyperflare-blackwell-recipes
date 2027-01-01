@@ -29,6 +29,7 @@ from hyperflare_recipes.components.collectives import (
     one_shot_all_reduce_tokens,
     prepare_sampling_broadcast,
 )
+from hyperflare_recipes.components.sampling_grammar import SAMPLING_GRAMMAR_INPUTS
 from hyperflare_recipes.components.dense_epilogues import uses_quantized_dense_activation
 from hyperflare_recipes.components.head_exchange import create_head_exchange, pack_width
 from hyperflare_recipes.components.draft_sampling import PreparedDraftDistribution
@@ -3977,6 +3978,7 @@ def _prepare_rank_body(
             state_pool=pool.backing,
             memory_capacity=pool.memory_capacity,
             sampling_grammar_mask=requests.grammar_mask,
+            sampling_grammar_enabled=requests.grammar_enabled,
             request_pending_token=requests.pending_token,
             frame_index=frame,
             submission_sequence=sequence,
@@ -4076,7 +4078,7 @@ def _prepare_rank_body(
         "token_ids",
         "page_tables",
         "sample_enabled",
-        "sampling_grammar_mask",
+        *SAMPLING_GRAMMAR_INPUTS,
         *steer_field,
     )
     base_decode_fields = (
@@ -4086,7 +4088,7 @@ def _prepare_rank_body(
         "live_rows",
         "page_tables",
         "sample_enabled",
-        "sampling_grammar_mask",
+        *SAMPLING_GRAMMAR_INPUTS,
         *steer_field,
     )
     spec_fields = (
@@ -4097,7 +4099,7 @@ def _prepare_rank_body(
         "query_lengths",
         "page_tables",
         "sample_enabled",
-        "sampling_grammar_mask",
+        *SAMPLING_GRAMMAR_INPUTS,
         *(("draft_page_tables",) if has_paged_mtp else ()),
         *steer_field,
     )
@@ -4111,7 +4113,7 @@ def _prepare_rank_body(
         "token_ids",
         "page_tables",
         "sample_enabled",
-        "sampling_grammar_mask",
+        *SAMPLING_GRAMMAR_INPUTS,
         *steer_field,
     )
     row_inputs = ("request_state_rows", "row_slot_ids", "row_generations", "live_rows")
@@ -4665,7 +4667,7 @@ def _prepare_rank_body(
                     workspace=workspaces.main,
                     grammar_delivery=grammar_delivery,
                 )
-                add(name, resume_op, "resume", b_cap, 1, (*row_inputs, "sampling_grammar_mask", *steer_field), enabled=enabled)
+                add(name, resume_op, "resume", b_cap, 1, (*row_inputs, *SAMPLING_GRAMMAR_INPUTS, *steer_field), enabled=enabled)
                 for mode in ("init", "restore", "snapshot"):
                     m_name = f"{mode}{b_cap}" + suffix
                     maint_op = _Mistral5Maintenance(

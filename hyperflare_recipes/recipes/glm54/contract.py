@@ -11,6 +11,7 @@ import math
 
 import torch
 
+from hyperflare_recipes.components.sampling_grammar import bind_sampling_grammar_contract
 from hyperflare_recipes.components.steering import bind_steering_contract
 from ignition.preparation import contract as c
 from ignition.preparation import runtime_core_pb2 as p
@@ -261,6 +262,7 @@ def prepare(
     if has_vision and image_slots <= 0:
         raise ValueError("vision graphs require positive image_slots")
     inputs = {kind: c.text_inputs(kind) for kind in {s.kind for s in signatures.values()} if kind != "vision"}
+    bind_sampling_grammar_contract(inputs)
     core_parameters = bind_steering_contract(inputs, enabled=steering)
     vision = None
     frontend = FRONTEND

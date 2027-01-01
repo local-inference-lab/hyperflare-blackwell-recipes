@@ -14,6 +14,7 @@ from pathlib import Path
 import torch
 
 from hyperflare_recipes.components.grammar_delivery import attach_recipe_grammar_delivery
+from hyperflare_recipes.components.sampling_grammar import SAMPLING_GRAMMAR_INPUTS
 from hyperflare_recipes.components.paged_batch import BatchInputs, Metadata, PreparedBatch
 from hyperflare_recipes.components.paged_generation import PreparedGeneration
 from hyperflare_recipes.components.paged_maintenance import PreparedMaintenance
@@ -315,6 +316,7 @@ def prepare(
             memory_capacity=pool.memory_capacity,
             request_pending_token=requests.pending_token,
             sampling_grammar_mask=requests.grammar_mask,
+            sampling_grammar_enabled=requests.grammar_enabled,
             frame_index=frame,
             submission_sequence=sequence,
             **completion.buffers(),
@@ -339,7 +341,7 @@ def prepare(
     )
     total_graphs = len(prefills) + len(terminal_caps) + 5 * len(batches) + len(patches)
 
-    forward_inputs = (*inputs.buffers(), "sampling_grammar_mask")
+    forward_inputs = (*inputs.buffers(), *SAMPLING_GRAMMAR_INPUTS)
     row_inputs = ("request_state_rows", "row_slot_ids", "row_generations", "live_rows")
     vision_owners = []
 
@@ -487,7 +489,7 @@ def prepare(
                 "resume",
                 capacity,
                 1,
-                (*row_inputs, "sampling_grammar_mask"),
+                (*row_inputs, *SAMPLING_GRAMMAR_INPUTS),
                 False,
             )
             for mode in ("init", "restore", "snapshot"):

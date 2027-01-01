@@ -205,7 +205,7 @@ def test_prepare_rank_wires_replicated_markov_and_block_proposal_broadcast(monke
     monkeypatch.setattr(bootstrap, "virtual_device_memory", lambda *a, **kw: 1024)
     monkeypatch.setattr(bootstrap.ContinuationPool, "allocate", classmethod(lambda cls, *a, **kw: fake_pool))
     monkeypatch.setattr(bootstrap.DeviceRequestState, "allocate",
-                        classmethod(lambda cls, *a, **kw: SimpleNamespace(grammar_mask=torch.zeros(1))))
+                        classmethod(lambda cls, *a, **kw: SimpleNamespace(grammar_mask=torch.zeros(1), grammar_enabled=torch.zeros(1))))
     monkeypatch.setattr(bootstrap.BatchInputs, "allocate",
                         classmethod(lambda cls, *a, **kw: SimpleNamespace(buffers=lambda: {})))
     monkeypatch.setattr(bootstrap.AdmissionBuffers, "allocate",

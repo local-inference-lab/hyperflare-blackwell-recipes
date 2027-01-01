@@ -9,6 +9,8 @@ from __future__ import annotations
 from ignition.preparation import contract as c
 from ignition.preparation import runtime_core_pb2 as p
 
+from hyperflare_recipes.components.sampling_grammar import bind_sampling_grammar_contract
+
 from .config import FEATURES_PER_REQUEST, MAX_IMAGES, PAGE_TOKENS, PATCH_CAPACITIES, VOCABULARY
 from .frontend import frontend_contract
 
@@ -46,6 +48,7 @@ def prepare(
     if "vision" in kinds and not vision:
         raise ValueError("vision graphs require the image frontend and feature storage")
     inputs = {kind: c.text_inputs(kind) for kind in kinds if kind != "vision"}
+    bind_sampling_grammar_contract(inputs)
     if vision:
         inputs["vision"] = c.vision_inputs(
             {field for s in signatures.values() if s.kind == "vision" for field in s.inputs}

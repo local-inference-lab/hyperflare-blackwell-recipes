@@ -1752,7 +1752,7 @@ def test_glm54_bootstrap_aliases_vision_scratch_in_core_scratch_pool(monkeypatch
     monkeypatch.setattr(
         bootstrap.DeviceRequestState,
         "allocate",
-        lambda *a, **kw: SimpleNamespace(grammar_mask=torch.empty(1)),
+        lambda *a, **kw: SimpleNamespace(grammar_mask=torch.empty(1), grammar_enabled=torch.empty(1)),
     )
     monkeypatch.setattr(bootstrap.BatchInputs, "allocate", lambda *a, **kw: SimpleNamespace(buffers=lambda: {}))
     monkeypatch.setattr(bootstrap.AdmissionBuffers, "allocate", lambda *a, **kw: SimpleNamespace(__dataclass_fields__=()))

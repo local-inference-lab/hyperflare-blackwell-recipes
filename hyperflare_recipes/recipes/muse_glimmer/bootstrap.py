@@ -40,6 +40,7 @@ from ignition.preparation.tuning import RecordedPreparationSession, with_autotun
 from ignition.progress import phase
 
 from hyperflare_recipes.components.grammar_delivery import attach_recipe_grammar_delivery
+from hyperflare_recipes.components.sampling_grammar import SAMPLING_GRAMMAR_INPUTS
 from hyperflare_recipes.components.paged_batch import BatchInputs, Metadata, PreparedBatch
 from hyperflare_recipes.components.paged_generation import PreparedGeneration
 from hyperflare_recipes.components.paged_maintenance import PreparedMaintenance
@@ -411,6 +412,7 @@ def prepare_rank(snapshot, config: PreparationConfig, *, rank: int, group, progr
             memory_capacity=pool.memory_capacity,
             request_pending_token=requests.pending_token,
             sampling_grammar_mask=requests.grammar_mask,
+            sampling_grammar_enabled=requests.grammar_enabled,
             frame_index=frame,
             submission_sequence=sequence,
             **completion.buffers(),
@@ -467,7 +469,7 @@ def prepare_rank(snapshot, config: PreparationConfig, *, rank: int, group, progr
                 packed_token_capacity=packed_tokens,
             )
 
-        forward_inputs = (*inputs.buffers(), "sampling_grammar_mask")
+        forward_inputs = (*inputs.buffers(), *SAMPLING_GRAMMAR_INPUTS)
         prefill_inputs = (
             forward_inputs
             if vision_prefill is None
@@ -613,7 +615,7 @@ def prepare_rank(snapshot, config: PreparationConfig, *, rank: int, group, progr
                     workspace=arena,
                     name=name,
                 )
-                resume_fields = (*row_inputs, "sampling_grammar_mask", *(("steering_scales",) if has_steering else ()))
+                resume_fields = (*row_inputs, *SAMPLING_GRAMMAR_INPUTS, *(("steering_scales",) if has_steering else ()))
                 add(name, forward, "resume", capacity, 1, resume_fields, enabled=enabled)
                 for mode in ("init", "restore", "snapshot"):
                     name = f"{mode}{capacity}" + suffix

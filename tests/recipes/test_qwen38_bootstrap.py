@@ -1230,6 +1230,7 @@ def test_qwen38_bootstrap_aliases_vision_scratch_and_retires_scratch_pool(monkey
     )
     fake_requests = SimpleNamespace(
         grammar_mask=torch.empty(1),
+        grammar_enabled=torch.empty(1),
         capacity=1,
     )
     fake_inputs = SimpleNamespace(

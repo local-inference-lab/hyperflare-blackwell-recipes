@@ -9,6 +9,8 @@ import math
 from hyperflare_recipes.components.paged_state import validate_kv_cache_dtype
 from ignition.preparation import contract as c
 from ignition.preparation import runtime_core_pb2 as p
+
+from hyperflare_recipes.components.sampling_grammar import bind_sampling_grammar_contract
 from .frontend import frontend
 from .pool import PAGE_TOKENS
 
@@ -32,6 +34,7 @@ def checkpoint_encoding(name, dtype, shape, *, kv_cache_dtype: str = "fp8"):
 
 def prepare(signatures, buffers, pool, *, vocabulary, image_slots=4, vision=True, drafting=True):
     inputs = {kind: c.text_inputs(kind) for kind in {s.kind for s in signatures.values()} if kind != 'vision'}
+    bind_sampling_grammar_contract(inputs)
     inputs['vision'] = c.vision_inputs({field for s in signatures.values() if s.kind == 'vision' for field in s.inputs})
     continuation = c.state_view('state_pool', pool.layout.row_bytes)
     consumed = pool.layout.region('consumed_tokens')

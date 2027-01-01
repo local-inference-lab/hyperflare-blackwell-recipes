@@ -8,6 +8,8 @@ import math
 from ignition.preparation import contract as c
 from ignition.preparation import runtime_core_pb2 as p
 
+from hyperflare_recipes.components.sampling_grammar import bind_sampling_grammar_contract
+
 from .frontend import FRONTEND
 from .pool import PAGE_TOKENS
 
@@ -27,6 +29,7 @@ def checkpoint_encoding(name, dtype, shape):
 
 def prepare(signatures, buffers, pool, *, vocabulary, draft_lag=None):
     inputs = {kind: c.text_inputs(kind) for kind in {s.kind for s in signatures.values()}}
+    bind_sampling_grammar_contract(inputs)
     for kind in ("decode", "speculative"):
         if kind in inputs:
             inputs[kind].pop("token_ids", None)

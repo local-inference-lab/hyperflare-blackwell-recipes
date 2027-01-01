@@ -15,6 +15,7 @@ import torch
 from ignition.components.capacity import (batch_capacities, prefill_capacities, request_capacity,
     image_capacity, speculative_shapes, speculative_token_capacity, serving_modes)
 from hyperflare_recipes.components.paged_batch import BatchInputs, Metadata, PreparedBatch
+from hyperflare_recipes.components.sampling_grammar import SAMPLING_GRAMMAR_INPUTS
 from hyperflare_recipes.components.grammar_delivery import attach_recipe_grammar_delivery
 from hyperflare_recipes.components.paged_generation import PreparedGeneration
 from ignition.components.completion import CompletionOutputs, VECTOR_TOKENS_FIELD
@@ -437,7 +438,7 @@ def prepare_rank(snapshot, config, *, rank, group, progress=None, core_storage):
         buffers = dict(inputs.buffers(), **commands.buffers(),
             **{name: getattr(admission, name) for name in admission.__dataclass_fields__},
             state_pool=pool.backing, memory_capacity=pool.memory_capacity,
-            request_pending_token=requests.pending_token, sampling_grammar_mask=requests.grammar_mask,
+            request_pending_token=requests.pending_token, sampling_grammar_mask=requests.grammar_mask, sampling_grammar_enabled=requests.grammar_enabled,
             frame_index=frame, submission_sequence=sequence, **completion.buffers())
         if config.vision:
             buffers.update(vision_inputs.buffers(), **vision_prefill.buffers())
@@ -481,7 +482,7 @@ def prepare_rank(snapshot, config, *, rank, group, progress=None, core_storage):
                 confidence_width=draft_tokens if "speculative_prefix_limits" in fields else 0)
             stage.update(advance=1)
 
-        forward_inputs = (*inputs.buffers(), "sampling_grammar_mask")
+        forward_inputs = (*inputs.buffers(), *SAMPLING_GRAMMAR_INPUTS)
         for enabled in modes:
             mode_weights = weights if enabled else replace(weights, draft=None)
             suffix = "-no-mtp" if config.dspark and not enabled else ""
@@ -556,7 +557,7 @@ def prepare_rank(snapshot, config, *, rank, group, progress=None, core_storage):
                         rows=capacity, runtime=collective, vocabulary_runtime=vocabulary_collective,
                         coordinator=coordinator, session=session, name=name, activation_mode="auto",
                         workspace=arena)
-                    add(name, forward, "resume", capacity, 1, (*row_inputs, "sampling_grammar_mask"), enabled)
+                    add(name, forward, "resume", capacity, 1, (*row_inputs, *SAMPLING_GRAMMAR_INPUTS), enabled)
                 for mode in ("init", "restore", "snapshot"):
                     name = f"{mode}{capacity}" + suffix
                     if selected is not None and name not in selected:

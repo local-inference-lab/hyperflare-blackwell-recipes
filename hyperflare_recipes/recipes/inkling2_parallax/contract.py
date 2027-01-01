@@ -5,6 +5,8 @@
 
 from ignition.preparation import contract as c
 from ignition.preparation import runtime_core_pb2 as p
+
+from hyperflare_recipes.components.sampling_grammar import bind_sampling_grammar_contract
 from hyperflare_recipes.recipes.inkling2.frontend import frontend
 
 from .pool import PAGE_TOKENS
@@ -21,6 +23,7 @@ def prepare(
     drafting: bool = True,
 ):
     inputs = {kind: c.text_inputs(kind) for kind in {s.kind for s in signatures.values()} if kind != "vision"}
+    bind_sampling_grammar_contract(inputs)
     if vision:
         inputs["vision"] = c.vision_inputs(
             {field for s in signatures.values() if s.kind == "vision" for field in s.inputs}

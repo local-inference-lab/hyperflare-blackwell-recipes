@@ -8,6 +8,8 @@ from hyperflare_recipes.components.steering import bind_steering_contract
 from ignition.preparation import contract as c
 from ignition.preparation import runtime_core_pb2 as p
 
+from hyperflare_recipes.components.sampling_grammar import bind_sampling_grammar_contract
+
 
 VOCABULARY = 154880
 INPUT_VOCABULARY = 154880
@@ -56,6 +58,7 @@ def mla_history_regions(buffers, layers, *, page_tokens: int, replicated: bool):
 def prepare(signatures, buffers, pool, *, page_tokens, draft_lag, rows=1, embedding_tables=(), regions=(),
             image_slots=4, steering: bool = False):
     inputs = {kind: c.text_inputs(kind) for kind in {s.kind for s in signatures.values()} if kind != "vision"}
+    bind_sampling_grammar_contract(inputs)
     inputs["vision"] = c.vision_inputs({field for s in signatures.values() if s.kind == "vision" for field in s.inputs})
     core_parameters = bind_steering_contract(inputs, enabled=steering)
     vision = None

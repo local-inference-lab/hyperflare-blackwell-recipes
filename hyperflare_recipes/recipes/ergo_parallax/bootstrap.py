@@ -14,6 +14,7 @@ import torch
 from b12x.preparation import get_active_sm_count
 
 from hyperflare_recipes.components.ergo_qk_norm_rope import precompute_ergo_inv_freq
+from hyperflare_recipes.components.sampling_grammar import SAMPLING_GRAMMAR_INPUTS
 from hyperflare_recipes.components.paged_batch import BatchInputs, Metadata, PreparedBatch
 from hyperflare_recipes.components.paged_generation import PreparedGeneration
 from hyperflare_recipes.components.paged_maintenance import PreparedMaintenance
@@ -503,7 +504,7 @@ def prepare(snapshot, config: PreparationConfig, *, progress=None, core_storage=
             **{name: getattr(admission, name) for name in admission.__dataclass_fields__},
             state_pool=pool.backing,
             memory_capacity=pool.memory_capacity,
-            sampling_grammar_mask=requests.grammar_mask,
+            sampling_grammar_mask=requests.grammar_mask, sampling_grammar_enabled=requests.grammar_enabled,
             frame_index=frame,
             submission_sequence=sequence,
             **completion.buffers(),
@@ -572,7 +573,7 @@ def prepare(snapshot, config: PreparationConfig, *, progress=None, core_storage=
             )
             stage.update(advance=1)
 
-        forward_inputs = (*inputs.buffers(), "sampling_grammar_mask")
+        forward_inputs = (*inputs.buffers(), *SAMPLING_GRAMMAR_INPUTS)
         for enabled in modes:
             suffix = "-no-mtp" if config.dspark and not enabled else ""
             mode_weights = weights if enabled else replace(weights, draft=None)
@@ -726,7 +727,7 @@ def prepare(snapshot, config: PreparationConfig, *, progress=None, core_storage=
                     name=name,
                     workspace=arena,
                 )
-                add(name, forward, "resume", capacity, 1, (*row_inputs, "sampling_grammar_mask"), enabled=enabled)
+                add(name, forward, "resume", capacity, 1, (*row_inputs, *SAMPLING_GRAMMAR_INPUTS), enabled=enabled)
                 for mode in ("init", "restore", "snapshot"):
                     name = f"{mode}{capacity}" + suffix
                     forward = PreparedMaintenance(

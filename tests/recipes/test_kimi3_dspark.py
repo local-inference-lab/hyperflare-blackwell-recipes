@@ -20,10 +20,10 @@ def test_registering_packed_rounds_preserves_the_graph_catalog(monkeypatch, repl
     logits = torch.arange(7)
     draft = DraftForwards(None, None, lambda gather_rows=None: logits[:gather_rows], None)
     owner = SimpleNamespace(forwards=draft, block_proposal_broadcast=replicated,
-        weights=SimpleNamespace(config=SimpleNamespace(draft=DSparkConfig({}))))
+        weights=SimpleNamespace(config=SimpleNamespace(draft=DSparkConfig({})), bpe_shadow_guard=None))
 
     class Round:
-        def __init__(self, owner, batch, width, name, *, target_token_capacity, forwards):
+        def __init__(self, owner, batch, width, name, *, target_token_capacity, forwards, bpe_shadow_guard=None):
             self.draft = forwards.draft
 
         def prepare(self):
@@ -46,7 +46,7 @@ def test_registering_packed_rounds_preserves_the_graph_catalog(monkeypatch, repl
         name = f"speculative{batch}x{width}-tokens{packed}"
         signature = signatures[name]
         assert (signature.batch_capacity, signature.token_capacity, signature.packed_token_capacity) == (batch, width, packed)
-        assert signature.inputs == ("input_token_ids", "sampling_grammar_mask")
+        assert signature.inputs == ("input_token_ids", "sampling_grammar_mask", "sampling_grammar_enabled")
         count = packed - 1 if replicated and batch == 1 and 1 < packed < width else 7
         assert torch.equal(catalog[name].logits, logits[:count])
 

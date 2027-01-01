@@ -19,6 +19,7 @@ from hyperflare_recipes.components.prompt_logprobs import (
     prefill_modes,
     terminal_prefill_capacities as _terminal_prefill_capacities,
 )
+from hyperflare_recipes.components.sampling_grammar import SAMPLING_GRAMMAR_INPUTS
 
 from ignition.components.capacity import (
     parallel_speculative_shapes, batch_capacities, prefill_capacities,
@@ -486,7 +487,7 @@ def prepare(snapshot, config, *, progress=None, core_storage):
             **{name: getattr(admission, name) for name in admission.__dataclass_fields__},
             state_pool=pool.backing, memory_capacity=pool.memory_capacity,
             request_pending_token=requests.pending_token,
-            sampling_grammar_mask=requests.grammar_mask, frame_index=frame,
+            sampling_grammar_mask=requests.grammar_mask, sampling_grammar_enabled=requests.grammar_enabled, frame_index=frame,
             submission_sequence=sequence, **completion.buffers(),
             **({} if not patches else {**vision_inputs.buffers(), **vision_prefill.buffers()}))
         speculation = None
@@ -730,7 +731,7 @@ def prepare(snapshot, config, *, progress=None, core_storage):
                     forward = PreparedResume(mode_weights, requests, pool, inputs, completion, frame, sequence,
                         rows=capacity, runtime=None, vocabulary_runtime=None, coordinator=coordinator,
                         session=session, name=name, activation_mode="auto", workspace=arena)
-                    add(name, forward, "resume", capacity, 1, (*row_inputs, "sampling_grammar_mask"), enabled)
+                    add(name, forward, "resume", capacity, 1, (*row_inputs, *SAMPLING_GRAMMAR_INPUTS), enabled)
                 for mode in (("init",) if prefill_only else ("init", "restore", "snapshot")):
                     name = f"{mode}{capacity}" + suffix
                     forward = PreparedMaintenance(mode, requests, pool, commands, inputs, completion, frame, sequence,

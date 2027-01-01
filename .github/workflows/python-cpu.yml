@@ -270,7 +270,8 @@ jobs:
             tests/components/test_mhc_sm103.py \
             tests/components/test_multi_ordinal_cuda_device_scope.py \
             tests/recipes/test_qwen38_hc_layer01_fusion.py \
-            tests/recipes/test_qwen38_public_qsa_api.py
+            tests/recipes/test_qwen38_public_qsa_api.py \
+            tests/components/test_sampling_grammar_contract.py
       - name: Run CPU prefill-routing regressions
         env:
           CUDA_VISIBLE_DEVICES: ""

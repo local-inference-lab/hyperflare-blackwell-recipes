@@ -14,6 +14,8 @@ from hyperflare_recipes.components.steering import bind_steering_contract
 from ignition.preparation import contract as c
 from ignition.preparation import runtime_core_pb2 as p
 
+from hyperflare_recipes.components.sampling_grammar import bind_sampling_grammar_contract
+
 from .config import PAGE_TOKENS
 from .frontend import FRONTEND
 from .pool import resolve_kv_dtype
@@ -63,6 +65,7 @@ def prepare(
     kinds = {s.kind for s in signatures.values()}
     inputs = {kind: c.text_inputs(kind) for kind in kinds if kind != "vision"}
     core_parameters = bind_steering_contract(inputs, enabled=steering)
+    bind_sampling_grammar_contract(inputs)
     if "vision" in kinds:
         inputs["vision"] = c.vision_inputs(
             {field for s in signatures.values() if s.kind == "vision" for field in s.inputs}

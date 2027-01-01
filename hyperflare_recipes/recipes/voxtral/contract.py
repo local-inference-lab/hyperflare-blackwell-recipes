@@ -13,6 +13,8 @@ import torch
 from ignition.preparation import contract as c
 from ignition.preparation import runtime_core_pb2 as p
 
+from hyperflare_recipes.components.sampling_grammar import bind_sampling_grammar_contract
+
 from .config import (
     AUDIO_CHANNELS,
     AUDIO_CHUNK_SAMPLES,
@@ -128,6 +130,7 @@ def prepare(
         raise ValueError("Voxtral contract requires an audio_encode graph signature")
 
     inputs = {kind: c.text_inputs(kind) for kind in kinds if kind != "audio_encode"}
+    bind_sampling_grammar_contract(inputs)
     inputs["audio_encode"] = c.audio_encode_inputs(
         {field for s in audio_encode_sigs for field in s.inputs}
     )

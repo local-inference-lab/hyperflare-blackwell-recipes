@@ -26,6 +26,7 @@ from hyperflare_recipes.components.collectives import (
 )
 from hyperflare_recipes.components.frontend_assets import verified_file_asset
 from hyperflare_recipes.components.grammar_delivery import attach_recipe_grammar_delivery
+from hyperflare_recipes.components.sampling_grammar import SAMPLING_GRAMMAR_INPUTS
 from hyperflare_recipes.components.image_specs import GLM54_IMAGE_SPEC, GLM54_VIDEO_SPEC
 from hyperflare_recipes.components.paged_resume import PreparedResume
 from hyperflare_recipes.components.parallel import TensorParallelShard
@@ -853,6 +854,7 @@ def prepare_rank(
                 state_pool=pool.backing,
                 memory_capacity=pool.memory_capacity,
                 sampling_grammar_mask=requests.grammar_mask,
+                sampling_grammar_enabled=requests.grammar_enabled,
                 frame_index=frame,
                 submission_sequence=sequence,
                 **completion.buffers(),
@@ -876,7 +878,7 @@ def prepare_rank(
                 )
                 buffers.update(vision_inputs.buffers(), **vision_prefill.buffers())
 
-            forward_inputs = (*inputs.buffers(), "sampling_grammar_mask")
+            forward_inputs = (*inputs.buffers(), *SAMPLING_GRAMMAR_INPUTS)
             # VisionScratch holds only BF16 declaration buffers and is consumed exclusively
             # by vision graphs, while prefill and decode decoder scratch share one cursor so
             # int32/fp32 priming metadata stays disjoint across decoder modes. Allocating
@@ -1183,7 +1185,7 @@ def prepare_rank(
                         activation_mode=head_activation_mode,
                         workspace=arena,
                     )
-                    add(name, resume, "resume", capacity, 1, (*row_inputs, "sampling_grammar_mask"), enabled=enabled)
+                    add(name, resume, "resume", capacity, 1, (*row_inputs, *SAMPLING_GRAMMAR_INPUTS), enabled=enabled)
                     for mode in ("init", "restore", "snapshot"):
                         op_name = f"{mode}{capacity}" + suffix
                         operation = PreparedMaintenance(

@@ -23,6 +23,7 @@ from ignition.components.capacity import (
 )
 from ignition.components.completion import CompletionOutputs, VECTOR_TOKENS_FIELD
 from hyperflare_recipes.components.frontend_assets import verified_file_asset
+from hyperflare_recipes.components.sampling_grammar import SAMPLING_GRAMMAR_INPUTS
 from hyperflare_recipes.components.mixed_batch import (
     PreparedMixedBatch,
     PreparedMixedGeneration,
@@ -531,7 +532,7 @@ def prepare_rank(snapshot, config, *, rank=0, group=None, progress=None, core_st
             state_pool=pool.backing,
             memory_capacity=pool.memory_capacity,
             request_pending_token=requests.pending_token,
-            sampling_grammar_mask=requests.grammar_mask,
+            sampling_grammar_mask=requests.grammar_mask, sampling_grammar_enabled=requests.grammar_enabled,
             frame_index=frame,
             submission_sequence=sequence,
             **completion.buffers(),
@@ -976,7 +977,7 @@ def prepare_rank(snapshot, config, *, rank=0, group=None, progress=None, core_st
                     softcap=weights.config.final_logit_softcapping,
                     workspace=arena,
                 )
-                add(name, forward, "resume", capacity, 1, (*row_inputs, "sampling_grammar_mask"), enabled=enabled)
+                add(name, forward, "resume", capacity, 1, (*row_inputs, *SAMPLING_GRAMMAR_INPUTS), enabled=enabled)
                 for mode in ("init", "restore", "snapshot"):
                     name = f"{mode}{capacity}" + suffix
                     forward = PreparedMaintenance(

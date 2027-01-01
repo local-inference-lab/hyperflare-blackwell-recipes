@@ -31,6 +31,7 @@ from hyperflare_recipes.components.frontend_assets import verified_file_asset
 from hyperflare_recipes.components.grammar_delivery import (
     attach_recipe_grammar_delivery,
 )
+from hyperflare_recipes.components.sampling_grammar import SAMPLING_GRAMMAR_INPUTS
 from hyperflare_recipes.components.head_exchange import create_head_exchange, pack_width
 from hyperflare_recipes.components.paged_batch import (
     BatchInputs,
@@ -903,6 +904,7 @@ def prepare_rank(
             state_pool=pool.backing,
             memory_capacity=pool.memory_capacity,
             sampling_grammar_mask=requests.grammar_mask,
+            sampling_grammar_enabled=requests.grammar_enabled,
             frame_index=frame,
             submission_sequence=sequence,
             **completion.buffers(),
@@ -949,7 +951,7 @@ def prepare_rank(
             )
 
         # 1. Text prefill, terminal_prefill, scored_prefill, and decode graphs.
-        forward_inputs = (*inputs.buffers(), "sampling_grammar_mask")
+        forward_inputs = (*inputs.buffers(), *SAMPLING_GRAMMAR_INPUTS)
         term_caps = terminal_prefill_capacities(
             config.prefill_capacities,
             has_terminal_op=True,
@@ -1099,7 +1101,7 @@ def prepare_rank(
                 "resume",
                 cap,
                 1,
-                (*row_inputs, "sampling_grammar_mask"),
+                (*row_inputs, *SAMPLING_GRAMMAR_INPUTS),
             )
             for mmode in ("init", "restore", "snapshot"):
                 mname = f"{mmode}{cap}"

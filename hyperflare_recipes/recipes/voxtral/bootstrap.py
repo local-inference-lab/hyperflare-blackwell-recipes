@@ -28,6 +28,7 @@ from hyperflare_recipes.components.paged_resume import PreparedResume
 from hyperflare_recipes.components.parallel import TensorParallelShard
 from hyperflare_recipes.components.pdl_compile import pdl_compile_options
 from hyperflare_recipes.components.prompt_logprobs import terminal_prefill_capacities
+from hyperflare_recipes.components.sampling_grammar import SAMPLING_GRAMMAR_INPUTS
 from hyperflare_recipes.components.weights import transient_storage_context
 from hyperflare_recipes.fixtures.recurrent import register_benchmark_state
 from ignition.components.capacity import batch_capacities, prefill_capacities, request_capacity
@@ -426,6 +427,7 @@ def prepare_rank(
                 memory_capacity=pool.memory_capacity,
                 request_pending_token=requests.pending_token,
                 sampling_grammar_mask=requests.grammar_mask,
+                sampling_grammar_enabled=requests.grammar_enabled,
                 frame_index=frame,
                 submission_sequence=sequence,
                 **completion.buffers(),
@@ -445,7 +447,7 @@ def prepare_rank(
             terminal_prefill_capacities(prefills, has_terminal_op=hasattr(contract_proto, "TERMINAL_PREFILL"))
         )
         total_graphs = len(prefills) + len(terminal_caps) + 5 * len(batches) + 1
-        forward_inputs = (*inputs.buffers(), "sampling_grammar_mask")
+        forward_inputs = (*inputs.buffers(), *SAMPLING_GRAMMAR_INPUTS)
         row_inputs = ("request_state_rows", "row_slot_ids", "row_generations", "live_rows")
         prefill_validator = VoxtralPrefillValidator(audio_state)
 
@@ -600,7 +602,7 @@ def prepare_rank(
                     "resume",
                     capacity,
                     1,
-                    (*row_inputs, "sampling_grammar_mask"),
+                    (*row_inputs, *SAMPLING_GRAMMAR_INPUTS),
                     enabled=False,
                 )
                 for mode in ("init", "restore", "snapshot"):

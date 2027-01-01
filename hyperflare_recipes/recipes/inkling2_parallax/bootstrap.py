@@ -16,6 +16,7 @@ from typing import Any
 import torch
 
 from hyperflare_recipes.components.paged_batch import BatchInputs, Metadata, PreparedBatch
+from hyperflare_recipes.components.sampling_grammar import SAMPLING_GRAMMAR_INPUTS
 from hyperflare_recipes.components.grammar_delivery import attach_recipe_grammar_delivery
 from hyperflare_recipes.components.paged_generation import PreparedGeneration
 from hyperflare_recipes.components.paged_maintenance import PreparedMaintenance
@@ -113,9 +114,9 @@ BATCH_INPUT_FIELDS = (
     "page_tables",
     "sample_enabled",
 )
-FORWARD_INPUT_FIELDS = (*BATCH_INPUT_FIELDS, "sampling_grammar_mask")
+FORWARD_INPUT_FIELDS = (*BATCH_INPUT_FIELDS, *SAMPLING_GRAMMAR_INPUTS)
 ROW_INPUT_FIELDS = ("request_state_rows", "row_slot_ids", "row_generations", "live_rows")
-RESUME_INPUT_FIELDS = (*ROW_INPUT_FIELDS, "sampling_grammar_mask")
+RESUME_INPUT_FIELDS = (*ROW_INPUT_FIELDS, *SAMPLING_GRAMMAR_INPUTS)
 ADMISSION_INPUT_FIELDS = (
     "admission_count",
     "admission_slots",
@@ -1267,7 +1268,7 @@ def prepare_single_gpu(snapshot, config: ParallaxPreparationConfig, *, progress=
             state_pool=pool.backing,
             memory_capacity=pool.memory_capacity,
             request_pending_token=requests.pending_token,
-            sampling_grammar_mask=requests.grammar_mask,
+            sampling_grammar_mask=requests.grammar_mask, sampling_grammar_enabled=requests.grammar_enabled,
             frame_index=frame,
             submission_sequence=sequence,
             **completion.buffers(),
@@ -1328,7 +1329,7 @@ def prepare_single_gpu(snapshot, config: ParallaxPreparationConfig, *, progress=
                 packed_token_capacity=packed, draft_tokens=draft_tokens, confidence_width=confidence_width,
             )
 
-        forward_inputs = (*inputs.buffers(), "sampling_grammar_mask")
+        forward_inputs = (*inputs.buffers(), *SAMPLING_GRAMMAR_INPUTS)
         for enabled in serving_modes(config.drafting, config.mtp_only):
             mode_weights = weights if enabled else replace(weights, draft=None)
             suffix = "-no-mtp" if config.drafting and not enabled else ""
@@ -1457,7 +1458,7 @@ def prepare_single_gpu(snapshot, config: ParallaxPreparationConfig, *, progress=
                     runtime=None, vocabulary_runtime=None, coordinator=None,
                     session=session, name=name, workspace=arena,
                 )
-                add(name, forward, "resume", cap, 1, (*row_inputs, "sampling_grammar_mask"), enabled)
+                add(name, forward, "resume", cap, 1, (*row_inputs, *SAMPLING_GRAMMAR_INPUTS), enabled)
                 for mode in ("init", "restore", "snapshot"):
                     name = f"{mode}{cap}" + suffix
                     forward = PreparedMaintenance(
