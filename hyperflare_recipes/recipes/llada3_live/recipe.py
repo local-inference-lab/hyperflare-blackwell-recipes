@@ -68,6 +68,13 @@ _VALID_QUANTIZATIONS = ("bf16", "mxfp8")
 _SUPPORTED_CAPABILITIES = ((12, 0), (12, 1))
 
 
+@dataclass(frozen=True)
+class LLaDA3LiveCheckpoint(Checkpoint):
+    """LLaDA3.0-Live Thinker checkpoint carrying resolved ``text_hidden`` dimension."""
+
+    text_hidden: int = _HIDDEN_SIZE
+
+
 def _align256(nbytes: int) -> int:
     return (nbytes + 255) & ~255
 
@@ -161,18 +168,51 @@ def _inspect_replacement(metadata: Path, replacement: Checkpoint) -> Checkpoint 
         and cfg.hidden_size % 128 == 0
         and cfg.moe_intermediate_size % 128 == 0
     )
-    qmap = (
-        replacement.online_quantized_device_bytes
-        if mxfp8_ok
-        else MappingProxyType({})
+    st_path = thinker_dir / "model.safetensors"
+    stored = st_path.stat().st_size if st_path.is_file() and st_path.stat().st_size > 0 else replacement.stored_bytes
+    scale = stored / _STORED_BYTES if stored > 0 and stored != _STORED_BYTES else 1.0
+    dev_bytes = (
+        replacement.device_bytes
+        if scale == 1.0
+        else min(stored, max(1, round(_DEVICE_BYTES_BF16 * scale)))
     )
-    updated = replace(
-        replacement,
-        ranks=ranks,
-        plain_ranks=ranks,
-        context=ctx_override,
-        online_quantized_device_bytes=qmap,
+    exp_bytes = (
+        replacement.expansion_bytes
+        if scale == 1.0
+        else max(0, round(_ROUTER_PROMOTION_BYTES * scale))
     )
+    if mxfp8_ok:
+        base_mx = int((replacement.online_quantized_device_bytes or {}).get("mxfp8", _DEVICE_BYTES_MXFP8))
+        mx_bytes = base_mx if scale == 1.0 else min(dev_bytes, max(1, round(_DEVICE_BYTES_MXFP8 * scale)))
+        qmap = MappingProxyType({"mxfp8": mx_bytes})
+    else:
+        qmap = MappingProxyType({})
+    if isinstance(replacement, LLaDA3LiveCheckpoint):
+        updated = replace(
+            replacement,
+            stored_bytes=stored,
+            device_bytes=dev_bytes,
+            expansion_bytes=exp_bytes,
+            ranks=ranks,
+            plain_ranks=ranks,
+            context=ctx_override,
+            online_quantized_device_bytes=qmap,
+            text_hidden=cfg.hidden_size,
+        )
+    else:
+        from dataclasses import fields as _dc_fields
+
+        base_kw = {f.name: getattr(replacement, f.name) for f in _dc_fields(Checkpoint)}
+        base_kw.update(
+            stored_bytes=stored,
+            device_bytes=dev_bytes,
+            expansion_bytes=exp_bytes,
+            ranks=ranks,
+            plain_ranks=ranks,
+            context=ctx_override,
+            online_quantized_device_bytes=qmap,
+        )
+        updated = LLaDA3LiveCheckpoint(**base_kw, text_hidden=cfg.hidden_size)
     return None if updated == replacement else updated
 
 
@@ -275,7 +315,8 @@ class LLaDA3LiveParameters(RecipeParameters):
 
     def adjust_rank_costs(self, costs: RankCosts, context: ParameterContext) -> RankCosts:
         costs = super().adjust_rank_costs(costs, context)
-        extra = _audio_buffer_bytes(_HIDDEN_SIZE, self.max_audio_chunks, self.max_concurrency)
+        hidden = int(getattr(context.checkpoint, "text_hidden", None) or _HIDDEN_SIZE)
+        extra = _audio_buffer_bytes(hidden, self.max_audio_chunks, self.max_concurrency)
         return replace(costs, graph_bytes=costs.graph_bytes + extra)
 
 
@@ -343,7 +384,7 @@ RECIPE = Recipe(
         },
     ),
     checkpoints=(
-        Checkpoint(
+        LLaDA3LiveCheckpoint(
             alias="llada3.0-live",
             repository="inclusionAI/LLaDA3.0-Live",
             revision="b7a2ee167b7ef057a8708a5daf357c5baaa76d3f",
@@ -352,6 +393,7 @@ RECIPE = Recipe(
             device_bytes=_DEVICE_BYTES_BF16,
             expansion_bytes=_ROUTER_PROMOTION_BYTES,
             online_quantized_device_bytes=MappingProxyType({"mxfp8": _DEVICE_BYTES_MXFP8}),
+            text_hidden=_HIDDEN_SIZE,
         ),
     ),
     context=DEFAULT_CONTEXT,

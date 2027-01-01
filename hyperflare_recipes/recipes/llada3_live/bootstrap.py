@@ -588,6 +588,7 @@ def prepare(
                 cfg,
                 max_chunks=config.max_audio_chunks,
                 device=device,
+                native_dense_activations=config.native_dense_activations,
             )
             if config.quantization == "mxfp8":
                 audio_encoder.warm_mxfp8()

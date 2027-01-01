@@ -362,12 +362,9 @@ class TalkerAttention(nn.Module):
         v = self.v_proj(hidden_states).view(bsz, seqlen, self.num_kv_heads, self.head_dim).transpose(1, 2)
         q = _apply_rope_half_fp32(q, positions, inv_freq)
         k = _apply_rope_half_fp32(k, positions, inv_freq)
-        if self.num_kv_groups > 1:
-            k_eff = k.repeat_interleave(self.num_kv_groups, dim=1)
-            v_eff = v.repeat_interleave(self.num_kv_groups, dim=1)
-        else:
-            k_eff, v_eff = k, v
-        out = F.scaled_dot_product_attention(q, k_eff, v_eff, attn_mask=attn_mask)
+        out = F.scaled_dot_product_attention(
+            q, k, v, attn_mask=attn_mask, enable_gqa=(self.num_kv_groups > 1)
+        )
         out = out.transpose(1, 2).contiguous().view(bsz, seqlen, self.num_heads * self.head_dim)
         return self.o_proj(out), k, v
 
@@ -417,28 +414,17 @@ class TalkerAttention(nn.Module):
         k_cache.scatter_(2, scatter_idx, torch.where(commit_4d, cand_k, old_k))
         v_cache.scatter_(2, scatter_idx, torch.where(commit_4d, cand_v, old_v))
 
-        if bsz == 1:
-            k_row = k_cache.index_select(0, slot_c)
-            v_row = v_cache.index_select(0, slot_c)
-            row_scatter = pos_2d.view(1, 1, 1, 1).expand(1, self.num_kv_heads, 1, self.head_dim)
-            k_row.scatter_(2, row_scatter, k)
-            v_row.scatter_(2, row_scatter, v)
-            if self.num_kv_groups > 1:
-                k_eff = k_row.repeat_interleave(self.num_kv_groups, dim=1)
-                v_eff = v_row.repeat_interleave(self.num_kv_groups, dim=1)
-            else:
-                k_eff, v_eff = k_row, v_row
-            out = F.scaled_dot_product_attention(q, k_eff, v_eff, attn_mask=attn_mask)
+        if bsz == 1 and num_slots == 1:
+            out = F.scaled_dot_product_attention(
+                q, k_cache, v_cache, attn_mask=attn_mask, enable_gqa=(self.num_kv_groups > 1)
+            )
             out = out.transpose(1, 2).contiguous().view(1, 1, self.num_heads * self.head_dim)
         else:
             q_slot = q.index_select(0, slot_row)
             mask_slot = attn_mask.index_select(0, slot_row) if attn_mask.shape[0] == bsz else attn_mask
-            if self.num_kv_groups > 1:
-                k_eff = k_cache.repeat_interleave(self.num_kv_groups, dim=1)
-                v_eff = v_cache.repeat_interleave(self.num_kv_groups, dim=1)
-            else:
-                k_eff, v_eff = k_cache, v_cache
-            out_slot = F.scaled_dot_product_attention(q_slot, k_eff, v_eff, attn_mask=mask_slot)
+            out_slot = F.scaled_dot_product_attention(
+                q_slot, k_cache, v_cache, attn_mask=mask_slot, enable_gqa=(self.num_kv_groups > 1)
+            )
             out_slot = out_slot.transpose(1, 2).contiguous().view(num_slots, 1, self.num_heads * self.head_dim)
             out = out_slot.index_select(0, slot_c)
         return self.o_proj(out)
@@ -617,12 +603,9 @@ class MTPTimeAttention(nn.Module):
         q, k, v, g = self._split_qkvg(x)
         q = _apply_rope_interleaved_fp32(q, positions, inv_freq)
         k = _apply_rope_interleaved_fp32(k, positions, inv_freq)
-        if self.num_kv_groups > 1:
-            k_eff = k.repeat_interleave(self.num_kv_groups, dim=1)
-            v_eff = v.repeat_interleave(self.num_kv_groups, dim=1)
-        else:
-            k_eff, v_eff = k, v
-        res = F.scaled_dot_product_attention(q, k_eff, v_eff, attn_mask=attn_mask)
+        res = F.scaled_dot_product_attention(
+            q, k, v, attn_mask=attn_mask, enable_gqa=(self.num_kv_groups > 1)
+        )
         res = res.transpose(1, 2).contiguous().view(bsz, seqlen, self.q_width)
         if g is not None:
             res = res * g.sigmoid()
@@ -672,18 +655,19 @@ class MTPTimeAttention(nn.Module):
         k_cache.scatter_(2, scatter_idx, torch.where(commit_4d, cand_k, old_k))
         v_cache.scatter_(2, scatter_idx, torch.where(commit_4d, cand_v, old_v))
 
-        k_row = k_cache.index_select(0, slot_c)
-        v_row = v_cache.index_select(0, slot_c)
-        row_scatter = pos_2d.view(bsz, 1, 1, 1).expand(bsz, self.num_kv_heads, 1, self.head_dim)
-        k_row.scatter_(2, row_scatter, k)
-        v_row.scatter_(2, row_scatter, v)
-        if self.num_kv_groups > 1:
-            k_eff = k_row.repeat_interleave(self.num_kv_groups, dim=1)
-            v_eff = v_row.repeat_interleave(self.num_kv_groups, dim=1)
+        if bsz == 1 and num_slots == 1:
+            res = F.scaled_dot_product_attention(
+                q, k_cache, v_cache, attn_mask=attn_mask, enable_gqa=(self.num_kv_groups > 1)
+            )
+            res = res.transpose(1, 2).contiguous().view(1, 1, self.q_width)
         else:
-            k_eff, v_eff = k_row, v_row
-        res = F.scaled_dot_product_attention(q, k_eff, v_eff, attn_mask=attn_mask)
-        res = res.transpose(1, 2).contiguous().view(bsz, 1, self.q_width)
+            q_slot = q.index_select(0, slot_row)
+            mask_slot = attn_mask.index_select(0, slot_row) if attn_mask.shape[0] == bsz else attn_mask
+            res_slot = F.scaled_dot_product_attention(
+                q_slot, k_cache, v_cache, attn_mask=mask_slot, enable_gqa=(self.num_kv_groups > 1)
+            )
+            res_slot = res_slot.transpose(1, 2).contiguous().view(num_slots, 1, self.q_width)
+            res = res_slot.index_select(0, slot_c)
         if g is not None:
             res = res * g.sigmoid()
         return self.out(res)
@@ -885,30 +869,34 @@ class PreparedTemporalCodebookMTP(nn.Module):
             chosen = torch.where(use_greedy, greedy, sampled)
             codes.append(chosen)
 
-        # Slide each committing slot's recent MTP temporal KV window when slot_next_len > mtp_plen + keep_recent_frames.
+        # Slide each committing slot's recent MTP temporal KV window layer-by-layer when
+        # slot_next_len > mtp_plen + keep_recent_frames, avoiding 5D FP32 temporaries across all layers.
         slot_write_pos = mtp_len.clamp(0, cache_cap - 1)
         slot_next_len = slot_write_pos + 1
         need_compact = slot_commit & (keep_recent_frames > 0) & (slot_next_len > (mtp_plen + keep_recent_frames))
         shifted_idx = (idx + 1).clamp(max=cache_cap - 1)
-        shifted_k = _rotate_keys_interleaved_minus1_fp32(
-            mtp_kv_k.index_select(3, shifted_idx),
-            cos_m1,
-            sin_m1,
-        )
-        shifted_v = mtp_kv_v.index_select(3, shifted_idx)
-
         idx_row = idx.view(1, cache_cap)
         plen_col = mtp_plen.view(num_slots, 1)
-        in_prefix = (idx_row < plen_col).view(1, num_slots, 1, cache_cap, 1)
+        in_prefix = (idx_row < plen_col).view(num_slots, 1, cache_cap, 1)
         in_window = ((idx_row >= plen_col) & (idx_row < (plen_col + keep_recent_frames))).view(
-            1, num_slots, 1, cache_cap, 1
+            num_slots, 1, cache_cap, 1
         )
-        compacted_k = torch.where(in_prefix, mtp_kv_k, torch.where(in_window, shifted_k, torch.zeros_like(mtp_kv_k)))
-        compacted_v = torch.where(in_prefix, mtp_kv_v, torch.where(in_window, shifted_v, torch.zeros_like(mtp_kv_v)))
-
-        compact_5d = need_compact.view(1, num_slots, 1, 1, 1)
-        mtp_kv_k.copy_(torch.where(compact_5d, compacted_k, mtp_kv_k))
-        mtp_kv_v.copy_(torch.where(compact_5d, compacted_v, mtp_kv_v))
+        compact_4d = need_compact.view(num_slots, 1, 1, 1)
+        cos_1d = cos_m1.reshape(-1)
+        sin_1d = sin_m1.reshape(-1)
+        for layer_idx in range(mtp_kv_k.shape[0]):
+            k_layer = mtp_kv_k[layer_idx]
+            v_layer = mtp_kv_v[layer_idx]
+            shifted_k = _rotate_keys_interleaved_minus1_fp32(
+                k_layer.index_select(2, shifted_idx),
+                cos_1d,
+                sin_1d,
+            )
+            shifted_v = v_layer.index_select(2, shifted_idx)
+            compacted_k = torch.where(in_prefix, k_layer, torch.where(in_window, shifted_k, 0.0))
+            compacted_v = torch.where(in_prefix, v_layer, torch.where(in_window, shifted_v, 0.0))
+            k_layer.copy_(torch.where(compact_4d, compacted_k, k_layer))
+            v_layer.copy_(torch.where(compact_4d, compacted_v, v_layer))
         updated_len = torch.where(need_compact, mtp_plen + keep_recent_frames, slot_next_len)
         mtp_len.copy_(torch.where(slot_commit, updated_len, mtp_len))
 
@@ -1354,13 +1342,9 @@ class PreparedCode2WavDecoder(nn.Module):
                 state.kv_k[layer_idx].copy_(torch.where(commit_4d, cand_k, state.kv_k[layer_idx]))
                 state.kv_v[layer_idx].copy_(torch.where(commit_4d, cand_v, state.kv_v[layer_idx]))
 
-                if attn.num_kv_groups > 1:
-                    k_eff = k_shifted.repeat_interleave(attn.num_kv_groups, dim=1)
-                    v_eff = v_shifted.repeat_interleave(attn.num_kv_groups, dim=1)
-                else:
-                    k_eff, v_eff = k_shifted, v_shifted
-
-                attn_out = F.scaled_dot_product_attention(q, k_eff, v_eff, attn_mask=attn_mask)
+                attn_out = F.scaled_dot_product_attention(
+                    q, k_shifted, v_shifted, attn_mask=attn_mask, enable_gqa=(attn.num_kv_groups > 1)
+                )
                 attn_out = attn_out.transpose(1, 2).contiguous().view(bsz, 1, attn.num_heads * attn.head_dim)
                 hidden = residual + layer.self_attn_layer_scale(attn.o_proj(attn_out))
                 hidden = hidden + layer.mlp_layer_scale(layer.mlp(layer.post_attention_layernorm(hidden)))

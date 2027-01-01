@@ -395,17 +395,24 @@ def test_thinker_and_talker_frontend_contracts_and_isolated_newline_tokenizer(tm
     }
 
 
-def test_talker_lifecycle_invariants_and_single_mxfp8_guard(tmp_path: Path) -> None:
+def test_talker_session_identity_mxfp8_activation_mode_and_thinker_replacement_scaling(tmp_path: Path) -> None:
     from dataclasses import replace as dc_replace
 
     import torch
 
     from hyperflare_recipes.parameters import NativeDenseActivationsParameters
+    from hyperflare_recipes.recipes import resolve
+    from hyperflare_recipes.recipes.llada3_live.recipe import (
+        RECIPE as THINKER_RECIPE,
+        _DEVICE_BYTES_MXFP8,
+        _audio_buffer_bytes,
+    )
     from hyperflare_recipes.recipes.llada3_live_talker.bootstrap import (
         PreparationConfig as TalkerPrepCfg,
         _session_identity,
     )
     from hyperflare_recipes.recipes.llada3_live_talker.model import TalkerMxfp8Linear
+    from ignition.parameters import ParameterContext
 
     # _session_identity and TalkerMxfp8Linear must track native_dense_activations and max_active.
     cfg_dir = tmp_path / "talker_id"
@@ -430,6 +437,22 @@ def test_talker_lifecycle_invariants_and_single_mxfp8_guard(tmp_path: Path) -> N
         native_dense_activations=True,
     )
     assert lin_a8.native_dense_activations is True
+
+    # Thinker _inspect_replacement rescales MXFP8 bytes and preserves miniature hidden_size for audio buffers.
+    mini_thinker = write_miniature_thinker_checkpoint(tmp_path / "mini_thinker_scale")
+    resolved_mini = resolve(str(mini_thinker))
+    assert resolved_mini.recipe is THINKER_RECIPE
+    mini_mx = resolved_mini.checkpoint.online_quantized_device_bytes["mxfp8"]
+    assert 0 < mini_mx <= resolved_mini.checkpoint.device_bytes < _DEVICE_BYTES_MXFP8
+    assert getattr(resolved_mini.checkpoint, "text_hidden", None) == 256
+    pctx = ParameterContext(recipe=THINKER_RECIPE, checkpoint=resolved_mini.checkpoint, defaults=THINKER_RECIPE.parameters)
+    base_rc = resolved_mini.checkpoint.ranks[1]
+    adj_rc = THINKER_RECIPE.parameters.adjust_rank_costs(base_rc, pctx)
+    assert adj_rc.graph_bytes - base_rc.graph_bytes == _audio_buffer_bytes(
+        256,
+        THINKER_RECIPE.parameters.max_audio_chunks,
+        THINKER_RECIPE.parameters.max_concurrency,
+    )
 
 
 def test_talker_memory_planning_fits_32gib_mxfp8_and_96gib_bf16() -> None:
@@ -653,6 +676,7 @@ def write_miniature_thinker_checkpoint(dst: Path) -> Path:
         v_head_dim=128,
         max_position_embeddings=2048,
     )
+    raw_cfg["architectures"] = ["LLaDA3LiveForConditionalGeneration"]
     (dst / "config.json").write_text(json.dumps(raw_cfg), encoding="utf-8")
 
     gen = torch.Generator(device="cpu").manual_seed(1234)
@@ -837,7 +861,7 @@ def write_miniature_talker_checkpoint(dst: Path) -> Path:
         text_hidden_size=256,
         intermediate_size=512,
         num_hidden_layers=2,
-        num_attention_heads=2,
+        num_attention_heads=4,
         num_key_value_heads=2,
         head_dim=128,
     )
@@ -858,12 +882,13 @@ def write_miniature_talker_checkpoint(dst: Path) -> Path:
         hidden_size=128,
         intermediate_size=256,
         num_hidden_layers=2,
-        num_attention_heads=2,
+        num_attention_heads=4,
         num_key_value_heads=2,
         head_dim=64,
         sliding_window=8,
         decoder_dim=256,
     )
+    raw_cfg["architectures"] = ["LLaDA3LiveTalkerForConditionalGeneration"]
     (dst / "config.json").write_text(json.dumps(raw_cfg), encoding="utf-8")
 
     cfg = LLaDA3LiveTalkerConfig.from_dict(raw_cfg)
@@ -1373,7 +1398,7 @@ def test_cpu_talker_multislot_parity_inactive_row_isolation_and_audio_pcm_contra
         3: {
             "admission": RequestAdmission(
                 generation=5,
-                seed=303,
+                seed=305,
                 max_new_tokens=32,
                 temperature=0.6,
                 top_k=20,
@@ -2098,19 +2123,21 @@ assert peak < 4 * (1 << 30), f"Peak VRAM {peak / (1 << 30):.3f} GiB >= 4 GiB"
 
 @requires_cuda
 @pytest.mark.parametrize(
-    ("quantization", "native_dense_activations"),
+    ("quantization", "native_dense_activations", "max_concurrency"),
     [
-        ("bf16", False),
-        ("mxfp8", False),
-        ("mxfp8", True),
+        ("bf16", False, 1),
+        ("bf16", False, 4),
+        ("mxfp8", False, 4),
+        ("mxfp8", True, 4),
     ],
 )
 def test_miniature_talker_core_storage_graphs_instructions_inactive_rows_and_export(
     tmp_path: Path,
     quantization: str,
     native_dense_activations: bool,
+    max_concurrency: int,
 ) -> None:
-    tag = f"{quantization}_{'a8' if native_dense_activations else 'default'}"
+    tag = f"{quantization}_{'a8' if native_dense_activations else 'default'}_c{max_concurrency}"
     mini_dir = write_miniature_talker_checkpoint(tmp_path / f"mini_talker_{tag}")
     script = """
 import json
@@ -2135,6 +2162,7 @@ mini_dir = Path(sys.argv[1])
 work_dir = Path(sys.argv[2])
 quantization = sys.argv[3]
 native_a8 = sys.argv[4] == "1"
+max_conc = int(sys.argv[5])
 
 torch.cuda.set_device(0)
 torch.cuda.reset_peak_memory_stats(0)
@@ -2142,7 +2170,7 @@ torch.cuda.reset_peak_memory_stats(0)
 params = LLaDA3LiveTalkerParameters(
     quantization=quantization,
     native_dense_activations=NativeDenseActivationsParameters(enabled=native_a8),
-    max_concurrency=1,
+    max_concurrency=max_conc,
     prefill_chunk=64,
     autotune_effort="off",
     compile_workers=2,
@@ -2155,6 +2183,7 @@ prep_cfg = PreparationConfig(
     kernel_cache=work_dir / "kcache",
 )
 assert prep_cfg.native_dense_activations is native_a8
+assert prep_cfg.max_active == max_conc
 
 pub = Publisher(
     Ed25519PrivateKey.from_private_bytes(bytes([29]) * 32),
@@ -2184,42 +2213,53 @@ with export_options(cache_dir), recorder:
         assert speech_contract["supports_instructions"] is True
         assert tuple(speech_contract["languages"]) == LANGUAGES
         assert prepared.memory_report["kv_bytes"] > 0
-        assert prepared.memory_report["state_bytes"] == 2 * 512
+        assert prepared.memory_report["state_bytes"] == (max_conc + 1) * 512
 
-        # Verify _reset_all_state() leaves slot 0 idle and error-free after capture_forwards,
+        graphs_by_name = {g["graph"]: g for g in contract["graphs"]}
+        prefill_pcm_key = "audio_pcm" if max_conc == 1 else "audio_pcm_prefill"
+        assert graphs_by_name["prefill_64"]["outputs"][0]["buffer"] == prefill_pcm_key
+        assert graphs_by_name["decode_1"]["outputs"][0]["buffer"] == "audio_pcm"
+        assert graphs_by_name["resume"]["outputs"][0]["buffer"] == "audio_pcm"
+
+        # Verify _reset_all_state() leaves all slots idle and error-free after capture_forwards,
         # and PreparedModel.resources retains forwards, stream, graph_pool, and resume_* tensors.
         req_state = next(r for r in prepared.resources if isinstance(r, DeviceRequestState))
-        assert int(req_state.status[0].item()) == 0
-        assert int(req_state.error_code[0].item()) == 0
-        assert int(req_state.generation[0].item()) == 0
-        assert int(req_state.pending_token[0].item()) == -1
+        assert int(req_state.status[:max_conc].abs().sum().item()) == 0
+        assert int(req_state.error_code[:max_conc].abs().sum().item()) == 0
+        assert int(req_state.generation[:max_conc].abs().sum().item()) == 0
+        assert torch.all(req_state.pending_token[:max_conc] == -1)
         assert any(isinstance(r, dict) and "resume" in r for r in prepared.resources)
         assert any(isinstance(r, torch.cuda.Stream) for r in prepared.resources)
         vocab = int(contract["vocabulary"])
         f32_logit_bufs = [
             r for r in prepared.resources
-            if isinstance(r, torch.Tensor) and r.dtype == torch.float32 and tuple(r.shape) == (1, vocab)
+            if isinstance(r, torch.Tensor) and r.dtype == torch.float32 and r.ndim == 2 and r.shape[1] == vocab
         ]
         bf16_hidden_bufs = [
             r for r in prepared.resources
-            if isinstance(r, torch.Tensor) and r.dtype == torch.bfloat16 and tuple(r.shape) == (1, 1, 256)
+            if isinstance(r, torch.Tensor) and r.dtype == torch.bfloat16 and tuple(r.shape) == (max_conc, 1, 256)
         ]
         kv_5d_bufs = [
             r for r in prepared.resources
             if isinstance(r, torch.Tensor) and r.dtype == torch.bfloat16 and r.ndim == 5
         ]
-        assert len(f32_logit_bufs) == 3  # logits_buf + resume_logits_buf + force_eos_logits
+        assert len(f32_logit_bufs) >= 3
         assert len(bf16_hidden_bufs) >= 4  # last_feedback, last_detail, resume_h_step, resume_detail
         assert len(kv_5d_bufs) == 4  # talker_kv_k, talker_kv_v, mtp_kv_k, mtp_kv_v
         talker_kv_k, _, mtp_kv_k, _ = kv_5d_bufs
+        assert talker_kv_k.shape[1] == max_conc and talker_kv_k.shape[2] == 2  # num_kv_heads == 2 (GQA 4:2)
 
         b = prepared.buffers
-        b["row_slot_ids"].fill_(0)
-        b["row_generations"].fill_(1)
+        assert tuple(b["audio_pcm"].shape) == (max_conc, 1, SAMPLES_PER_STEP)
+        b["row_slot_ids"].zero_()
+        b["row_generations"].zero_()
+        b["row_generations"][0] = 1
         b["live_rows"].fill_(1)
         b["admission_count"].fill_(1)
-        b["admission_slots"].fill_(0)
-        b["admission_generations"].fill_(1)
+        b["admission_slots"].fill_(-1)
+        b["admission_slots"][0] = 0
+        b["admission_generations"].zero_()
+        b["admission_generations"][0] = 1
         b["admission_seed_bits"].fill_(43)
         b["admission_parameters"].zero_()
         b["admission_parameters"][0, 0] = 0.7
@@ -2239,8 +2279,10 @@ with export_options(cache_dir), recorder:
         assert int(req_state.status[0].item()) == 1
 
         conditioned_ids = [10, 198, 11, 12, 13, 14, 15]
-        b["query_lengths"].fill_(len(conditioned_ids))
-        b["sample_enabled"].fill_(1)
+        b["query_lengths"].zero_()
+        b["query_lengths"][0] = len(conditioned_ids)
+        b["sample_enabled"].zero_()
+        b["sample_enabled"][0] = 1
         b["language_indices"].fill_(-1)
         b["token_ids"].zero_()
         b["token_ids"][: len(conditioned_ids)].copy_(torch.tensor(conditioned_ids, dtype=torch.int32))
@@ -2249,12 +2291,12 @@ with export_options(cache_dir), recorder:
         prepared.graphs["prefill_64"].replay()
         torch.cuda.synchronize()
 
-        pcm_0 = b["audio_pcm"].cpu()
+        pcm_0 = b[prefill_pcm_key].cpu()
         assert pcm_0.shape == (1, 1, SAMPLES_PER_STEP)
         assert torch.isfinite(pcm_0).all()
         assert int(b["completion_records"][1, 0, 7].item()) == SAMPLES_PER_STEP
 
-        b["query_lengths"].fill_(1)
+        b["query_lengths"][0] = 1
         for step in range(2):
             f_idx = step & 1
             b["frame_index"].fill_(f_idx)
@@ -2263,7 +2305,9 @@ with export_options(cache_dir), recorder:
             torch.cuda.synchronize()
             assert int(b["completion_records"][f_idx, 0, 5].item()) == 1
             assert int(b["completion_records"][f_idx, 0, 7].item()) == SAMPLES_PER_STEP
-            assert torch.isfinite(b["audio_pcm"].cpu()).all()
+            assert torch.isfinite(b["audio_pcm"][0].cpu()).all()
+            if max_conc > 1:
+                assert float(b["audio_pcm"][1:].abs().max().cpu().item()) == 0.0
 
         # Rejected admissions (stale generation=1 and invalid temperature=0.0) must leave active
         # Talker KV, MTP KV, consumed_tokens, pending_token, and RUNNING status untouched.
@@ -2272,7 +2316,8 @@ with export_options(cache_dir), recorder:
         pending_before = b["request_pending_token"].cpu().clone()
         consumed_before = int(req_state.consumed_tokens[0].item())
 
-        b["admission_generations"].fill_(1)  # Rejected: epoch must increase on slot reuse
+        b["admission_generations"].zero_()
+        b["admission_generations"][0] = 1  # Rejected: epoch must increase on slot reuse
         b["frame_index"].fill_(0)
         b["submission_sequence"].fill_(20)
         prepared.graphs["init"].replay()
@@ -2285,7 +2330,8 @@ with export_options(cache_dir), recorder:
         assert torch.equal(mtp_kv_k.cpu(), mtp_before)
         assert torch.equal(b["request_pending_token"].cpu(), pending_before)
 
-        b["admission_generations"].fill_(2)
+        b["admission_generations"].zero_()
+        b["admission_generations"][0] = 2
         b["admission_parameters"][0, 0] = 0.0  # Rejected: non-positive temperature
         b["frame_index"].fill_(1)
         b["submission_sequence"].fill_(21)
@@ -2300,7 +2346,8 @@ with export_options(cache_dir), recorder:
 
         # Fail-closed snapshot and restore (snapshots=0) emit ERROR=3, INVALID_ADMISSION=5
         # without mutating resident req_state.status / generation or Talker state.
-        b["row_generations"].fill_(1)
+        b["row_generations"].zero_()
+        b["row_generations"][0] = 1
         b["frame_index"].fill_(0)
         b["submission_sequence"].fill_(22)
         prepared.graphs["snapshot"].replay()
@@ -2311,8 +2358,10 @@ with export_options(cache_dir), recorder:
         assert int(req_state.error_code[0].item()) == 0
 
         b["admission_count"].fill_(1)
-        b["admission_slots"].fill_(0)
-        b["admission_generations"].fill_(77)
+        b["admission_slots"].fill_(-1)
+        b["admission_slots"][0] = 0
+        b["admission_generations"].zero_()
+        b["admission_generations"][0] = 77
         b["frame_index"].fill_(1)
         b["submission_sequence"].fill_(23)
         prepared.graphs["restore"].replay()
@@ -2341,7 +2390,8 @@ with export_options(cache_dir), recorder:
         assert int(b["completion_records"][1, 0, 7].item()) == SAMPLES_PER_STEP
         assert torch.isfinite(b["audio_pcm"].cpu()).all()
 
-        b["sample_enabled"].fill_(1)
+        b["sample_enabled"].zero_()
+        b["sample_enabled"][0] = 1
         b["frame_index"].fill_(0)
         b["submission_sequence"].fill_(26)
         prepared.graphs["decode_1"].replay()
@@ -2360,7 +2410,8 @@ with export_options(cache_dir), recorder:
         assert int(b["completion_records"][1, 0, 7].item()) == 0
 
         b["live_rows"].fill_(1)
-        b["row_generations"].fill_(999)
+        b["row_generations"].zero_()
+        b["row_generations"][0] = 999
         b["frame_index"].fill_(0)
         b["submission_sequence"].fill_(28)
         prepared.graphs["decode_1"].replay()
@@ -2370,7 +2421,8 @@ with export_options(cache_dir), recorder:
 
         # Invalid resume when pending_token >= 0 (already-emitted frame) must reject with error 33
         # without sampling or double-committing MTP/Code2Wav state.
-        b["row_generations"].fill_(1)
+        b["row_generations"].zero_()
+        b["row_generations"][0] = 1
         mtp_after_decode = mtp_kv_k.cpu().clone()
         gen_count_before = int(req_state.generated_tokens[0].item())
         b["frame_index"].fill_(1)
@@ -2386,16 +2438,19 @@ with export_options(cache_dir), recorder:
 
         # Invalid resume after non-terminal prefill_64(sample_enabled=0) must also reject with error 33
         # instead of sampling uniformly over zero logits.
-        b["admission_generations"].fill_(2)
-        b["row_generations"].fill_(2)
+        b["admission_generations"].zero_()
+        b["admission_generations"][0] = 2
+        b["row_generations"].zero_()
+        b["row_generations"][0] = 2
         b["frame_index"].fill_(0)
         b["submission_sequence"].fill_(30)
         prepared.graphs["init"].replay()
         torch.cuda.synchronize()
         assert int(req_state.status[0].item()) == 1
 
-        b["query_lengths"].fill_(len(conditioned_ids))
-        b["sample_enabled"].fill_(0)
+        b["query_lengths"].zero_()
+        b["query_lengths"][0] = len(conditioned_ids)
+        b["sample_enabled"].zero_()
         b["frame_index"].fill_(1)
         b["submission_sequence"].fill_(31)
         prepared.graphs["prefill_64"].replay()
@@ -2410,6 +2465,87 @@ with export_options(cache_dir), recorder:
         assert int(b["completion_records"][0, 0, 6].item()) == 33
         assert int(b["completion_records"][0, 0, 7].item()) == 0
         assert int(b["request_pending_token"][0].item()) == -1
+
+        if max_conc >= 4:
+            # Exercise concurrent multi-slot admission, prefill_64 -> audio_pcm_prefill, permuted
+            # decode_1 -> batch-row audio_pcm + physical-slot completion word 7, and per-slot deferred resume.
+            b["admission_count"].fill_(2)
+            b["admission_slots"].fill_(-1)
+            b["admission_slots"][0] = 0
+            b["admission_slots"][1] = 2
+            b["admission_generations"].zero_()
+            b["admission_generations"][0] = 10
+            b["admission_generations"][1] = 20
+            b["admission_parameters"].zero_()
+            for adm_r in range(2):
+                b["admission_parameters"][adm_r, 0] = 0.7
+                b["admission_parameters"][adm_r, 1] = 0.9
+                b["admission_parameters"][adm_r, 3] = 1.05
+            b["frame_index"].fill_(1)
+            b["submission_sequence"].fill_(40)
+            prepared.graphs["init"].replay()
+            torch.cuda.synchronize()
+            assert int(req_state.status[0].item()) == 1
+            assert int(req_state.status[2].item()) == 1
+
+            for p_idx, (s_id, s_gen, toks_p) in enumerate(((0, 10, [10, 198, 11, 12, 13]), (2, 20, [10, 198, 21, 22, 23, 24]))):
+                b["live_rows"].fill_(1)
+                b["row_slot_ids"].zero_()
+                b["row_slot_ids"][0] = s_id
+                b["row_generations"].zero_()
+                b["row_generations"][0] = s_gen
+                b["query_lengths"].zero_()
+                b["query_lengths"][0] = len(toks_p)
+                b["sample_enabled"].zero_()
+                b["sample_enabled"][0] = 1
+                b["token_ids"].zero_()
+                b["token_ids"][: len(toks_p)].copy_(torch.tensor(toks_p, dtype=torch.int32))
+                f_p = p_idx & 1
+                b["frame_index"].fill_(f_p)
+                b["submission_sequence"].fill_(41 + p_idx)
+                prepared.graphs["prefill_64"].replay()
+                torch.cuda.synchronize()
+                assert torch.isfinite(b["audio_pcm_prefill"].cpu()).all()
+                assert int(b["completion_records"][f_p, s_id, 7].item()) == SAMPLES_PER_STEP
+
+            # Permuted decode_1: row 0 -> slot 2 (gen 20), row 1 -> slot 0 (gen 10), inactive rows 2..3 carry slot 0 / gen 10.
+            b["live_rows"].fill_(2)
+            b["row_slot_ids"].copy_(torch.tensor([2, 0, 0, 0], dtype=torch.int32))
+            b["row_generations"].copy_(torch.tensor([20, 10, 10, 10], dtype=torch.int64))
+            b["query_lengths"].fill_(1)
+            b["sample_enabled"].copy_(torch.tensor([1, 1, 0, 0], dtype=torch.int32))
+            b["frame_index"].fill_(0)
+            b["submission_sequence"].fill_(43)
+            prepared.graphs["decode_1"].replay()
+            torch.cuda.synchronize()
+            assert int(b["completion_records"][0, 2, 7].item()) == SAMPLES_PER_STEP
+            assert int(b["completion_records"][0, 0, 7].item()) == SAMPLES_PER_STEP
+            assert int(b["completion_records"][0, 1, 7].item()) == 0
+            assert int(b["completion_records"][0, 3, 7].item()) == 0
+            assert torch.isfinite(b["audio_pcm"][:2].cpu()).all()
+            assert float(b["audio_pcm"][2:].abs().max().cpu().item()) == 0.0
+
+            # Mixed deferred decode_1 (slot 2 deferred, slot 0 immediate) -> resume on slot 2.
+            b["sample_enabled"].copy_(torch.tensor([0, 1, 0, 0], dtype=torch.int32))
+            b["frame_index"].fill_(1)
+            b["submission_sequence"].fill_(44)
+            prepared.graphs["decode_1"].replay()
+            torch.cuda.synchronize()
+            assert int(b["completion_records"][1, 2, 7].item()) == 0
+            assert int(b["completion_records"][1, 0, 7].item()) == SAMPLES_PER_STEP
+
+            slot0_kv_snap = talker_kv_k[:, 0].cpu().clone()
+            b["live_rows"].fill_(1)
+            b["row_slot_ids"].copy_(torch.tensor([2, 0, 0, 0], dtype=torch.int32))
+            b["row_generations"].copy_(torch.tensor([20, 10, 0, 0], dtype=torch.int64))
+            b["frame_index"].fill_(0)
+            b["submission_sequence"].fill_(45)
+            prepared.graphs["resume"].replay()
+            torch.cuda.synchronize()
+            assert int(b["completion_records"][0, 2, 7].item()) == SAMPLES_PER_STEP
+            assert int(b["completion_records"][0, 0, 7].item()) == 0
+            assert torch.isfinite(b["audio_pcm"][0].cpu()).all()
+            assert torch.equal(talker_kv_k[:, 0].cpu(), slot0_kv_snap)
 
         export_core(
             prepared,
@@ -2440,6 +2576,7 @@ assert peak < 4 * (1 << 30), f"Peak VRAM {peak / (1 << 30):.3f} GiB >= 4 GiB"
         str(tmp_path / f"work_talker_{tag}"),
         quantization,
         "1" if native_dense_activations else "0",
+        str(max_concurrency),
     )
 
 

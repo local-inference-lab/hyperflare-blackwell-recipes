@@ -666,8 +666,6 @@ def build_talker_runtime(
         # all inactive, non-emitting, or error slots.
         next_pcm = torch.where(should_emit.view(bsz, 1, 1), pcm, torch.zeros_like(pcm))
         out_pcm.copy_(next_pcm)
-        if out_pcm is not audio_pcm:
-            audio_pcm[0:1].copy_(next_pcm)
 
         frame_plane = completion.records.index_select(0, frame_idx).clone()
         frame_plane[0, :, 7] = torch.where(emit_slot_commit, samples_per_step_vec, zero_samples_vec)

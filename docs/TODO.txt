@@ -1,8 +1,11 @@
 [ ] Qualify `llada3_live` and `llada3_live_talker` (`inclusionAI/LLaDA3.0-Live`)
-    on multi-GPU TP>1 topologies, Thinker block-diffusion preview/verify
-    speculation, and SM121/SM103 GPUs (single-GPU SM120 TP1 BF16 and online
-    MXFP8 export and live `flare run` serving pass for both Thinker and 24 kHz
-    Talker checkpoints).
+    for full-checkpoint multi-stream (`max_concurrency > 1`, default `4`) Talker
+    SM120 `ignition export` and live `flare run` serving, physical `32 GB` RTX
+    5090 co-resident Thinker + Talker serving, multi-GPU TP>1 topologies,
+    Thinker block-diffusion preview/verify speculation, and SM121/SM103 GPUs
+    (single-GPU SM120 TP1 BF16 and online MXFP8 full-checkpoint export and live
+    `flare run` serving pass for Thinker and `--max-concurrency 1` Talker, and
+    SM120 miniature `CoreStorage` export/replay passes at `max_concurrency=4`).
 
 [ ] Qualify `voxtral` (`voxtral-mini-3b-2507` and `voxtral-small-24b-2507`) on
     multi-GPU TP2/TP4 topologies, `--kv-cache-dtype bf16` exported-core serving,

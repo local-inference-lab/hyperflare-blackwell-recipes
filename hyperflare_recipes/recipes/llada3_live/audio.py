@@ -49,6 +49,9 @@ def _apply_audio_linear(
     x: torch.Tensor,
     weight: object,
     bias: torch.Tensor | None = None,
+    *,
+    native_dense_activations: bool = False,
+    a8_plans: dict[tuple[int, int, int, int], object] | None = None,
 ) -> torch.Tensor:
     """Apply a BF16 ``torch.Tensor`` or ``b12x`` ``MXFP8LinearWeight`` projection."""
     if isinstance(weight, torch.Tensor):
@@ -56,7 +59,40 @@ def _apply_audio_linear(
     from b12x.gemm import mxfp8_linear
 
     prefix = x.shape[:-1]
-    out = mxfp8_linear.mm(x.reshape(-1, weight.in_features).contiguous(), weight)
+    src_2d = x.reshape(-1, weight.in_features).contiguous()
+    plan = None
+    req_mode = "any"
+    if native_dense_activations:
+        req_mode = "quantized"
+        m_rows = int(src_2d.shape[0])
+        key = (m_rows, int(weight.in_features), int(weight.padded_in_features), int(weight.out_features))
+        if a8_plans is not None:
+            plan = a8_plans.get(key)
+        if plan is None:
+            from b12x.gemm.blockscaled import BlockscaledQuery
+            from b12x.gemm.blockscaled._preparation import heuristic_plan
+
+            plan = heuristic_plan(
+                BlockscaledQuery(
+                    recipe="mxfp8",
+                    num_tokens=m_rows,
+                    in_features=int(weight.in_features),
+                    padded_in_features=int(weight.padded_in_features),
+                    out_features=int(weight.out_features),
+                    global_scale_kind="none",
+                    activation_mode="quantized",
+                    activation_scale_available=False,
+                    source_contiguous=True,
+                    source_aligned=True,
+                    output_mode="functional",
+                    workspace_form="owned",
+                    workspace_nbytes=None,
+                ),
+                src_2d.device,
+            )
+            if a8_plans is not None:
+                a8_plans[key] = plan
+    out = mxfp8_linear.mm(src_2d, weight, plan=plan, required_mode=req_mode)
     out = out.reshape(*prefix, weight.out_features)
     if bias is not None:
         out = out + bias
@@ -179,6 +215,7 @@ class PreparedLLaDA3LiveAudioEncoder:
         *,
         max_chunks: int = DEFAULT_MAX_AUDIO_CHUNKS,
         device: torch.device,
+        native_dense_activations: bool = False,
     ) -> None:
         ac = config.audio
         if len(weights.layers) != ac.encoder_layers:
@@ -189,6 +226,8 @@ class PreparedLLaDA3LiveAudioEncoder:
         self.config = config
         self.audio_cfg = ac
         self.device = device
+        self.native_dense_activations = bool(native_dense_activations)
+        self._a8_plans: dict[tuple[int, int, int, int], object] = {}
         self.max_chunks = validate_max_audio_chunks(max_chunks)
         self.max_tokens = audio_max_tokens(self.max_chunks)
         self.window_tokens = ac.window_tokens  # 104
@@ -240,16 +279,25 @@ class PreparedLLaDA3LiveAudioEncoder:
                     (win_rows, ac.encoder_ffn_dim, l0.fc2_weight),
                 ]
             )
-        seen: set[tuple[int, int, int]] = set()
+        seen: set[tuple[int, int, int, bool]] = set()
         for m_rows, in_f, weight in candidates:
             if isinstance(weight, torch.Tensor):
                 continue
-            key = (m_rows, in_f, weight.out_features)
+            key = (m_rows, in_f, weight.out_features, self.native_dense_activations)
             if key in seen:
                 continue
             seen.add(key)
             dummy = torch.zeros((m_rows, in_f), dtype=torch.bfloat16, device=self.device)
-            _ = _apply_audio_linear(dummy, weight)
+            _ = self._linear(dummy, weight)
+
+    def _linear(self, x: torch.Tensor, weight: object, bias: torch.Tensor | None = None) -> torch.Tensor:
+        return _apply_audio_linear(
+            x,
+            weight,
+            bias,
+            native_dense_activations=self.native_dense_activations,
+            a8_plans=self._a8_plans,
+        )
 
     def encode_mel(self, mel_100_chunks: torch.Tensor, valid_tokens: torch.Tensor) -> torch.Tensor:
         """Encode ``[max_100_chunks, 128, 100]`` BF16 mel chunks into ``[max_tokens, text_hidden]`` BF16."""
@@ -262,7 +310,7 @@ class PreparedLLaDA3LiveAudioEncoder:
             x = F.gelu(F.conv2d(x, w.conv3_weight, w.conv3_bias, stride=2, padding=1))
 
         x = x.permute(0, 3, 1, 2).flatten(2).contiguous()  # [max_100_chunks, 13, 7680]
-        x = _apply_audio_linear(x, w.conv_out_weight) + self._chunk_pos_emb
+        x = self._linear(x, w.conv_out_weight) + self._chunk_pos_emb
         flat = x.reshape(-1, ac.d_model)[: self.max_tokens]
         if self.padded_tokens > self.max_tokens:
             flat = F.pad(flat, (0, 0, 0, self.padded_tokens - self.max_tokens))
@@ -290,18 +338,18 @@ class PreparedLLaDA3LiveAudioEncoder:
                 layer.self_attn_layer_norm_bias,
                 1e-5,
             )
-            q = _apply_audio_linear(h, layer.q_proj_weight, layer.q_proj_bias).view(
+            q = self._linear(h, layer.q_proj_weight, layer.q_proj_bias).view(
                 self.num_windows, self.window_tokens, heads, head_dim
             ).transpose(1, 2)
-            k = _apply_audio_linear(h, layer.k_proj_weight, layer.k_proj_bias).view(
+            k = self._linear(h, layer.k_proj_weight, layer.k_proj_bias).view(
                 self.num_windows, self.window_tokens, heads, head_dim
             ).transpose(1, 2)
-            v = _apply_audio_linear(h, layer.v_proj_weight, layer.v_proj_bias).view(
+            v = self._linear(h, layer.v_proj_weight, layer.v_proj_bias).view(
                 self.num_windows, self.window_tokens, heads, head_dim
             ).transpose(1, 2)
             attn = F.scaled_dot_product_attention(q, k, v, attn_mask=attn_mask, dropout_p=0.0, is_causal=False)
             attn = attn.transpose(1, 2).reshape(self.num_windows, self.window_tokens, ac.d_model)
-            win_x = residual + _apply_audio_linear(attn, layer.out_proj_weight, layer.out_proj_bias)
+            win_x = residual + self._linear(attn, layer.out_proj_weight, layer.out_proj_bias)
             win_x = torch.where(tok_valid.unsqueeze(-1), win_x, 0.0)
 
             residual = win_x
@@ -312,14 +360,14 @@ class PreparedLLaDA3LiveAudioEncoder:
                 layer.final_layer_norm_bias,
                 1e-5,
             )
-            h = F.gelu(_apply_audio_linear(h, layer.fc1_weight, layer.fc1_bias))
-            win_x = residual + _apply_audio_linear(h, layer.fc2_weight, layer.fc2_bias)
+            h = F.gelu(self._linear(h, layer.fc1_weight, layer.fc1_bias))
+            win_x = residual + self._linear(h, layer.fc2_weight, layer.fc2_bias)
             win_x = torch.where(tok_valid.unsqueeze(-1), win_x, 0.0)
 
         out = win_x.reshape(self.padded_tokens, ac.d_model)[: self.max_tokens]
         out = F.layer_norm(out, norm_shape, w.layer_norm_weight, w.layer_norm_bias, 1e-5)
-        out = F.gelu(_apply_audio_linear(out, w.projector_0_weight, w.projector_0_bias))
-        out = _apply_audio_linear(out, w.projector_2_weight, w.projector_2_bias)
+        out = F.gelu(self._linear(out, w.projector_0_weight, w.projector_0_bias))
+        out = self._linear(out, w.projector_2_weight, w.projector_2_bias)
         return out
 
     def __call__(

@@ -65,16 +65,17 @@
     with error code `33`.
 - **Qualification:** Qualified at TP1 on SM120 (`NVIDIA RTX PRO 6000 Blackwell
   Server Edition`, `hyperflare-inference` `457614a1`) across offline CPU
-  contract/planning/CLI/frontend suites (`499 passed, 70 skipped`), `< 4 GiB`
-  SM120 miniature `CoreStorage` export + lifecycle (`bf16`, `mxfp8`, and
-  `mxfp8 --native-dense-activations`) + real-weight KDA / MLA / 128-expert
-  MoE / AudioEncoder / `Code2Wav` parity tests
-  (`tests/recipes/test_llada3_live.py`, `13` tests: `8` self-contained without
-  cached weights, `13` with cached `inclusionAI/LLaDA3.0-Live` snapshot),
-  full-checkpoint `ignition export`, `flare inspect`
-  (`external_extents == []`), live `flare run` serving, and side-by-side
-  comparison against upstream `inclusionAI/LLaDA3.0-Live` PyTorch (`AutoModel`
-  + `LLaDA3LiveDuplexSession`):
+  contract/planning/CLI/frontend suites (`515 passed, 66 skipped`), `< 4 GiB`
+  SM120 miniature `CoreStorage` export + lifecycle (`bf16` at
+  `max_concurrency=1` and `4`, `mxfp8` at `max_concurrency=4`, and
+  `mxfp8 --native-dense-activations` at `max_concurrency=4` with 4:2 GQA) +
+  real-weight KDA / MLA / 128-expert MoE / AudioEncoder / `Code2Wav` parity
+  tests (`tests/recipes/test_llada3_live.py`, `16` collected cases across `12`
+  test functions: `11` self-contained without cached weights, `16` with cached
+  `inclusionAI/LLaDA3.0-Live` snapshot), full-checkpoint `ignition export`,
+  `flare inspect` (`external_extents == []`), live `flare run` serving, and
+  side-by-side comparison against upstream `inclusionAI/LLaDA3.0-Live` PyTorch
+  (`AutoModel` + `LLaDA3LiveDuplexSession`):
   - `llada3.0-live` (`Thinker`, `37` graphs): `BF16` (`15.98 GiB` core,
     `17.43 GiB` / `17,850 MiB` peak VRAM at `16,384` KV) completes a `400 ms`
     `16 kHz` `input_audio` duplex protocol turn in `52.1 ms` (`256.1 tok/s`
@@ -89,8 +90,10 @@
     `4,772 MiB` peak VRAM) synthesizes at `2.82x–2.84x` real-time factor
     (`1.31x–1.71x` faster than Official PyTorch), with matching
     `whisper-large-v3-turbo` ASR transcripts. Multi-stream batched execution
-    (`max_concurrency=4`, limit `8`) is verified on CPU for numerical parity and
-    inactive-row isolation; SM120 GPU export and live multi-stream serving at
+    (`max_concurrency=4`, limit `8`, with 4:2 GQA `enable_gqa` and layer-by-layer
+    MTP compaction) is verified on CPU and SM120 miniature `CoreStorage` CUDA
+    graph capture/export (`bf16`, `mxfp8`, and `mxfp8 --native-dense-activations`);
+    full-checkpoint SM120 GPU export and live multi-stream serving at
     `max_concurrency > 1` are pending hardware qualification.
   - Co-resident `MXFP8` Thinker (`8,192` KV) + `MXFP8` Talker (`4,096` KV) on a
     single SM120 RTX PRO 6000 GPU occupies `14.58 GiB` (`14,932 MiB`) combined

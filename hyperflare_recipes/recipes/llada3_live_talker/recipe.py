@@ -203,10 +203,11 @@ RECIPE = Recipe(
     served_model_name="LLaDA3.0-Live-Talker",
     prepare=prepare,
     usage=usage,
-    # Verified against inclusionAI/LLaDA3.0-Live@b7a2ee167b7ef057a8708a5daf357c5baaa76d3f
-    # talker/config.json (`default_temperature=0.7`, `default_top_p=0.9`,
-    # `default_top_k=30`, `default_repetition_penalty=1.05`; `seed=0` leaves
-    # per-request sampling unseeded unless overridden).
+    # Verified against the inclusionAI/LLaDA3.0-Live@b7a2ee167b7ef057a8708a5daf357c5baaa76d3f
+    # model card (`README.md`, which omits standalone Talker sampling hyperparameters) and
+    # upstream Talker reference code (`talker/infer_demo.py:93-96` and
+    # `talker/modeling_llada3_live_talker.py:822-826`, matching `talker/config.json`:
+    # `temperature=0.70`, `top_p=0.90`, `top_k=30`, `repetition_penalty=1.05`).
     sampling_defaults=SamplingDefaults(
         temperature=0.7,
         top_p=0.9,
