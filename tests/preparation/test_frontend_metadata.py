@@ -31,6 +31,8 @@ from ignition.declaration import SamplingDefaults, SamplingRange
 
 @pytest.mark.parametrize("recipe", recipes(), ids=lambda recipe: recipe.name)
 def test_default_mode_uses_manually_declared_model_card_sampling(recipe):
+    if recipe.page_tokens == 0 and recipe.sampling_defaults is None:
+        return
     qwen = recipe.name in ("qwen38", "qwen38_dense", "qwen4_35b")
     qwen35 = recipe.name in ("qwen35_dense", "qwen35_9b")
     qwen35_08b = recipe.name == "qwen35_08b"
@@ -427,19 +429,47 @@ def test_cached_checkpoint_structural_metadata_extracts_without_model_weights(re
     if not token_source.exists():
         token_source = snapshot / "config.json"
     token_config = json.loads(token_source.read_text())
-    eos = 1 if recipe.name == "deepseek41" else token_config.get("text_config", token_config)["eos_token_id"]
+    encode_only = recipe.page_tokens == 0 and recipe.sampling_defaults is None
+    eos = (
+        ()
+        if encode_only
+        else 1
+        if recipe.name == "deepseek41"
+        else token_config.get("text_config", token_config)["eos_token_id"]
+    )
     result = prepare_frontend(
         snapshot,
         eos_token_ids=eos,
         image_spec=specs.get(recipe.name),
         video_spec=QWEN_VIDEO_SPEC if recipe.name == "qwen38" else None,
         preprocessor=preprocessor,
+        encode_only=encode_only,
     )
     index = ModelIndex()
     source = server()
     source["frontend"] = result
-    source["sampling_defaults"] = recipe.sampling_defaults.as_dict()
+    if recipe.sampling_defaults is not None:
+        source["sampling_defaults"] = recipe.sampling_defaults.as_dict()
+    else:
+        from ignition.preparation.execution import GraphSignature, OutputReadback
+        from hyperflare_recipes.components.decision_encode import prepare_decision_model_contract
+
+        source.pop("sampling_defaults", None)
+        sig = GraphSignature(
+            kind="encode",
+            batch_capacity=1,
+            token_capacity=128,
+            packed_token_capacity=128,
+            inputs=("live_rows", "row_generations", "query_lengths", "token_ids", "positions"),
+            output_bindings=(OutputReadback("scores_b1", rank_zero_only=True),),
+        )
+        source["model_contract"] = prepare_decision_model_contract(
+            {"encode_b1_t128_p128": sig},
+            pad_token_id=0,
+            vocab_size=max(1024, token_config.get("text_config", token_config).get("vocab_size", 1024)),
+        )
     serving(index, source)
+    assert index.HasField("sampling_defaults") is (recipe.sampling_defaults is not None)
     assert index.frontend.tokenizer == ModelIndex.FromString(index.SerializeToString()).frontend.tokenizer
     if recipe.name in specs:
         assert index.frontend.image.WhichOneof("profile") == specs[recipe.name].profile
