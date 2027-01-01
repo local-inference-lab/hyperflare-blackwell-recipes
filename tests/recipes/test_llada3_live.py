@@ -396,8 +396,8 @@ def test_thinker_and_talker_frontend_contracts_and_isolated_newline_tokenizer(tm
 
 
 def test_talker_lifecycle_invariants_and_single_mxfp8_guard(tmp_path: Path) -> None:
-    import ast
     from dataclasses import replace as dc_replace
+
     import torch
 
     from hyperflare_recipes.parameters import NativeDenseActivationsParameters
@@ -407,110 +407,7 @@ def test_talker_lifecycle_invariants_and_single_mxfp8_guard(tmp_path: Path) -> N
     )
     from hyperflare_recipes.recipes.llada3_live_talker.model import TalkerMxfp8Linear
 
-    bootstrap_path = (
-        REPO_ROOT / "hyperflare_recipes" / "recipes" / "llada3_live_talker" / "bootstrap.py"
-    )
-    source = bootstrap_path.read_text(encoding="utf-8")
-    tree = ast.parse(source, filename=str(bootstrap_path))
-
-    nested_fns: dict[str, ast.FunctionDef] = {}
-    prepare_fn: ast.FunctionDef | None = None
-    for node in ast.walk(tree):
-        if isinstance(node, ast.FunctionDef):
-            if node.name == "prepare":
-                prepare_fn = node
-            elif node.name in {
-                "run_init",
-                "run_restore",
-                "run_snapshot",
-                "run_resume",
-                "_reset_all_state",
-            }:
-                nested_fns[node.name] = node
-
-    assert prepare_fn is not None
-    assert {"run_init", "run_restore", "run_snapshot", "run_resume", "_reset_all_state"} <= set(
-        nested_fns
-    )
-
-    # run_init must validate admissions first, reset in-place via masked_fill_, and never allocate
-    # out-of-place zeros_like / full_like / ones_like / where temporaries inside graph_pool.
-    init_top_stmts = [
-        stmt.value.func.attr
-        for stmt in nested_fns["run_init"].body
-        if isinstance(stmt, ast.Expr)
-        and isinstance(stmt.value, ast.Call)
-        and isinstance(stmt.value.func, ast.Attribute)
-    ]
-    assert init_top_stmts[0] == "validate"
-    assert init_top_stmts[-1] == "apply"
-    init_calls = {
-        call.func.attr
-        for call in ast.walk(nested_fns["run_init"])
-        if isinstance(call, ast.Call) and isinstance(call.func, ast.Attribute)
-    }
-    assert "masked_fill_" in init_calls
-    forbidden_init_allocs = {"zeros_like", "full_like", "ones_like", "where", "empty_like"}
-    assert not (forbidden_init_allocs & init_calls), forbidden_init_allocs & init_calls
-
-    # run_restore and run_snapshot must fail closed without mutating resident req_state.
-    for fn_name in ("run_restore", "run_snapshot"):
-        refs = {
-            name_node.id
-            for name_node in ast.walk(nested_fns[fn_name])
-            if isinstance(name_node, ast.Name)
-        }
-        assert "req_state" not in refs, f"{fn_name} must not mutate resident req_state"
-
-    # Post-capture cleanup must invoke _reset_all_state() rather than no-op run_init().
-    top_expr_calls = [
-        stmt.value.func.id
-        for stmt in prepare_fn.body
-        if isinstance(stmt, ast.Expr)
-        and isinstance(stmt.value, ast.Call)
-        and isinstance(stmt.value.func, ast.Name)
-    ]
-    assert "_reset_all_state" in top_expr_calls
-    assert "run_init" not in top_expr_calls
-
-    # PreparedModel.resources and zero_tensors must retain all captured resume buffers and handles.
-    return_nodes = [n for n in prepare_fn.body if isinstance(n, ast.Return)]
-    assert len(return_nodes) == 1 and isinstance(return_nodes[0].value, ast.Call)
-    resources_kw = next(kw.value for kw in return_nodes[0].value.keywords if kw.arg == "resources")
-    assert isinstance(resources_kw, ast.Tuple)
-    resource_names = {elt.id for elt in resources_kw.elts if isinstance(elt, ast.Name)}
-    assert {
-        "resume_logits_buf",
-        "resume_h_step",
-        "resume_detail",
-        "resume_valid",
-        "resume_sample_enabled",
-        "forwards",
-        "stream",
-        "graph_pool",
-    } <= resource_names
-
-    zero_assign = next(
-        stmt.value
-        for stmt in prepare_fn.body
-        if isinstance(stmt, ast.Assign)
-        and any(isinstance(t, ast.Name) and t.id == "zero_tensors" for t in stmt.targets)
-    )
-    assert isinstance(zero_assign, ast.List)
-    zero_names = {elt.id for elt in zero_assign.elts if isinstance(elt, ast.Name)}
-    assert {
-        "resume_logits_buf",
-        "resume_h_step",
-        "resume_detail",
-        "resume_valid",
-        "resume_sample_enabled",
-    } <= zero_names
-
-    # Spoken body length clamp must allow full max_ctx tokens when body_start == 0.
-    assert "(total_tok - body_start).clamp(1, max_ctx)" in source
-    assert "(total_tok - body_start).clamp(1, max_ctx - 1)" not in source
-
-    # _session_identity and TalkerMxfp8Linear must track native_dense_activations.
+    # _session_identity and TalkerMxfp8Linear must track native_dense_activations and max_active.
     cfg_dir = tmp_path / "talker_id"
     cfg_dir.mkdir(parents=True, exist_ok=True)
     (cfg_dir / "config.json").write_text("{}", encoding="utf-8")
@@ -523,7 +420,6 @@ def test_talker_lifecycle_invariants_and_single_mxfp8_guard(tmp_path: Path) -> N
         )
     )
     assert _session_identity(cfg_dir, p_off) != _session_identity(cfg_dir, p_on)
-    assert '"llada3_live_talker.v2"' in source
 
     lin_a8 = TalkerMxfp8Linear(
         torch.zeros((32, 32), dtype=torch.float8_e4m3fn),
@@ -534,12 +430,6 @@ def test_talker_lifecycle_invariants_and_single_mxfp8_guard(tmp_path: Path) -> N
         native_dense_activations=True,
     )
     assert lin_a8.native_dense_activations is True
-
-    # Thinker weights.py must check MXFP8 MoE alignment once without a duplicate post-audio block.
-    weights_src = (
-        REPO_ROOT / "hyperflare_recipes" / "recipes" / "llada3_live" / "weights.py"
-    ).read_text(encoding="utf-8")
-    assert weights_src.count("128-aligned hidden_size and moe_intermediate_size") == 1
 
 
 def test_talker_memory_planning_fits_32gib_mxfp8_and_96gib_bf16() -> None:

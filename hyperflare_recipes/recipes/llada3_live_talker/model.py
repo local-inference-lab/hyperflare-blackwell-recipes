@@ -145,8 +145,8 @@ class TalkerMxfp8Linear(nn.Module):
         m_rows = int(source_2d.shape[0])
         plan = self._a8_plans.get(m_rows)
         if plan is None:
+            from b12x.gemm.blockscaled import BlockscaledQuery
             from b12x.gemm.blockscaled._preparation import heuristic_plan
-            from b12x.gemm.blockscaled._tuning import BlockscaledQuery
 
             plan = heuristic_plan(
                 BlockscaledQuery(
