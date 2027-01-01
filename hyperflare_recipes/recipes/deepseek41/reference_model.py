@@ -52,6 +52,7 @@ class ReferenceDeclaredWeights:
     draft_heads: tuple
     model: object
     scales: tuple
+    steering: object | None = None
 
 
 def declare_reference_weights(model, *, zero_trim_layers=()):
@@ -92,18 +93,22 @@ def declare_reference_weights(model, *, zero_trim_layers=()):
             )
         else:
             declared_layers.append(w)
+    steering = getattr(model, "steering", None)
     roots = ReferenceDeclaredWeights(
         layers=tuple(declared_layers),
         draft_experts=tuple(model.experts.weights[f"mtp.{i}.ffn"] for i in range(draft_count)),
         draft_heads=derived_heads,
         model=model,
         scales=tuple(scales),
+        steering=steering,
     )
     components = ["model", "scales"]
     if draft_count:
         components.insert(0, "draft_experts")
     if derived_heads:
         components.insert(0, "draft_heads")
+    if steering is not None:
+        components.append("steering")
     aliases = ()
     if draft_count:
         alias_list = [("weights.model.draft.embed_tokens.weight", "weights.model.model.embed_tokens.weight")]
@@ -554,6 +559,8 @@ class ReferenceModel(nn.Module):
         self.draft_head = None
         self.target_head = None
         self.markov_head = None
+        self.steering = None
+        self._active_steering_scales = None
         cfg = AttrDict(parameters.config.gpt, runtime_max_model_len=context,
             max_num_seqs=request_capacity, max_num_batched_tokens=max(prefill_tokens, verification_tokens),
             max_num_decoding_tokens=verification_tokens, max_num_prefilling_tokens=prefill_tokens,
@@ -634,6 +641,43 @@ class ReferenceModel(nn.Module):
         if target_head is not None and getattr(self.lm_head, "weight", None) is not None:
             # Release the BF16 checkpoint weight once the quantized target head replaces it.
             self.lm_head.register_parameter("weight", None)
+
+    def bind_steering(self, steering) -> None:
+        """Attach runtime per-layer steering to target attention and combined FFN outputs."""
+        from hyperflare_recipes.components.sm103_mhc_overlap import (
+            _OverlappedAttnNorm,
+            _OverlappedFFNNorm,
+        )
+
+        if steering is None:
+            return
+        self.steering = steering
+        layers = self.model.layers
+        yoco_boundary = getattr(self.model, "yoco_boundary_layer_idx", None)
+        for index, layer_steering in steering.layers.items():
+            layer = layers[index]
+            attn_fused_norm = None
+            ffn_norm = getattr(layer, "ffn_norm_forward", None)
+            if isinstance(ffn_norm, _OverlappedFFNNorm) and ffn_norm.attach_steering(layer_steering):
+                attn_fused_norm = ffn_norm
+            if not isinstance(layer.self_attn.forward, _SteeredReferenceAttentionForward):
+                layer.self_attn.forward = _SteeredReferenceAttentionForward(
+                    layer.self_attn, layer_steering, self, fused_norm=attn_fused_norm,
+                )
+            mlp_fused_norm = None
+            next_is_yoco = yoco_boundary is not None and (index + 1) == yoco_boundary
+            if index + 1 < len(layers):
+                next_layer = layers[index + 1]
+                next_attn_norm = getattr(next_layer, "attn_norm_forward", None)
+                if (getattr(next_layer, "engram", None) is None
+                        and isinstance(next_attn_norm, _OverlappedAttnNorm)
+                        and next_attn_norm.attach_steering(layer_steering)):
+                    mlp_fused_norm = next_attn_norm
+            if not isinstance(layer.mlp.forward, _SteeredReferenceMlpForward):
+                layer.mlp.forward = _SteeredReferenceMlpForward(
+                    layer.mlp, layer_steering, self,
+                    fused_norm=mlp_fused_norm, next_is_yoco_boundary=next_is_yoco,
+                )
 
     def bind_prefill_staging(self, expert_stagers, *, min_rows=1024):
         """Attach prepared double-buffered cold-expert stagers for prompt execution."""
@@ -1124,9 +1168,23 @@ class ReferenceModel(nn.Module):
         if hidden_states is None and metadata.is_prompt:
             hidden_states = DeepseekVLForCausalLM.get_input_embeddings(self, metadata)
         dflash = self.draft if (speculation_enabled and terminal) else None
-        return self.model(caches, metadata, hidden_states=hidden_states, dflash=dflash,
-                          terminal=terminal, expert_stagers=self.expert_stagers,
-                          stage_min_rows=self.stage_min_rows)
+        if self.steering is not None:
+            self._active_steering_scales = (
+                getattr(metadata, "steering_scale", None),
+                getattr(metadata, "compact_steering_scale", None),
+            )
+        try:
+            return self.model(caches, metadata, hidden_states=hidden_states, dflash=dflash,
+                              terminal=terminal, expert_stagers=self.expert_stagers,
+                              stage_min_rows=self.stage_min_rows)
+        finally:
+            self._active_steering_scales = None
+            if self.steering is not None:
+                for layer in self.model.layers:
+                    for attr in ("attn_norm_forward", "ffn_norm_forward"):
+                        norm = getattr(layer, attr, None)
+                        if getattr(norm, "_pending_token_scale", None) is not None:
+                            norm._pending_token_scale = None
 
 
 class _YocoSwaBankHolder:
@@ -1245,3 +1303,78 @@ class _BoundMegaDecodeAttention:
                     prefetch_t0=attn.wv_weight, prefetch_t1=attn.out_proj.weight,
                 )
         return type(attn)._decode_attention(attn, q_b, kv_ca_index, kv_swa_index, kv_cache, input_metadata)
+
+
+def _resolve_reference_token_scale(input_metadata, rows: int, owner=None) -> torch.Tensor:
+    token_scale = getattr(input_metadata, "steering_scale", None)
+    compact = getattr(input_metadata, "compact_steering_scale", None)
+    if token_scale is None and owner is not None:
+        active = getattr(owner, "_active_steering_scales", None)
+        if active is not None:
+            token_scale, compact = active
+    if token_scale is None:
+        raise ValueError("steering-enabled SM103 decoder layer requires per-token scale")
+    if token_scale.shape[0] == rows:
+        return token_scale
+    if compact is not None and compact.shape[0] == rows:
+        return compact
+    raise ValueError(
+        f"steering scale rows ({token_scale.shape[0]}) do not match layer rows ({rows})"
+    )
+
+
+class _SteeredReferenceAttentionForward:
+    """Picklable forward hook applying per-token steering to V4Attention outputs while preserving SM103 overlap wrappers."""
+
+    def __init__(self, attn, steering, owner=None, *, fused_norm=None):
+        self.attn = attn
+        self.inner = attn.__dict__.get("forward")
+        self.steering = steering
+        self.owner = owner
+        self.fused_norm = fused_norm
+
+    def __call__(self, *args, **kwargs):
+        from .steering import steer_attention
+
+        if self.inner is not None:
+            out = self.inner(*args, **kwargs)
+        else:
+            out = type(self.attn).forward(self.attn, *args, **kwargs)
+        input_metadata = kwargs.get("input_metadata")
+        if input_metadata is None and len(args) >= 3:
+            input_metadata = args[2]
+        token_scale = _resolve_reference_token_scale(input_metadata, out.shape[0], self.owner)
+        if self.fused_norm is not None:
+            if self.fused_norm.can_fuse_steering(out.shape[0], out):
+                self.fused_norm._pending_token_scale = token_scale
+                return out
+            self.fused_norm._pending_token_scale = None
+        return steer_attention(out, self.steering, token_scale)
+
+
+class _SteeredReferenceMlpForward:
+    """Picklable forward hook applying per-token steering to combined routed-and-shared FFN outputs."""
+
+    def __init__(self, mlp, steering, owner=None, *, fused_norm=None, next_is_yoco_boundary: bool = False):
+        self.mlp = mlp
+        self.inner = mlp.__dict__.get("forward")
+        self.steering = steering
+        self.owner = owner
+        self.fused_norm = fused_norm
+        self.next_is_yoco_boundary = bool(next_is_yoco_boundary)
+
+    def __call__(self, hidden_states, hidden_states_bf16, input_metadata, *args, **kwargs):
+        from .steering import steer_ffn
+
+        if self.inner is not None:
+            out = self.inner(hidden_states, hidden_states_bf16, input_metadata, *args, **kwargs)
+        else:
+            out = type(self.mlp).forward(self.mlp, hidden_states, hidden_states_bf16, input_metadata, *args, **kwargs)
+        token_scale = _resolve_reference_token_scale(input_metadata, out.shape[0], self.owner)
+        if self.fused_norm is not None:
+            if (not (getattr(input_metadata, "is_prompt", False) and self.next_is_yoco_boundary)
+                    and self.fused_norm.can_fuse_steering(out.shape[0], out)):
+                self.fused_norm._pending_token_scale = token_scale
+                return out
+            self.fused_norm._pending_token_scale = None
+        return steer_ffn(out, self.steering, token_scale)

@@ -31,7 +31,7 @@ class ReferenceDecodeMetadata:
                 or any(ratio not in (1, 2) or geometry.page_tokens % ratio for ratio in self.ratios)):
             raise ValueError("reference decode metadata requires matching window and C1/C2 cache geometry")
 
-    def __call__(self, source, *, ngram_token_ids=None, images_seq_mask=None):
+    def __call__(self, source, *, ngram_token_ids=None, images_seq_mask=None, steering_scale=None):
         from deepinfer.model_executor.input_metadata import InputMetadataV4VL
 
         g = self.geometry
@@ -84,6 +84,8 @@ class ReferenceDecodeMetadata:
             kv_swa_index_offset_len=swa_index, positions_c=positions_c,
             slot_mapping_store_ca=stores, kv_ca_index_offset_len=dense, klen=klen)
         result.valid_token_count = valid.sum(dtype=torch.int32).reshape(1)
+        result.steering_scale = steering_scale
+        result.compact_steering_scale = None
         return result
 
 
@@ -111,7 +113,7 @@ class ReferencePrefillMetadata:
             raise ValueError("reference YOCO compaction must cover the sliding-window ring capacity")
         self.yoco_keep_tokens = yoco_keep_tokens
 
-    def __call__(self, source, *, ngram_token_ids=None, images_seq_mask=None):
+    def __call__(self, source, *, ngram_token_ids=None, images_seq_mask=None, steering_scale=None):
         from deepinfer.model_executor.input_metadata import InputMetadataV4VL
 
         g = self.geometry
@@ -189,6 +191,7 @@ class ReferencePrefillMetadata:
             if ratio in self.sparse_ratios:
                 ks[key] = torch.zeros_like(visible)
                 ke[key] = visible
+        compact_steering_scale = None
         yoco_kwargs = {}
         if self.yoco_keep_tokens is not None and tokens > self.yoco_keep_tokens:
             keep = self.yoco_keep_tokens
@@ -198,6 +201,11 @@ class ReferencePrefillMetadata:
             valid_c = rows_c < kept
             j_c = clip_prefix + rows_c
             query_indices_c = torch.where(valid_c, j_c, -1)
+            if steering_scale is not None:
+                safe_c = torch.where(valid_c, j_c, 0).long()
+                compact_steering_scale = torch.where(
+                    valid_c[:, None], steering_scale.index_select(0, safe_c), 0.0
+                )
             cu_q_c = torch.stack((zero, kept))
             pos_c = torch.where(valid_c, start + j_c, 0)
             swa_store_c = torch.where(valid_c & (length - j_c <= g.window_tokens),
@@ -242,4 +250,6 @@ class ReferencePrefillMetadata:
             load_segments_ca=loads, total_k_compressed=totals,
             kv_ca_index_offset_len=dense, ks=ks, ke=ke, **yoco_kwargs)
         result.valid_token_count = valid.sum(dtype=torch.int32).reshape(1)
+        result.steering_scale = steering_scale
+        result.compact_steering_scale = compact_steering_scale
         return result

@@ -245,7 +245,7 @@ class DeepSeek41Parameters(RecipeParameters):
         value_type=str,
         group="advanced options",
         scope=ParameterScope.COMBINE,
-        help="path to a safetensors steering sidecar removing a layer direction from attention and shared-expert outputs, scaled per request by core_parameters.steering_scale in [0, 1]",
+        help="path to a safetensors steering sidecar (rank-1 or schema-v2 subspace) steering attention and shared-expert (SM120/SM121) or combined FFN (SM103) outputs, scaled per request by core_parameters.steering_scale in [0, 1]",
         status_label=lambda v: f"steering sidecar ({Path(v).name})" if v else None,
     )
     engram_presharded: str | None = param(
@@ -720,8 +720,6 @@ class DeepSeek41Parameters(RecipeParameters):
             sidecar_path = Path(self.steering_sidecar).expanduser()
             if not sidecar_path.is_file():
                 raise UsageError(f"--steering-sidecar file does not exist: {sidecar_path}")
-            if context.world_size == 1 and any(gpu.capability == (10, 3) for gpu in context.gpus):
-                raise UsageError("reference SM103 preparation does not support --steering-sidecar")
         if self.engram_presharded is not None:
             engram_manifest = Path(self.engram_presharded).expanduser()
             if not engram_manifest.is_file():

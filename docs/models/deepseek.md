@@ -165,9 +165,13 @@ defaulting to thinking enabled with `high` effort (`low`, `high`, `xhigh`,
     deployment (for example `--max-concurrency 16 --resident-max-concurrency 32`
     on unified TrellisMX 3.00 bpw TP1/2/3 exports; cannot accompany
     `--offload-max-concurrency`).
-  - `--steering-sidecar PATH`: removes a layer direction from attention and
-    shared-expert outputs scaled by `core_parameters.steering_scale` in `[0, 1]`
-    (unsupported on reference SM103 preparation).
+  - `--steering-sidecar PATH`: removes a rank-1 direction or schema-v2 subspace
+    (`basis`, optional oblique `read_basis`, and per-direction `strength`)
+    scaled per request by `core_parameters.steering_scale` in `[0, 1]`. SM120
+    and SM121 deployments steer attention and shared-expert outputs
+    (`steer_shared_expert`); SM103 reference deployments steer attention and
+    combined routed-and-shared FFN outputs (`steer_ffn`) and fuse eligible
+    schema-v2 decode sites into the SM103 PDL shifted-mHC seam.
   - `--engram-presharded PATH`: JSON manifest (`{"layers": {"1": [...], "14": [...]}}`)
     mapping each Engram layer and canonical LCM bucket to pre-sharded
     `{"weights": {"path", "offset", "nbytes"}, "scales": {"path", "offset", "nbytes"}}`

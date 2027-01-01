@@ -307,14 +307,27 @@ sm103_rmsnorm_f8_128x4_pdl_kernel(
 // Specialised for hidden_size == 5120, hc_mult == 4.
 // mode == 0: F8_128x4 swizzled Y_sf (with 0x7F7F7F7F tail padding when M % 128 != 0).
 // mode == 1: MegaMoE routed Y_sf (strided [M, 40]) + optional Y_shared_sf (shared_block_m > 0).
-__global__ void __launch_bounds__(256, 4)
-sm103_mhc_seam_1pass_pdl_kernel(
+template <int RANK>
+struct Steer1PassSmem {
+    float red_dot[RANK][8];
+    float coeff[RANK];
+};
+template <>
+struct Steer1PassSmem<0> {};
+
+template <int STEER_RANK>
+__device__ __forceinline__ void sm103_mhc_seam_1pass_pdl_impl(
     const __nv_bfloat16* __restrict__ X,         // [M, 5120]
     const __nv_bfloat16* __restrict__ Res,       // [M, 4, 5120]
     const float* __restrict__ PrevPre,           // [M, 4]
     const float* __restrict__ PostMix,           // [M, 4]
     const float* __restrict__ Comb,              // [M, 4, 4]
     const __nv_bfloat16* __restrict__ WNorm,     // [5120]
+    const float* __restrict__ Basis,             // [STEER_RANK, 5120] or nullptr
+    const float* __restrict__ ReadBasis,         // [STEER_RANK, 5120] or nullptr
+    const float* __restrict__ Strength,          // optional [1] or [STEER_RANK]
+    const float* __restrict__ TokenScale,        // [M, 1] or nullptr
+    __nv_bfloat16* __restrict__ XSteered,        // [M, 5120] or nullptr
     __nv_bfloat16* __restrict__ YBf16,           // [M, 5120]
     uint8_t* __restrict__ YFp8,                  // [M, 5120]
     int32_t* __restrict__ YSf,                   // F8_128x4 or routed SF
@@ -323,6 +336,9 @@ sm103_mhc_seam_1pass_pdl_kernel(
     int64_t r_sf_stride_k,
     int64_t s_sf_stride_m,
     int64_t s_sf_stride_k,
+    int64_t scale_row_stride,
+    int64_t strength_stride,
+    float strength_scalar,
     float norm_eps,
     float out_scale,
     int M,
@@ -337,12 +353,77 @@ sm103_mhc_seam_1pass_pdl_kernel(
     const int lane = tid & 31;
 
     __shared__ __align__(16) __nv_bfloat16 s_hin[H];
+    __shared__ Steer1PassSmem<STEER_RANK> s_steer;
     __shared__ float s_red[8];
     __shared__ float s_rstd;
 
-#if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 900)
-    cudaGridDependencySynchronize();
-#endif
+    pdl_wait();
+
+    const __nv_bfloat16* xm = X + static_cast<int64_t>(m) * H;
+    float s = 0.0f;
+    float coeff[STEER_RANK > 0 ? STEER_RANK : 1];
+    if constexpr (STEER_RANK > 0) {
+        s = TokenScale[static_cast<int64_t>(m) * scale_row_stride];
+        if (Strength == nullptr) {
+            if (strength_scalar == 0.0f) {
+                s = 0.0f;
+            }
+        } else {
+            bool any_nonzero = false;
+            #pragma unroll
+            for (int r = 0; r < STEER_RANK; ++r) {
+                any_nonzero |= (Strength[r * strength_stride] != 0.0f);
+            }
+            if (!any_nonzero) {
+                s = 0.0f;
+            }
+        }
+        if (s != 0.0f) {
+            float d[STEER_RANK];
+            #pragma unroll
+            for (int r = 0; r < STEER_RANK; ++r) {
+                d[r] = 0.0f;
+            }
+            for (int col = tid * 8; col < H; col += 256 * 8) {
+                const uint4 x_u4 = *reinterpret_cast<const uint4*>(xm + col);
+                const nv_bfloat162* x_b2 = reinterpret_cast<const nv_bfloat162*>(&x_u4);
+                const float2 xf0 = __bfloat1622float2(x_b2[0]);
+                const float2 xf1 = __bfloat1622float2(x_b2[1]);
+                const float2 xf2 = __bfloat1622float2(x_b2[2]);
+                const float2 xf3 = __bfloat1622float2(x_b2[3]);
+                #pragma unroll
+                for (int r = 0; r < STEER_RANK; ++r) {
+                    const float* rb_ptr = ReadBasis + static_cast<int64_t>(r) * H + col;
+                    const float4 rb0 = __ldg(reinterpret_cast<const float4*>(rb_ptr + 0));
+                    const float4 rb1 = __ldg(reinterpret_cast<const float4*>(rb_ptr + 4));
+                    d[r] += xf0.x * rb0.x + xf0.y * rb0.y + xf1.x * rb0.z + xf1.y * rb0.w
+                          + xf2.x * rb1.x + xf2.y * rb1.y + xf3.x * rb1.z + xf3.y * rb1.w;
+                }
+            }
+            #pragma unroll
+            for (int r = 0; r < STEER_RANK; ++r) {
+                const float wd = warp_sum_f32(d[r]);
+                if (lane == 0) {
+                    s_steer.red_dot[r][warp] = wd;
+                }
+            }
+            __syncthreads();
+            if (tid < STEER_RANK) {
+                float total_d = 0.0f;
+                #pragma unroll
+                for (int w = 0; w < 8; ++w) {
+                    total_d += s_steer.red_dot[tid][w];
+                }
+                const float str_r = (Strength != nullptr) ? Strength[tid * strength_stride] : strength_scalar;
+                s_steer.coeff[tid] = total_d * (s * str_r);
+            }
+            __syncthreads();
+        }
+        #pragma unroll
+        for (int r = 0; r < STEER_RANK; ++r) {
+            coeff[r] = (s != 0.0f) ? s_steer.coeff[r] : 0.0f;
+        }
+    }
 
     const float p0 = PrevPre[m * 4 + 0];
     const float p1 = PrevPre[m * 4 + 1];
@@ -360,12 +441,41 @@ sm103_mhc_seam_1pass_pdl_kernel(
     const float c20 = cm[8],  c21 = cm[9],  c22 = cm[10], c23 = cm[11];
     const float c30 = cm[12], c31 = cm[13], c32 = cm[14], c33 = cm[15];
 
-    const __nv_bfloat16* xm = X + static_cast<int64_t>(m) * H;
     const __nv_bfloat16* rm = Res + static_cast<int64_t>(m) * (4 * H);
 
     float hin_sq = 0.0f;
     for (int col = tid * 8; col < H; col += 256 * 8) {
-        const uint4 x_u4 = *reinterpret_cast<const uint4*>(xm + col);
+        uint4 x_u4 = *reinterpret_cast<const uint4*>(xm + col);
+        if constexpr (STEER_RANK > 0) {
+            if (s != 0.0f) {
+                const nv_bfloat162* x_b2 = reinterpret_cast<const nv_bfloat162*>(&x_u4);
+                float2 xf0 = __bfloat1622float2(x_b2[0]);
+                float2 xf1 = __bfloat1622float2(x_b2[1]);
+                float2 xf2 = __bfloat1622float2(x_b2[2]);
+                float2 xf3 = __bfloat1622float2(x_b2[3]);
+                #pragma unroll
+                for (int r = 0; r < STEER_RANK; ++r) {
+                    const float* b_ptr = Basis + static_cast<int64_t>(r) * H + col;
+                    const float4 b0 = __ldg(reinterpret_cast<const float4*>(b_ptr + 0));
+                    const float4 b1 = __ldg(reinterpret_cast<const float4*>(b_ptr + 4));
+                    const float cr = coeff[r];
+                    xf0.x -= cr * b0.x;
+                    xf0.y -= cr * b0.y;
+                    xf1.x -= cr * b0.z;
+                    xf1.y -= cr * b0.w;
+                    xf2.x -= cr * b1.x;
+                    xf2.y -= cr * b1.y;
+                    xf3.x -= cr * b1.z;
+                    xf3.y -= cr * b1.w;
+                }
+                nv_bfloat162* xs_b2 = reinterpret_cast<nv_bfloat162*>(&x_u4);
+                xs_b2[0] = __floats2bfloat162_rn(xf0.x, xf0.y);
+                xs_b2[1] = __floats2bfloat162_rn(xf1.x, xf1.y);
+                xs_b2[2] = __floats2bfloat162_rn(xf2.x, xf2.y);
+                xs_b2[3] = __floats2bfloat162_rn(xf3.x, xf3.y);
+            }
+            *reinterpret_cast<uint4*>(XSteered + static_cast<int64_t>(m) * H + col) = x_u4;
+        }
         const uint4 r0_u4 = *reinterpret_cast<const uint4*>(rm + 0 * H + col);
         const uint4 r1_u4 = *reinterpret_cast<const uint4*>(rm + 1 * H + col);
         const uint4 r2_u4 = *reinterpret_cast<const uint4*>(rm + 2 * H + col);
@@ -493,9 +603,77 @@ sm103_mhc_seam_1pass_pdl_kernel(
         }
     }
 
-#if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 900)
-    cudaTriggerProgrammaticLaunchCompletion();
-#endif
+    pdl_launch_dependents();
+}
+
+__global__ void __launch_bounds__(256, 4)
+sm103_mhc_seam_1pass_pdl_kernel(
+    const __nv_bfloat16* __restrict__ X,         // [M, 5120]
+    const __nv_bfloat16* __restrict__ Res,       // [M, 4, 5120]
+    const float* __restrict__ PrevPre,           // [M, 4]
+    const float* __restrict__ PostMix,           // [M, 4]
+    const float* __restrict__ Comb,              // [M, 4, 4]
+    const __nv_bfloat16* __restrict__ WNorm,     // [5120]
+    __nv_bfloat16* __restrict__ YBf16,           // [M, 5120]
+    uint8_t* __restrict__ YFp8,                  // [M, 5120]
+    int32_t* __restrict__ YSf,                   // F8_128x4 or routed SF
+    int32_t* __restrict__ YSharedSf,             // optional MegaMoE shared SF
+    int64_t r_sf_stride_m,
+    int64_t r_sf_stride_k,
+    int64_t s_sf_stride_m,
+    int64_t s_sf_stride_k,
+    float norm_eps,
+    float out_scale,
+    int M,
+    int mode,
+    int shared_block_m
+) {
+    sm103_mhc_seam_1pass_pdl_impl<0>(
+        X, Res, PrevPre, PostMix, Comb, WNorm,
+        nullptr, nullptr, nullptr, nullptr, nullptr,
+        YBf16, YFp8, YSf, YSharedSf,
+        r_sf_stride_m, r_sf_stride_k, s_sf_stride_m, s_sf_stride_k,
+        0, 0, 0.0f, norm_eps, out_scale, M, mode, shared_block_m);
+}
+
+template <int RANK>
+__global__ void __launch_bounds__(256, 4)
+sm103_mhc_seam_steered_1pass_pdl_kernel(
+    const __nv_bfloat16* __restrict__ X,
+    const __nv_bfloat16* __restrict__ Res,
+    const float* __restrict__ PrevPre,
+    const float* __restrict__ PostMix,
+    const float* __restrict__ Comb,
+    const __nv_bfloat16* __restrict__ WNorm,
+    const float* __restrict__ Basis,
+    const float* __restrict__ ReadBasis,
+    const float* __restrict__ Strength,
+    const float* __restrict__ TokenScale,
+    __nv_bfloat16* __restrict__ XSteered,
+    __nv_bfloat16* __restrict__ YBf16,
+    uint8_t* __restrict__ YFp8,
+    int32_t* __restrict__ YSf,
+    int32_t* __restrict__ YSharedSf,
+    int64_t r_sf_stride_m,
+    int64_t r_sf_stride_k,
+    int64_t s_sf_stride_m,
+    int64_t s_sf_stride_k,
+    int64_t scale_row_stride,
+    int64_t strength_stride,
+    float strength_scalar,
+    float norm_eps,
+    float out_scale,
+    int M,
+    int mode,
+    int shared_block_m
+) {
+    sm103_mhc_seam_1pass_pdl_impl<RANK>(
+        X, Res, PrevPre, PostMix, Comb, WNorm,
+        Basis, ReadBasis, Strength, TokenScale, XSteered,
+        YBf16, YFp8, YSf, YSharedSf,
+        r_sf_stride_m, r_sf_stride_k, s_sf_stride_m, s_sf_stride_k,
+        scale_row_stride, strength_stride, strength_scalar,
+        norm_eps, out_scale, M, mode, shared_block_m);
 }
 
 __global__ void __launch_bounds__(256, 4)
@@ -1722,15 +1900,28 @@ __device__ __forceinline__ uint32_t load_x_bf16x2_from_slots(
     return *reinterpret_cast<const uint32_t*>(&ob);
 }
 
-template <int MODE>
-__global__ void __cluster_dims__(8, 1, 1) __launch_bounds__(160, 2)
-sm103_mhc_seam_5120_cluster8_pdl_kernel(
+template <int RANK>
+struct SteerClusterSmem {
+    float warp_dot[RANK][5];
+    float cta_dot[RANK];
+    float coeff[RANK];
+};
+template <>
+struct SteerClusterSmem<0> {};
+
+template <int MODE, int STEER_RANK>
+__device__ __forceinline__ void sm103_mhc_seam_5120_cluster8_pdl_impl(
     const __nv_bfloat16* __restrict__ X,         // [M, 5120]
     const __nv_bfloat16* __restrict__ Res,       // [M, 4, 5120]
     const float* __restrict__ PrevPre,           // [M, 4]
     const float* __restrict__ PostMix,           // [M, 4]
     const float* __restrict__ Comb,              // [M, 4, 4]
     const __nv_bfloat16* __restrict__ WNorm,     // [5120]
+    const float* __restrict__ Basis,             // [STEER_RANK, 5120] or nullptr
+    const float* __restrict__ ReadBasis,         // [STEER_RANK, 5120] or nullptr
+    const float* __restrict__ Strength,          // optional [1] or [STEER_RANK]
+    const float* __restrict__ TokenScale,        // [M, 1] or nullptr
+    __nv_bfloat16* __restrict__ XSteered,        // [M, 5120] or nullptr
     __nv_bfloat16* __restrict__ YBf16,           // [M, 5120]
     uint8_t* __restrict__ YFp8,                  // [M, 5120]
     int32_t* __restrict__ YSf,                   // F8_128x4 or routed SF
@@ -1739,6 +1930,9 @@ sm103_mhc_seam_5120_cluster8_pdl_kernel(
     int64_t r_sf_stride_k,
     int64_t s_sf_stride_m,
     int64_t s_sf_stride_k,
+    int64_t scale_row_stride,
+    int64_t strength_stride,
+    float strength_scalar,
     float norm_eps,
     float out_scale,
     int M,
@@ -1759,24 +1953,16 @@ sm103_mhc_seam_5120_cluster8_pdl_kernel(
     const int cta_rank = static_cast<int>(cluster.block_rank());
     const int col = (cta_rank * 160 + tid) * 4;
 
+    __shared__ SteerClusterSmem<STEER_RANK> s_steer;
     __shared__ float s_warp[5];
     __shared__ float s_cta_sq;
     __shared__ float s_rstd;
 
     pdl_wait();
 
-    const float4 prev4 = *reinterpret_cast<const float4*>(PrevPre + m * 4);
-    const float4 post4 = *reinterpret_cast<const float4*>(PostMix + m * 4);
-    const float4 c0 = *reinterpret_cast<const float4*>(Comb + m * 16 + 0);
-    const float4 c1 = *reinterpret_cast<const float4*>(Comb + m * 16 + 4);
-    const float4 c2 = *reinterpret_cast<const float4*>(Comb + m * 16 + 8);
-    const float4 c3 = *reinterpret_cast<const float4*>(Comb + m * 16 + 12);
-
     const __nv_bfloat16* xm = X + static_cast<int64_t>(m) * H + col;
-    const __nv_bfloat16* rm = Res + static_cast<int64_t>(m) * (4 * H) + col;
-
     uint2 x_u2;
-    if constexpr (MODE == 0) {
+    if constexpr (MODE == 0 && STEER_RANK == 0) {
         if (w6c11 != nullptr && combine_topk_idx != nullptr &&
             w6c11->magic == kW6C11Magic && w6c11->slot_base != 0ull) {
             x_u2 = load_x_bf16x4_from_slots(
@@ -1787,6 +1973,91 @@ sm103_mhc_seam_5120_cluster8_pdl_kernel(
     } else {
         x_u2 = *reinterpret_cast<const uint2*>(xm);
     }
+
+    if constexpr (STEER_RANK > 0) {
+        float s = TokenScale[static_cast<int64_t>(m) * scale_row_stride];
+        if (Strength == nullptr) {
+            if (strength_scalar == 0.0f) {
+                s = 0.0f;
+            }
+        } else {
+            bool any_nonzero = false;
+            #pragma unroll
+            for (int r = 0; r < STEER_RANK; ++r) {
+                any_nonzero |= (Strength[r * strength_stride] != 0.0f);
+            }
+            if (!any_nonzero) {
+                s = 0.0f;
+            }
+        }
+
+        if (s != 0.0f) {
+            const nv_bfloat162* x_b2_in = reinterpret_cast<const nv_bfloat162*>(&x_u2);
+            const float2 xf0 = __bfloat1622float2(x_b2_in[0]);
+            const float2 xf1 = __bfloat1622float2(x_b2_in[1]);
+
+            #pragma unroll
+            for (int r = 0; r < STEER_RANK; ++r) {
+                const float4 rb = __ldg(reinterpret_cast<const float4*>(ReadBasis + static_cast<int64_t>(r) * H + col));
+                const float local_d = xf0.x * rb.x + xf0.y * rb.y + xf1.x * rb.z + xf1.y * rb.w;
+                const float warp_d = warp_sum_all_f32(local_d);
+                if (lane == 0) {
+                    s_steer.warp_dot[r][warp] = warp_d;
+                }
+            }
+            __syncthreads();
+
+            if (tid < STEER_RANK) {
+                s_steer.cta_dot[tid] = s_steer.warp_dot[tid][0] + s_steer.warp_dot[tid][1]
+                                       + s_steer.warp_dot[tid][2] + s_steer.warp_dot[tid][3]
+                                       + s_steer.warp_dot[tid][4];
+            }
+            cluster.sync();
+
+            if (warp == 0) {
+                #pragma unroll
+                for (int r = 0; r < STEER_RANK; ++r) {
+                    float peer_d = (lane < 8) ? *cluster.map_shared_rank(&s_steer.cta_dot[r], lane) : 0.0f;
+                    peer_d += __shfl_xor_sync(0xffffffffu, peer_d, 4);
+                    peer_d += __shfl_xor_sync(0xffffffffu, peer_d, 2);
+                    peer_d += __shfl_xor_sync(0xffffffffu, peer_d, 1);
+                    if (lane == 0) {
+                        const float str_r = (Strength != nullptr) ? Strength[r * strength_stride] : strength_scalar;
+                        s_steer.coeff[r] = peer_d * (s * str_r);
+                    }
+                }
+            }
+            __syncthreads();
+
+            float sx0 = xf0.x;
+            float sx1 = xf0.y;
+            float sx2 = xf1.x;
+            float sx3 = xf1.y;
+            #pragma unroll
+            for (int r = 0; r < STEER_RANK; ++r) {
+                const float coeff = s_steer.coeff[r];
+                const float4 b = __ldg(reinterpret_cast<const float4*>(Basis + static_cast<int64_t>(r) * H + col));
+                sx0 -= coeff * b.x;
+                sx1 -= coeff * b.y;
+                sx2 -= coeff * b.z;
+                sx3 -= coeff * b.w;
+            }
+            nv_bfloat162* x_b2_out = reinterpret_cast<nv_bfloat162*>(&x_u2);
+            x_b2_out[0] = __floats2bfloat162_rn(sx0, sx1);
+            x_b2_out[1] = __floats2bfloat162_rn(sx2, sx3);
+        }
+
+        *reinterpret_cast<uint2*>(XSteered + static_cast<int64_t>(m) * H + col) = x_u2;
+    }
+
+    const float4 prev4 = *reinterpret_cast<const float4*>(PrevPre + m * 4);
+    const float4 post4 = *reinterpret_cast<const float4*>(PostMix + m * 4);
+    const float4 c0 = *reinterpret_cast<const float4*>(Comb + m * 16 + 0);
+    const float4 c1 = *reinterpret_cast<const float4*>(Comb + m * 16 + 4);
+    const float4 c2 = *reinterpret_cast<const float4*>(Comb + m * 16 + 8);
+    const float4 c3 = *reinterpret_cast<const float4*>(Comb + m * 16 + 12);
+
+    const __nv_bfloat16* rm = Res + static_cast<int64_t>(m) * (4 * H) + col;
     const uint2 r0_u2 = *reinterpret_cast<const uint2*>(rm + 0 * H);
     const uint2 r1_u2 = *reinterpret_cast<const uint2*>(rm + 1 * H);
     const uint2 r2_u2 = *reinterpret_cast<const uint2*>(rm + 2 * H);
@@ -1921,6 +2192,81 @@ sm103_mhc_seam_5120_cluster8_pdl_kernel(
 
     pdl_launch_dependents();
     cluster.barrier_wait();
+}
+
+template <int MODE>
+__global__ void __cluster_dims__(8, 1, 1) __launch_bounds__(160, 2)
+sm103_mhc_seam_5120_cluster8_pdl_kernel(
+    const __nv_bfloat16* __restrict__ X,
+    const __nv_bfloat16* __restrict__ Res,
+    const float* __restrict__ PrevPre,
+    const float* __restrict__ PostMix,
+    const float* __restrict__ Comb,
+    const __nv_bfloat16* __restrict__ WNorm,
+    __nv_bfloat16* __restrict__ YBf16,
+    uint8_t* __restrict__ YFp8,
+    int32_t* __restrict__ YSf,
+    int32_t* __restrict__ YSharedSf,
+    int64_t r_sf_stride_m,
+    int64_t r_sf_stride_k,
+    int64_t s_sf_stride_m,
+    int64_t s_sf_stride_k,
+    float norm_eps,
+    float out_scale,
+    int M,
+    int shared_block_m,
+    const W6C11Layout* __restrict__ w6c11,
+    const int64_t* __restrict__ combine_topk_idx,
+    int combine_topk,
+    bool combine_has_shared
+) {
+    sm103_mhc_seam_5120_cluster8_pdl_impl<MODE, 0>(
+        X, Res, PrevPre, PostMix, Comb, WNorm,
+        nullptr, nullptr, nullptr, nullptr, nullptr,
+        YBf16, YFp8, YSf, YSharedSf,
+        r_sf_stride_m, r_sf_stride_k, s_sf_stride_m, s_sf_stride_k,
+        0, 0, 0.0f, norm_eps, out_scale, M, shared_block_m,
+        w6c11, combine_topk_idx, combine_topk, combine_has_shared);
+}
+
+template <int MODE, int RANK>
+__global__ void __cluster_dims__(8, 1, 1) __launch_bounds__(160, 2)
+sm103_mhc_seam_steered_5120_cluster8_pdl_kernel(
+    const __nv_bfloat16* __restrict__ X,
+    const __nv_bfloat16* __restrict__ Res,
+    const float* __restrict__ PrevPre,
+    const float* __restrict__ PostMix,
+    const float* __restrict__ Comb,
+    const __nv_bfloat16* __restrict__ WNorm,
+    const float* __restrict__ Basis,
+    const float* __restrict__ ReadBasis,
+    const float* __restrict__ Strength,
+    const float* __restrict__ TokenScale,
+    __nv_bfloat16* __restrict__ XSteered,
+    __nv_bfloat16* __restrict__ YBf16,
+    uint8_t* __restrict__ YFp8,
+    int32_t* __restrict__ YSf,
+    int32_t* __restrict__ YSharedSf,
+    int64_t r_sf_stride_m,
+    int64_t r_sf_stride_k,
+    int64_t s_sf_stride_m,
+    int64_t s_sf_stride_k,
+    int64_t scale_row_stride,
+    int64_t strength_stride,
+    float strength_scalar,
+    float norm_eps,
+    float out_scale,
+    int M,
+    int shared_block_m
+) {
+    sm103_mhc_seam_5120_cluster8_pdl_impl<MODE, RANK>(
+        X, Res, PrevPre, PostMix, Comb, WNorm,
+        Basis, ReadBasis, Strength, TokenScale, XSteered,
+        YBf16, YFp8, YSf, YSharedSf,
+        r_sf_stride_m, r_sf_stride_k, s_sf_stride_m, s_sf_stride_k,
+        scale_row_stride, strength_stride, strength_scalar,
+        norm_eps, out_scale, M, shared_block_m,
+        nullptr, nullptr, 0, false);
 }
 
 // ---------------------------------------------------------------------------
@@ -3364,6 +3710,209 @@ void launch_mhc_seam_1pass_pdl(
     TORCH_CHECK(err == cudaSuccess, "sm103_mhc_seam_5120_cluster8_pdl failed: ", cudaGetErrorString(err));
 }
 
+void launch_mhc_seam_steered_pdl(
+    torch::Tensor x,
+    torch::Tensor res,
+    torch::Tensor prev_pre,
+    torch::Tensor post_mix,
+    torch::Tensor comb,
+    torch::Tensor w_norm,
+    torch::Tensor basis,
+    torch::Tensor read_basis,
+    c10::optional<torch::Tensor> strength,
+    double strength_scalar,
+    torch::Tensor token_scale,
+    torch::Tensor x_steered,
+    torch::Tensor y_bf16,
+    torch::Tensor y_fp8,
+    torch::Tensor y_sf,
+    c10::optional<torch::Tensor> y_shared_sf,
+    double norm_eps,
+    double out_scale,
+    [[maybe_unused]] double hc_post_scale,
+    int mode,
+    int shared_sf_block_m
+) {
+    TORCH_CHECK(x.is_cuda() && x.dim() == 2 && x.is_contiguous() && x.scalar_type() == torch::kBFloat16,
+                "sm103_mhc_seam_steered_pdl requires contiguous BF16 2D x");
+    const int M = static_cast<int>(x.size(0));
+    TORCH_CHECK(x.size(1) == 5120, "sm103_mhc_seam_steered_pdl requires hidden_size == 5120");
+    TORCH_CHECK(mode == 0 || mode == 1, "sm103_mhc_seam_steered_pdl requires mode in (0, 1)");
+    TORCH_CHECK(shared_sf_block_m >= 0, "sm103_mhc_seam_steered_pdl requires shared_sf_block_m >= 0");
+    if (M <= 0) return;
+
+    const auto x_dev = x.device();
+    TORCH_CHECK(basis.is_cuda() && basis.device() == x_dev && basis.dim() == 2 && basis.is_contiguous() &&
+                basis.scalar_type() == torch::kFloat32 &&
+                basis.size(0) >= 1 && basis.size(0) <= 3 && basis.size(1) == 5120,
+                "sm103_mhc_seam_steered_pdl basis must be contiguous FP32 [1..3, 5120] on x.device()");
+    const int rank = static_cast<int>(basis.size(0));
+    TORCH_CHECK(read_basis.is_cuda() && read_basis.device() == x_dev && read_basis.dim() == 2 &&
+                read_basis.is_contiguous() && read_basis.scalar_type() == torch::kFloat32 &&
+                read_basis.size(0) == rank && read_basis.size(1) == 5120,
+                "sm103_mhc_seam_steered_pdl read_basis shape/dtype/device mismatch");
+    TORCH_CHECK(token_scale.is_cuda() && token_scale.device() == x_dev && token_scale.dim() == 2 &&
+                token_scale.scalar_type() == torch::kFloat32 &&
+                token_scale.size(0) >= M && token_scale.size(1) == 1,
+                "sm103_mhc_seam_steered_pdl token_scale must be FP32 [>=M, 1] on x.device()");
+    const float* strength_ptr = nullptr;
+    int64_t strength_stride = 0;
+    if (strength.has_value()) {
+        const auto& st = *strength;
+        TORCH_CHECK(st.is_cuda() && st.device() == x_dev && st.dim() == 1 && st.is_contiguous() &&
+                    st.scalar_type() == torch::kFloat32 &&
+                    (st.size(0) == 1 || st.size(0) == rank),
+                    "sm103_mhc_seam_steered_pdl strength must be contiguous FP32 [1] or [RANK] on x.device()");
+        strength_ptr = st.data_ptr<float>();
+        strength_stride = st.size(0) > 1 ? st.stride(0) : 0;
+    }
+
+    TORCH_CHECK(res.is_cuda() && res.device() == x_dev && res.is_contiguous() &&
+                res.scalar_type() == torch::kBFloat16 &&
+                res.numel() >= static_cast<int64_t>(M) * 4 * 5120,
+                "sm103_mhc_seam_steered_pdl res shape/dtype/device mismatch");
+    TORCH_CHECK(prev_pre.is_cuda() && prev_pre.device() == x_dev && prev_pre.is_contiguous() &&
+                prev_pre.scalar_type() == torch::kFloat32 &&
+                prev_pre.numel() >= static_cast<int64_t>(M) * 4,
+                "sm103_mhc_seam_steered_pdl prev_pre shape/dtype/device mismatch");
+    TORCH_CHECK(post_mix.is_cuda() && post_mix.device() == x_dev && post_mix.is_contiguous() &&
+                post_mix.scalar_type() == torch::kFloat32 &&
+                post_mix.numel() >= static_cast<int64_t>(M) * 4,
+                "sm103_mhc_seam_steered_pdl post_mix shape/dtype/device mismatch");
+    TORCH_CHECK(comb.is_cuda() && comb.device() == x_dev && comb.is_contiguous() &&
+                comb.scalar_type() == torch::kFloat32 &&
+                comb.numel() >= static_cast<int64_t>(M) * 16,
+                "sm103_mhc_seam_steered_pdl comb shape/dtype/device mismatch");
+    TORCH_CHECK(w_norm.is_cuda() && w_norm.device() == x_dev && w_norm.is_contiguous() &&
+                w_norm.scalar_type() == torch::kBFloat16 && w_norm.numel() == 5120,
+                "sm103_mhc_seam_steered_pdl w_norm shape/dtype/device mismatch");
+    TORCH_CHECK(x_steered.is_cuda() && x_steered.device() == x_dev && x_steered.is_contiguous() &&
+                x_steered.scalar_type() == torch::kBFloat16 &&
+                x_steered.numel() >= static_cast<int64_t>(M) * 5120,
+                "sm103_mhc_seam_steered_pdl x_steered shape/dtype/device mismatch");
+    TORCH_CHECK(y_bf16.is_cuda() && y_bf16.device() == x_dev && y_bf16.is_contiguous() &&
+                y_bf16.scalar_type() == torch::kBFloat16 &&
+                y_bf16.numel() >= static_cast<int64_t>(M) * 5120,
+                "sm103_mhc_seam_steered_pdl y_bf16 shape/dtype/device mismatch");
+    TORCH_CHECK(y_fp8.is_cuda() && y_fp8.device() == x_dev && y_fp8.is_contiguous() &&
+                y_fp8.numel() >= static_cast<int64_t>(M) * 5120,
+                "sm103_mhc_seam_steered_pdl y_fp8 shape/device mismatch");
+    TORCH_CHECK(y_sf.is_cuda() && y_sf.device() == x_dev && y_sf.scalar_type() == torch::kInt32,
+                "sm103_mhc_seam_steered_pdl y_sf must be CUDA int32 on x.device()");
+
+    int64_t r_sf_stride_m = 0;
+    int64_t r_sf_stride_k = 0;
+    int64_t s_sf_stride_m = 0;
+    int64_t s_sf_stride_k = 0;
+    int32_t* shared_ptr = nullptr;
+    if (mode == 0) {
+        const int64_t min_sf_elems = static_cast<int64_t>((M + 127) / 128) * 128 * 40;
+        TORCH_CHECK(y_sf.is_contiguous() && y_sf.numel() >= min_sf_elems,
+                    "sm103_mhc_seam_steered_pdl mode 0 y_sf size mismatch");
+    } else {
+        TORCH_CHECK(y_sf.dim() == 2 && y_sf.size(0) >= M && y_sf.size(1) == 40,
+                    "sm103_mhc_seam_steered_pdl mode 1 y_sf must have shape [>=M, 40]");
+        r_sf_stride_m = y_sf.stride(0);
+        r_sf_stride_k = y_sf.stride(1);
+        if (shared_sf_block_m > 0) {
+            const int64_t blocks = (static_cast<int64_t>(M) + shared_sf_block_m - 1) / shared_sf_block_m;
+            const int64_t aligned_block_m = ((static_cast<int64_t>(shared_sf_block_m) + 127) / 128) * 128;
+            const int64_t min_shared_rows = blocks * aligned_block_m;
+            TORCH_CHECK(y_shared_sf.has_value() && y_shared_sf->is_cuda() &&
+                        y_shared_sf->device() == x_dev &&
+                        y_shared_sf->scalar_type() == torch::kInt32 &&
+                        y_shared_sf->dim() == 2 && y_shared_sf->size(0) >= min_shared_rows &&
+                        y_shared_sf->size(1) == 40,
+                        "sm103_mhc_seam_steered_pdl mode 1 y_shared_sf shape/dtype/device mismatch");
+            s_sf_stride_m = y_shared_sf->stride(0);
+            s_sf_stride_k = y_shared_sf->stride(1);
+            shared_ptr = y_shared_sf->data_ptr<int32_t>();
+        }
+    }
+
+    const c10::cuda::OptionalCUDAGuard device_guard(x.device());
+    cudaLaunchConfig_t cfg = {};
+    cfg.stream = c10::cuda::getCurrentCUDAStream().stream();
+    cudaLaunchAttribute attr[2] = {};
+    attr[0].id = cudaLaunchAttributeProgrammaticStreamSerialization;
+    attr[0].val.programmaticStreamSerializationAllowed = 1;
+    attr[1].id = cudaLaunchAttributePriority;
+    attr[1].val.priority = -1;
+    cfg.attrs = attr;
+    cfg.numAttrs = 2;
+
+    const auto* x_ptr = reinterpret_cast<const __nv_bfloat16*>(x.data_ptr());
+    const auto* res_ptr = reinterpret_cast<const __nv_bfloat16*>(res.data_ptr());
+    const auto* prev_ptr = prev_pre.data_ptr<float>();
+    const auto* post_ptr = post_mix.data_ptr<float>();
+    const auto* comb_ptr = comb.data_ptr<float>();
+    const auto* w_ptr = reinterpret_cast<const __nv_bfloat16*>(w_norm.data_ptr());
+    const auto* basis_ptr = basis.data_ptr<float>();
+    const auto* read_basis_ptr = read_basis.data_ptr<float>();
+    const auto* scale_ptr = token_scale.data_ptr<float>();
+    auto* xs_ptr = reinterpret_cast<__nv_bfloat16*>(x_steered.data_ptr());
+    auto* yb_ptr = reinterpret_cast<__nv_bfloat16*>(y_bf16.data_ptr());
+    auto* yf_ptr = reinterpret_cast<uint8_t*>(y_fp8.data_ptr());
+    auto* ysf_ptr = y_sf.data_ptr<int32_t>();
+    const int64_t scale_row_stride = token_scale.stride(0);
+
+    cudaError_t err = cudaSuccess;
+    if (M <= 64) {
+        cfg.gridDim = dim3(M * 8, 1, 1);
+        cfg.blockDim = dim3(160, 1, 1);
+        auto launch_cluster = [&](auto fn) {
+            return cudaLaunchKernelEx(
+                &cfg, fn,
+                x_ptr, res_ptr, prev_ptr, post_ptr, comb_ptr, w_ptr,
+                basis_ptr, read_basis_ptr, strength_ptr, scale_ptr,
+                xs_ptr, yb_ptr, yf_ptr, ysf_ptr, shared_ptr,
+                r_sf_stride_m, r_sf_stride_k, s_sf_stride_m, s_sf_stride_k,
+                scale_row_stride, strength_stride, static_cast<float>(strength_scalar),
+                static_cast<float>(norm_eps), static_cast<float>(out_scale),
+                M, shared_sf_block_m);
+        };
+        if (mode == 0) {
+            if (rank == 1) {
+                err = launch_cluster(sm103_mhc_seam_steered_5120_cluster8_pdl_kernel<0, 1>);
+            } else if (rank == 2) {
+                err = launch_cluster(sm103_mhc_seam_steered_5120_cluster8_pdl_kernel<0, 2>);
+            } else {
+                err = launch_cluster(sm103_mhc_seam_steered_5120_cluster8_pdl_kernel<0, 3>);
+            }
+        } else {
+            if (rank == 1) {
+                err = launch_cluster(sm103_mhc_seam_steered_5120_cluster8_pdl_kernel<1, 1>);
+            } else if (rank == 2) {
+                err = launch_cluster(sm103_mhc_seam_steered_5120_cluster8_pdl_kernel<1, 2>);
+            } else {
+                err = launch_cluster(sm103_mhc_seam_steered_5120_cluster8_pdl_kernel<1, 3>);
+            }
+        }
+    } else {
+        cfg.gridDim = dim3(M, 1, 1);
+        cfg.blockDim = dim3(256, 1, 1);
+        auto launch_1pass = [&](auto fn) {
+            return cudaLaunchKernelEx(
+                &cfg, fn,
+                x_ptr, res_ptr, prev_ptr, post_ptr, comb_ptr, w_ptr,
+                basis_ptr, read_basis_ptr, strength_ptr, scale_ptr,
+                xs_ptr, yb_ptr, yf_ptr, ysf_ptr, shared_ptr,
+                r_sf_stride_m, r_sf_stride_k, s_sf_stride_m, s_sf_stride_k,
+                scale_row_stride, strength_stride, static_cast<float>(strength_scalar),
+                static_cast<float>(norm_eps), static_cast<float>(out_scale),
+                M, mode, shared_sf_block_m);
+        };
+        if (rank == 1) {
+            err = launch_1pass(sm103_mhc_seam_steered_1pass_pdl_kernel<1>);
+        } else if (rank == 2) {
+            err = launch_1pass(sm103_mhc_seam_steered_1pass_pdl_kernel<2>);
+        } else {
+            err = launch_1pass(sm103_mhc_seam_steered_1pass_pdl_kernel<3>);
+        }
+    }
+    TORCH_CHECK(err == cudaSuccess, "sm103_mhc_seam_steered_pdl failed: ", cudaGetErrorString(err));
+}
+
 void launch_mhc_aux_5120_pdl(
     torch::Tensor x,
     torch::Tensor res,
@@ -3810,6 +4359,14 @@ PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
           py::arg("hc_post_scale") = 1.0, py::arg("mode") = 0, py::arg("shared_sf_block_m") = 0,
           py::arg("w6c11_ptr") = 0ULL, py::arg("combine_topk_idx") = c10::nullopt,
           py::arg("combine_topk") = 0, py::arg("combine_has_shared") = false);
+    m.def("launch_mhc_seam_steered_pdl", &launch_mhc_seam_steered_pdl,
+          py::arg("x"), py::arg("res"), py::arg("prev_pre"), py::arg("post_mix"), py::arg("comb"),
+          py::arg("w_norm"), py::arg("basis"), py::arg("read_basis"),
+          py::arg("strength") = c10::nullopt, py::arg("strength_scalar") = 0.0,
+          py::arg("token_scale"), py::arg("x_steered"),
+          py::arg("y_bf16"), py::arg("y_fp8"), py::arg("y_sf"),
+          py::arg("y_shared_sf") = c10::nullopt, py::arg("norm_eps"), py::arg("out_scale"),
+          py::arg("hc_post_scale") = 1.0, py::arg("mode") = 0, py::arg("shared_sf_block_m") = 0);
     m.def("launch_mhc_aux_5120_pdl", &launch_mhc_aux_5120_pdl,
           py::arg("x"), py::arg("res"), py::arg("post_mix"), py::arg("comb"), py::arg("fn"),
           py::arg("mix_scales"), py::arg("mix_bases"), py::arg("new_res"),

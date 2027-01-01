@@ -363,6 +363,22 @@ class PreparedMHCSeam:
             q.rows, q.hidden_size, self.g_pad, q.mode, q.shared_block_m,
         )
 
+    def run_steered(
+        self, x, res, prev_pre, post_mix, comb, w_norm,
+        basis, read_basis, strength, strength_scalar, token_scale,
+        x_steered, y_bf16, y_fp8, y_sf, y_shared_sf, eps, out_scale,
+    ):
+        q = self.query
+        if self.pdl_lib is None:
+            raise RuntimeError("fused steered mHC seam requires the SM103 PDL swizzle extension")
+        shared_ptr = y_shared_sf if (q.mode == 1 and q.shared_block_m > 0) else None
+        self.pdl_lib.launch_mhc_seam_steered_pdl(
+            x, res, prev_pre, post_mix, comb, w_norm,
+            basis, read_basis, strength, float(strength_scalar), token_scale,
+            x_steered, y_bf16, y_fp8, y_sf, shared_ptr,
+            float(eps), float(out_scale), 1.0, q.mode, q.shared_block_m,
+        )
+
 
 def mhc_seam_plan(query: MHCSeamQuery, device, kernel_cache=None):
     resolved = torch.device(device)
@@ -450,6 +466,124 @@ def _mhc_seam_and_aux_fake(
     aux_stream, plan_handle,
 ):
     pass
+
+
+@torch.library.custom_op(
+    "flare::sm103_mhc_seam_steered_and_aux",
+    mutates_args=(
+        "x_steered", "y_bf16", "y_fp8", "y_sf", "y_shared_sf",
+        "new_residual", "new_prev_mix", "new_post_mix", "new_comb_res_mix", "y_bf16_dummy",
+    ),
+)
+def _mhc_seam_steered_and_aux(
+    x: torch.Tensor,
+    residual: torch.Tensor,
+    prev_pre_mix: torch.Tensor,
+    post_mix: torch.Tensor,
+    comb_res_mix: torch.Tensor,
+    fn: torch.Tensor,
+    mix_scales: torch.Tensor,
+    mix_bases: torch.Tensor,
+    hc_mult: int,
+    hc_norm_eps: float,
+    hc_pre_eps: float,
+    hc_post_scale: float,
+    sinkhorn_eps: float,
+    num_sinkhorn_iters: int,
+    rmsnorm_weight: torch.Tensor,
+    rmsnorm_eps: float,
+    rmsnorm_scale: float,
+    basis: torch.Tensor,
+    read_basis: torch.Tensor,
+    strength: torch.Tensor | None,
+    strength_scalar: float,
+    token_scale: torch.Tensor,
+    x_steered: torch.Tensor,
+    y_bf16: torch.Tensor,
+    y_fp8: torch.Tensor,
+    y_sf: torch.Tensor,
+    y_shared_sf: torch.Tensor | None,
+    new_residual: torch.Tensor,
+    new_prev_mix: torch.Tensor,
+    new_post_mix: torch.Tensor,
+    new_comb_res_mix: torch.Tensor,
+    y_bf16_dummy: torch.Tensor,
+    aux_stream: int,
+    plan_handle: int,
+) -> None:
+    state = require_prepared(plan_from_handle(plan_handle), MHC_SEAM_COMPONENT, x.device)
+    main = torch.cuda.current_stream(x.device)
+    auxiliary = torch.cuda.ExternalStream(aux_stream, device=x.device)
+    # Run fused steering + seam on main first so aux mHC consumes the steered activation.
+    state.run_steered(
+        x, residual, prev_pre_mix, post_mix, comb_res_mix, rmsnorm_weight,
+        basis, read_basis, strength, strength_scalar, token_scale,
+        x_steered, y_bf16, y_fp8, y_sf, y_shared_sf, rmsnorm_eps, rmsnorm_scale,
+    )
+    auxiliary.wait_stream(main)
+    with torch.cuda.stream(auxiliary):
+        _launch_mhc_aux(
+            state.pdl_lib,
+            x_steered, residual, prev_pre_mix, post_mix, comb_res_mix,
+            fn, mix_scales, mix_bases, hc_mult,
+            hc_norm_eps, hc_pre_eps, hc_post_scale, sinkhorn_eps, num_sinkhorn_iters,
+            rmsnorm_weight, rmsnorm_eps, rmsnorm_scale,
+            new_residual, new_prev_mix, new_post_mix, new_comb_res_mix, y_bf16_dummy,
+            aux_stream,
+        )
+
+
+@_mhc_seam_steered_and_aux.register_fake
+def _mhc_seam_steered_and_aux_fake(
+    x, residual, prev_pre_mix, post_mix, comb_res_mix, fn, mix_scales, mix_bases,
+    hc_mult, hc_norm_eps, hc_pre_eps, hc_post_scale, sinkhorn_eps, num_sinkhorn_iters,
+    rmsnorm_weight, rmsnorm_eps, rmsnorm_scale,
+    basis, read_basis, strength, strength_scalar, token_scale,
+    x_steered, y_bf16, y_fp8, y_sf, y_shared_sf,
+    new_residual, new_prev_mix, new_post_mix, new_comb_res_mix, y_bf16_dummy,
+    aux_stream, plan_handle,
+):
+    pass
+
+
+def prepare_seam_steering(steering) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor | None, float] | None:
+    """Return normalized fused-seam steering operands for eligible schema-v2 hidden-width branches."""
+    from .steering import LayerSteeringV2
+
+    if not isinstance(steering, LayerSteeringV2):
+        return None
+    basis = steering.basis
+    if (not basis.is_cuda or basis.dtype != torch.float32 or basis.ndim != 2
+            or not (1 <= basis.shape[0] <= 3) or basis.shape[1] != 5120
+            or not basis.is_contiguous()):
+        return None
+    read_basis = basis if steering.read_basis is None else steering.read_basis
+    if (not read_basis.is_cuda or read_basis.dtype != torch.float32
+            or read_basis.shape != basis.shape or not read_basis.is_contiguous()):
+        return None
+    strength = steering.strength
+    if isinstance(strength, torch.Tensor):
+        if (not strength.is_cuda or strength.dtype != torch.float32 or strength.ndim != 1
+                or strength.shape[0] not in (1, basis.shape[0]) or not strength.is_contiguous()):
+            return None
+        return (basis, read_basis, strength, 0.0)
+    return (basis, read_basis, None, float(strength))
+
+
+def _fallback_subspace_steering(
+    hidden_states: torch.Tensor, steering, token_scale: torch.Tensor
+) -> torch.Tensor:
+    """Apply standalone schema-v2 subspace projection when a deferred seam falls back."""
+    from .steering import project_subspace_steering
+
+    return project_subspace_steering(
+        hidden_states,
+        steering.basis,
+        steering.strength,
+        token_scale,
+        read_input=hidden_states if steering.read_basis is not None else None,
+        read_basis=steering.read_basis,
+    )
 
 
 @torch.library.custom_op(
@@ -739,7 +873,8 @@ def _declare_mhc_seam_plans(layer, rows_list, *, hidden_size: int, mode: int, sh
 
 
 def _run_overlapped_mhc(layer, x, prev_lazy_data, hc_modules, *, plan_handle: int,
-                        aux_handle: int, y_fp8, y_sf, y_shared_sf):
+                        aux_handle: int, y_fp8, y_sf, y_shared_sf,
+                        steering_spec=None, token_scale=None):
     from deepinfer.model_executor.models.v4_modules.hc_lazy import HCLazyPostData
 
     rows, hidden = x.shape
@@ -757,17 +892,35 @@ def _run_overlapped_mhc(layer, x, prev_lazy_data, hc_modules, *, plan_handle: in
     new_comb_res_mix = torch.empty((rows, layer.hc_mult, layer.hc_mult), dtype=torch.float32, device=device)
     y_bf16_dummy = torch.empty((rows, hidden), dtype=torch.bfloat16, device=device)
 
-    _mhc_seam_and_aux(
-        x, residual, prev_pre_mix, post_mix, comb_res_mix,
-        hc_modules.fn, hc_modules.scale, hc_modules.base,
-        layer.hc_mult, layer.hc_norm_eps, layer.hc_pre_eps,
-        layer.hc_post_mult_value, layer.hc_sinkhorn_eps, layer.hc_sinkhorn_repeat,
-        hc_modules.layer_norm.weight, hc_modules.layer_norm.variance_epsilon,
-        hc_modules.layer_norm.out_scale,
-        y_bf16, y_fp8, y_sf, y_shared_sf,
-        new_residual, new_prev_mix, new_post_mix, new_comb_res_mix, y_bf16_dummy,
-        aux_handle, plan_handle,
-    )
+    if steering_spec is not None and token_scale is not None:
+        basis, read_basis, strength_tensor, strength_scalar = steering_spec
+        x_steered = torch.empty((rows, hidden), dtype=torch.bfloat16, device=device)
+        _mhc_seam_steered_and_aux(
+            x, residual, prev_pre_mix, post_mix, comb_res_mix,
+            hc_modules.fn, hc_modules.scale, hc_modules.base,
+            layer.hc_mult, layer.hc_norm_eps, layer.hc_pre_eps,
+            layer.hc_post_mult_value, layer.hc_sinkhorn_eps, layer.hc_sinkhorn_repeat,
+            hc_modules.layer_norm.weight, hc_modules.layer_norm.variance_epsilon,
+            hc_modules.layer_norm.out_scale,
+            basis, read_basis, strength_tensor, strength_scalar, token_scale,
+            x_steered, y_bf16, y_fp8, y_sf, y_shared_sf,
+            new_residual, new_prev_mix, new_post_mix, new_comb_res_mix, y_bf16_dummy,
+            aux_handle, plan_handle,
+        )
+        aux_x = x_steered
+    else:
+        _mhc_seam_and_aux(
+            x, residual, prev_pre_mix, post_mix, comb_res_mix,
+            hc_modules.fn, hc_modules.scale, hc_modules.base,
+            layer.hc_mult, layer.hc_norm_eps, layer.hc_pre_eps,
+            layer.hc_post_mult_value, layer.hc_sinkhorn_eps, layer.hc_sinkhorn_repeat,
+            hc_modules.layer_norm.weight, hc_modules.layer_norm.variance_epsilon,
+            hc_modules.layer_norm.out_scale,
+            y_bf16, y_fp8, y_sf, y_shared_sf,
+            new_residual, new_prev_mix, new_post_mix, new_comb_res_mix, y_bf16_dummy,
+            aux_handle, plan_handle,
+        )
+        aux_x = x
     lazy_data = HCLazyPostData(
         new_residual.unsqueeze(0),
         new_post_mix.unsqueeze(0),
@@ -775,7 +928,7 @@ def _run_overlapped_mhc(layer, x, prev_lazy_data, hc_modules, *, plan_handle: in
         new_prev_mix.unsqueeze(0),
     )
     lazy_data._aux_pending = (
-        x, residual, prev_pre_mix, post_mix, comb_res_mix,
+        aux_x, residual, prev_pre_mix, post_mix, comb_res_mix,
         new_residual, new_prev_mix, new_post_mix, new_comb_res_mix, y_bf16_dummy,
         aux_handle,
     )
@@ -897,9 +1050,38 @@ class _OverlappedAttnNorm:
         self.attn_plans = attn_plans
         self.aux_handle = aux_handle
         self.skip_large_bf16 = skip_large_bf16
+        self.steering = None
+        self._steering_spec = None
+        self._pending_token_scale = None
+
+    def __getstate__(self):
+        state = dict(self.__dict__)
+        state["_pending_token_scale"] = None
+        return state
+
+    def attach_steering(self, steering) -> bool:
+        spec = prepare_seam_steering(steering)
+        if spec is None or not self.attn_plans or not is_sm103(spec[0].device):
+            return False
+        self.steering = steering
+        self._steering_spec = spec
+        self._pending_token_scale = None
+        return True
+
+    def can_fuse_steering(self, rows: int, x: torch.Tensor) -> bool:
+        if (self._steering_spec is None or not x.is_cuda or x.ndim != 2
+                or x.shape[1] != 5120 or x.dtype != torch.bfloat16 or not x.is_contiguous()):
+            return False
+        if rows not in self.attn_plans or not is_sm103(x.device):
+            return False
+        consumer = (getattr(self.layer.self_attn, "q_a_kv_swa_proj", None)
+                    or getattr(self.layer.self_attn, "q_a_kv_proj", None))
+        return consumer is not None and consumer.prefers_f8_128x4_scales(rows)
 
     def __call__(self, hidden_states, residual, hc_post_intervention=None):
         layer = self.layer
+        pending_scale = self._pending_token_scale
+        self._pending_token_scale = None
         layer._aux_mhc_active = False
         layer._aux_dflash_pending = None
         if residual is not None:
@@ -922,9 +1104,14 @@ class _OverlappedAttnNorm:
                         layer, hidden_states, residual, layer._attn_hc_modules(),
                         plan_handle=op_plan.handle, aux_handle=self.aux_handle,
                         y_fp8=y_fp8, y_sf=y_sf, y_shared_sf=None,
+                        steering_spec=self._steering_spec if pending_scale is not None else None,
+                        token_scale=pending_scale,
                     )
                     layer._aux_mhc_active = True
                     return (y_fp8, y_sf.view(torch.uint8)), y_bf16, lazy_data
+            if pending_scale is not None:
+                hidden_states = _fallback_subspace_steering(hidden_states, self.steering, pending_scale)
+                pending_scale = None
             if self.skip_large_bf16 and getattr(layer, "use_mega_mhc", False):
                 from deepinfer.model_executor.layers.linear import get_fp8_casting_granularity
                 from deepinfer.model_executor.models.v4_modules.hc_lazy import HCLazyPostData
@@ -982,6 +1169,8 @@ class _OverlappedAttnNorm:
                     # Non-None 0-byte sentinel satisfies Movable(y_bf16) without writing unread BF16.
                     empty_bf16 = torch.empty((0,), dtype=torch.bfloat16, device=device)
                     return (y_fp8, y_gemm_sf), empty_bf16, lazy_data
+        if pending_scale is not None:
+            hidden_states = _fallback_subspace_steering(hidden_states, self.steering, pending_scale)
         return type(layer).attn_norm_forward(layer, hidden_states, residual, hc_post_intervention)
 
 
@@ -992,11 +1181,43 @@ class _OverlappedFFNNorm:
         self.layer = layer
         self.ffn_plans = ffn_plans
         self.aux_handle = aux_handle
+        self.steering = None
+        self._steering_spec = None
+        self._pending_token_scale = None
+
+    def __getstate__(self):
+        state = dict(self.__dict__)
+        state["_pending_token_scale"] = None
+        return state
+
+    def attach_steering(self, steering) -> bool:
+        spec = prepare_seam_steering(steering)
+        if spec is None or not self.ffn_plans or not is_sm103(spec[0].device):
+            return False
+        self.steering = steering
+        self._steering_spec = spec
+        self._pending_token_scale = None
+        return True
+
+    def can_fuse_steering(self, rows: int, x: torch.Tensor) -> bool:
+        from deepinfer.model_executor.models.v4_modules.hc import _fused_cast_kwargs
+
+        if (self._steering_spec is None or not x.is_cuda or x.ndim != 2
+                or x.shape[1] != 5120 or x.dtype != torch.bfloat16 or not x.is_contiguous()):
+            return False
+        entry = self.ffn_plans.get(rows)
+        if entry is None or not is_sm103(x.device):
+            return False
+        _, expected_sbm = entry
+        cast_kwargs = _fused_cast_kwargs(self.layer.mlp, rows)
+        return bool(cast_kwargs and int(cast_kwargs.get("extra_sf_block_m", 0)) == expected_sbm)
 
     def __call__(self, hidden_states, residual):
         from deepinfer.model_executor.models.v4_modules.hc import _fused_cast_kwargs
 
         layer = self.layer
+        pending_scale = self._pending_token_scale
+        self._pending_token_scale = None
         layer._aux_mhc_active = False
         if residual is not None:
             join_pending_mhc(hidden_states, residual)
@@ -1019,8 +1240,12 @@ class _OverlappedFFNNorm:
                         layer, hidden_states, residual, layer._ffn_hc_modules(),
                         plan_handle=op_plan.handle, aux_handle=self.aux_handle,
                         y_fp8=y_fp8, y_sf=y_routed_sf, y_shared_sf=y_shared_sf,
+                        steering_spec=self._steering_spec if pending_scale is not None else None,
+                        token_scale=pending_scale,
                     )
                     return (y_fp8, y_routed_sf), y_bf16, lazy_data
+        if pending_scale is not None:
+            hidden_states = _fallback_subspace_steering(hidden_states, self.steering, pending_scale)
         return type(layer).ffn_norm_forward(layer, hidden_states, residual)
 
 

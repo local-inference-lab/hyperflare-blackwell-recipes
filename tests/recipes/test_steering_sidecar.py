@@ -1655,8 +1655,8 @@ def test_tiered_moe_offload_and_steering_sidecar_coexist_on_preparation_config(
     }
 
 
-def test_deepseek41_sm103_reference_rejects_steering_sidecar(tmp_path: Path) -> None:
-    """DeepSeek V4.1 SM103 TP1 reference preparation must explicitly reject --steering-sidecar."""
+def test_deepseek41_sm103_reference_accepts_steering_sidecar(tmp_path: Path) -> None:
+    """DeepSeek V4.1 SM103 TP1 reference preparation accepts valid --steering-sidecar files and rejects missing ones."""
     from dataclasses import replace
 
     from hyperflare_recipes.components.expert_placement import ExpertPlacement
@@ -1665,10 +1665,10 @@ def test_deepseek41_sm103_reference_rejects_steering_sidecar(tmp_path: Path) -> 
 
     syn = _write_deepseek_sidecar(tmp_path / "ds_sm103.safetensors")
     sm103_gpu = SimpleNamespace(capability=(10, 3))
-    with pytest.raises(UsageError, match="reference SM103 preparation does not support --steering-sidecar"):
-        DeepSeek41Parameters(steering_sidecar=str(syn)).validate(
-            ParameterContext(gpus=(sm103_gpu,), world_size=1, checkpoint=None, root=None)
-        )
+    ctx = ParameterContext(gpus=(sm103_gpu,), world_size=1, checkpoint=None, root=None)
+    DeepSeek41Parameters(steering_sidecar=str(syn)).validate(ctx)
+    with pytest.raises(UsageError, match="--steering-sidecar file does not exist"):
+        DeepSeek41Parameters(steering_sidecar=str(tmp_path / "missing.safetensors")).validate(ctx)
 
     target = ExpertPlacement(384, tuple(range(160, 384)), tuple(range(256)))
     draft = ExpertPlacement(128, (), tuple(range(128)))
@@ -1677,28 +1677,18 @@ def test_deepseek41_sm103_reference_rejects_steering_sidecar(tmp_path: Path) -> 
     )
     sm103_cfg = SM103Config(placements)
 
-    # Without steering_sidecar, SM103 TP1 reference PreparationConfig constructs cleanly.
     ok_cfg = ds_bootstrap.PreparationConfig(
         devices=(0,),
         kernel_cache=tmp_path,
         sm103=sm103_cfg,
-        parameters=replace(DeepSeek41Parameters(), row_shard_prefill=False, expert_scale_compression=replace(DeepSeek41Parameters().expert_scale_compression, encoding=None)),
+        parameters=replace(
+            DeepSeek41Parameters(),
+            row_shard_prefill=False,
+            expert_scale_compression=replace(DeepSeek41Parameters().expert_scale_compression, encoding=None),
+            steering_sidecar=str(syn),
+        ),
     )
-    assert ok_cfg.steering_sidecar is None
-
-    # With steering_sidecar, PreparationConfig must fail closed instead of silently dropping it.
-    with pytest.raises(ValueError, match="reference SM103 preparation does not support --steering-sidecar"):
-        ds_bootstrap.PreparationConfig(
-            devices=(0,),
-            kernel_cache=tmp_path,
-            sm103=sm103_cfg,
-            parameters=replace(
-                DeepSeek41Parameters(),
-                row_shard_prefill=False,
-                expert_scale_compression=replace(DeepSeek41Parameters().expert_scale_compression, encoding=None),
-                steering_sidecar=str(syn),
-            ),
-        )
+    assert ok_cfg.steering_sidecar == str(syn)
 
 
 def test_prepared_batch_begin_skips_steering_gather_for_validator_batches(
