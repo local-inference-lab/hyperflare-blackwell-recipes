@@ -9,6 +9,8 @@ from dataclasses import dataclass
 
 import torch
 import torch.nn.functional as F
+import triton
+import triton.language as tl
 
 from hyperflare_recipes.components.linear import prepare_projection
 from hyperflare_recipes.components.rms_norm import PreparedRMSNorm
@@ -19,6 +21,78 @@ from ignition.preparation.tensor_metadata import record_numeric_tensor
 from .config import NemotronRetrievalConfig
 from .vision import VisionFeatureArena, _apply_rotary_inplace
 from .weights import NemotronRetrievalWeights
+
+
+@triton.jit
+def _encode_vision_inject_kernel(
+    Hidden,
+    Arena,
+    IsImg,
+    RowOfTok,
+    FeatureSlots,
+    LocalImgIdx,
+    HIDDEN: tl.constexpr,
+    FEATURE_SLOTS: tl.constexpr,
+    FEATURES_PER_REQ: tl.constexpr,
+    BLOCK: tl.constexpr,
+):
+    tok = tl.program_id(0).to(tl.int64)
+    if tl.load(IsImg + tok) != 0:
+        row = tl.load(RowOfTok + tok).to(tl.int64)
+        fslot = tl.load(FeatureSlots + row).to(tl.int64)
+        feat_idx = tl.load(LocalImgIdx + tok).to(tl.int64)
+        if (fslot >= 0) & (fslot < FEATURE_SLOTS) & (feat_idx >= 0) & (feat_idx < FEATURES_PER_REQ):
+            src_base = (fslot * FEATURES_PER_REQ + feat_idx) * HIDDEN
+            dst_base = tok * HIDDEN
+            for start in range(0, HIDDEN, BLOCK):
+                cols = start + tl.arange(0, BLOCK)
+                mask = cols < HIDDEN
+                vals = tl.load(Arena + src_base + cols, mask, other=0.0)
+                tl.store(Hidden + dst_base + cols, vals, mask)
+
+
+@torch.library.custom_op("flare::nemotron_encode_vision_inject", mutates_args=("hidden",))
+def _encode_vision_inject_op(
+    hidden: torch.Tensor,
+    arena: torch.Tensor,
+    is_img: torch.Tensor,
+    row_of_tok: torch.Tensor,
+    feature_slots_buf: torch.Tensor,
+    local_img_idx: torch.Tensor,
+    token_cap: int,
+    hidden_size: int,
+    feature_slots: int,
+    features_per_req: int,
+) -> None:
+    with torch.cuda.device(hidden.device):
+        _encode_vision_inject_kernel[(token_cap,)](
+            hidden,
+            arena,
+            is_img,
+            row_of_tok,
+            feature_slots_buf,
+            local_img_idx,
+            HIDDEN=hidden_size,
+            FEATURE_SLOTS=feature_slots,
+            FEATURES_PER_REQ=features_per_req,
+            BLOCK=256,
+        )
+
+
+@_encode_vision_inject_op.register_fake
+def _encode_vision_inject_fake(
+    hidden: torch.Tensor,
+    arena: torch.Tensor,
+    is_img: torch.Tensor,
+    row_of_tok: torch.Tensor,
+    feature_slots_buf: torch.Tensor,
+    local_img_idx: torch.Tensor,
+    token_cap: int,
+    hidden_size: int,
+    feature_slots: int,
+    features_per_req: int,
+) -> None:
+    pass
 
 
 def _build_ministral3_rope_and_scale(
@@ -149,10 +223,22 @@ class PreparedNemotronTextEncoder:
             dtype=torch.int64,
             device=device,
         )
+        self._idle_rec_template = torch.tensor(
+            [0, 0, 0, 0, -1, 0, 0, 0, 0, 0, 0, 0, -1, -1, 0, 0, -1],
+            dtype=torch.int64,
+            device=device,
+        )
         self._col_gen = torch.tensor([i == 0 for i in range(17)], dtype=torch.bool, device=device)
         self._col_seq = torch.tensor([i == 1 for i in range(17)], dtype=torch.bool, device=device)
         self._col_cons = torch.tensor([i == 2 for i in range(17)], dtype=torch.bool, device=device)
-        for const_t in (self._frame_ids, self._rec_template, self._col_gen, self._col_seq, self._col_cons):
+        for const_t in (
+            self._frame_ids,
+            self._rec_template,
+            self._idle_rec_template,
+            self._col_gen,
+            self._col_seq,
+            self._col_cons,
+        ):
             record_numeric_tensor(const_t)
 
         self._bucket_ops: dict[tuple[int, int, int], tuple] = {}
@@ -241,18 +327,20 @@ class PreparedNemotronTextEncoder:
         cu_starts = cu[:batch_cap].long()
         prev_idx = (cu_starts - 1).clamp(0, token_cap - 1)
         row_img_base = torch.where(cu_starts > 0, img_cumsum[prev_idx], 0)
-        local_img_idx = (img_cumsum - 1 - row_img_base[row_of_tok]).clamp(
-            0, self.vision_arena.arena.shape[1] - 1
-        ).long()
-
-        # Gather per-row vision feature slot bound via ValueSource::IMAGE_FEATURE_SLOT
-        feature_slots = self.vision_arena.arena.shape[0]
-        row_fslot = io.vision_feature_slots[:batch_cap].long()
-        tok_fslot = row_fslot[row_of_tok]
-        fslot_valid = (tok_fslot >= 0) & (tok_fslot < feature_slots)
-        safe_fslot = tok_fslot.clamp(0, feature_slots - 1)
-        vis_feats = self.vision_arena.arena[safe_fslot, local_img_idx]
-        hidden.copy_(torch.where((is_img & fslot_valid)[:, None], vis_feats, hidden))
+        # Inject projected vision features in-place only at [IMG] tokens (zero arena loads on text-only batches)
+        local_img_idx = (img_cumsum - 1 - row_img_base[row_of_tok]).to(torch.int32)
+        torch.ops.flare.nemotron_encode_vision_inject(
+            hidden,
+            self.vision_arena.arena,
+            is_img.to(torch.int8),
+            row_of_tok.to(torch.int32),
+            io.vision_feature_slots[:batch_cap],
+            local_img_idx,
+            token_cap,
+            h,
+            self.vision_arena.arena.shape[0],
+            self.vision_arena.arena.shape[1],
+        )
 
         # 3. RoPE cos/sin and llama4 query scale lookup from prompt_positions
         pos = io.position_ids[:token_cap].long().clamp(0, self.rope_cos.shape[0] - 1)
@@ -327,7 +415,7 @@ class PreparedNemotronTextEncoder:
         rows = torch.where(self._col_gen.unsqueeze(0), full_gen.unsqueeze(1), base)
         rows = torch.where(self._col_seq.unsqueeze(0), io.submission_sequence.view(1, 1), rows)
         rows = torch.where(self._col_cons.unsqueeze(0), full_len.unsqueeze(1), rows)
-        frame_rows = torch.where(full_active.unsqueeze(1), rows, 0)
+        frame_rows = torch.where(full_active.unsqueeze(1), rows, self._idle_rec_template.unsqueeze(0))
         is_target_frame = (self._frame_ids == frame).view(2, 1, 1)
         io.completion_records.copy_(
             torch.where(is_target_frame, frame_rows.unsqueeze(0), io.completion_records)

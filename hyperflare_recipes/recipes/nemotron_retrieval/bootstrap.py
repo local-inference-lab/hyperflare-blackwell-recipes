@@ -141,11 +141,14 @@ def prepare(
     torch.cuda.set_device(device)
 
     cfg = NemotronRetrievalConfig.load(snapshot)
-    buckets = config.buckets if config.buckets is not None else DEFAULT_BUCKETS
+    raw_buckets = config.buckets if config.buckets is not None else DEFAULT_BUCKETS
+    max_active = int(config.max_active)
+    if max_active <= 0:
+        raise ValueError(f"max_active must be positive, got {max_active}")
+    buckets = tuple((p, min(b, max_active), s) for p, b, s in raw_buckets)
     vision_caps = tuple(config.vision_capacities)
     max_tokens = max(p for p, _, _ in buckets)
     max_batch = max(b for _, b, _ in buckets)
-    max_active = max(max_batch, int(config.max_active))
     out_dim = cfg.out_dim
     out_prefix = "embeddings" if cfg.mode == "embed" else "scores"
 
@@ -337,6 +340,28 @@ def prepare(
         for t in bucket_outputs.values():
             t.zero_()
 
+    def reset_idle():
+        io.token_ids.fill_(cfg.pad_token_id)
+        io.position_ids.zero_()
+        io.query_lengths.zero_()
+        io.live_rows.zero_()
+        io.row_generations.zero_()
+        io.vision_feature_slots.fill_(-1)
+        io.frame_index.zero_()
+        io.submission_sequence.zero_()
+        io.completion_records.zero_()
+        vision_io.vision_pixel_values.zero_()
+        vision_io.vision_position_ids.zero_()
+        vision_io.vision_cu_seqlens.zero_()
+        vision_io.vision_num_patches.zero_()
+        vision_io.vision_slot.fill_(-1)
+        vision_io.vision_generation.zero_()
+        vision_io.vision_feature_offset.zero_()
+        vision_io.vision_feature_slot.fill_(-1)
+        vision_arena.arena.zero_()
+        for t in bucket_outputs.values():
+            t.zero_()
+
     graphs, compiled = capture_forwards(
         forwards,
         signatures,
@@ -356,7 +381,7 @@ def prepare(
         compile_kinds=("encode", "vision") if config.compile_decoder else (),
     )
     session.freeze()
-    materialize()
+    reset_idle()
     torch.cuda.synchronize(device)
     release_unused()
 
@@ -375,11 +400,11 @@ def prepare(
     )
 
     free, total = torch.cuda.mem_get_info(device)
+    # Only truly zero-initialized disposable scratch/arena/output buffers go into export_zero_ranges
+    # (step-input sentinel buffers such as vision_slot=-1, vision_feature_slots=-1, and
+    # token_ids=pad_token_id are preserved verbatim).
     scratch_tensors = [
-        frame_index, submission_sequence, completion_records, live_rows, row_generations,
-        vision_feature_slots,
-        io.token_ids, io.position_ids, io.query_lengths,
-        *vision_io.buffers().values(),
+        completion_records,
         vision_arena.arena,
         *bucket_outputs.values(),
         text_encoder._hidden_buf,

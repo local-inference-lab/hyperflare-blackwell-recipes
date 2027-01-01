@@ -106,8 +106,9 @@ def _vision_validate_kernel(
             & (tl.load(Cu + 1) == count)
         )
         error |= tl.where(~geom, 4, 0)
-        valid_feats = count // MERGE_AREA
-        range_ok = (offset >= 0) & (offset + valid_feats <= FEATURES_PER_REQ)
+        valid_feats = (count // MERGE_AREA).to(tl.int64)
+        offset_i64 = offset.to(tl.int64)
+        range_ok = (offset_i64 >= 0) & (offset_i64 + valid_feats <= FEATURES_PER_REQ)
         error |= tl.where(~range_ok, 8, 0)
         live_patches = tl.minimum(tl.maximum(count, 0), CAPACITY)
         pos_mask = index < live_patches * 2
@@ -200,23 +201,27 @@ def _vision_complete_kernel(
     Errors,
     MAX_ACTIVE: tl.constexpr,
 ):
+    lane = tl.program_id(0)
     slot = tl.load(Slot)
     count = tl.load(Num)
     active = (slot != -1) | (count != 0)
-    if active & (slot >= 0) & (slot < MAX_ACTIVE):
+    if active & (lane < MAX_ACTIVE):
         frame = tl.load(Frame) & 1
+        base = ((frame * MAX_ACTIVE + lane) * 17).to(tl.int64)
+        is_target = lane == slot
         err = tl.load(Errors)
-        gen = tl.load(Generation)
-        seq = tl.load(Sequence)
-        status = tl.where(err != 0, 3, 2).to(tl.int64)
-        base = ((frame * MAX_ACTIVE + slot) * 17).to(tl.int64)
+        gen = tl.where(is_target, tl.load(Generation), 0)
+        seq = tl.where(is_target, tl.load(Sequence), 0)
+        status = tl.where(is_target, tl.where(err != 0, 3, 2), 0).to(tl.int64)
+        err_out = tl.where(is_target, err, 0).to(tl.int64)
+        vw = tl.where(is_target, 1, 0).to(tl.int64)
         tl.store(Records + base + 0, gen)
         tl.store(Records + base + 1, seq)
         tl.store(Records + base + 2, 0)
         tl.store(Records + base + 3, 0)
         tl.store(Records + base + 4, -1)
         tl.store(Records + base + 5, status)
-        tl.store(Records + base + 6, err.to(tl.int64))
+        tl.store(Records + base + 6, err_out)
         tl.store(Records + base + 7, 0)
         tl.store(Records + base + 8, 0)
         tl.store(Records + base + 9, 0)
@@ -225,8 +230,197 @@ def _vision_complete_kernel(
         tl.store(Records + base + 12, -1)
         tl.store(Records + base + 13, -1)
         tl.store(Records + base + 14, 0)
-        tl.store(Records + base + 15, 1)
+        tl.store(Records + base + 15, vw)
         tl.store(Records + base + 16, -1)
+
+
+@torch.library.custom_op("flare::nemotron_vision_validate", mutates_args=("errors",))
+def _vision_validate_op(
+    pixels: torch.Tensor,
+    positions: torch.Tensor,
+    cu_seqlens: torch.Tensor,
+    num_patches: torch.Tensor,
+    slot: torch.Tensor,
+    feature_slot: torch.Tensor,
+    offset: torch.Tensor,
+    errors: torch.Tensor,
+    capacity: int,
+    patch_features: int,
+    merge_area: int,
+    max_side: int,
+    max_active: int,
+    feature_slots: int,
+    features_per_req: int,
+) -> None:
+    block = 1024
+    grid = (triton.cdiv(capacity * patch_features, block),)
+    with torch.cuda.device(pixels.device):
+        _vision_validate_kernel[grid](
+            pixels,
+            positions,
+            cu_seqlens,
+            num_patches,
+            slot,
+            feature_slot,
+            offset,
+            errors,
+            CAPACITY=capacity,
+            PATCH_FEATURES=patch_features,
+            MERGE_AREA=merge_area,
+            MAX_SIDE=max_side,
+            MAX_ACTIVE=max_active,
+            FEATURE_SLOTS=feature_slots,
+            FEATURES_PER_REQ=features_per_req,
+            BLOCK=block,
+        )
+
+
+@_vision_validate_op.register_fake
+def _vision_validate_fake(
+    pixels: torch.Tensor,
+    positions: torch.Tensor,
+    cu_seqlens: torch.Tensor,
+    num_patches: torch.Tensor,
+    slot: torch.Tensor,
+    feature_slot: torch.Tensor,
+    offset: torch.Tensor,
+    errors: torch.Tensor,
+    capacity: int,
+    patch_features: int,
+    merge_area: int,
+    max_side: int,
+    max_active: int,
+    feature_slots: int,
+    features_per_req: int,
+) -> None:
+    pass
+
+
+@torch.library.custom_op("flare::nemotron_vision_check_finite", mutates_args=("errors",))
+def _vision_check_finite_op(
+    proj_out: torch.Tensor,
+    num_patches: torch.Tensor,
+    slot: torch.Tensor,
+    errors: torch.Tensor,
+    capacity: int,
+    merge_area: int,
+    hidden: int,
+) -> None:
+    block = 1024
+    feat_cap = capacity // merge_area
+    grid = (triton.cdiv(feat_cap * hidden, block),)
+    with torch.cuda.device(proj_out.device):
+        _vision_check_output_finite_kernel[grid](
+            proj_out,
+            num_patches,
+            slot,
+            errors,
+            CAPACITY=capacity,
+            MERGE_AREA=merge_area,
+            HIDDEN=hidden,
+            BLOCK=block,
+        )
+
+
+@_vision_check_finite_op.register_fake
+def _vision_check_finite_fake(
+    proj_out: torch.Tensor,
+    num_patches: torch.Tensor,
+    slot: torch.Tensor,
+    errors: torch.Tensor,
+    capacity: int,
+    merge_area: int,
+    hidden: int,
+) -> None:
+    pass
+
+
+@torch.library.custom_op("flare::nemotron_vision_scatter", mutates_args=("arena",))
+def _vision_scatter_op(
+    proj_out: torch.Tensor,
+    arena: torch.Tensor,
+    num_patches: torch.Tensor,
+    slot: torch.Tensor,
+    feature_slot: torch.Tensor,
+    offset: torch.Tensor,
+    errors: torch.Tensor,
+    feat_cap: int,
+    merge_area: int,
+    hidden: int,
+    feature_slots: int,
+    features_per_req: int,
+) -> None:
+    with torch.cuda.device(proj_out.device):
+        _vision_scatter_kernel[(feat_cap,)](
+            proj_out,
+            arena,
+            num_patches,
+            slot,
+            feature_slot,
+            offset,
+            errors,
+            MERGE_AREA=merge_area,
+            HIDDEN=hidden,
+            FEATURE_SLOTS=feature_slots,
+            FEATURES_PER_REQ=features_per_req,
+            BLOCK=256,
+        )
+
+
+@_vision_scatter_op.register_fake
+def _vision_scatter_fake(
+    proj_out: torch.Tensor,
+    arena: torch.Tensor,
+    num_patches: torch.Tensor,
+    slot: torch.Tensor,
+    feature_slot: torch.Tensor,
+    offset: torch.Tensor,
+    errors: torch.Tensor,
+    feat_cap: int,
+    merge_area: int,
+    hidden: int,
+    feature_slots: int,
+    features_per_req: int,
+) -> None:
+    pass
+
+
+@torch.library.custom_op("flare::nemotron_vision_complete", mutates_args=("records",))
+def _vision_complete_op(
+    records: torch.Tensor,
+    frame_index: torch.Tensor,
+    submission_sequence: torch.Tensor,
+    slot: torch.Tensor,
+    generation: torch.Tensor,
+    num_patches: torch.Tensor,
+    errors: torch.Tensor,
+    max_active: int,
+) -> None:
+    with torch.cuda.device(records.device):
+        _vision_complete_kernel[(max_active,)](
+            records,
+            frame_index,
+            submission_sequence,
+            slot,
+            generation,
+            num_patches,
+            errors,
+            MAX_ACTIVE=max_active,
+        )
+
+
+@_vision_complete_op.register_fake
+def _vision_complete_fake(
+    records: torch.Tensor,
+    frame_index: torch.Tensor,
+    submission_sequence: torch.Tensor,
+    slot: torch.Tensor,
+    generation: torch.Tensor,
+    num_patches: torch.Tensor,
+    errors: torch.Tensor,
+    max_active: int,
+) -> None:
+    pass
 
 
 @dataclass(frozen=True)
@@ -482,9 +676,7 @@ class PreparedNemotronVisionEncoder:
 
         # 1. Validate inputs on GPU (no-op on inactive launches)
         self._errors.zero_()
-        block = 1024
-        val_grid = (triton.cdiv(cap * patch_features, block),)
-        _vision_validate_kernel[val_grid](
+        torch.ops.flare.nemotron_vision_validate(
             io.vision_pixel_values,
             io.vision_position_ids,
             io.vision_cu_seqlens,
@@ -493,14 +685,13 @@ class PreparedNemotronVisionEncoder:
             io.vision_feature_slot,
             io.vision_feature_offset,
             self._errors,
-            CAPACITY=cap,
-            PATCH_FEATURES=patch_features,
-            MERGE_AREA=m2,
-            MAX_SIDE=max_side,
-            MAX_ACTIVE=max_active,
-            FEATURE_SLOTS=feature_slots,
-            FEATURES_PER_REQ=features_per_req,
-            BLOCK=block,
+            cap,
+            patch_features,
+            m2,
+            max_side,
+            max_active,
+            feature_slots,
+            features_per_req,
         )
 
         # Sanitize active count to 0 whenever validation failed (prevents NaN/OOB in encoder)
@@ -546,22 +737,20 @@ class PreparedNemotronVisionEncoder:
         self.proj_norm_op(self._hidden)
         torch.matmul(self._norm_buf.view(feat_cap, m2 * h), w.patch_merger.t(), out=self._proj_in)
         self.proj_l1(self._proj_in)
-        self._proj_mid.copy_(F.gelu(self._proj_mid, approximate="none"))
+        torch.ops.aten.gelu.out(self._proj_mid, approximate="none", out=self._proj_mid)
         self.proj_l2(self._proj_mid)
 
         # 6. Check output finiteness, scatter valid features directly into arena, and write CompletionRecord
-        fin_grid = (triton.cdiv(feat_cap * text_hidden, block),)
-        _vision_check_output_finite_kernel[fin_grid](
+        torch.ops.flare.nemotron_vision_check_finite(
             self._proj_out,
             io.vision_num_patches,
             io.vision_slot,
             self._errors,
-            CAPACITY=cap,
-            MERGE_AREA=m2,
-            HIDDEN=text_hidden,
-            BLOCK=block,
+            cap,
+            m2,
+            text_hidden,
         )
-        _vision_scatter_kernel[(feat_cap,)](
+        torch.ops.flare.nemotron_vision_scatter(
             self._proj_out,
             self.arena.arena,
             io.vision_num_patches,
@@ -569,13 +758,13 @@ class PreparedNemotronVisionEncoder:
             io.vision_feature_slot,
             io.vision_feature_offset,
             self._errors,
-            MERGE_AREA=m2,
-            HIDDEN=text_hidden,
-            FEATURE_SLOTS=feature_slots,
-            FEATURES_PER_REQ=features_per_req,
-            BLOCK=256,
+            feat_cap,
+            m2,
+            text_hidden,
+            feature_slots,
+            features_per_req,
         )
-        _vision_complete_kernel[(1,)](
+        torch.ops.flare.nemotron_vision_complete(
             self.completion_records,
             self.frame_index,
             self.submission_sequence,
@@ -583,5 +772,5 @@ class PreparedNemotronVisionEncoder:
             io.vision_generation,
             io.vision_num_patches,
             self._errors,
-            MAX_ACTIVE=max_active,
+            max_active,
         )

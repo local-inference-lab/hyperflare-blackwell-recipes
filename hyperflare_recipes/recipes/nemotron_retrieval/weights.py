@@ -89,6 +89,8 @@ def _load_linear(reader: _ShardedSafetensors, prefix: str, device: torch.device)
             raise ValueError(
                 f"{prefix}: expected NVFP4 weight_scale shape {(n, logical_k // 16)}, got {tuple(scale.shape)}"
             )
+        if scale.dtype != torch.float8_e4m3fn:
+            raise ValueError(f"{prefix}: expected NVFP4 weight_scale dtype float8_e4m3fn, got {scale.dtype}")
         w_gs_val = float(w_gs.item())
         in_gs_val = float(in_gs.item())
         if not (w_gs_val > 0.0 and torch.isfinite(w_gs).item()):
@@ -135,6 +137,10 @@ def _load_linear(reader: _ShardedSafetensors, prefix: str, device: torch.device)
         if raw_s.ndim != 2 or tuple(raw_s.shape) != (n, logical_k // 32):
             raise ValueError(
                 f"{prefix}: expected MXFP8 weight_scale shape {(n, logical_k // 32)}, got {tuple(raw_s.shape)}"
+            )
+        if raw_s.dtype not in (torch.uint8, torch.float8_e8m0fnu):
+            raise ValueError(
+                f"{prefix}: expected MXFP8 weight_scale dtype uint8 or float8_e8m0fnu, got {raw_s.dtype}"
             )
         stored_k = ((logical_k + 127) // 128) * 128
         values = persistent_zeros((n, stored_k), dtype=torch.float8_e4m3fn, device=device)

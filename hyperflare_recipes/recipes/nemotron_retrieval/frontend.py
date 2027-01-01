@@ -16,12 +16,9 @@ from ignition.preparation.frontend import ImageProcessorSpec, PromptEncoder, pre
 from .config import (
     IMAGE_BREAK_TOKEN_ID,
     IMAGE_END_TOKEN_ID,
-    IMAGE_TOKEN_ID,
     NemotronRetrievalConfig,
-    VISION_MAX_IMAGE_SIZE,
-    VISION_PATCH_SIZE,
-    VISION_SPATIAL_MERGE_SIZE,
 )
+
 
 def image_settings(cfg: NemotronRetrievalConfig) -> dict[str, Any]:
     """Derive Helios Pixtral image preprocessing settings from the loaded checkpoint config."""
@@ -37,18 +34,6 @@ def image_settings(cfg: NemotronRetrievalConfig) -> dict[str, Any]:
     }
 
 
-IMAGE_SETTINGS: dict[str, Any] = {
-    "patch_size": VISION_PATCH_SIZE,
-    "spatial_merge_size": VISION_SPATIAL_MERGE_SIZE,
-    "max_image_size": VISION_MAX_IMAGE_SIZE,
-    "image_mean": [0.48145466, 0.4578275, 0.40821073],
-    "image_std": [0.26862954, 0.26130258, 0.27577711],
-    "image_token": "[IMG]",
-    "image_break_token": "[IMG_BREAK]",
-    "image_end_token": "[IMG_END]",
-}
-
-
 def image_spec(cfg: NemotronRetrievalConfig) -> ImageProcessorSpec:
     settings = image_settings(cfg)
     return ImageProcessorSpec(
@@ -57,14 +42,6 @@ def image_spec(cfg: NemotronRetrievalConfig) -> ImageProcessorSpec:
         requires_preprocessor=False,
         extract=lambda _image, _model: settings,
     )
-
-
-IMAGE_SPEC = ImageProcessorSpec(
-    profile="max_side_patch_merge",
-    label="Nemotron 3.5 Retrieval",
-    requires_preprocessor=False,
-    extract=lambda _image, _model: IMAGE_SETTINGS,
-)
 
 
 def frontend_contract(cfg: NemotronRetrievalConfig) -> dict[str, Any]:
@@ -109,12 +86,12 @@ def runtime_assets(snapshot: Path) -> dict[str, dict]:
 
 def prepare(snapshot: Path, cfg: NemotronRetrievalConfig | None = None) -> dict[str, Any]:
     """Build serialized Helios FrontendSettings with raw-text tokenizer + Pixtral image settings."""
-    spec = image_spec(cfg) if cfg is not None else IMAGE_SPEC
+    resolved = cfg if cfg is not None else NemotronRetrievalConfig.load(snapshot)
     settings = prepare_frontend(
         snapshot,
         eos_token_ids=(),
         prompt_encoder=PromptEncoder.PROMPT_RAW_TEXT,
         encode_only=True,
-        image_spec=spec,
+        image_spec=image_spec(resolved),
     )
     return settings
