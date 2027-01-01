@@ -36,13 +36,12 @@ from .config import (
 # (12,190 MiB total BF16 peak minus 7,670.9 MiB BF16 weights; 9,086 MiB MXFP8 peak minus 4,422.5 MiB
 # MXFP8 weights), covering EncodeScratch, b12x ScratchArena, graph-pool eager FP32 RMSNorm/RoPE
 # temporaries, and 16 captured CUDA graph executables. Budget 5.0 GiB up through 16,384 packed tokens
-# plus 192 KiB per additional packed token above 16,384 (8.0 GiB at default 32,768; 9.5 GiB at 40,960).
+# (including the 8,192-token / concurrency-16 default) plus 192 KiB per additional packed token above
+# 16,384 (8.0 GiB at --max-sequence-tokens 32768; 9.5 GiB at --max-sequence-tokens 40960).
 _BASELINE_PACKED_TOKENS_16K = 16_384
 _BASELINE_GRAPH_BYTES_16K = 5 << 30  # 5.0 GiB
 _EXTRA_PACKED_TOKEN_BYTES = 196_608  # 192 KiB/token (scratch + graph-pool FP32 temporaries)
-_DEFAULT_GRAPH_BYTES = (
-    _BASELINE_GRAPH_BYTES_16K + (DEFAULT_CONTEXT - _BASELINE_PACKED_TOKENS_16K) * _EXTRA_PACKED_TOKEN_BYTES
-)  # 8.0 GiB at 32,768 default packed capacity
+_DEFAULT_GRAPH_BYTES = _BASELINE_GRAPH_BYTES_16K
 _STATELESS_RANKS = MappingProxyType({1: RankCosts(state_row_bytes=0, page_bytes=0, graph_bytes=_DEFAULT_GRAPH_BYTES)})
 
 

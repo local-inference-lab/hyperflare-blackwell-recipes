@@ -447,7 +447,8 @@ def publish_encode_completion(
     ``status = 2`` (completed), ``token_id = -1``, ``emitted_count = 0``, ``model_reserved = -1``,
     ``verification_width = 1``, and ``tokens[0] = -1``, satisfying ``CompletionRecord::validate_vector()``
     and ``EncodeWorker::poll_completion()``. Out-of-bucket, inactive, zero-length, or over-packed clipped
-    rows are zeroed so stale or cross-request records never publish as completed.
+    rows record canonical ABI6 idle sentinels (``status = 0``, ``token_id = -1``, ``model_reserved = -1``,
+    ``tokens[0] = -1``) so stale or cross-request records never publish as completed.
     """
     if (
         completion_records.ndim != 3
@@ -480,7 +481,7 @@ def publish_encode_completion(
     seq = torch.where(active, submission_sequence.reshape(1).to(torch.int64), 0)
     consumed = torch.where(active, query_lengths[:request_slots].to(torch.int64), 0)
     zeros = torch.zeros_like(gen)
-    neg_one = torch.where(active, -1, 0)
+    neg_one = torch.full_like(gen, -1)
     status = torch.where(active, STATUS_COMPLETED, 0)
     ver_width = torch.where(active, 1, 0)
 

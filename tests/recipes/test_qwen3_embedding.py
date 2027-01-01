@@ -200,10 +200,10 @@ def test_recipe_declaration_and_checkpoint_resolution(tmp_path):
     assert RECIPE.page_tokens == 0
     assert RECIPE.verification_rows == 0
     assert RECIPE.tensor_parallel == (1,)
-    assert RECIPE.context == DEFAULT_CONTEXT == 32_768
+    assert RECIPE.context == DEFAULT_CONTEXT == 8_192
     assert RECIPE.concurrency == DEFAULT_MAX_CONCURRENCY == 16
     assert RECIPE.max_concurrency == 64
-    assert RECIPE.ranks[1].graph_bytes == 8 << 30
+    assert RECIPE.ranks[1].graph_bytes == 5 << 30
 
     local = _write_qwen3_embedding_fixture(tmp_path / "valid_local")
     local_resolved = resolve(str(local))
@@ -274,15 +274,26 @@ def test_parameters_cli_manifest_and_stateless_memory_planning(tmp_path):
     assert "--quantization" not in default_repro
     assert "--max-sequence-tokens" not in default_repro
 
-    bf16_plan = planning.fit(RECIPE, checkpoint, sm120_96gb, parameters=default_params, reserve_bytes=0)
+    bf16_plan = planning.fit(RECIPE, checkpoint, sm120_32gb, parameters=default_params, reserve_bytes=0)
     assert bf16_plan.fits is True
     assert bf16_plan.world_size == 1
     assert bf16_plan.pages == 0
     assert bf16_plan.tokens == 0
     assert bf16_plan.cache_states == 0
-    assert bf16_plan.context == 32_768
+    assert bf16_plan.context == 8_192
     assert bf16_plan.weights_bytes == BF16_DEVICE_BYTES
-    assert bf16_plan.graph_bytes == 8 << 30
+    assert bf16_plan.graph_bytes == 5 << 30
+
+    bf16_32k_plan = planning.fit(
+        RECIPE,
+        checkpoint,
+        sm120_96gb,
+        parameters=_parse_params("--max-sequence-tokens", "32768"),
+        reserve_bytes=0,
+    )
+    assert bf16_32k_plan.fits is True
+    assert bf16_32k_plan.context == 32_768
+    assert bf16_32k_plan.graph_bytes == 8 << 30
 
     bf16_40k_plan = planning.fit(
         RECIPE,
@@ -295,16 +306,7 @@ def test_parameters_cli_manifest_and_stateless_memory_planning(tmp_path):
     assert bf16_40k_plan.context == 40_960
     assert bf16_40k_plan.graph_bytes == 19 << 29  # 9.5 GiB
 
-    bf16_8k_plan = planning.fit(
-        RECIPE,
-        checkpoint,
-        sm120_32gb,
-        parameters=_parse_params("--max-sequence-tokens", "8192"),
-        reserve_bytes=0,
-    )
-    assert bf16_8k_plan.fits is True
-    assert bf16_8k_plan.context == 8192
-    assert bf16_8k_plan.graph_bytes == 5 << 30
+    bf16_8k_plan = bf16_plan
 
     # Short-context replacement checkpoint (max_position_embeddings=2048) scales down to 5.0 GiB graph_bytes.
     short_dir = _write_qwen3_embedding_fixture(
@@ -324,34 +326,34 @@ def test_parameters_cli_manifest_and_stateless_memory_planning(tmp_path):
     assert short_plan.context == 2048
     assert short_plan.graph_bytes == 5 << 30
 
-    # Mid-context replacement checkpoint (max_position_embeddings=36864, between DEFAULT_CONTEXT=32768
-    # and MAX_POSITION_EMBEDDINGS=40960) keeps default 32,768 context and 8.0 GiB graph budget under
-    # default CLI flags, expands cleanly under explicit 36,864, and rejects explicit 40,960.
+    # Mid-context replacement checkpoint (max_position_embeddings=16384, between DEFAULT_CONTEXT=8192
+    # and MAX_POSITION_EMBEDDINGS=40960) keeps default 8,192 context and 5.0 GiB graph budget under
+    # default CLI flags, expands cleanly under explicit 16,384, and rejects explicit 32,768.
     mid_dir = _write_qwen3_embedding_fixture(
-        tmp_path / "mid_36864",
-        config_overrides={"max_position_embeddings": 36864},
+        tmp_path / "mid_16384",
+        config_overrides={"max_position_embeddings": 16384},
     )
     mid_resolved = resolve(str(mid_dir))
-    assert mid_resolved.checkpoint.context == 36864
+    assert mid_resolved.checkpoint.context == 16384
     mid_default_plan = planning.fit(
         RECIPE,
         mid_resolved.checkpoint,
-        sm120_96gb,
+        sm120_32gb,
         parameters=default_params,
         reserve_bytes=0,
     )
-    assert mid_default_plan.context == 32_768
-    assert mid_default_plan.graph_bytes == 8 << 30
-    mid_36k_plan = planning.fit(
+    assert mid_default_plan.context == 8_192
+    assert mid_default_plan.graph_bytes == 5 << 30
+    mid_16k_plan = planning.fit(
         RECIPE,
         mid_resolved.checkpoint,
-        sm120_96gb,
-        parameters=_parse_params("--max-sequence-tokens", "36864"),
+        sm120_32gb,
+        parameters=_parse_params("--max-sequence-tokens", "16384"),
         reserve_bytes=0,
     )
-    assert mid_36k_plan.context == 36_864
-    assert mid_36k_plan.graph_bytes > (8 << 30)
-    too_long_for_mid = _parse_params("--max-sequence-tokens", "40960")
+    assert mid_16k_plan.context == 16_384
+    assert mid_16k_plan.graph_bytes == 8 << 30
+    too_long_for_mid = _parse_params("--max-sequence-tokens", "32768")
     with pytest.raises(UsageError, match="exceeds"):
         planning.fit(
             RECIPE,
@@ -377,18 +379,18 @@ def test_parameters_cli_manifest_and_stateless_memory_planning(tmp_path):
     assert mxfp8_default_plan.fits is True
     assert mxfp8_default_plan.weights_bytes == MXFP8_DEVICE_BYTES
     assert mxfp8_default_plan.weights_bytes < bf16_plan.weights_bytes
-    assert mxfp8_default_plan.context == 32_768
-    assert mxfp8_default_plan.graph_bytes == 8 << 30
+    assert mxfp8_default_plan.context == 8_192
+    assert mxfp8_default_plan.graph_bytes == 5 << 30
 
     mxfp8_params = _parse_params(
         "--quantization",
         "mxfp8",
         "--max-sequence-tokens",
-        "8192",
+        "32768",
         "--native-dense-activations",
     )
     assert mxfp8_params.quantization == "mxfp8"
-    assert mxfp8_params.max_sequence_tokens == 8192
+    assert mxfp8_params.max_sequence_tokens == 32_768
     assert mxfp8_params.native_dense_activations.enabled is True
     repro = mxfp8_params.reproduction_args(ctx)
     assert "--quantization" in repro
@@ -398,13 +400,13 @@ def test_parameters_cli_manifest_and_stateless_memory_planning(tmp_path):
         {k: v for k, _scope, v in mxfp8_params.manifest_parameters(ctx)}
     )
     assert hydrated.quantization == "mxfp8"
-    assert hydrated.max_sequence_tokens == 8192
-    assert mxfp8_params.to_dict(ctx)["max_sequence_tokens"] == 8192
+    assert hydrated.max_sequence_tokens == 32_768
+    assert mxfp8_params.to_dict(ctx)["max_sequence_tokens"] == 32_768
 
-    mxfp8_8k_plan = planning.fit(RECIPE, checkpoint, sm120_32gb, parameters=mxfp8_params, reserve_bytes=0)
-    assert mxfp8_8k_plan.fits is True
-    assert mxfp8_8k_plan.context == 8192
-    assert mxfp8_8k_plan.graph_bytes == 5 << 30
+    mxfp8_32k_plan = planning.fit(RECIPE, checkpoint, sm120_32gb, parameters=mxfp8_params, reserve_bytes=0)
+    assert mxfp8_32k_plan.fits is True
+    assert mxfp8_32k_plan.context == 32_768
+    assert mxfp8_32k_plan.graph_bytes == 8 << 30
 
     params_40k = _parse_params("--quantization", "mxfp8", "--max-sequence-tokens", "40960")
     plan_40k = planning.fit(RECIPE, checkpoint, sm120_32gb, parameters=params_40k, reserve_bytes=0)
@@ -904,8 +906,9 @@ def test_miniature_qwen3_numerical_parity_zero_leakage_matryoshka_and_completion
             1,                  # 15: verification_width
             -1,                 # 16: tokens[0]
         ]
+    idle_expected = [0, 0, 0, 0, -1, 0, 0, 0, 0, 0, 0, 0, -1, 0, 0, 0, -1]
     for inactive_slot in range(3, request_slots):
-        assert torch.all(completion_records[1, inactive_slot] == 0)
+        assert completion_records[1, inactive_slot].tolist() == idle_expected
 
     mutated_seqs = [
         seqs[0],
@@ -994,6 +997,18 @@ def test_encode_scratch_aliases_attention_and_mlp_slabs_and_bootstrap_scopes_tra
     assert scratch.qkv.data_ptr() == scratch.gate_up.data_ptr()
     assert scratch.q_attn.data_ptr() != scratch.k_attn.data_ptr()
     assert scratch.gate_up.data_ptr() != scratch.intermediate.data_ptr()
+
+    def _byte_interval(t: torch.Tensor) -> tuple[int, int]:
+        start = t.data_ptr()
+        return start, start + t.numel() * t.element_size()
+
+    attn_intervals = [_byte_interval(t) for t in (scratch.qkv, scratch.q_attn, scratch.k_attn, scratch.v_attn, scratch.att_out)]
+    for i, (a0, a1) in enumerate(attn_intervals):
+        for b0, b1 in attn_intervals[i + 1 :]:
+            assert a1 <= b0 or b1 <= a0, "EncodeScratch attention buffers overlap within work_slab"
+    mlp_g0, mlp_g1 = _byte_interval(scratch.gate_up)
+    mlp_i0, mlp_i1 = _byte_interval(scratch.intermediate)
+    assert mlp_g1 <= mlp_i0 or mlp_i1 <= mlp_g0, "EncodeScratch MLP buffers overlap within work_slab"
 
     snap = _write_qwen3_embedding_fixture(tmp_path / "transient_snap")
     events: list[tuple[str, object]] = []
@@ -1105,6 +1120,51 @@ def test_build_cu_seqlens_and_publish_encode_completion_edge_cases():
         cu_over,
         batch_cap=4,
     )
-    # Only row 0 has a valid non-empty unclipped segment -> status 2; rows 1..5 must be status 0.
+    # Only row 0 has a valid non-empty unclipped segment -> status 2; rows 1..5 must be canonical ABI6 idle rows.
     assert records[0, :, 5].tolist() == [2, 0, 0, 0, 0, 0]
     assert records[0, :, 2].tolist() == [50, 0, 0, 0, 0, 0]
+    idle_expected = [0, 0, 0, 0, -1, 0, 0, 0, 0, 0, 0, 0, -1, 0, 0, 0, -1]
+    for idle_slot in range(1, 6):
+        assert records[0, idle_slot].tolist() == idle_expected
+
+    cu_buf = torch.full((5,), -9, dtype=torch.int32)
+    returned_cu = build_cu_seqlens(qlens, live, batch_cap=4, seq_cap=64, packed_cap=80, out=cu_buf)
+    assert returned_cu.data_ptr() == cu_buf.data_ptr()
+    assert cu_buf.tolist() == [0, 50, 50, 80, 80]
+
+    from hyperflare_recipes.recipes.qwen3_embedding.model import (
+        apply_qwen3_qk_norm_rope,
+        compute_inv_freq,
+        precompute_rope_cos_sin,
+    )
+
+    qkv_in = torch.randn((6, (4 + 2 + 2) * 16), dtype=torch.bfloat16)
+    qn_w = torch.ones((16,), dtype=torch.bfloat16)
+    kn_w = torch.ones((16,), dtype=torch.bfloat16)
+    pos = torch.tensor([0, 1, 2, 0, 1, 2], dtype=torch.int32)
+    inv = compute_inv_freq(16, 1_000_000.0, torch.device("cpu"))
+    q_eager, k_eager, v_eager = apply_qwen3_qk_norm_rope(
+        qkv_in, pos, qn_w, kn_w, inv, num_q_heads=4, num_kv_heads=2, head_dim=16, eps=1e-6
+    )
+    cos_sin = precompute_rope_cos_sin(pos, inv, tokens=6, dtype=torch.bfloat16)
+    q_dst = torch.empty_like(q_eager)
+    k_dst = torch.empty_like(k_eager)
+    v_dst = torch.empty_like(v_eager)
+    q_cap, k_cap, v_cap = apply_qwen3_qk_norm_rope(
+        qkv_in,
+        pos,
+        qn_w,
+        kn_w,
+        inv,
+        num_q_heads=4,
+        num_kv_heads=2,
+        head_dim=16,
+        eps=1e-6,
+        cos_sin=cos_sin,
+        q_out=q_dst,
+        k_out=k_dst,
+        v_out=v_dst,
+    )
+    assert q_cap.data_ptr() == q_dst.data_ptr() and torch.equal(q_dst, q_eager)
+    assert k_cap.data_ptr() == k_dst.data_ptr() and torch.equal(k_dst, k_eager)
+    assert v_cap.data_ptr() == v_dst.data_ptr() and torch.equal(v_dst, v_eager)

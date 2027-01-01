@@ -270,7 +270,7 @@ def prepare(
         io.token_ids.fill_(cfg.pad_token_id)
         io.positions.zero_()
         io.query_lengths.zero_()
-        io.query_lengths[0] = min(16, config.context)
+        io.query_lengths[0] = min(16, min(sc for _, sc, _ in buckets))
         io.live_rows.fill_(1)
         io.row_generations.zero_()
         io.row_generations[0] = 1
