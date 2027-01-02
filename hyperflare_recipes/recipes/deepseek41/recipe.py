@@ -1571,13 +1571,20 @@ RECIPE = Recipe(
             _rank_costs_table(2_847_232), draft_bytes=8_847_248_264, label="DFly2", mixed_prefill=False,
         ),
     }),
-    # Recommended sampling, including top-p 1.0:
+    # Recommended sampling defaults (temperature=1.0, top_p=1.0) from:
     # https://huggingface.co/deepseek-ai/DeepSeek-V4.1-Flash-1017#minimal-inference and
     # https://huggingface.co/deepseek-ai/DeepSeek-V4.1-Flash-1214#minimal-inference.
+    # The temperature range enables lower-temperature requests (NVIDIA/hyperflare-inference#876);
+    # 1e-4 is a practical positive floor that keeps logit/temperature finite (Helios requires
+    # positive normal FP32 temperatures and rejects 0.0 until true greedy sampling lands).
+    # top_p stays fixed at 1.0 so sampling_policy_uses_filters() remains False (no VP filter switch).
     # Repetition-penalty bounds enable measured use over prompt + output, matching vLLM/HF semantics.
     sampling_defaults=SamplingDefaults(
         temperature=1., top_p=1., top_k=-1,
-        ranges={"repetition_penalty": SamplingRange(1., 1.1)},
+        ranges={
+            "temperature": SamplingRange(1e-4, 2.),
+            "repetition_penalty": SamplingRange(1., 1.1),
+        },
     ),
     checkpoints=(
         Checkpoint(

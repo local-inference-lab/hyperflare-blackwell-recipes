@@ -11,8 +11,13 @@ defaulting to thinking enabled with `high` effort (`low`, `high`, `xhigh`,
 
 - **Checkpoints and topology:** `deepseek-ai/DeepSeek-V4.1-Flash-1017` and
   `deepseek-ai/DeepSeek-V4.1-Flash-1214` (475.2 GiB stored / 285.5 GiB device,
-  1,048,576-token context, 128-token logical pages,
-  `SamplingDefaults(temperature=1.0, top_p=1.0, top_k=-1)`). Supports TP3, TP4,
+  1,048,576-token context, 128-token logical pages, model-card
+  `SamplingDefaults(temperature=1.0, top_p=1.0, top_k=-1,
+  ranges={"temperature": SamplingRange(1e-4, 2.0),
+  "repetition_penalty": SamplingRange(1.0, 1.1)})`). The temperature range
+  enables lower-temperature requests while keeping a practical positive floor
+  (Helios rejects `temperature=0.0`); `top_p` remains fixed at 1.0 so the
+  vocabulary-parallel sampling filter policy stays off. Supports TP3, TP4,
   TP6 (plus TP1 and TP2 with `--enable-offload`, and explicit SM103 TP1). When a
   snapshot-local TrellisMX sidecar (`trellismx_tp{W}/` or canonical
   `trellismx_tp2/` resharded on the fly for `W` in `{1, 2, 3, 4, 6}`) is present,
