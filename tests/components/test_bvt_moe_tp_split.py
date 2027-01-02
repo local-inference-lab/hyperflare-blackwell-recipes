@@ -1390,12 +1390,8 @@ def test_load_bvt_pair8k_layer_emits_resolved_base_mode_when_top_level_sign_xor_
     tmp_path: Path, monkeypatch
 ) -> None:
     """When manifest sign_xor_mode is None and lut.sign_xor_mode is set, meta_str gets resolved base_mode."""
-    import json
-    from safetensors.torch import save_file
-    from hyperflare_recipes.components import bvt_moe as bvt_moe_mod
-
     hidden, inter, E = 256, 128, 2
-    shard_tensors, lut_u16, _ = _build_synthetic_n32k64_shard(
+    shard_tensors, _, _ = _build_synthetic_n32k64_shard(
         num_experts=E,
         hidden_size=hidden,
         intermediate=inter,
@@ -1404,53 +1400,66 @@ def test_load_bvt_pair8k_layer_emits_resolved_base_mode_when_top_level_sign_xor_
         w2_rates=[5, 6],
         seed=41,
     )
-    shard_tensors["codebook_lut_u16"] = torch.from_numpy(
-        np.ascontiguousarray(lut_u16).view(np.int16).copy()
-    ).view(torch.uint16)
-    ckpt = tmp_path / "null_sign_xor"
-    ckpt.mkdir()
-    shard_path = ckpt / "layer0_rank0.safetensors"
-    save_file(shard_tensors, str(shard_path))
-    manifest = {
-        "schema": "bvt-pair8k-e4m3-tp1.v1",
-        "codec_contract": "bvt_pair_e4m3_v1",
-        "tp_degree": 1,
-        "num_experts": E,
-        "hidden_in": hidden,
-        "intermediate": inter,
-        "gated": True,
-        "activation": "silu",
-        "tile_layout": "hyb_n32k64",
-        "sign_xor_mode": None,
-        "lut": {"tensor_name": "codebook_lut_u16", "sign_xor_mode": "pair_msb_swap", "lut_entries": 4096},
-        "shards": [{"layer": 0, "rank": 0, "path": shard_path.name}],
-    }
-    (ckpt / "bvt_manifest.json").write_text(json.dumps(manifest))
-    src = detect_bvt_checkpoint(ckpt, expected_layers=(0,), world_size=1)
+    ckpt = _write_manifest_checkpoint(
+        tmp_path / "null_sign_xor",
+        tp_degree=1,
+        layers=(3,),
+        num_experts=E,
+        hidden_in=hidden,
+        intermediate=inter,
+        sign_xor_mode="pair_msb_swap",
+        real_shards={(3, 0): shard_tensors},
+    )
+    manifest_path = ckpt / "bvt_manifest.json"
+    manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
+    manifest["shards"][0]["metadata"]["sign_xor_mode"] = None
+    manifest_path.write_text(json.dumps(manifest), encoding="utf-8")
+
+    src = detect_bvt_checkpoint(ckpt, expected_layers=(3,), world_size=1)
     assert src is not None
 
-    captured_meta: dict[str, str] = {}
+    captured: list[dict[str, Any]] = []
 
     class _FakeBvtRuntime:
-        persistent_tensors: tuple[str, ...] = ()
+        persistent_tensors = ()
 
-        def __init__(self, tensors, meta, **kwargs):
-            captured_meta.update(meta)
-            self.tensors = tensors
-            self.kwargs = kwargs
+        def __init__(
+            self,
+            tensors,
+            metadata,
+            *,
+            layer,
+            tp_rank,
+            world_size,
+            device,
+            topk,
+            hidden,
+            intermediate,
+            gated,
+            activation,
+            swiglu_limit,
+            w1_sign_xor_mode=None,
+            w2_sign_xor_mode=None,
+            w2_codebook_lut_u16=None,
+        ):
+            self.tensors = dict(tensors)
+            self.metadata = dict(metadata)
+            self.sidecar_manifest_sha256 = ""
 
-    import b12x.moe._shared.p8.bvt.runtime as _bvt_rt_mod
-
-    monkeypatch.setattr(_bvt_rt_mod, "BvtNativeTPMoE", _FakeBvtRuntime)
-    bvt_moe_mod.load_bvt_pair8k_layer(
+    _install_fake_b12x_loader_modules(
+        monkeypatch, _FakeBvtRuntime, captured, dual2_rate_ids=frozenset({8, 9, 10, 12})
+    )
+    load_bvt_pair8k_layer(
         src,
-        layer=0,
+        layer=3,
         tp_rank=0,
         world_size=1,
         device=torch.device("cpu"),
-        topk=2,
-        hidden_size=hidden,
-        intermediate_size=inter,
         num_experts=E,
+        top_k=2,
+        hidden_size=hidden,
+        local_intermediate_size=inter,
+        global_intermediate_size=inter,
     )
-    assert captured_meta["sign_xor_mode"] == "pair_msb_swap"
+    assert len(captured) == 1
+    assert captured[0]["meta_str"]["sign_xor_mode"] == "pair_msb_swap"
