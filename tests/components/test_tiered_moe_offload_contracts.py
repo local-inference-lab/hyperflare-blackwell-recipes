@@ -3512,6 +3512,7 @@ def test_overlapped_p8_decode_disables_ram_writeback_to_avoid_ring_race(monkeypa
         experts._sfb_bytes = 16
         experts._hidden_size = 64
         experts.is_tiled_prefill = False
+        experts._predictor_fits = True
         experts._use_direct_pool_decode = False
         experts._slab_bytes = 128
         experts.tokens = 2
@@ -4206,9 +4207,39 @@ def test_trellis_p8_demand_only_single_pass_decode_tokens_and_capped_unpack_scra
     assert _build("none", 21).is_tiled_prefill is False
     assert _build("none", 22).is_tiled_prefill is True
 
-    # Learned predictor preserves max_decode_tokens=8 bound because predictor scratch is MAX_T=8.
-    assert _build("learned", 8).is_tiled_prefill is False
-    assert _build("learned", 9).is_tiled_prefill is True
+    # The single-pass bound doesn't depend on the predictor. Lookahead stops at its MAX_T=8 scratch.
+    for mode in ("learned", "direct"):
+        assert [_build(mode, t).is_tiled_prefill for t in (8, 9, 21, 22)] == [False, False, False, True]
+
+    calls: list[str] = []
+    for name in (
+        "_op_demand_and_remap", "_op_wait_and_bind_p8", "_op_fork_predict_shadow_recur_handle",
+        "_op_fork_direct_prefetch",
+    ):
+        monkeypatch.setattr(experts_mod, name, lambda *a, _name=name, **kw: calls.append(_name))
+
+    def _launched(mode: str, tokens: int) -> list[str]:
+        calls.clear()
+        prepared = _build(mode, tokens)
+        rt = prepared.runtime
+        for field in (
+            "dir_meta", "_state_reads", "active_count", "_active_reads", "cache_dir", "feat_scratch", "_pred_reads",
+            "vram_slot_byte_off", "ram_slot_byte_off", "expert_rate_all", "rate_bytes", "num_rates", "device_pool",
+            "trellis_unpack_scratch",
+        ):
+            setattr(rt, field, object())
+        prepared._is_functional = True
+        prepared._has_tl_dma = True
+        rt.join_pending_predict = lambda *a, **kw: None
+        prepared.staged = lambda source, *a, **kw: source
+        source = torch.zeros((tokens, H), dtype=torch.bfloat16)
+        prepared(source, torch.zeros((tokens, top_k), dtype=torch.int32), torch.ones((tokens, top_k)))
+        return list(calls)
+
+    demand_only = ["_op_demand_and_remap", "_op_wait_and_bind_p8"]
+    for mode in ("learned", "direct", "none"):
+        assert _launched(mode, 16) == demand_only
+    assert "_op_fork_predict_shadow_recur_handle" in _launched("learned", 8)
 
 
 def test_qwen38_identity_handles_devices_none_with_offload_enabled(tmp_path):

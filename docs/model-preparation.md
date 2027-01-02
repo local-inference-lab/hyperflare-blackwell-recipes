@@ -171,7 +171,9 @@ alongside universal `ignition` flags (`--max-concurrency`,
   `deepseek41` multi-GPU TrellisMX exports `auto` selects demand-only `none`
   while still loading published knapsack placement priorities, whereas standard
   MXFP4 multi-GPU exports keep `learned` and explicit `--offload-predictor none`
-  performs no network fetch), `--offload-max-concurrency N|TP:N,...`, and
+  performs no network fetch). TrellisMX decode steps with more than eight rows
+  skip lookahead in every mode. Also available: `--offload-max-concurrency
+  N|TP:N,...`, and
   `--offload-extents-dir DIR`. Incompatible with `--mixed-prefill` and
   `--row-shard-prefill`. On `qwen38` and `qwen4_35b` NVFP4 paths,
   `--expert-scale-compression csf` works alongside `--enable-offload` (including
