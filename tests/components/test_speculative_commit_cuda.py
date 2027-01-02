@@ -197,6 +197,10 @@ def _assert_cuda_matches_cpu(*, functional=False, draft_context_lag=1, **kwargs)
     dict(batch=64, capacity=64, width=16, with_history=True, with_rng=True, with_records=True, with_limits=True, functional=True),
     dict(batch=8, capacity=4, width=4, with_history=True, with_rng=True, with_records=True, draft_context_lag=0),
     dict(batch=1, capacity=8, width=32, token_capacity=32, with_history=True, with_rng=True, with_records=True),
+    dict(batch=128, capacity=256, width=8, with_history=True, with_rng=True, with_records=True, with_limits=True, functional=True),
+    dict(batch=256, capacity=256, width=8, with_history=True, with_rng=True, with_records=True, with_limits=True, functional=True),
+    dict(batch=256, capacity=256, width=1, with_history=True, with_rng=True, with_records=True, with_limits=True, functional=False),
+    dict(batch=256, capacity=512, width=8, with_history=True, with_rng=True, with_records=True, with_limits=True, functional=True),
 ])
 def test_fused_speculative_commit_matches_pytorch_across_shapes(cfg):
     _assert_cuda_matches_cpu(seed=17, **cfg)
