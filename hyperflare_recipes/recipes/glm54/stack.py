@@ -13,22 +13,41 @@ import torch
 import triton
 import triton.language as tl
 from b12x.attention._shared.mrope import compute_inv_freq
+from b12x.comm import pcie
 from flashinfer.triton.norm import rms_norm
 
-from hyperflare_recipes.components.collectives import order_barrier
+from hyperflare_recipes.components.collectives import (
+    DMA_PREFILL_TOKENS,
+    _collective_reserve_sms,
+    order_barrier,
+)
 from hyperflare_recipes.components.embedding import PreparedEmbedding
 from hyperflare_recipes.components.loop_gate import PreparedLoopDampGate
 from hyperflare_recipes.components.mlp import MLPScratch
+from hyperflare_recipes.components.moe import slice_valid_tokens
 from hyperflare_recipes.components.parallel import TensorParallelShard
 from hyperflare_recipes.components.swa_slot_builder import PreparedSwaSlotBuilder
 from hyperflare_recipes.components.vocabulary import PreparedVocabularyProjection
 from ignition.preparation.persistent import persistent_copy
+from ignition.preparation.scratch import ScratchArena
 from ignition.preparation.tensor_metadata import record_numeric_tensor
 from ignition.preparation.triton import warmup_triton
 
 from .contract import INDEX_RECORD_BYTES, LATENT_RECORD_BYTES, LOOP_SWA_WINDOW, PAGE_RECORDS, VOCABULARY
-from .dcp import build_dcp_chunk_swa_slots_op, build_dcp_swa_indices
-from .decoder import DEFAULT_DENSE_INTERMEDIATE_SIZE, LayerScratch, PreparedGlm54DecoderLayer
+from .dcp import (
+    build_dcp_chunk_swa_slots_op,
+    build_dcp_swa_indices,
+    gather_current_latents_op,
+    scatter_current_latents_op,
+)
+from .decoder import (
+    DEFAULT_DENSE_INTERMEDIATE_SIZE,
+    LayerScratch,
+    PreparedGlm54DecoderLayer,
+    collect_attention_plans,
+    fused_add_rms_norm,
+    warmup_glm54_add_rms_norm,
+)
 from .indexer import IndexMetadata, _validate_active_width, compute_active_width
 from .mla import HIDDEN_SIZE, NUM_HEADS, QK_ROPE_HEAD_DIM, MLAScratch, _projection_activation_mode
 from .model import Glm54Config, Glm54TextConfig
@@ -57,6 +76,62 @@ def _chunk_swa_blocks(sequences: int, tokens: int, window_size: int, block_size:
     """Return ``block_size``-record block count for transient cycle-1 ring-SWA chunk staging."""
     slots = sequences * window_size + tokens
     return (slots + block_size - 1) // block_size
+
+
+def _prefill_pipelined(mode: str, tokens: int, shard: TensorParallelShard, runtime, workspace, steering) -> bool:
+    """Enable 2-microbatch ping-pong prefill overlap over PCIe DMA AllReduce."""
+    if (
+        mode != "prefill"
+        or steering is not None
+        or runtime is None
+        or not isinstance(runtime, pcie.DmaAllReduce)
+        or not isinstance(workspace, ScratchArena)
+        or not workspace.overlap
+        or shard.world_size < 2
+    ):
+        return False
+    if tokens < 4 * DMA_PREFILL_TOKENS or tokens % (2 * shard.world_size * 8) != 0:
+        return False
+    return (tokens // 2) >= DMA_PREFILL_TOKENS
+
+
+def _split_index_metadata(indexed: IndexMetadata, half: int) -> tuple[IndexMetadata, IndexMetadata]:
+    """Split prefill IndexMetadata into causal halves ``[0:half]`` and ``[half:2*half]``."""
+    pos_a = indexed.positions[:half]
+    pos_b = indexed.positions[half:]
+    mrope_a = indexed.mrope_positions[:, :half].contiguous()
+    mrope_b = indexed.mrope_positions[:, half:].contiguous()
+    num_a = slice_valid_tokens(indexed.num_tokens, 0, half)
+    num_b = slice_valid_tokens(indexed.num_tokens, half, half)
+    meta_a = IndexMetadata(
+        positions=pos_a,
+        mrope_positions=mrope_a,
+        token_slots=indexed.token_slots[:half],
+        swa_token_slots=indexed.swa_token_slots[:half],
+        requests=indexed.requests[:half],
+        state_slots=indexed.state_slots,
+        query_start_loc=indexed.query_start_loc,
+        block_table=indexed.block_table,
+        swa_block_table=indexed.swa_block_table,
+        num_tokens=num_a,
+        num_seqs=indexed.num_seqs,
+        active_width=compute_active_width(pos_a),
+    )
+    meta_b = IndexMetadata(
+        positions=pos_b,
+        mrope_positions=mrope_b,
+        token_slots=indexed.token_slots[half:],
+        swa_token_slots=indexed.swa_token_slots[half:],
+        requests=indexed.requests[half:],
+        state_slots=indexed.state_slots,
+        query_start_loc=indexed.query_start_loc,
+        block_table=indexed.block_table,
+        swa_block_table=indexed.swa_block_table,
+        num_tokens=num_b,
+        num_seqs=indexed.num_seqs,
+        active_width=compute_active_width(pos_b),
+    )
+    return meta_a, meta_b
 
 
 @triton.jit(do_not_specialize=("num_seqs", "total_tokens", "window_size", "out_indices_stride"))
@@ -1112,19 +1187,41 @@ class PreparedGlm54Stack:
         else:
             swa_builder_page_size = self._extra_page_size
 
+        steering_layers = getattr(getattr(weights, "steering", None), "layers", None)
+        self.pipelined_prefill = _prefill_pipelined(
+            mode, self.tokens, weights.shard, runtime, workspace, steering_layers
+        )
+        self.half_tokens = self.tokens // 2 if self.pipelined_prefill else self.tokens
+        layer_scratch_holder = (
+            scratch.rows(self.half_tokens, mode, sample_rows=min(self.sample_rows, self.half_tokens))
+            if self.pipelined_prefill
+            else scratch
+        )
+        layer_indexed_meta = (
+            IndexMetadata.allocate(
+                self.half_tokens,
+                self.sequences,
+                int(metadata.indexed.block_table.shape[1]),
+                self.device,
+                swa_blocks=int(metadata.indexed.swa_block_table.shape[1]),
+            )
+            if self.pipelined_prefill
+            else metadata.indexed
+        )
+
         self.swa_slot_builder = (
             None
             if (self.dcp is not None and self.mode == "decode")
             else PreparedSwaSlotBuilder(
                 page_size=swa_builder_page_size,
                 window_size=self.loop_swa_window,
-                max_window=int(scratch.mla.swa_selected_indices.shape[1]),
+                max_window=int(layer_scratch_holder.mla.swa_selected_indices.shape[1]),
                 ring_capacity=ring_capacity,
                 device=self.device,
                 positions_dtype=metadata.indexed.positions.dtype,
                 requests_dtype=metadata.indexed.requests.dtype,
-                extra_selected_indices=scratch.mla.swa_selected_indices,
-                extra_selected_lengths=scratch.mla.swa_selected_lengths,
+                extra_selected_indices=layer_scratch_holder.mla.swa_selected_indices,
+                extra_selected_lengths=layer_scratch_holder.mla.swa_selected_lengths,
                 warmup=True,
             )
         )
@@ -1135,6 +1232,7 @@ class PreparedGlm54Stack:
                 window_size=self.loop_swa_window,
                 include_spec_commit=self.record_swa,
             )
+        warmup_glm54_add_rms_norm(self.device)
 
         self.scoring = (
             None
@@ -1151,9 +1249,9 @@ class PreparedGlm54Stack:
             )
         )
 
-        steering_layers = getattr(getattr(weights, "steering", None), "layers", None)
         self.layers: list[PreparedGlm54DecoderLayer] = []
         self.cycle1_layers: list[PreparedGlm54DecoderLayer] = []
+        moe_reserve_sms = _collective_reserve_sms(runtime) if self.pipelined_prefill else 0
 
         for index, (module, layer_weights, layer_state) in enumerate(
             zip(language.layers, weights.layers, state.layers, strict=True)
@@ -1163,10 +1261,10 @@ class PreparedGlm54Stack:
             layer = PreparedGlm54DecoderLayer(
                 module,
                 layer_weights,
-                scratch.embedding if index == 0 else scratch.residual,
-                scratch.layer(sparse=sparse),
+                layer_scratch_holder.embedding if index == 0 else layer_scratch_holder.residual,
+                layer_scratch_holder.layer(sparse=sparse),
                 layer_state,
-                metadata.indexed,
+                layer_indexed_meta,
                 mode=mode,
                 runtime=runtime,
                 coordinator=coordinator,
@@ -1178,9 +1276,11 @@ class PreparedGlm54Stack:
                 dual_bank=False,
                 position_axes=position_axes,
                 inv_freq=self.inv_freq,
-                num_valid_tokens=metadata.indexed.num_tokens,
+                num_valid_tokens=layer_indexed_meta.num_tokens,
+                reserve_sms=moe_reserve_sms,
                 steering=layer_steering,
                 dcp=dcp,
+                pipelined=self.pipelined_prefill,
             )
             self.layers.append(layer)
             if self.loop_start <= index < self.loop_end:
@@ -1188,14 +1288,31 @@ class PreparedGlm54Stack:
                     session=session,
                     name=f"{name}.layer{index}.cycle1",
                     workspace=workspace,
-                    scratch=scratch.layer(sparse=sparse),
-                    metadata=metadata.indexed,
+                    scratch=layer_scratch_holder.layer(sparse=sparse),
+                    metadata=layer_indexed_meta,
                     swa_slot_builder=self.swa_slot_builder,
                     max_cache_pages=max_cache_pages,
                 )
                 self.cycle1_layers.append(cycle1)
             if progress is not None:
                 progress(f"declared {mode} layer {index + 1}/{num_layers}")
+
+        if self.pipelined_prefill:
+            required_sms = _collective_reserve_sms(runtime)
+            for index in range(1, len(self.layers)):
+                prev_cr = self.layers[index - 1].cr_mlp_1
+                if prev_cr is not None:
+                    for plan in collect_attention_plans(self.layers[index].attention):
+                        workspace.register_parallel(
+                            prev_cr.reduce.plan, plan, reserve_sms=required_sms
+                        )
+            for offset in range(1, len(self.cycle1_layers)):
+                prev_cr = self.cycle1_layers[offset - 1].cr_mlp_1
+                if prev_cr is not None:
+                    for plan in collect_attention_plans(self.cycle1_layers[offset].attention):
+                        workspace.register_parallel(
+                            prev_cr.reduce.plan, plan, reserve_sms=required_sms
+                        )
 
         self._index_active_width: torch.Tensor | None = None
         for layer in self.layers:
@@ -1371,6 +1488,7 @@ class PreparedGlm54Stack:
         token_scale: torch.Tensor | None,
         linear_latent_slab: torch.Tensor | None = None,
         recon_end_sp: torch.Tensor | None = None,
+        cycle0_current_latents: torch.Tensor | None = None,
     ) -> tuple[torch.Tensor, torch.Tensor | None]:
         if not self._functional:
             raise RuntimeError(
@@ -1447,6 +1565,13 @@ class PreparedGlm54Stack:
                     linear_latent_slab,
                     dependencies=(hidden,),
                 )
+                if cycle0_current_latents is not None:
+                    scatter_current_latents_op(
+                        cycle0_current_latents[offset],
+                        indexed.positions,
+                        layer_linear_latent,
+                        [],
+                    )
             hidden, _, _ = cycle1_layer(
                 hidden,
                 indexed,
@@ -1475,6 +1600,527 @@ class PreparedGlm54Stack:
                 )
 
         return hidden, recorded_slab
+
+    def _run_pipelined_segment(
+        self,
+        layer_specs: Sequence[tuple[PreparedGlm54DecoderLayer, int, int | None]],
+        h_a: torch.Tensor,
+        h_b: torch.Tensor,
+        meta_a: IndexMetadata,
+        meta_b: IndexMetadata,
+        *,
+        indexed: IndexMetadata,
+        topk_a: torch.Tensor | None = None,
+        len_a: torch.Tensor | None = None,
+        topk_b: torch.Tensor | None = None,
+        len_b: torch.Tensor | None = None,
+        first_cycle_topk_a: Sequence[tuple[torch.Tensor, torch.Tensor]] | None = None,
+        first_cycle_topk_b: Sequence[tuple[torch.Tensor, torch.Tensor]] | None = None,
+        record_topk: bool = False,
+        dcp_prefill: bool = False,
+        linear_latent_slab: torch.Tensor | None = None,
+        linear_index_slab: torch.Tensor | None = None,
+        linear_index_raw: torch.Tensor | None = None,
+        recon_end_sp: torch.Tensor | None = None,
+        save_cycle0_latents: torch.Tensor | None = None,
+        restore_cycle0_latents: torch.Tensor | None = None,
+        chunk_swa_cache: torch.Tensor | None = None,
+        chunk_swa_slots_a: torch.Tensor | None = None,
+        chunk_swa_slots_b: torch.Tensor | None = None,
+        swa_indices_a: torch.Tensor | None = None,
+        swa_lengths_a: torch.Tensor | None = None,
+        swa_indices_b: torch.Tensor | None = None,
+        swa_lengths_b: torch.Tensor | None = None,
+        skip_last_tail: bool = False,
+    ) -> tuple[
+        torch.Tensor,
+        torch.Tensor,
+        torch.Tensor | None,
+        torch.Tensor | None,
+        torch.Tensor | None,
+        torch.Tensor | None,
+        list[tuple[torch.Tensor, torch.Tensor]],
+        list[tuple[torch.Tensor, torch.Tensor]],
+    ]:
+        """Run a contiguous layer segment with 2-microbatch ping-pong compute/comm overlap."""
+        recorded_a: list[tuple[torch.Tensor, torch.Tensor]] = []
+        recorded_b: list[tuple[torch.Tensor, torch.Tensor]] = []
+        next_norm_a: torch.Tensor | None = None
+        pending_res_a: tuple[torch.Tensor, torch.Tensor] | None = None
+        pending_prev_b = None
+
+        last_pos = len(layer_specs) - 1
+        for spec_idx, (layer, phys_idx, c1_offset) in enumerate(layer_specs):
+            is_last_no_tail = skip_last_tail and spec_idx == last_pos
+            assert (
+                layer.cr_attn_0 is not None
+                and layer.cr_attn_1 is not None
+                and layer.cr_mlp_0 is not None
+                and layer.cr_mlp_1 is not None
+            )
+            if next_norm_a is not None:
+                norm_a = next_norm_a
+                next_norm_a = None
+            elif pending_res_a is not None:
+                res_a_prev, mlp_out_a_prev = pending_res_a
+                h_a, norm_a = fused_add_rms_norm(
+                    res_a_prev,
+                    mlp_out_a_prev,
+                    layer.input_layernorm_weight,
+                    layer.eps,
+                )
+                pending_res_a = None
+            else:
+                norm_a = torch.empty_like(h_a)
+                rms_norm(
+                    h_a,
+                    layer.input_layernorm_weight,
+                    norm_a,
+                    layer.eps,
+                    round_before_weight=True,
+                )
+
+            ring_cache = None
+            if c1_offset is not None and chunk_swa_cache is not None:
+                loop_state = self.state.layers[phys_idx].loop
+                assert loop_state is not None
+                ring_cache = loop_state.cache
+                _stage_swa_prior_op(
+                    ring_cache,
+                    chunk_swa_cache,
+                    indexed.positions,
+                    indexed.query_start_loc,
+                    indexed.state_slots,
+                    self.memory_capacity,
+                    self.loop_swa_window,
+                )
+
+            lin_lat = None
+            lin_idx = None
+            if dcp_prefill and linear_latent_slab is not None and recon_end_sp is not None:
+                assert self.dcp is not None
+                layer_state = self.state.layers[phys_idx]
+                lin_lat = self.dcp.kv_reconstruct.reconstruct_latent(
+                    layer_state.cache,
+                    indexed.block_table,
+                    recon_end_sp,
+                    linear_latent_slab,
+                    dependencies=(norm_a,),
+                )
+                if restore_cycle0_latents is not None and c1_offset is not None:
+                    scatter_current_latents_op(
+                        restore_cycle0_latents[c1_offset],
+                        indexed.positions,
+                        lin_lat,
+                        [],
+                    )
+                if (
+                    c1_offset is None
+                    and layer_state.index is not None
+                    and layer.attention.indexer is not None
+                    and linear_index_raw is not None
+                    and linear_index_slab is not None
+                ):
+                    lin_idx = self.dcp.kv_reconstruct.reconstruct_index(
+                        layer_state.index.cache,
+                        indexed.block_table,
+                        recon_end_sp,
+                        linear_index_raw,
+                        linear_index_slab,
+                        dependencies=(lin_lat,),
+                    )
+
+            if c1_offset is not None:
+                assert first_cycle_topk_a is not None and first_cycle_topk_b is not None
+                prev_topk_a, prev_len_a = first_cycle_topk_a[c1_offset]
+                prev_topk_b, prev_len_b = first_cycle_topk_b[c1_offset]
+            else:
+                prev_topk_a, prev_len_a = topk_a, len_a
+                prev_topk_b, prev_len_b = topk_b, len_b
+
+            # 1. Attn(A) executes on compute stream while previous layer's MLP_AR(B) runs on aux stream.
+            attn_a, cur_topk_a, cur_len_a = layer.attention(
+                norm_a,
+                meta_a,
+                prev_topk_indices=prev_topk_a,
+                prev_selected_lengths=prev_len_a,
+                swa_selected_indices=swa_indices_a,
+                swa_selected_lengths=swa_lengths_a,
+                extra_cache=chunk_swa_cache,
+                extra_slots=chunk_swa_slots_a,
+                linear_latent_cache=lin_lat,
+                linear_index_cache=lin_idx,
+            )
+
+            # Join previous layer's MLP_AR(B) and produce (h_b, norm_b).
+            if pending_prev_b is not None:
+                prev_cr_mlp_1, pending_mlp_b, prev_b_fused = pending_prev_b
+                if prev_b_fused:
+                    h_b, norm_b = prev_cr_mlp_1.finish_add_rms_norm(
+                        pending_mlp_b,
+                        attn_a,
+                        fallback_fn=fused_add_rms_norm,
+                    )
+                    attn_a_deps = (h_b, norm_b)
+                else:
+                    res_b_prev, mlp_pending = pending_mlp_b
+                    mlp_out_b_prev = prev_cr_mlp_1.finish(mlp_pending, attn_a)
+                    h_b, norm_b = fused_add_rms_norm(
+                        res_b_prev,
+                        mlp_out_b_prev,
+                        layer.input_layernorm_weight,
+                        layer.eps,
+                    )
+                    attn_a_deps = (mlp_out_b_prev,)
+                pending_prev_b = None
+            else:
+                norm_b = torch.empty_like(h_b)
+                rms_norm(
+                    h_b,
+                    layer.input_layernorm_weight,
+                    norm_b,
+                    layer.eps,
+                    round_before_weight=True,
+                )
+                attn_a_deps = ()
+
+            # 2. Overlap Attn_AR(A) (+ fused post_attention_layernorm) on aux stream with Attn(B).
+            if is_last_no_tail:
+                attn_b_last, _, _ = layer.attention(
+                    norm_b,
+                    meta_b,
+                    prev_topk_indices=prev_topk_b,
+                    prev_selected_lengths=prev_len_b,
+                    swa_selected_indices=swa_indices_b,
+                    swa_selected_lengths=swa_lengths_b,
+                    extra_cache=chunk_swa_cache,
+                    extra_slots=chunk_swa_slots_b,
+                    linear_latent_cache=lin_lat,
+                    linear_index_cache=lin_idx,
+                )
+                if save_cycle0_latents is not None and lin_lat is not None:
+                    gather_current_latents_op(
+                        lin_lat,
+                        indexed.positions,
+                        save_cycle0_latents[spec_idx],
+                        [attn_b_last],
+                    )
+                if ring_cache is not None and chunk_swa_cache is not None:
+                    _commit_swa_ring_op(
+                        chunk_swa_cache,
+                        ring_cache,
+                        indexed.positions,
+                        indexed.query_start_loc,
+                        indexed.state_slots,
+                        self.memory_capacity,
+                        self.loop_swa_window,
+                    )
+                break
+
+            pending_attn_a = layer.cr_attn_0.start_add_rms_norm(
+                attn_a,
+                h_a,
+                layer.post_attention_layernorm_weight,
+                layer.post_eps,
+                round_before_weight=True,
+                dependencies=attn_a_deps,
+                own_source=True,
+                anchors=(norm_b,),
+            )
+            attn_b, cur_topk_b, cur_len_b = layer.attention(
+                norm_b,
+                meta_b,
+                prev_topk_indices=prev_topk_b,
+                prev_selected_lengths=prev_len_b,
+                swa_selected_indices=swa_indices_b,
+                swa_selected_lengths=swa_lengths_b,
+                extra_cache=chunk_swa_cache,
+                extra_slots=chunk_swa_slots_b,
+                linear_latent_cache=lin_lat,
+                linear_index_cache=lin_idx,
+            )
+            if save_cycle0_latents is not None and lin_lat is not None:
+                gather_current_latents_op(
+                    lin_lat,
+                    indexed.positions,
+                    save_cycle0_latents[spec_idx],
+                    [attn_b],
+                )
+            if ring_cache is not None and chunk_swa_cache is not None:
+                _commit_swa_ring_op(
+                    chunk_swa_cache,
+                    ring_cache,
+                    indexed.positions,
+                    indexed.query_start_loc,
+                    indexed.state_slots,
+                    self.memory_capacity,
+                    self.loop_swa_window,
+                )
+
+            if c1_offset is None:
+                topk_a, len_a = cur_topk_a, cur_len_a
+                topk_b, len_b = cur_topk_b, cur_len_b
+                if record_topk:
+                    assert (
+                        topk_a is not None
+                        and len_a is not None
+                        and topk_b is not None
+                        and len_b is not None
+                    )
+                    recorded_a.append((topk_a, len_a))
+                    recorded_b.append((topk_b, len_b))
+
+            # 3. Join Attn_AR(A)+norm, overlap Attn_AR(B)+norm with MLP(A).
+            res_a, norm_mlp_a = layer.cr_attn_0.finish_add_rms_norm(
+                pending_attn_a,
+                attn_b,
+                fallback_fn=fused_add_rms_norm,
+            )
+            pending_attn_b = layer.cr_attn_1.start_add_rms_norm(
+                attn_b,
+                h_b,
+                layer.post_attention_layernorm_weight,
+                layer.post_eps,
+                round_before_weight=True,
+                dependencies=(res_a, norm_mlp_a),
+                own_source=True,
+                anchors=(norm_mlp_a,),
+            )
+            mlp_a = layer.run_mlp_partial(norm_mlp_a, num_valid_tokens=meta_a.num_tokens)
+
+            # 4. Join Attn_AR(B)+norm, overlap MLP_AR(A) (+ next input_layernorm when available) with MLP(B).
+            res_b, norm_mlp_b = layer.cr_attn_1.finish_add_rms_norm(
+                pending_attn_b,
+                mlp_a,
+                fallback_fn=fused_add_rms_norm,
+            )
+            if spec_idx < last_pos:
+                next_layer = layer_specs[spec_idx + 1][0]
+                pending_mlp_a = layer.cr_mlp_0.start_add_rms_norm(
+                    mlp_a,
+                    res_a,
+                    next_layer.input_layernorm_weight,
+                    next_layer.eps,
+                    round_before_weight=True,
+                    dependencies=(res_b, norm_mlp_b),
+                    own_source=True,
+                    anchors=(norm_mlp_b,),
+                )
+                mlp_b = layer.run_mlp_partial(norm_mlp_b, num_valid_tokens=meta_b.num_tokens)
+
+                # 5. Join MLP_AR(A)+next_norm and start MLP_AR(B)+next_norm to overlap with next Attn(A).
+                h_a, next_norm_a = layer.cr_mlp_0.finish_add_rms_norm(
+                    pending_mlp_a,
+                    mlp_b,
+                    fallback_fn=fused_add_rms_norm,
+                )
+                pending_mlp_b = layer.cr_mlp_1.start_add_rms_norm(
+                    mlp_b,
+                    res_b,
+                    next_layer.input_layernorm_weight,
+                    next_layer.eps,
+                    round_before_weight=True,
+                    dependencies=(h_a, next_norm_a),
+                    own_source=True,
+                    anchors=(next_norm_a,),
+                )
+                pending_prev_b = (layer.cr_mlp_1, pending_mlp_b, True)
+            else:
+                pending_mlp_a = layer.cr_mlp_0.start(
+                    mlp_a,
+                    dependencies=(res_b, norm_mlp_b),
+                    own_source=True,
+                    anchors=(norm_mlp_b,),
+                )
+                mlp_b = layer.run_mlp_partial(norm_mlp_b, num_valid_tokens=meta_b.num_tokens)
+
+                # 5. Final layer of segment: join MLP_AR(A) and start MLP_AR(B) without next input_layernorm.
+                mlp_out_a = layer.cr_mlp_0.finish(pending_mlp_a, mlp_b)
+                pending_mlp_b = layer.cr_mlp_1.start(
+                    mlp_b,
+                    dependencies=(mlp_out_a,),
+                    own_source=True,
+                    anchors=(res_a,),
+                )
+                pending_res_a = (res_a, mlp_out_a)
+                pending_prev_b = (layer.cr_mlp_1, (res_b, pending_mlp_b), False)
+
+        if pending_res_a is not None:
+            res_a_prev, mlp_out_a_prev = pending_res_a
+            h_a = res_a_prev + mlp_out_a_prev
+        if pending_prev_b is not None:
+            prev_cr_mlp_1, pending_mlp_b, prev_b_fused = pending_prev_b
+            assert not prev_b_fused
+            res_b_prev, mlp_pending = pending_mlp_b
+            mlp_out_b_prev = prev_cr_mlp_1.finish(mlp_pending, h_a)
+            h_b = res_b_prev + mlp_out_b_prev
+
+        return h_a, h_b, topk_a, len_a, topk_b, len_b, recorded_a, recorded_b
+
+    def _run_pipelined_stack(
+        self,
+        hidden: torch.Tensor,
+        indexed: IndexMetadata,
+        *,
+        dcp_prefill: bool,
+        linear_latent_slab: torch.Tensor | None,
+        linear_index_slab: torch.Tensor | None,
+        linear_index_raw: torch.Tensor | None,
+        recon_end_sp: torch.Tensor | None,
+        cycle0_current_latents: torch.Tensor | None,
+    ) -> tuple[torch.Tensor, torch.Tensor | None]:
+        """Execute all 106 virtual GLM-5.4 layers with 2-microbatch ping-pong overlap."""
+        half = self.half_tokens
+        meta_a, meta_b = _split_index_metadata(indexed, half)
+        h_a = hidden[:half]
+        h_b = hidden[half:]
+
+        # 1. Prelude layers 0 .. loop_start - 1.
+        prelude_specs = [(self.layers[i], i, None) for i in range(0, self.loop_start)]
+        h_a, h_b, topk_a, len_a, topk_b, len_b, _, _ = self._run_pipelined_segment(
+            prelude_specs,
+            h_a,
+            h_b,
+            meta_a,
+            meta_b,
+            indexed=indexed,
+            dcp_prefill=dcp_prefill,
+            linear_latent_slab=linear_latent_slab,
+            linear_index_slab=linear_index_slab,
+            linear_index_raw=linear_index_raw,
+            recon_end_sp=recon_end_sp,
+        )
+
+        # 2. Loop cycle 0 over physical layers loop_start .. loop_end - 1.
+        cycle0_in_a = h_a.clone()
+        cycle0_in_b = h_b.clone()
+        beta0_a = self.loop_gates[0].compute_beta(cycle0_in_a)
+        beta0_b = self.loop_gates[0].compute_beta(cycle0_in_b)
+        cycle0_specs = [(self.layers[i], i, None) for i in range(self.loop_start, self.loop_end)]
+        h_a, h_b, topk_a, len_a, topk_b, len_b, first_cycle_topk_a, first_cycle_topk_b = (
+            self._run_pipelined_segment(
+                cycle0_specs,
+                h_a,
+                h_b,
+                meta_a,
+                meta_b,
+                indexed=indexed,
+                topk_a=topk_a,
+                len_a=len_a,
+                topk_b=topk_b,
+                len_b=len_b,
+                record_topk=True,
+                dcp_prefill=dcp_prefill,
+                linear_latent_slab=linear_latent_slab,
+                linear_index_slab=linear_index_slab,
+                linear_index_raw=linear_index_raw,
+                recon_end_sp=recon_end_sp,
+                save_cycle0_latents=cycle0_current_latents,
+            )
+        )
+        h_a = self.loop_gates[0].apply_residual(cycle0_in_a, h_a, beta0_a)
+        h_b = self.loop_gates[0].apply_residual(cycle0_in_b, h_b, beta0_b)
+
+        # 3. Loop cycle 1 over shared-weight dual-bank loop views.
+        cycle1_in_a = h_a.clone()
+        cycle1_in_b = h_b.clone()
+        beta1_a = self.loop_gates[1].compute_beta(cycle1_in_a)
+        beta1_b = self.loop_gates[1].compute_beta(cycle1_in_b)
+        chunk_swa_cache = None
+        chunk_swa_slots_a = chunk_swa_slots_b = None
+        if self._use_ring_swa_staging:
+            chunk_swa_slots = torch.empty((self.tokens,), dtype=torch.int64, device=hidden.device)
+            chunk_swa_indices = torch.empty(
+                (self.tokens, self.loop_swa_window), dtype=torch.int32, device=hidden.device
+            )
+            chunk_swa_lengths = torch.empty((self.tokens,), dtype=torch.int32, device=hidden.device)
+            _build_chunk_swa_slots_op(
+                indexed.positions,
+                indexed.requests,
+                indexed.query_start_loc,
+                chunk_swa_slots,
+                chunk_swa_indices,
+                chunk_swa_lengths,
+                self.loop_swa_window,
+            )
+            chunk_swa_cache = torch.empty(
+                (self._chunk_swa_blocks, self._extra_page_size, LATENT_RECORD_BYTES),
+                dtype=torch.uint8,
+                device=hidden.device,
+            )
+            chunk_swa_slots_a = chunk_swa_slots[:half]
+            chunk_swa_slots_b = chunk_swa_slots[half:]
+            swa_indices_a = chunk_swa_indices[:half]
+            swa_indices_b = chunk_swa_indices[half:]
+            swa_lengths_a = chunk_swa_lengths[:half]
+            swa_lengths_b = chunk_swa_lengths[half:]
+        else:
+            assert self.swa_slot_builder is not None
+            swa_indices_a, swa_lengths_a = self.swa_slot_builder(
+                meta_a.positions,
+                meta_a.requests,
+                meta_a.swa_block_table,
+            )
+            swa_indices_b, swa_lengths_b = self.swa_slot_builder(
+                meta_b.positions,
+                meta_b.requests,
+                meta_b.swa_block_table,
+            )
+
+        cycle1_specs = [
+            (cycle1_layer, self.loop_start + offset, offset)
+            for offset, cycle1_layer in enumerate(self.cycle1_layers)
+        ]
+        h_a, h_b, _, _, _, _, _, _ = self._run_pipelined_segment(
+            cycle1_specs,
+            h_a,
+            h_b,
+            meta_a,
+            meta_b,
+            indexed=indexed,
+            first_cycle_topk_a=first_cycle_topk_a,
+            first_cycle_topk_b=first_cycle_topk_b,
+            dcp_prefill=dcp_prefill,
+            linear_latent_slab=linear_latent_slab,
+            recon_end_sp=recon_end_sp,
+            restore_cycle0_latents=cycle0_current_latents,
+            chunk_swa_cache=chunk_swa_cache,
+            chunk_swa_slots_a=chunk_swa_slots_a,
+            chunk_swa_slots_b=chunk_swa_slots_b,
+            swa_indices_a=swa_indices_a,
+            swa_lengths_a=swa_lengths_a,
+            swa_indices_b=swa_indices_b,
+            swa_lengths_b=swa_lengths_b,
+        )
+        h_a = self.loop_gates[1].apply_residual(cycle1_in_a, h_a, beta1_a)
+        h_b = self.loop_gates[1].apply_residual(cycle1_in_b, h_b, beta1_b)
+
+        # 4. Coda layers loop_end .. num_hidden_layers - 1 resume cycle 0's IndexShare chain.
+        topk_a, len_a = first_cycle_topk_a[-1]
+        topk_b, len_b = first_cycle_topk_b[-1]
+        coda_specs = [(self.layers[i], i, None) for i in range(self.loop_end, len(self.layers))]
+        h_a, h_b, _, _, _, _, _, _ = self._run_pipelined_segment(
+            coda_specs,
+            h_a,
+            h_b,
+            meta_a,
+            meta_b,
+            indexed=indexed,
+            topk_a=topk_a,
+            len_a=len_a,
+            topk_b=topk_b,
+            len_b=len_b,
+            dcp_prefill=dcp_prefill,
+            linear_latent_slab=linear_latent_slab,
+            linear_index_slab=linear_index_slab,
+            linear_index_raw=linear_index_raw,
+            recon_end_sp=recon_end_sp,
+            skip_last_tail=not self.need_final_norm,
+        )
+
+        if not self.need_final_norm:
+            return hidden, None
+        return torch.cat((h_a, h_b), dim=0), None
 
     def __call__(
         self,
@@ -1521,7 +2167,7 @@ class PreparedGlm54Stack:
         linear_index_slab: torch.Tensor | None = None
         linear_index_raw: torch.Tensor | None = None
         recon_end_sp: torch.Tensor | None = None
-        full_end_sp: torch.Tensor | None = None
+        cycle0_current_latents: torch.Tensor | None = None
         if dcp_prefill:
             assert self.dcp is not None
             total_linear_blocks = self.dcp.max_superpages * self.dcp_size
@@ -1542,16 +2188,14 @@ class PreparedGlm54Stack:
                 .clamp(0, self.dcp.max_superpages)
                 .to(torch.int32)
             )
-            end_pos = torch.where(
-                indexed.positions[:1] >= 0,
-                indexed.positions[:1] + num_valid_tokens.to(torch.int64),
-                0,
-            )
-            full_end_sp = (
-                ((end_pos + self.page_tokens - 1) // self.page_tokens)
-                .clamp(0, self.dcp.max_superpages)
-                .to(torch.int32)
-            )
+            loop_count = getattr(self, "loop_count", self.loop_end - self.loop_start)
+            chunk_tokens = getattr(self, "tokens", int(hidden.shape[0]))
+            if loop_count > 0:
+                cycle0_current_latents = torch.empty(
+                    (loop_count, chunk_tokens, LATENT_RECORD_BYTES),
+                    dtype=torch.uint8,
+                    device=hidden.device,
+                )
 
         def _reconstruct_for_layer(layer_idx: int, dep: torch.Tensor):
             if not dcp_prefill:
@@ -1584,114 +2228,141 @@ class PreparedGlm54Stack:
             return lat, idx
 
         # 1. Prelude layers 0 .. loop_start - 1.
-        topk_indices: torch.Tensor | None = None
-        selected_lengths: torch.Tensor | None = None
-        for index in range(0, self.loop_start):
-            lin_lat, lin_idx = _reconstruct_for_layer(index, hidden)
-            hidden, topk_indices, selected_lengths = self.layers[index](
+        if getattr(self, "pipelined_prefill", False) and getattr(self, "_functional", False):
+            hidden, swa_records = self._run_pipelined_stack(
                 hidden,
                 indexed,
-                prev_topk_indices=topk_indices,
-                prev_selected_lengths=selected_lengths,
-                num_valid_tokens=num_valid_tokens,
-                token_scale=token_scale,
-                linear_latent_cache=lin_lat,
-                linear_index_cache=lin_idx,
-            )
-
-        # 2. Loop cycle 0 over physical layers loop_start .. loop_end - 1.
-        # Clone cycle entry state so fused in-place residual reductions inside the loop
-        # cannot overwrite the damping gate's cycle-input anchor.
-        cycle0_in = hidden.clone()
-        beta0 = self.loop_gates[0].compute_beta(cycle0_in)
-        first_cycle_topk: list[tuple[torch.Tensor, torch.Tensor]] = []
-        for index in range(self.loop_start, self.loop_end):
-            lin_lat, lin_idx = _reconstruct_for_layer(index, hidden)
-            hidden, topk_indices, selected_lengths = self.layers[index](
-                hidden,
-                indexed,
-                prev_topk_indices=topk_indices,
-                prev_selected_lengths=selected_lengths,
-                num_valid_tokens=num_valid_tokens,
-                token_scale=token_scale,
-                linear_latent_cache=lin_lat,
-                linear_index_cache=lin_idx,
-            )
-            assert topk_indices is not None and selected_lengths is not None
-            first_cycle_topk.append((topk_indices, selected_lengths))
-        hidden = self.loop_gates[0].apply_residual(cycle0_in, hidden, beta0)
-
-        # 3. Loop cycle 1 over shared-weight dual-bank loop views.
-        cycle1_in = hidden.clone()
-        beta1 = self.loop_gates[1].compute_beta(cycle1_in)
-        swa_records: torch.Tensor | None = None
-        if self._use_ring_swa_staging:
-            hidden, swa_records = self._run_cycle1_ring_staged(
-                hidden,
-                indexed,
-                first_cycle_topk,
-                num_valid_tokens=num_valid_tokens,
-                token_scale=token_scale,
+                dcp_prefill=dcp_prefill,
                 linear_latent_slab=linear_latent_slab,
-                recon_end_sp=full_end_sp,
+                linear_index_slab=linear_index_slab,
+                linear_index_raw=linear_index_raw,
+                recon_end_sp=recon_end_sp,
+                cycle0_current_latents=cycle0_current_latents,
             )
         else:
-            if dcp_decode:
-                assert self.dcp is not None
-                swa_indices, swa_lengths = build_dcp_swa_indices(
-                    indexed.positions,
-                    indexed.requests,
-                    indexed.state_slots,
-                    dcp_rank=self.dcp.rank_tensor,
-                    dcp_size=self.dcp_size,
-                    window_size=self.loop_swa_window,
-                    ring_capacity=int(self.state.layers[self.loop_start].loop.ring_capacity),
-                )
-            else:
-                swa_indices, swa_lengths = self.swa_slot_builder(
-                    indexed.positions,
-                    indexed.requests,
-                    indexed.swa_block_table,
-                )
-            for offset, cycle1_layer in enumerate(self.cycle1_layers):
-                prev_topk, prev_len = first_cycle_topk[offset]
-                lin_lat = None
-                if dcp_prefill:
-                    assert self.dcp is not None and linear_latent_slab is not None and full_end_sp is not None
-                    lin_lat = self.dcp.kv_reconstruct.reconstruct_latent(
-                        self.state.layers[self.loop_start + offset].cache,
-                        indexed.block_table,
-                        full_end_sp,
-                        linear_latent_slab,
-                        dependencies=(hidden,),
-                    )
-                hidden, _, _ = cycle1_layer(
+            topk_indices: torch.Tensor | None = None
+            selected_lengths: torch.Tensor | None = None
+            for index in range(0, self.loop_start):
+                lin_lat, lin_idx = _reconstruct_for_layer(index, hidden)
+                hidden, topk_indices, selected_lengths = self.layers[index](
                     hidden,
                     indexed,
-                    prev_topk_indices=prev_topk,
-                    prev_selected_lengths=prev_len,
-                    swa_selected_indices=swa_indices,
-                    swa_selected_lengths=swa_lengths,
+                    prev_topk_indices=topk_indices,
+                    prev_selected_lengths=selected_lengths,
                     num_valid_tokens=num_valid_tokens,
                     token_scale=token_scale,
                     linear_latent_cache=lin_lat,
+                    linear_index_cache=lin_idx,
                 )
-        hidden = self.loop_gates[1].apply_residual(cycle1_in, hidden, beta1)
 
-        # 4. Coda layers loop_end .. num_hidden_layers - 1 resume cycle 0's IndexShare chain.
-        topk_indices, selected_lengths = first_cycle_topk[-1]
-        for index in range(self.loop_end, len(self.layers)):
-            lin_lat, lin_idx = _reconstruct_for_layer(index, hidden)
-            hidden, topk_indices, selected_lengths = self.layers[index](
-                hidden,
-                indexed,
-                prev_topk_indices=topk_indices,
-                prev_selected_lengths=selected_lengths,
-                num_valid_tokens=num_valid_tokens,
-                token_scale=token_scale,
-                linear_latent_cache=lin_lat,
-                linear_index_cache=lin_idx,
-            )
+            # 2. Loop cycle 0 over physical layers loop_start .. loop_end - 1.
+            # Clone cycle entry state so fused in-place residual reductions inside the loop
+            # cannot overwrite the damping gate's cycle-input anchor.
+            cycle0_in = hidden.clone()
+            beta0 = self.loop_gates[0].compute_beta(cycle0_in)
+            first_cycle_topk: list[tuple[torch.Tensor, torch.Tensor]] = []
+            for index in range(self.loop_start, self.loop_end):
+                lin_lat, lin_idx = _reconstruct_for_layer(index, hidden)
+                hidden, topk_indices, selected_lengths = self.layers[index](
+                    hidden,
+                    indexed,
+                    prev_topk_indices=topk_indices,
+                    prev_selected_lengths=selected_lengths,
+                    num_valid_tokens=num_valid_tokens,
+                    token_scale=token_scale,
+                    linear_latent_cache=lin_lat,
+                    linear_index_cache=lin_idx,
+                )
+                if cycle0_current_latents is not None and lin_lat is not None:
+                    gather_current_latents_op(
+                        lin_lat,
+                        indexed.positions,
+                        cycle0_current_latents[index - self.loop_start],
+                        [hidden],
+                    )
+                assert topk_indices is not None and selected_lengths is not None
+                first_cycle_topk.append((topk_indices, selected_lengths))
+            hidden = self.loop_gates[0].apply_residual(cycle0_in, hidden, beta0)
+
+            # 3. Loop cycle 1 over shared-weight dual-bank loop views.
+            cycle1_in = hidden.clone()
+            beta1 = self.loop_gates[1].compute_beta(cycle1_in)
+            swa_records: torch.Tensor | None = None
+            if self._use_ring_swa_staging:
+                hidden, swa_records = self._run_cycle1_ring_staged(
+                    hidden,
+                    indexed,
+                    first_cycle_topk,
+                    num_valid_tokens=num_valid_tokens,
+                    token_scale=token_scale,
+                    linear_latent_slab=linear_latent_slab,
+                    recon_end_sp=recon_end_sp,
+                    cycle0_current_latents=cycle0_current_latents,
+                )
+            else:
+                if dcp_decode:
+                    assert self.dcp is not None
+                    swa_indices, swa_lengths = build_dcp_swa_indices(
+                        indexed.positions,
+                        indexed.requests,
+                        indexed.state_slots,
+                        dcp_rank=self.dcp.rank_tensor,
+                        dcp_size=self.dcp_size,
+                        window_size=self.loop_swa_window,
+                        ring_capacity=int(self.state.layers[self.loop_start].loop.ring_capacity),
+                    )
+                else:
+                    swa_indices, swa_lengths = self.swa_slot_builder(
+                        indexed.positions,
+                        indexed.requests,
+                        indexed.swa_block_table,
+                    )
+                for offset, cycle1_layer in enumerate(self.cycle1_layers):
+                    prev_topk, prev_len = first_cycle_topk[offset]
+                    lin_lat = None
+                    if dcp_prefill:
+                        assert self.dcp is not None and linear_latent_slab is not None and recon_end_sp is not None
+                        lin_lat = self.dcp.kv_reconstruct.reconstruct_latent(
+                            self.state.layers[self.loop_start + offset].cache,
+                            indexed.block_table,
+                            recon_end_sp,
+                            linear_latent_slab,
+                            dependencies=(hidden,),
+                        )
+                        if cycle0_current_latents is not None:
+                            scatter_current_latents_op(
+                                cycle0_current_latents[offset],
+                                indexed.positions,
+                                lin_lat,
+                                [],
+                            )
+                    hidden, _, _ = cycle1_layer(
+                        hidden,
+                        indexed,
+                        prev_topk_indices=prev_topk,
+                        prev_selected_lengths=prev_len,
+                        swa_selected_indices=swa_indices,
+                        swa_selected_lengths=swa_lengths,
+                        num_valid_tokens=num_valid_tokens,
+                        token_scale=token_scale,
+                        linear_latent_cache=lin_lat,
+                    )
+            hidden = self.loop_gates[1].apply_residual(cycle1_in, hidden, beta1)
+
+            # 4. Coda layers loop_end .. num_hidden_layers - 1 resume cycle 0's IndexShare chain.
+            topk_indices, selected_lengths = first_cycle_topk[-1]
+            for index in range(self.loop_end, len(self.layers)):
+                lin_lat, lin_idx = _reconstruct_for_layer(index, hidden)
+                hidden, topk_indices, selected_lengths = self.layers[index](
+                    hidden,
+                    indexed,
+                    prev_topk_indices=topk_indices,
+                    prev_selected_lengths=selected_lengths,
+                    num_valid_tokens=num_valid_tokens,
+                    token_scale=token_scale,
+                    linear_latent_cache=lin_lat,
+                    linear_index_cache=lin_idx,
+                )
 
         if not self.need_final_norm:
             return None, None, None, swa_records

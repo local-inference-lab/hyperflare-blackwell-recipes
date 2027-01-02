@@ -648,17 +648,68 @@ class Glm54WeightLoader(DirectWeightLoader):
             "q_a_layernorm.weight": self.load_tensor(f"{prefix}.q_a_layernorm.weight"),
             "kv_a_layernorm.weight": self.load_tensor(f"{prefix}.kv_a_layernorm.weight"),
         }
-        # Absorbed kv_b_proj stays BF16 as [local_heads, qk_nope_head_dim + v_head_dim, kv_lora_rank].
-        if self.linear_format(f"{prefix}.kv_b_proj") != "bfloat16":
-            raise ValueError(f"{prefix}.kv_b_proj: GLM-5.4 MLA absorption requires BF16 weights")
-        kv_b = self.load_tensor(f"{prefix}.kv_b_proj.weight", extent=slice(*kv_rows))
-        expected_kv_shape = (local_heads * kv_head_width, text.kv_lora_rank)
-        if kv_b.shape != expected_kv_shape or kv_b.dtype != torch.bfloat16:
-            raise ValueError(
-                f"{prefix}.kv_b_proj.weight: expected BF16 {expected_kv_shape}, "
-                f"got {tuple(kv_b.shape)} {kv_b.dtype}"
-            )
-        result["kv_b_proj"] = kv_b.view(local_heads, kv_head_width, text.kv_lora_rank)
+        # Keep native MXFP8 kv_b_proj on SM103 (where BatchedQuantizedProjection
+        # expands once to BF16) or when b12x.gemm.can_implement_bmm supports both
+        # absorbed shapes across decode and prefill slice widths; otherwise require
+        # BF16 [local_heads, qk_nope_head_dim + v_head_dim, kv_lora_rank].
+        kv_b_prefix = f"{prefix}.kv_b_proj"
+        kv_b_kept_mxfp8 = False
+        if self.linear_format(kv_b_prefix) == "mxfp8":
+            from b12x import gemm as _b12x_gemm
+            from hyperflare_recipes.components import sm103
+            from hyperflare_recipes.components.linear import _BMM_ROWS
+
+            can_impl = getattr(_b12x_gemm, "can_implement_bmm", None)
+            bmm_spec = {
+                "a_dtype": "bfloat16",
+                "b_dtype": "float8_e4m3fn",
+                "sf_dtype": "float8_e8m0fnu",
+                "c_dtype": "bfloat16",
+                "sf_vec_size": 32,
+                "device": self.device,
+            }
+            if sm103.is_sm103(self.device) or (
+                callable(can_impl)
+                and all(
+                    can_impl(
+                        batch=local_heads,
+                        max_m=probe_m,
+                        k=text.qk_nope_head_dim,
+                        n=text.kv_lora_rank,
+                        b_major="n",
+                        sf_axis="n",
+                        **bmm_spec,
+                    )
+                    and can_impl(
+                        batch=local_heads,
+                        max_m=probe_m,
+                        k=text.kv_lora_rank,
+                        n=text.v_head_dim,
+                        b_major="k",
+                        sf_axis="k",
+                        **bmm_spec,
+                    )
+                    for probe_m in (1, _BMM_ROWS)
+                )
+            ):
+                result["kv_b_proj"] = self.load_linear_group(
+                    (kv_b_prefix,),
+                    row_ranges=(kv_rows,),
+                )
+                kv_b_kept_mxfp8 = True
+        if not kv_b_kept_mxfp8:
+            if self.linear_format(kv_b_prefix) != "bfloat16":
+                raise ValueError(
+                    f"{kv_b_prefix}: GLM-5.4 MLA absorption requires BF16 or supported MXFP8 weights"
+                )
+            kv_b = self.load_tensor(f"{kv_b_prefix}.weight", extent=slice(*kv_rows))
+            expected_kv_shape = (local_heads * kv_head_width, text.kv_lora_rank)
+            if kv_b.shape != expected_kv_shape or kv_b.dtype != torch.bfloat16:
+                raise ValueError(
+                    f"{kv_b_prefix}.weight: expected BF16 {expected_kv_shape}, "
+                    f"got {tuple(kv_b.shape)} {kv_b.dtype}"
+                )
+            result["kv_b_proj"] = kv_b.view(local_heads, kv_head_width, text.kv_lora_rank)
 
         if is_full_indexer_layer(self.config, layer):
             for key, expected_shape in (

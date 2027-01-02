@@ -740,6 +740,7 @@ def prepare_rank(
                         hidden_size=hidden_size,
                         ipc=ipc,
                         async_transfer_enabled=config.tiered_moe_offload.enabled,
+                        use_memop_sync=True,
                     )
                     if config.prefill_chunk_size >= DMA_PREFILL_TOKENS
                     else None

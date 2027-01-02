@@ -102,6 +102,155 @@ def _fake_attend_dual_and_expand(query, cache, selected, lengths, selected_lengt
     pass
 
 
+@torch.library.custom_op("flare::sparse_mla_expand_mxfp8", mutates_args=("expanded", "scratch"))
+def _attend_and_expand_mxfp8(
+    query: torch.Tensor,
+    cache: torch.Tensor,
+    selected: torch.Tensor,
+    lengths: torch.Tensor,
+    selected_lengths: torch.Tensor,
+    sink: torch.Tensor | None,
+    b_values: torch.Tensor,
+    b_scales: torch.Tensor,
+    expanded: torch.Tensor,
+    scratch: torch.Tensor,
+    handle: int,
+    bmm_handles: list[int],
+    slice_starts: list[int],
+    slice_ends: list[int],
+) -> None:
+    from b12x import gemm
+
+    binding = sparse_mla.bind(
+        plan_from_handle(handle),
+        scratch=scratch,
+        q=query,
+        kv_cache=cache,
+        selected_indices=selected,
+        cache_lengths=lengths,
+        selected_lengths=selected_lengths,
+        attention_sink=sink,
+    )
+    result = sparse_mla.run(binding)
+    attended = result[0] if isinstance(result, tuple) else result
+    lhs = attended.transpose(0, 1)
+    out_t = expanded.transpose(0, 1)
+    rhs = (b_values, b_scales)
+    for start, end, bmm_handle in zip(slice_starts, slice_ends, bmm_handles, strict=True):
+        gemm.bmm(
+            lhs[:, start:end],
+            rhs,
+            out_t[:, start:end],
+            plan=plan_from_handle(bmm_handle),
+            a_dtype="bfloat16",
+            b_dtype="float8_e4m3fn",
+            sf_dtype="float8_e8m0fnu",
+            c_dtype="bfloat16",
+            sf_vec_size=32,
+            b_major="k",
+            sf_axis="k",
+        )
+
+
+@_attend_and_expand_mxfp8.register_fake
+def _fake_attend_and_expand_mxfp8(
+    query,
+    cache,
+    selected,
+    lengths,
+    selected_lengths,
+    sink,
+    b_values,
+    b_scales,
+    expanded,
+    scratch,
+    handle,
+    bmm_handles,
+    slice_starts,
+    slice_ends,
+):
+    pass
+
+
+@torch.library.custom_op("flare::sparse_mla_dual_expand_mxfp8", mutates_args=("expanded", "scratch"))
+def _attend_dual_and_expand_mxfp8(
+    query: torch.Tensor,
+    cache: torch.Tensor,
+    selected: torch.Tensor,
+    lengths: torch.Tensor,
+    selected_lengths: torch.Tensor,
+    extra_cache: torch.Tensor,
+    extra_selected: torch.Tensor,
+    extra_selected_lengths: torch.Tensor,
+    sink: torch.Tensor | None,
+    b_values: torch.Tensor,
+    b_scales: torch.Tensor,
+    expanded: torch.Tensor,
+    scratch: torch.Tensor,
+    handle: int,
+    bmm_handles: list[int],
+    slice_starts: list[int],
+    slice_ends: list[int],
+) -> None:
+    from b12x import gemm
+
+    binding = sparse_mla.bind(
+        plan_from_handle(handle),
+        scratch=scratch,
+        q=query,
+        kv_cache=cache,
+        selected_indices=selected,
+        cache_lengths=lengths,
+        selected_lengths=selected_lengths,
+        extra_kv_cache=extra_cache,
+        extra_selected_indices=extra_selected,
+        extra_selected_lengths=extra_selected_lengths,
+        attention_sink=sink,
+    )
+    result = sparse_mla.run(binding)
+    attended = result[0] if isinstance(result, tuple) else result
+    lhs = attended.transpose(0, 1)
+    out_t = expanded.transpose(0, 1)
+    rhs = (b_values, b_scales)
+    for start, end, bmm_handle in zip(slice_starts, slice_ends, bmm_handles, strict=True):
+        gemm.bmm(
+            lhs[:, start:end],
+            rhs,
+            out_t[:, start:end],
+            plan=plan_from_handle(bmm_handle),
+            a_dtype="bfloat16",
+            b_dtype="float8_e4m3fn",
+            sf_dtype="float8_e8m0fnu",
+            c_dtype="bfloat16",
+            sf_vec_size=32,
+            b_major="k",
+            sf_axis="k",
+        )
+
+
+@_attend_dual_and_expand_mxfp8.register_fake
+def _fake_attend_dual_and_expand_mxfp8(
+    query,
+    cache,
+    selected,
+    lengths,
+    selected_lengths,
+    extra_cache,
+    extra_selected,
+    extra_selected_lengths,
+    sink,
+    b_values,
+    b_scales,
+    expanded,
+    scratch,
+    handle,
+    bmm_handles,
+    slice_starts,
+    slice_ends,
+):
+    pass
+
+
 @torch.library.custom_op("flare::sparse_mla_in_scratch", mutates_args=("scratch",))
 def _attend_in_scratch(query: torch.Tensor, cache: torch.Tensor, selected: torch.Tensor,
                        lengths: torch.Tensor, selected_lengths: torch.Tensor, sink: torch.Tensor | None,
@@ -392,6 +541,8 @@ class PreparedSparseMLA:
     def attend_and_expand(self, query, selected, cache_lengths, selected_lengths, expand_weight, *,
                           cache=None, extra_cache=None, extra_selected=None, extra_selected_lengths=None):
         """Attend and immediately project V heads from scratch without zeroing or copying the latent output."""
+        from hyperflare_recipes.components.linear import BatchedQuantizedProjection
+
         if self.output is not None or self.return_lse:
             raise RuntimeError("attend_and_expand requires functional sparse MLA without LSE")
         if not self.has_extra_cache and (
@@ -401,9 +552,42 @@ class PreparedSparseMLA:
                 "extra_cache, extra_selected, and extra_selected_lengths require caps.has_extra_cache=True"
             )
         rows, heads, _ = self.output_layout[0]
-        expanded = torch.empty((rows, heads, expand_weight.shape[2]), dtype=self.output_layout[2], device=query.device)
         scratch, = (torch.empty(shape, dtype=dtype, device=query.device) for shape, dtype in self.scratch_layout)
         resolved_cache = self.inputs["kv_cache"] if cache is None else cache
+        if isinstance(expand_weight, BatchedQuantizedProjection):
+            if expand_weight.expanded is not None:
+                expand_tensor = expand_weight.expanded
+            else:
+                b_values, b_scales = expand_weight.weight
+                if b_scales.dtype == torch.float8_e8m0fnu:
+                    b_scales = b_scales.view(torch.uint8)
+                v_dim = int(b_values.shape[1])
+                expanded = torch.empty((rows, heads, v_dim), dtype=self.output_layout[2], device=query.device)
+                bmm_handles = [int(p.handle) for p in expand_weight.plans]
+                slice_starts = [int(s) for s, _ in expand_weight.slices]
+                slice_ends = [int(e) for _, e in expand_weight.slices]
+                if self.has_extra_cache:
+                    if extra_selected is None or extra_selected_lengths is None:
+                        raise ValueError(
+                            "dual-bank attend_and_expand requires extra_selected and extra_selected_lengths"
+                        )
+                    resolved_extra_cache = self.inputs["extra_kv_cache"] if extra_cache is None else extra_cache
+                    _attend_dual_and_expand_mxfp8(
+                        query, resolved_cache, selected, cache_lengths, selected_lengths,
+                        resolved_extra_cache, extra_selected, extra_selected_lengths,
+                        self.inputs["attention_sink"], b_values, b_scales, expanded, scratch,
+                        self.plan.handle, bmm_handles, slice_starts, slice_ends,
+                    )
+                    return expanded
+                _attend_and_expand_mxfp8(
+                    query, resolved_cache, selected, cache_lengths, selected_lengths,
+                    self.inputs["attention_sink"], b_values, b_scales, expanded, scratch,
+                    self.plan.handle, bmm_handles, slice_starts, slice_ends,
+                )
+                return expanded
+        else:
+            expand_tensor = expand_weight
+        expanded = torch.empty((rows, heads, expand_tensor.shape[2]), dtype=self.output_layout[2], device=query.device)
         if self.has_extra_cache:
             if extra_selected is None or extra_selected_lengths is None:
                 raise ValueError(
@@ -412,11 +596,11 @@ class PreparedSparseMLA:
             resolved_extra_cache = self.inputs["extra_kv_cache"] if extra_cache is None else extra_cache
             _attend_dual_and_expand(query, resolved_cache, selected, cache_lengths, selected_lengths,
                                     resolved_extra_cache, extra_selected, extra_selected_lengths,
-                                    self.inputs["attention_sink"], expand_weight, expanded, scratch,
+                                    self.inputs["attention_sink"], expand_tensor, expanded, scratch,
                                     self.plan.handle)
             return expanded
         _attend_and_expand(query, resolved_cache, selected, cache_lengths, selected_lengths,
-                           self.inputs["attention_sink"], expand_weight, expanded, scratch,
+                           self.inputs["attention_sink"], expand_tensor, expanded, scratch,
                            self.plan.handle)
         return expanded
 

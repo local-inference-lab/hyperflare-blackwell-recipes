@@ -584,6 +584,148 @@ _REPACK_MAX_CTAS = 4096
 _INDEX_DATA_WORDS = _INDEX_DATA_BYTES // 4  # 32 int32 words per 128B key
 _INDEX_PAGE_DATA_WORDS = _INDEX_PAGE_DATA_BYTES // 4  # 2,048 int32 words
 _INDEX_PAGE_WORDS = _INDEX_PAGE_BYTES // 4  # 2,112 int32 words
+_LATENT_RECORD_U64 = LATENT_RECORD_BYTES // 8  # 82 int64 words per 656B latent record
+_LATENT_BLOCK_U64 = 128
+
+
+@triton.jit(
+    do_not_specialize=("total_linear_slots",),
+    do_not_specialize_on_alignment=["linear_u64_ptr", "positions_ptr", "buf_u64_ptr"],
+)
+def _gather_current_latents_kernel(
+    linear_u64_ptr,
+    positions_ptr,
+    buf_u64_ptr,
+    total_linear_slots,
+    RECORD_U64: tl.constexpr,
+    BLOCK_U64: tl.constexpr,
+):
+    """Copy current-chunk latent records from linear slab[positions[t]] into contiguous buf[t]."""
+    t = tl.program_id(0).to(tl.int64)
+    pos = tl.load(positions_ptr + t).to(tl.int64)
+    if pos < 0 or pos >= total_linear_slots:
+        return
+    offs = tl.arange(0, BLOCK_U64)
+    mask = offs < RECORD_U64
+    vals = tl.load(linear_u64_ptr + pos * RECORD_U64 + offs, mask=mask, other=0)
+    tl.store(
+        buf_u64_ptr + t * RECORD_U64 + offs,
+        vals,
+        mask=mask,
+        eviction_policy="evict_first",
+    )
+
+
+@triton.jit(
+    do_not_specialize=("total_linear_slots",),
+    do_not_specialize_on_alignment=["buf_u64_ptr", "positions_ptr", "linear_u64_ptr"],
+)
+def _scatter_current_latents_kernel(
+    buf_u64_ptr,
+    positions_ptr,
+    linear_u64_ptr,
+    total_linear_slots,
+    RECORD_U64: tl.constexpr,
+    BLOCK_U64: tl.constexpr,
+):
+    """Copy cached current-chunk latent records from buf[t] into linear slab[positions[t]]."""
+    t = tl.program_id(0).to(tl.int64)
+    pos = tl.load(positions_ptr + t).to(tl.int64)
+    if pos < 0 or pos >= total_linear_slots:
+        return
+    offs = tl.arange(0, BLOCK_U64)
+    mask = offs < RECORD_U64
+    vals = tl.load(
+        buf_u64_ptr + t * RECORD_U64 + offs,
+        mask=mask,
+        other=0,
+        eviction_policy="evict_first",
+    )
+    tl.store(linear_u64_ptr + pos * RECORD_U64 + offs, vals, mask=mask)
+
+
+@torch.library.custom_op(
+    "flare::glm54_gather_current_latents",
+    mutates_args=("dst_buf",),
+)
+def gather_current_latents_op(
+    linear_latent_slab: torch.Tensor,
+    positions: torch.Tensor,
+    dst_buf: torch.Tensor,
+    dependencies: list[torch.Tensor],
+) -> None:
+    del dependencies
+    tokens = int(positions.shape[0])
+    if tokens <= 0:
+        return
+    total_linear_slots = int(linear_latent_slab.numel()) // LATENT_RECORD_BYTES
+    if not linear_latent_slab.is_cuda:
+        flat_lin = linear_latent_slab.view(-1, LATENT_RECORD_BYTES)
+        flat_dst = dst_buf.view(-1, LATENT_RECORD_BYTES)
+        valid = (positions >= 0) & (positions < total_linear_slots)
+        idx = torch.nonzero(valid, as_tuple=False).flatten()
+        if idx.numel() > 0:
+            flat_dst[idx] = flat_lin[positions[idx]]
+        return
+    with torch.cuda.device(linear_latent_slab.device):
+        _gather_current_latents_kernel[(tokens,)](
+            linear_latent_slab.view(torch.int64),
+            positions,
+            dst_buf.view(torch.int64),
+            total_linear_slots,
+            RECORD_U64=_LATENT_RECORD_U64,
+            BLOCK_U64=_LATENT_BLOCK_U64,
+            num_warps=4,
+        )
+
+
+@gather_current_latents_op.register_fake
+def _gather_current_latents_fake(
+    linear_latent_slab, positions, dst_buf, dependencies
+) -> None:
+    return None
+
+
+@torch.library.custom_op(
+    "flare::glm54_scatter_current_latents",
+    mutates_args=("linear_latent_slab",),
+)
+def scatter_current_latents_op(
+    src_buf: torch.Tensor,
+    positions: torch.Tensor,
+    linear_latent_slab: torch.Tensor,
+    dependencies: list[torch.Tensor],
+) -> None:
+    del dependencies
+    tokens = int(positions.shape[0])
+    if tokens <= 0:
+        return
+    total_linear_slots = int(linear_latent_slab.numel()) // LATENT_RECORD_BYTES
+    if not linear_latent_slab.is_cuda:
+        flat_lin = linear_latent_slab.view(-1, LATENT_RECORD_BYTES)
+        flat_src = src_buf.view(-1, LATENT_RECORD_BYTES)
+        valid = (positions >= 0) & (positions < total_linear_slots)
+        idx = torch.nonzero(valid, as_tuple=False).flatten()
+        if idx.numel() > 0:
+            flat_lin[positions[idx]] = flat_src[idx]
+        return
+    with torch.cuda.device(linear_latent_slab.device):
+        _scatter_current_latents_kernel[(tokens,)](
+            src_buf.view(torch.int64),
+            positions,
+            linear_latent_slab.view(torch.int64),
+            total_linear_slots,
+            RECORD_U64=_LATENT_RECORD_U64,
+            BLOCK_U64=_LATENT_BLOCK_U64,
+            num_warps=4,
+        )
+
+
+@scatter_current_latents_op.register_fake
+def _scatter_current_latents_fake(
+    src_buf, positions, linear_latent_slab, dependencies
+) -> None:
+    return None
 
 
 @triton.jit(
@@ -1118,6 +1260,28 @@ def warmup_dcp_kernels(
                 num_warps=4,
             )
         )
+        lin_u64 = torch.zeros((1, _LATENT_RECORD_U64), dtype=torch.int64, device=device)
+        buf_u64 = torch.zeros((1, _LATENT_RECORD_U64), dtype=torch.int64, device=device)
+        _init_triton_handles(
+            warmup_triton(
+                _gather_current_latents_kernel,
+                (lin_u64, pos, buf_u64, 1),
+                (1,),
+                RECORD_U64=_LATENT_RECORD_U64,
+                BLOCK_U64=_LATENT_BLOCK_U64,
+                num_warps=4,
+            )
+        )
+        _init_triton_handles(
+            warmup_triton(
+                _scatter_current_latents_kernel,
+                (buf_u64, pos, lin_u64, 1),
+                (1,),
+                RECORD_U64=_LATENT_RECORD_U64,
+                BLOCK_U64=_LATENT_BLOCK_U64,
+                num_warps=4,
+            )
+        )
 
 
 @dataclass(frozen=True)
@@ -1278,6 +1442,8 @@ __all__ = [
     "dcp_filter_global_topk_op",
     "dcp_page_tokens",
     "dcp_topology_error",
+    "gather_current_latents_op",
+    "scatter_current_latents_op",
     "validate_dcp_topology",
     "warmup_dcp_kernels",
 ]

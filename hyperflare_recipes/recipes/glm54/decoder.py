@@ -9,19 +9,25 @@ from __future__ import annotations
 from dataclasses import dataclass
 
 import torch
+import triton
+import triton.language as tl
 from b12x.gemm.blockscaled import NVFP4LinearWeight
+from b12x.preparation import Plan
 from flashinfer.triton.norm import rms_norm
 
 from hyperflare_recipes.components.collectives import (
+    ConcurrentAllReduce,
     PreparedAllReduce,
     PreparedAllReduceAdd,
     PreparedAllReduceRMSNorm,
+    _collective_reserve_sms,
 )
 from hyperflare_recipes.components.mlp import MLPScratch, PreparedMLP
 from hyperflare_recipes.components.steering import LayerSteeringV2, project_subspace_steering
 from hyperflare_recipes.components.swa_slot_builder import PreparedSwaSlotBuilder
 from hyperflare_recipes.components.weights import MLPWeights
 from ignition.preparation.tensor_metadata import record_numeric_tensor
+from ignition.preparation.triton import warmup_triton
 
 from .contract import LOOP_SWA_WINDOW, PAGE_RECORDS
 from .indexer import IndexMetadata
@@ -31,6 +37,218 @@ from .state import MLAState
 from .weights import LayerWeights, MoEWeights
 
 DEFAULT_DENSE_INTERMEDIATE_SIZE = 12288
+_ADD_RMS_NORM_WARPS = 16
+
+
+@triton.jit(do_not_specialize=("n",))
+def _fused_add_rms_norm_kernel(
+    residual_ptr,
+    delta_ptr,
+    weight_ptr,
+    res_out_ptr,
+    norm_out_ptr,
+    n,
+    eps,
+    BLOCK_SIZE: tl.constexpr,
+    ROUND_BEFORE_WEIGHT: tl.constexpr,
+):
+    """Single-pass residual add + RMSNorm matching BF16 round_before_weight=True."""
+    row = tl.program_id(0).to(tl.int64)
+    offs = tl.arange(0, BLOCK_SIZE)
+    mask = offs < n
+    base = row * n + offs
+    r = tl.load(residual_ptr + base, mask=mask, other=0.0)
+    d = tl.load(delta_ptr + base, mask=mask, other=0.0)
+    res = (r.to(tl.float32) + d.to(tl.float32)).to(res_out_ptr.dtype.element_ty)
+    tl.store(res_out_ptr + base, res, mask=mask)
+    res_f32 = res.to(tl.float32)
+    rms = tl.rsqrt(tl.sum(res_f32 * res_f32) / n + eps)
+    w = tl.load(weight_ptr + offs, mask=mask, other=0.0).to(tl.float32)
+    normed = res_f32 * rms
+    if ROUND_BEFORE_WEIGHT:
+        normed = normed.to(res_out_ptr.dtype.element_ty).to(tl.float32)
+    tl.store(norm_out_ptr + base, (normed * w).to(norm_out_ptr.dtype.element_ty), mask=mask)
+
+
+@torch.library.custom_op(
+    "flare::glm54_add_rms_norm",
+    mutates_args=("res_out", "norm_out"),
+)
+def _glm54_add_rms_norm_op(
+    residual: torch.Tensor,
+    delta: torch.Tensor,
+    weight: torch.Tensor,
+    res_out: torch.Tensor,
+    norm_out: torch.Tensor,
+    eps: float,
+) -> None:
+    if (
+        residual.ndim != 2
+        or delta.shape != residual.shape
+        or res_out.shape != residual.shape
+        or norm_out.shape != residual.shape
+    ):
+        raise ValueError(
+            "glm54_add_rms_norm requires matching 2D tensors, got "
+            f"residual={tuple(residual.shape)}, delta={tuple(delta.shape)}, "
+            f"res_out={tuple(res_out.shape)}, norm_out={tuple(norm_out.shape)}"
+        )
+    rows, n = int(residual.shape[0]), int(residual.shape[1])
+    if weight.ndim != 1 or int(weight.numel()) != n:
+        raise ValueError(
+            f"glm54_add_rms_norm requires a 1D weight of length {n}, got {tuple(weight.shape)}"
+        )
+    tensors = (residual, delta, weight, res_out, norm_out)
+    if any(t.device != residual.device for t in tensors[1:]):
+        raise ValueError(
+            f"glm54_add_rms_norm requires all tensors on the same device ({residual.device})"
+        )
+    if any(t.dtype != torch.bfloat16 for t in tensors):
+        raise ValueError(
+            "glm54_add_rms_norm requires bfloat16 tensors, got "
+            f"residual={residual.dtype}, delta={delta.dtype}, weight={weight.dtype}, "
+            f"res_out={res_out.dtype}, norm_out={norm_out.dtype}"
+        )
+    if any(not t.is_contiguous() for t in tensors):
+        raise ValueError("glm54_add_rms_norm requires contiguous tensors")
+    if rows == 0:
+        return
+    if not residual.is_cuda:
+        res = (residual.float() + delta.float()).to(res_out.dtype)
+        res_out.copy_(res)
+        res_f32 = res.float()
+        rms = torch.rsqrt((res_f32 * res_f32).mean(dim=-1, keepdim=True) + float(eps))
+        normed = (res_f32 * rms).to(res_out.dtype).float()
+        norm_out.copy_((normed * weight.float()).to(norm_out.dtype))
+        return
+    block = int(triton.next_power_of_2(n))
+    with torch.cuda.device(residual.device):
+        _fused_add_rms_norm_kernel[(rows,)](
+            residual,
+            delta,
+            weight,
+            res_out,
+            norm_out,
+            n,
+            eps,
+            BLOCK_SIZE=block,
+            ROUND_BEFORE_WEIGHT=True,
+            num_warps=_ADD_RMS_NORM_WARPS,
+        )
+
+
+@_glm54_add_rms_norm_op.register_fake
+def _glm54_add_rms_norm_fake(
+    residual: torch.Tensor,
+    delta: torch.Tensor,
+    weight: torch.Tensor,
+    res_out: torch.Tensor,
+    norm_out: torch.Tensor,
+    eps: float,
+) -> None:
+    pass
+
+
+def fused_add_rms_norm(
+    residual: torch.Tensor,
+    delta: torch.Tensor,
+    weight: torch.Tensor,
+    eps: float,
+) -> tuple[torch.Tensor, torch.Tensor]:
+    """Compute ``res = residual + delta`` and ``norm = rms_norm(res, weight, eps)`` in one pass."""
+    res_out = torch.empty_like(residual)
+    norm_out = torch.empty_like(residual)
+    _glm54_add_rms_norm_op(residual, delta, weight, res_out, norm_out, float(eps))
+    return res_out, norm_out
+
+
+def warmup_glm54_add_rms_norm(device: torch.device, *, hidden_size: int = HIDDEN_SIZE) -> None:
+    """Pre-compile the single-pass fused add+RMSNorm kernel before CUDA graph capture."""
+    if torch.device(device).type != "cuda":
+        return
+    buf = torch.zeros((1, hidden_size), dtype=torch.bfloat16, device=device)
+    w = torch.ones((hidden_size,), dtype=torch.bfloat16, device=device)
+    block = int(triton.next_power_of_2(hidden_size))
+    with torch.cuda.device(device):
+        warmup_triton(
+            _fused_add_rms_norm_kernel,
+            (buf, buf, w, buf, buf, hidden_size, 1e-5),
+            (1,),
+            BLOCK_SIZE=block,
+            ROUND_BEFORE_WEIGHT=True,
+            num_warps=_ADD_RMS_NORM_WARPS,
+        )
+
+
+def _projection_plans(proj) -> list[Plan]:
+    if proj is None:
+        return []
+    plans: list[Plan] = []
+    if hasattr(proj, "plans") and proj.plans is not None:
+        plans.extend(p for p in proj.plans if isinstance(p, Plan))
+    elif isinstance(getattr(proj, "plan", None), Plan):
+        plans.append(proj.plan)
+    for attr in ("quantizer_plan", "act_plan"):
+        extra = getattr(proj, attr, None)
+        if isinstance(extra, Plan):
+            plans.append(extra)
+    return plans
+
+
+def collect_attention_plans(attn: PreparedGlm54MLA) -> tuple[Plan, ...]:
+    """Collect every b12x Plan invoked during ``PreparedGlm54MLA`` execution."""
+    plans: list[Plan] = []
+    for proj in attn.projections.values():
+        plans.extend(_projection_plans(proj))
+    plans.extend(_projection_plans(getattr(attn, "query_absorption", None)))
+    plans.extend(_projection_plans(getattr(attn, "value_expansion", None)))
+    if isinstance(getattr(attn, "mrope_plan", None), Plan):
+        plans.append(attn.mrope_plan)
+    writer = getattr(attn, "writer", None)
+    if isinstance(getattr(writer, "plan", None), Plan):
+        plans.append(writer.plan)
+    sparse = getattr(attn, "attention", None)
+    if isinstance(getattr(sparse, "plan", None), Plan):
+        plans.append(sparse.plan)
+    indexer = getattr(attn, "indexer", None)
+    if indexer is not None:
+        for attr in ("query_projection", "key_projection", "weight_projection"):
+            plans.extend(_projection_plans(getattr(indexer, attr, None)))
+        for attr in ("key_plan", "query_plan"):
+            p = getattr(indexer, attr, None)
+            if isinstance(p, Plan):
+                plans.append(p)
+        for p in getattr(indexer, "scratch_plans", ()):
+            if isinstance(p, Plan):
+                plans.append(p)
+        for sel in getattr(indexer, "selectors", ()):
+            if isinstance(getattr(sel, "plan", None), Plan):
+                plans.append(sel.plan)
+    return tuple(dict.fromkeys(plans))
+
+
+def collect_mlp_plans(mlp) -> tuple[Plan, ...]:
+    """Collect every b12x Plan invoked during ``PreparedGlm54Moe`` or ``PreparedMLP``."""
+    if mlp is None:
+        return ()
+    plans: list[Plan] = []
+    if isinstance(mlp, PreparedMLP):
+        plans.extend(_projection_plans(getattr(mlp, "up_projection", None)))
+        if isinstance(getattr(mlp, "activation_plan", None), Plan):
+            plans.append(mlp.activation_plan)
+        plans.extend(_projection_plans(getattr(mlp, "down_projection", None)))
+    elif isinstance(mlp, PreparedGlm54Moe):
+        plans.extend(_projection_plans(getattr(mlp, "router_projection", None)))
+        routing = getattr(mlp, "routing", None)
+        if isinstance(getattr(routing, "plan", None), Plan):
+            plans.append(routing.plan)
+        experts = getattr(mlp, "experts", None)
+        if isinstance(getattr(experts, "plan", None), Plan):
+            plans.append(experts.plan)
+        if isinstance(getattr(experts, "scale_plan", None), Plan):
+            plans.append(experts.scale_plan)
+        plans.extend(collect_mlp_plans(getattr(mlp, "shared", None)))
+    return tuple(dict.fromkeys(plans))
 
 
 def _dense_mlp_activation_mode(weights: MLPWeights) -> str:
@@ -191,9 +409,12 @@ class PreparedGlm54DecoderLayer:
         reserve_sms: int = 0,
         steering: LayerSteeringV2 | None = None,
         dcp=None,
+        pipelined: bool = False,
     ) -> None:
         if mode not in ("decode", "prefill"):
             raise ValueError(f"GLM-5.4 decoder layer mode must be 'decode' or 'prefill', got {mode!r}")
+        if pipelined and (mode != "prefill" or steering is not None):
+            raise ValueError("pipelined GLM-5.4 decoder layer requires prefill mode without steering")
         if (
             source.ndim != 2
             or source.shape != scratch.residual.shape
@@ -214,6 +435,7 @@ class PreparedGlm54DecoderLayer:
         self.module = module
         self.mode = mode
         self.dual_bank = bool(dual_bank)
+        self.pipelined = bool(pipelined)
         self.eps = float(module.input_layernorm.variance_epsilon)
         self.post_eps = float(module.post_attention_layernorm.variance_epsilon)
         self.input_layernorm_weight = in_norm
@@ -244,11 +466,20 @@ class PreparedGlm54DecoderLayer:
             dcp=dcp,
         )
 
+        self.cr_attn_0: ConcurrentAllReduce | None = None
+        self.cr_attn_1: ConcurrentAllReduce | None = None
+        self.cr_mlp_0: ConcurrentAllReduce | None = None
+        self.cr_mlp_1: ConcurrentAllReduce | None = None
+
         self.fused_attention_reduce = (
-            steering is None and PreparedAllReduceRMSNorm.fits(runtime, scratch.attention.output)
+            not self.pipelined
+            and steering is None
+            and PreparedAllReduceRMSNorm.fits(runtime, scratch.attention.output)
         )
-        if self.fused_attention_reduce:
-            self.attention_reduce: PreparedAllReduceRMSNorm | PreparedAllReduce = PreparedAllReduceRMSNorm(
+        if self.pipelined:
+            self.attention_reduce: PreparedAllReduceRMSNorm | PreparedAllReduce | None = None
+        elif self.fused_attention_reduce:
+            self.attention_reduce = PreparedAllReduceRMSNorm(
                 scratch.attention.output,
                 scratch.residual,
                 post_norm,
@@ -285,9 +516,13 @@ class PreparedGlm54DecoderLayer:
                 reserve_sms=reserve_sms,
                 num_valid_tokens=num_valid_tokens,
             )
-            self.fused_mlp_reduce = PreparedAllReduceAdd.fits(runtime, scratch.mlp.routed)
-            if self.fused_mlp_reduce:
-                self.mlp_reduce: PreparedAllReduceAdd | PreparedAllReduce = PreparedAllReduceAdd(
+            self.fused_mlp_reduce = (
+                not self.pipelined and PreparedAllReduceAdd.fits(runtime, scratch.mlp.routed)
+            )
+            if self.pipelined:
+                self.mlp_reduce: PreparedAllReduceAdd | PreparedAllReduce | None = None
+            elif self.fused_mlp_reduce:
+                self.mlp_reduce = PreparedAllReduceAdd(
                     scratch.mlp.routed,
                     scratch.residual,
                     runtime=runtime,
@@ -309,7 +544,8 @@ class PreparedGlm54DecoderLayer:
             if hasattr(self.mlp, "set_schedule_combine_output"):
                 self.mlp.set_schedule_combine_output(
                     session,
-                    combine_output=not (
+                    combine_output=self.pipelined
+                    or not (
                         self.fused_mlp_reduce or getattr(self.mlp_reduce, "fused_addend", False)
                     ),
                 )
@@ -327,8 +563,12 @@ class PreparedGlm54DecoderLayer:
                 workspace=workspace,
                 activation_mode=_dense_mlp_activation_mode(layer_weights.mlp),
             )
-            self.fused_mlp_reduce = PreparedAllReduceAdd.fits(runtime, scratch.mlp.output)
-            if self.fused_mlp_reduce:
+            self.fused_mlp_reduce = (
+                not self.pipelined and PreparedAllReduceAdd.fits(runtime, scratch.mlp.output)
+            )
+            if self.pipelined:
+                self.mlp_reduce = None
+            elif self.fused_mlp_reduce:
                 self.mlp_reduce = PreparedAllReduceAdd(
                     scratch.mlp.output,
                     scratch.residual,
@@ -346,6 +586,74 @@ class PreparedGlm54DecoderLayer:
                     session=session,
                     name=f"{name}.mlp_reduce",
                 )
+
+        if self.pipelined:
+            mlp_src = scratch.mlp.output
+            att_reduce_0 = PreparedAllReduce(
+                scratch.attention.output,
+                scratch.attention_output,
+                runtime=runtime,
+                coordinator=coordinator,
+                session=session,
+                name=f"{name}.attention_reduce.0",
+            )
+            att_reduce_1 = PreparedAllReduce(
+                scratch.attention.output,
+                scratch.attention_output,
+                runtime=runtime,
+                coordinator=coordinator,
+                session=session,
+                name=f"{name}.attention_reduce.1",
+            )
+            mlp_reduce_0 = PreparedAllReduce(
+                mlp_src,
+                scratch.mlp_output,
+                runtime=runtime,
+                coordinator=coordinator,
+                session=session,
+                name=f"{name}.mlp_reduce.0",
+            )
+            mlp_reduce_1 = PreparedAllReduce(
+                mlp_src,
+                scratch.mlp_output,
+                runtime=runtime,
+                coordinator=coordinator,
+                session=session,
+                name=f"{name}.mlp_reduce.1",
+            )
+            attn_plans = collect_attention_plans(self.attention)
+            mlp_plans = collect_mlp_plans(self.mlp)
+            # GLM-5.4 prefill schedules no other consumer on workspace.auxiliary_stream, so
+            # routing DMA reductions onto the high-priority side stream preserves ordering while
+            # letting compressed-ring codec CTAs preempt multi-wave compute GEMMs.
+            self.cr_attn_0 = ConcurrentAllReduce(
+                att_reduce_0,
+                workspace=workspace,
+                session=session,
+                parallel_plans=attn_plans,
+                high_priority_stream=True,
+            )
+            self.cr_attn_1 = ConcurrentAllReduce(
+                att_reduce_1,
+                workspace=workspace,
+                session=session,
+                parallel_plans=mlp_plans,
+                high_priority_stream=True,
+            )
+            self.cr_mlp_0 = ConcurrentAllReduce(
+                mlp_reduce_0,
+                workspace=workspace,
+                session=session,
+                parallel_plans=mlp_plans,
+                high_priority_stream=True,
+            )
+            self.cr_mlp_1 = ConcurrentAllReduce(
+                mlp_reduce_1,
+                workspace=workspace,
+                session=session,
+                parallel_plans=attn_plans,
+                high_priority_stream=True,
+            )
 
     def prepare_cycle1(
         self,
@@ -374,6 +682,7 @@ class PreparedGlm54DecoderLayer:
         view.module = self.module
         view.mode = self.mode
         view.dual_bank = True
+        view.pipelined = self.pipelined
         view.eps = self.eps
         view.post_eps = self.post_eps
         view.input_layernorm_weight = self.input_layernorm_weight
@@ -399,15 +708,51 @@ class PreparedGlm54DecoderLayer:
         view.mlp = self.mlp
         view.fused_mlp_reduce = self.fused_mlp_reduce
         view.mlp_reduce = self.mlp_reduce
+        view.cr_attn_0 = self.cr_attn_0
+        view.cr_attn_1 = self.cr_attn_1
+        view.cr_mlp_0 = self.cr_mlp_0
+        view.cr_mlp_1 = self.cr_mlp_1
+        if self.pipelined and self.cr_attn_0 is not None:
+            required_sms = _collective_reserve_sms(self.cr_attn_0.reduce.runtime)
+            for plan in collect_attention_plans(view.attention):
+                workspace.register_parallel(
+                    self.cr_attn_0.reduce.plan, plan, reserve_sms=required_sms
+                )
         return view
 
     def _functionalize_shared(self, *, session) -> None:
         if self._shared_functional:
             return
-        self.attention_reduce.functional(session=session)
-        self.mlp.functional(session=session)
-        self.mlp_reduce.functional(session=session)
+        if self.pipelined:
+            assert (
+                self.cr_attn_0 is not None
+                and self.cr_attn_1 is not None
+                and self.cr_mlp_0 is not None
+                and self.cr_mlp_1 is not None
+            )
+            self.cr_attn_0.functional(session=session)
+            self.cr_attn_1.functional(session=session)
+            self.cr_mlp_0.functional(session=session)
+            self.cr_mlp_1.functional(session=session)
+            self.mlp.functional(session=session)
+        else:
+            assert self.attention_reduce is not None and self.mlp_reduce is not None
+            self.attention_reduce.functional(session=session)
+            self.mlp.functional(session=session)
+            self.mlp_reduce.functional(session=session)
         self._shared_functional = True
+
+    def run_mlp_partial(
+        self,
+        norm_mlp: torch.Tensor,
+        *,
+        num_valid_tokens: torch.Tensor | None = None,
+    ) -> torch.Tensor:
+        """Execute this layer's dense or MoE MLP without TP all-reduce."""
+        assert self.mlp is not None
+        if self.is_moe:
+            return self.mlp(norm_mlp, num_valid_tokens=num_valid_tokens)
+        return self.mlp(norm_mlp)
 
     def functional(self, *, session) -> PreparedGlm54DecoderLayer:
         """Release declaration scratch; idempotent across shared cycle-0 and cycle-1 views."""
@@ -502,14 +847,11 @@ class PreparedGlm54DecoderLayer:
                 )
                 if self.steering is not None:
                     attended = _apply_steering(attended, self.steering, token_scale)
-                residual = hidden + attended
-                norm_mlp = torch.empty_like(residual)
-                rms_norm(
-                    residual,
+                residual, norm_mlp = fused_add_rms_norm(
+                    hidden,
+                    attended,
                     self.post_attention_layernorm_weight,
-                    norm_mlp,
                     self.post_eps,
-                    round_before_weight=True,
                 )
 
             if self.is_moe:
@@ -617,4 +959,8 @@ __all__ = [
     "DEFAULT_DENSE_INTERMEDIATE_SIZE",
     "LayerScratch",
     "PreparedGlm54DecoderLayer",
+    "collect_attention_plans",
+    "collect_mlp_plans",
+    "fused_add_rms_norm",
+    "warmup_glm54_add_rms_norm",
 ]
