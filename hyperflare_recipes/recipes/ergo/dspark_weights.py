@@ -7,6 +7,7 @@
 from __future__ import annotations
 
 from dataclasses import dataclass
+import math
 from pathlib import Path
 
 import torch
@@ -81,6 +82,22 @@ def _validate_checkpoint(manifest: IndexedCheckpoint, config: DSparkConfig) -> N
             )
 
 
+def _draft_kv_v_scale(hidden: int, hidden_norm: torch.Tensor, input_norm: torch.Tensor, v_proj: torch.Tensor) -> float:
+    """Power-of-2 static FP8 E4M3 V-cache scale derived from layer norm and v_proj weight RMS.
+
+    Amazon-FMR/Ergo-dspark stores unnormalized high-magnitude v_proj weights (RMS up to ~24,
+    producing V activations up to ~80,000), while K is bounded by k_norm. Targeting scaled
+    V RMS <= 14 leaves ~32x headroom to FP8 E4M3 max (448) without underflowing subnormals.
+    """
+    h_rms = float(hidden_norm.float().pow(2).mean().sqrt().item())
+    i_rms = float(input_norm.float().pow(2).mean().sqrt().item())
+    v_rms = float(v_proj.float().pow(2).mean().sqrt().item())
+    est_rms = math.sqrt(hidden) * max(h_rms, i_rms) * v_rms
+    if est_rms <= 14.0:
+        return 1.0
+    return float(2 ** math.ceil(math.log2(est_rms / 14.0)))
+
+
 @weight_container(("qkv", "output", "query_norm", "key_norm", "input_norm", "post_attention_norm", "mlp"))
 @dataclass(frozen=True)
 class DraftLayerWeights:
@@ -117,7 +134,7 @@ class DraftWeights:
     confidence_head: torch.Tensor | None
     confidence_bias: torch.Tensor | None
     layers: tuple[DraftLayerWeights, ...]
-    draft_head: object | None = None
+    kv_v_scales: tuple[float, ...] = ()
 
     @classmethod
     def load(
@@ -147,6 +164,7 @@ class DraftWeights:
 
         layers: list[DraftLayerWeights] = []
         context_rows: list[torch.Tensor] = []
+        kv_v_scales: list[float] = []
         with DirectWeightLoader(manifest, device, progress=progress, progress_label="Load draft weights") as loader:
             def matrix(name: str, rows=None, columns=None, *, temporary: bool = False) -> torch.Tensor:
                 value = loader.load_tensor(
@@ -184,6 +202,7 @@ class DraftWeights:
                 ))
                 for vec in (query_norm, key_norm, input_norm, post_norm):
                     record_numeric_tensor(vec)
+                kv_v_scales.append(_draft_kv_v_scale(hidden, hidden_norm, input_norm, v))
                 gate = matrix(f"{prefix}.mlp.gate_proj", rows=intermediate, temporary=True)
                 up = matrix(f"{prefix}.mlp.up_proj", rows=intermediate, temporary=True)
                 gate_up = persistent_cat((gate, up))
@@ -222,4 +241,5 @@ class DraftWeights:
             confidence_head=confidence_head,
             confidence_bias=confidence_bias,
             layers=tuple(layers),
+            kv_v_scales=tuple(kv_v_scales),
         )

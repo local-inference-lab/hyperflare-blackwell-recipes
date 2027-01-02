@@ -18,7 +18,7 @@ from ignition.components.state import StateLayout
 
 PAGE_TOKENS = 128
 KV_DTYPE = torch.float8_e4m3fn
-DRAFT_KV_DTYPE = torch.bfloat16
+DRAFT_KV_DTYPE = torch.float8_e4m3fn
 
 
 def page_specs(config, shard, *, kv_cache_dtype: str = "fp8"):
