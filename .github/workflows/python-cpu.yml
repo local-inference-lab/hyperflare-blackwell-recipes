@@ -420,6 +420,34 @@ jobs:
             tests/recipes/test_kimi31_dspark_dcp.py \
             tests/recipes/test_draft_and_mimo_weights_batch.py \
             tests/recipes/test_kimi_dspark_weights_batch.py
+      - name: Run CPU hy41 recipe and component tests
+        env:
+          CUDA_VISIBLE_DEVICES: ""
+          HF_HUB_OFFLINE: "1"
+        run: |
+          .venv/bin/python -m pytest -q -ra \
+            tests/recipes/test_hy41_byte_levers.py \
+            tests/recipes/test_hy41_capture_plan.py \
+            tests/recipes/test_hy41_config.py \
+            tests/recipes/test_hy41_decoder.py \
+            tests/recipes/test_hy41_decoder_layer.py \
+            tests/recipes/test_hy41_dense_mxfp4.py \
+            tests/recipes/test_hy41_dfly.py \
+            tests/recipes/test_hy41_frontend.py \
+            tests/recipes/test_hy41_glue.py \
+            tests/recipes/test_hy41_model_slots.py \
+            tests/recipes/test_hy41_moe_overlap.py \
+            tests/recipes/test_hy41_mrope.py \
+            tests/recipes/test_hy41_preflight.py \
+            tests/recipes/test_hy41_recipe.py \
+            tests/recipes/test_hy41_recipe_params.py \
+            tests/recipes/test_hy41_verify_commit.py \
+            tests/recipes/test_hy41_vision.py \
+            tests/recipes/test_hy41_vision_gpu.py \
+            tests/components/test_hy41_mla.py \
+            tests/components/test_hy41_indexer.py \
+            tests/components/test_ihc.py \
+            tests/components/test_ngram_embedding.py
       - name: Run CPU external draft snapshot contracts
         env:
           CUDA_VISIBLE_DEVICES: ""

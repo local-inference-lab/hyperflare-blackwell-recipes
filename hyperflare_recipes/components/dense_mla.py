@@ -16,16 +16,19 @@ from ignition.preparation.tuning import benchmark_resource, declare, register_fi
 @torch.library.custom_op("flare::dense_mla", mutates_args=("output", "scratch", "lse"))
 def _attend(q: torch.Tensor, cache: torch.Tensor, output: torch.Tensor, pages: torch.Tensor,
             lengths: torch.Tensor, starts: torch.Tensor, scratch: list[torch.Tensor], handle: int, scale: float,
-            lse: torch.Tensor | None, kv_scale: torch.Tensor | None, q_scale: torch.Tensor | None) -> None:
+            lse: torch.Tensor | None, kv_scale: torch.Tensor | None, q_scale: torch.Tensor | None,
+            attention_sink_bias: torch.Tensor | None = None) -> None:
     plan = plan_from_handle(handle)
+    sink = {} if attention_sink_bias is None else {"attention_sink_bias": attention_sink_bias}
     binding = dense_mla.bind(plan, q=q, kv_cache=cache, output=output, page_table=pages,
         cache_seqlens=lengths, cu_seqlens_q=starts, scratch=scratch, sm_scale=scale,
-        kv_scale=kv_scale, q_scale=q_scale, lse_output=lse)
+        kv_scale=kv_scale, q_scale=q_scale, lse_output=lse, **sink)
     dense_mla.run(binding=binding)
 
 
 @_attend.register_fake
-def _fake_attend(q, cache, output, pages, lengths, starts, scratch, handle, scale, lse, kv_scale, q_scale):
+def _fake_attend(q, cache, output, pages, lengths, starts, scratch, handle, scale, lse, kv_scale, q_scale,
+                 attention_sink_bias=None):
     pass
 
 
@@ -34,17 +37,19 @@ def _fake_attend(q, cache, output, pages, lengths, starts, scratch, handle, scal
 def _attend_dep(q: torch.Tensor, cache: torch.Tensor, output: torch.Tensor, pages: torch.Tensor,
                 lengths: torch.Tensor, starts: torch.Tensor, scratch: list[torch.Tensor],
                 dependencies: list[torch.Tensor], handle: int, scale: float,
-                lse: torch.Tensor | None, kv_scale: torch.Tensor | None, q_scale: torch.Tensor | None) -> None:
+                lse: torch.Tensor | None, kv_scale: torch.Tensor | None, q_scale: torch.Tensor | None,
+                attention_sink_bias: torch.Tensor | None = None) -> None:
     plan = plan_from_handle(handle)
+    sink = {} if attention_sink_bias is None else {"attention_sink_bias": attention_sink_bias}
     binding = dense_mla.bind(plan, q=q, kv_cache=cache, output=output, page_table=pages,
         cache_seqlens=lengths, cu_seqlens_q=starts, scratch=scratch, sm_scale=scale,
-        kv_scale=kv_scale, q_scale=q_scale, lse_output=lse)
+        kv_scale=kv_scale, q_scale=q_scale, lse_output=lse, **sink)
     dense_mla.run(binding=binding)
 
 
 @_attend_dep.register_fake
 def _fake_attend_dep(q, cache, output, pages, lengths, starts, scratch, dependencies,
-                     handle, scale, lse, kv_scale, q_scale):
+                     handle, scale, lse, kv_scale, q_scale, attention_sink_bias=None):
     pass
 
 
@@ -57,7 +62,7 @@ class PreparedDenseMLA:
     """
 
     def __init__(self, query, cache, output, page_table, lengths, starts, *, caps, scale, session, name, workspace,
-                 lse=None, kv_scale=None, q_scale=None):
+                 lse=None, kv_scale=None, q_scale=None, attention_sink_bias=None):
         if cache.dtype == torch.float8_e4m3fn:
             if kv_scale is None:
                 kv_scale = persistent_empty((1,), torch.float32, cache.device).fill_(1)
@@ -65,6 +70,8 @@ class PreparedDenseMLA:
                 q_scale = persistent_empty((1,), torch.float32, query.device).fill_(1)
         self.arguments = dict(q=query, kv_cache=cache, output=output, page_table=page_table,
                               cache_seqlens=lengths, cu_seqlens_q=starts, kv_scale=kv_scale, q_scale=q_scale)
+        if attention_sink_bias is not None:
+            self.arguments["attention_sink_bias"] = attention_sink_bias
         self.plan = dense_mla.plan(caps, invocation=dense_mla.invocation_from_tensors(caps, **self.arguments))
         self.output, self.scale = output, float(scale)
         self.lse = lse
@@ -133,7 +140,7 @@ class PreparedDenseMLA:
     def _finalize_functional(self):
         self.scratch_layout = tuple((tuple(spec.shape), spec.dtype) for spec in self.plan.scratch_specs())
         self.arguments = {key: value for key, value in self.arguments.items()
-                          if key in ("kv_cache", "kv_scale", "q_scale")}
+                          if key in ("kv_cache", "kv_scale", "q_scale", "attention_sink_bias")}
         self.output = self.lse = self.scratch = None
 
     def __call__(self, query=None, output=None, *, page_table=None, lengths=None, starts=None,
@@ -142,14 +149,15 @@ class PreparedDenseMLA:
         if self.output is not None:
             output = self.output if output is None else output
             query = a["q"] if query is None else query
+            sink = a.get("attention_sink_bias")
             if dependencies:
                 _attend_dep(query, a["kv_cache"], output, a["page_table"], a["cache_seqlens"],
                             a["cu_seqlens_q"], self.scratch, list(dependencies), self.plan.handle,
-                            self.scale, self.lse, a["kv_scale"], a["q_scale"])
+                            self.scale, self.lse, a["kv_scale"], a["q_scale"], sink)
             else:
                 _attend(query, a["kv_cache"], output, a["page_table"], a["cache_seqlens"],
                         a["cu_seqlens_q"], self.scratch, self.plan.handle, self.scale, self.lse,
-                        a["kv_scale"], a["q_scale"])
+                        a["kv_scale"], a["q_scale"], sink)
             return output
         shape, stride, dtype = self.output_layout
         output = torch.empty_strided(shape, stride, dtype=dtype, device=query.device)
@@ -161,10 +169,11 @@ class PreparedDenseMLA:
         kv_cache = a["kv_cache"] if cache is None else cache
         resolved_kv_scale = a["kv_scale"] if kv_scale is None else kv_scale
         resolved_q_scale = a["q_scale"] if q_scale is None else q_scale
+        sink = a.get("attention_sink_bias")
         if dependencies:
             _attend_dep(query, kv_cache, output, page_table, lengths, starts, scratch, list(dependencies),
-                        self.plan.handle, self.scale, lse, resolved_kv_scale, resolved_q_scale)
+                        self.plan.handle, self.scale, lse, resolved_kv_scale, resolved_q_scale, sink)
         else:
             _attend(query, kv_cache, output, page_table, lengths, starts, scratch, self.plan.handle,
-                    self.scale, lse, resolved_kv_scale, resolved_q_scale)
+                    self.scale, lse, resolved_kv_scale, resolved_q_scale, sink)
         return (output, lse) if self.return_lse else output

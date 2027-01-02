@@ -1,0 +1,13 @@
+{
+  "source": {
+    "repository": "Xylolabs/Hy4.1-flash-EXL3-4.0bpw",
+    "revision": "73c54b9c6972c4c6e07e035775b00ab3e4722913",
+    "filename": "chat_template.jinja"
+  },
+  "source_sha256": "09ba5867c98d514c755945628cd09bb9be645bb674ddb52fba056c14f93832d9",
+  "result_sha256": "bda3a50ddcc22e4ad39c907a01f22afb249bdf4ef48fd298143203de5605d5bc",
+  "insertions": [
+    11834,
+    16945
+  ]
+}

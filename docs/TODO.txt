@@ -1730,3 +1730,13 @@ PreparedIsoIndexSelector component (`hyperflare_recipes/components/isoindex_inde
     (`recipes/ergo/dspark.py`, `recipes/inkling2/dspark_state.py`,
     `components/dflash.py`). Close once SM103 exported-core serving parity
     and paired timing measurements pass and are recorded.
+
+[ ] Qualify `hy41` (`hy4.1-flash-exl3`, `Xylolabs/Hy4.1-flash-EXL3-4.0bpw`) on
+    multi-GPU/Multi-host TP and SM103/SM121 topologies (single-GPU SM120 TP1
+    export + live `flare run` serving pass), and land the companion
+    `tencent/Hy4.1-flash` DFly2.1 shard resolution in `components/draft_snapshot`
+    once flashinfer main exports the Hy4.1 b12x kernels (`hy41` branch):
+    `b12x.attention.compressed_sparse_mla.hy41`,
+    `b12x.attention.dsa_indexer.hy41_kpool`, `b12x.norm.mhc` iHC, and
+    `b12x.sequence.engram._ngram`. Remove the `dense_mla` `attention_sink_bias`
+    alias once the flashinfer operand lands on main.
