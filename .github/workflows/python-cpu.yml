@@ -184,6 +184,7 @@ jobs:
             tests/components/test_megamoe_kv_tap_minimax_draft_batch.py \
             tests/components/test_compressed_mla_split_swa.py \
             tests/components/test_functional_speculative_sampling.py \
+            tests/components/test_packed_speculation_error_isolation.py \
             tests/components/test_speculative_grammar_masks.py \
             tests/components/test_speculation_wrap_triton_aliasing.py \
             tests/components/test_vocabulary_filter.py \

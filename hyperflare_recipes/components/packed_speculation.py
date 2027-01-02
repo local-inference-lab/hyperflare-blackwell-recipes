@@ -55,7 +55,7 @@ def _packed_round_prologue_kernel(
     row_gen = tl.load(RowGenerations + row, mask=in_b, other=0)
     req_gen = tl.load(ReqGeneration + safe, mask=in_b & in_cap, other=-1)
     req_st = tl.load(ReqStatus + safe, mask=in_b & in_cap, other=0)
-    finished = in_cap & (row_gen == req_gen) & (req_st == 2)
+    finished = in_cap & (row_gen == req_gen) & ((req_st == 2) | (req_st == 3))
     live = tl.load(LiveRows).to(tl.int64)
     submitted = (row.to(tl.int64) < live) & (~finished)
     prefix_lim = tl.load(PrefixLimits + row, mask=in_b, other=0)
@@ -521,7 +521,7 @@ class PreparedPackedSpeculativeRound:
                 (slots >= 0)
                 & (slots < o.requests.capacity)
                 & (row_gens == o.requests.generation[safe])
-                & (o.requests.status[safe] == 2)
+                & ((o.requests.status[safe] == 2) | (o.requests.status[safe] == 3))
             )
             submitted = (torch.arange(batch, device=slots.device) < o.inputs.live_rows) & ~finished
             q_lengths.copy_(prefix_lim)

@@ -691,7 +691,7 @@ def _write_tp1_direct_scalar(
     if SAMPLE and (Tokens is not None):
         tl.store(Tokens + logical_idx, tl.where(row_valid, r_tok.to(tl.int64), 0))
     if HAS_CONFIDENCE and (Confidence is not None):
-        tl.store(Confidence + logical_idx, tl.where(row_valid, tl.math.div_rn(r_sum2, r_sum * r_sum), 0.0))
+        tl.store(Confidence + logical_idx, tl.where(row_valid, tl.minimum(tl.maximum(tl.math.div_rn(r_sum2, r_sum * r_sum), 0.0), 1.0), 0.0))
 
 
 @triton.jit
@@ -1261,7 +1261,7 @@ def _write_tc_summary_or_tp1(
         if HAS_CONFIDENCE:
             tl.store(
                 Confidence + out_pos,
-                tl.where(is_valid & (s_cur > 0.0), tl.math.div_rn(s2_cur, s_cur * s_cur), 0.0),
+                tl.where(is_valid & (s_cur > 0.0), tl.minimum(tl.maximum(tl.math.div_rn(s2_cur, s_cur * s_cur), 0.0), 1.0), 0.0),
                 mask=r_in,
             )
         ns_base = out_pos * 4
@@ -2331,7 +2331,7 @@ def _finish_distribution(
         if SAMPLE and (Tokens is not None):
             tl.store(Tokens + logical_idx, tl.where(row_valid, g_tok.to(tl.int64), 0))
         if HAS_CONFIDENCE and (Confidence is not None):
-            conf_val = tl.where(row_valid, tl.math.div_rn(g_sum2, g_sum * g_sum), 0.0)
+            conf_val = tl.where(row_valid, tl.minimum(tl.maximum(tl.math.div_rn(g_sum2, g_sum * g_sum), 0.0), 1.0), 0.0)
             tl.store(Confidence + logical_idx, conf_val)
         if HAS_RAW_LSE and (RawLse is not None):
             tl.store(RawLse + logical_idx, tl.where(row_valid, raw_lse, 0.0))
@@ -2458,7 +2458,7 @@ def _finalize_distribution_stats(
     if SAMPLE and (Tokens is not None):
         tl.store(Tokens + logical_idx, tl.where(row_valid, g_tok.to(tl.int64), 0))
     if HAS_CONFIDENCE and (Confidence is not None):
-        tl.store(Confidence + logical_idx, tl.where(row_valid, tl.math.div_rn(g_sum2, g_sum * g_sum), 0.0))
+        tl.store(Confidence + logical_idx, tl.where(row_valid, tl.minimum(tl.maximum(tl.math.div_rn(g_sum2, g_sum * g_sum), 0.0), 1.0), 0.0))
     if HAS_RAW_LSE and (RawLse is not None):
         tl.store(RawLse + logical_idx, tl.where(row_valid, raw_lse, 0.0))
 
@@ -2573,7 +2573,7 @@ def _extract_and_stage_markov(
     tl.store(Valid + logical_idx, row_valid)
     tl.store(Tokens + logical_idx, tok_i64)
     if HAS_CONFIDENCE and (Confidence is not None):
-        tl.store(Confidence + logical_idx, tl.where(row_valid, tl.math.div_rn(g_sum2, g_sum * g_sum), 0.0))
+        tl.store(Confidence + logical_idx, tl.where(row_valid, tl.minimum(tl.maximum(tl.math.div_rn(g_sum2, g_sum * g_sum), 0.0), 1.0), 0.0))
 
     if WRITE_NORM_STATS:
         vocab_offset = tl.load(Offset).to(tl.int32)
@@ -2718,7 +2718,7 @@ def _finish_distribution_batched(
         if Tokens is not None:
             tl.store(Tokens + logical_idx, tl.where(row_valid, g_tok.to(tl.int64), 0))
         if HAS_CONFIDENCE and (Confidence is not None):
-            tl.store(Confidence + logical_idx, tl.where(row_valid, tl.math.div_rn(g_sum2, g_sum * g_sum), 0.0))
+            tl.store(Confidence + logical_idx, tl.where(row_valid, tl.minimum(tl.maximum(tl.math.div_rn(g_sum2, g_sum * g_sum), 0.0), 1.0), 0.0))
 
 
 # ---------------------------------------------------------------------------
@@ -3450,11 +3450,21 @@ def _complete_block(
         if s_fwd < offered:
             p_s = tl.sum(tl.load(Selected + sel_rbase + 0 * plane + s_fwd, mask=in_r, other=0.0), axis=0)
             q_s = tl.sum(tl.load(Selected + sel_rbase + 1 * plane + s_fwd, mask=in_r, other=0.0), axis=0)
+            res_cur_base = ((row.to(tl.int64) * WIDTH + s_fwd) * WORLD + ranks) * WORDS
+            m_cur = tl.sum(tl.load(Residual + res_cur_base + 0, mask=in_r, other=0.0), axis=0)
             stay_neg_inf = (log_prefix == -float("inf")) | (p_s <= 0.0) | (p_s != p_s) | (q_s != q_s)
             safe_p = tl.where(p_s > 0.0, p_s, 1.0)
             safe_q = tl.where(q_s > 0.0, q_s, 1.0)
             next_log = tl.minimum(log_prefix + tl.log(safe_p) - tl.log(safe_q), 0.0)
-            log_prefix = tl.where(stay_neg_inf, -float("inf"), tl.where(q_s <= 0.0, 0.0, next_log))
+            # When rho_s == 1 and residual mass m_cur == 0, p_s <= q_s everywhere up to FP32
+            # normalization rounding (empty residual at s_fwd); keep log_prefix = 0 so rounding
+            # drift cannot reject into an empty residual.
+            zero_res_unit_rho = (log_prefix == 0.0) & (m_cur <= 0.0) & (p_s > 0.0)
+            log_prefix = tl.where(
+                stay_neg_inf,
+                -float("inf"),
+                tl.where((q_s <= 0.0) | zero_res_unit_rho, 0.0, next_log),
+            )
             pref_s = tl.where(log_prefix > -float("inf"), tl.exp(log_prefix), 0.0)
             prefix_vec = tl.where(pos_idx == s_fwd, pref_s, prefix_vec)
 
@@ -3473,7 +3483,7 @@ def _complete_block(
                 res_next_base = ((row.to(tl.int64) * WIDTH + (s_rev + 1)) * WORLD + ranks) * WORDS
                 weight = tl.sum(tl.load(Residual + res_next_base + 0, mask=in_r, other=0.0), axis=0)
                 denom = weight + 1.0 - pref_s
-                h_s = tl.where(denom > 0.0, tl.math.div_rn(weight, denom), 1.0)
+                h_s = tl.where((weight > 0.0) & (denom > 0.0), tl.math.div_rn(weight, tl.where(denom > 0.0, denom, 1.0)), 0.0)
             else:
                 h_s = pref_s
             h_s = tl.minimum(tl.maximum(h_s, 0.0), 1.0)
@@ -4102,15 +4112,28 @@ def _verify_stage3_complete_kernel(
             if s_fwd < K:
                 p_s = tl.sum(tl.load(SelectedGathered + sel_rbase + 0 * PLANE + s_fwd, mask=in_w, other=0.0), axis=0)
                 q_s = tl.sum(tl.load(SelectedGathered + sel_rbase + 1 * PLANE + s_fwd, mask=in_w, other=0.0), axis=0)
+                m_cur = tl.sum(tl.load(ResidualGathered + res_rbase + 0 * PLANE + s_fwd, mask=in_w, other=0.0), axis=0)
                 stay_neg_inf = (log_rho == -float("inf")) | (p_s <= 0.0) | (p_s != p_s) | (q_s != q_s)
                 safe_p = tl.where(p_s > 0.0, p_s, 1.0)
                 safe_q = tl.where(q_s > 0.0, q_s, 1.0)
                 next_log = tl.minimum(log_rho + tl.log(safe_p) - tl.log(safe_q), 0.0)
-                log_rho = tl.where(stay_neg_inf, -float("inf"), tl.where(q_s <= 0.0, 0.0, next_log))
+                # When rho_s == 1 and residual mass m_cur == 0, p_s <= q_s everywhere up to FP32
+                # normalization rounding (empty residual at s_fwd); keep log_rho = 0 so rounding
+                # drift cannot reject into an empty residual.
+                zero_res_unit_rho = (log_rho == 0.0) & (m_cur <= 0.0) & (p_s > 0.0)
+                log_rho = tl.where(
+                    stay_neg_inf,
+                    -float("inf"),
+                    tl.where((q_s <= 0.0) | zero_res_unit_rho, 0.0, next_log),
+                )
                 rho_next = tl.where(log_rho == -float("inf"), 0.0, tl.exp(log_rho))
                 m_next = tl.sum(tl.load(ResidualGathered + res_rbase + 0 * PLANE + (s_fwd + 1), mask=in_w, other=0.0), axis=0)
                 denom = m_next + 1.0 - rho_next
-                h_mid = tl.where(denom > 0.0, tl.math.div_rn(m_next, tl.where(denom > 0.0, denom, 1.0)), 1.0)
+                h_mid = tl.where(
+                    (m_next > 0.0) & (denom > 0.0),
+                    tl.math.div_rn(m_next, tl.where(denom > 0.0, denom, 1.0)),
+                    0.0,
+                )
                 h_s = tl.where((s_fwd + 1) == K, rho_next, h_mid)
                 h_s = tl.minimum(tl.maximum(h_s, 0.0), 1.0)
                 h_vec = tl.where(pos_vec == s_fwd, h_s, h_vec)

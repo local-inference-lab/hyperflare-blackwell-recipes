@@ -283,7 +283,7 @@ class ReferenceSpeculation:
             candidates[:, 1:].copy_(drafts)
             if self.allocator is not None:
                 finished = ((slots >= 0) & (slots < state.capacity)
-                    & (b.row_generations[:self.rows] == state.generation[safe]) & (state.status[safe] == 2))
+                    & (b.row_generations[:self.rows] == state.generation[safe]) & ((state.status[safe] == 2) | (state.status[safe] == 3)))
                 submitted = (torch.arange(self.rows, device=pending.device) < b.live_rows) & ~finished
                 if self.markov_proposals is None:
                     confidence = torch.stack(confidences, 1)

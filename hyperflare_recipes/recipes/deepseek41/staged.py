@@ -2611,7 +2611,7 @@ class _PackedProposalStage:
                 (slots >= 0)
                 & (slots < o.requests.capacity)
                 & (row_gens == o.requests.generation[safe])
-                & (o.requests.status[safe] == 2)
+                & ((o.requests.status[safe] == 2) | (o.requests.status[safe] == 3))
             )
             submitted = (torch.arange(batch, device=slots.device) < o.inputs.live_rows) & ~finished
             q_lengths.copy_(prefix_lim)
