@@ -55,8 +55,10 @@ FRONTEND["reasoning"] = dict(
 
 def checkpoint_encoding(name, dtype, shape, *, kv_dtype: torch.dtype | str = torch.float8_e4m3fn):
     """Return KV codec encoding for one contiguous Gemma 4 checkpoint field."""
-    resolved_kv_dtype = resolve_kv_dtype(kv_dtype)
     base = name.removeprefix("cache.")
+    if kv_dtype == "nvfp4" and base.startswith("layer") and str(dtype) == "torch.uint8":
+        return c.CodecEncoding.BYTES
+    resolved_kv_dtype = resolve_kv_dtype(kv_dtype)
     dims = tuple(shape)
     if str(dtype) == "torch.uint8" and base.endswith((".key", ".value", ".value_lo", ".value_hi")):
         if resolved_kv_dtype == torch.bfloat16:
@@ -183,6 +185,8 @@ def prepare(
         for name, tensor in pool.pages.items()
     ]
     kv_dtype = resolve_kv_dtype(getattr(pool, "kv_dtype", torch.float8_e4m3fn))
+    if getattr(pool, "kv_cache_dtype", None) == "nvfp4":
+        kv_dtype = "nvfp4"
     frontend_contract = dict(VISION_FRONTEND if vision else FRONTEND)
     audio_input = None
     if audio:

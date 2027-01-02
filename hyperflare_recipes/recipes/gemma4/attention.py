@@ -75,6 +75,8 @@ def _mixed_staged_pages(prompt_row, batch, long_pages, short_pages):
 
 
 class PreparedAttention:
+    nvfp4 = False
+
     def __init__(
         self,
         layer: int,
@@ -162,7 +164,6 @@ class PreparedAttention:
                 )
             else:
                 self.v_raw = self.k_raw
-
         self.staging = None
         self.staged_pages = None
         self.history_key = None
@@ -173,6 +174,29 @@ class PreparedAttention:
         unit_scale_arg = None if is_bf16_kv else unit_scale
         self.prefill_query_scale = math.sqrt(self.dim) if is_bf16_kv else None
         self.image_attention = None
+        self.nvfp4 = not self.is_sliding and pool.has_packed_kv(layer, config)
+        if self.nvfp4:
+            key, k_scales, value, v_scales = pool.attention(layer, config, shard)
+            if not self.shared_kv:
+                self.writer = PreparedPagedKVWriter(
+                    self.key, zeros("value", self.key.shape), key, value, cache_metadata.slots,
+                    session=session, name=name + ".cache_write", k_scales=k_scales, v_scales=v_scales,
+                    caller_owned_placeholders=True,
+                )
+            # Packed KV covers paged global layers only; one reader serves the full 512-wide V.
+            self.attention = PreparedPagedAttention(
+                self.q, key, value, metadata.page_table, cache_metadata.lengths, metadata.query_start_loc,
+                self.attended.view(tokens, self.heads, self.dim), mode=mode, width=width, window=-1,
+                k_scales=k_scales, v_scales=v_scales, nvfp4_softmax_scale=1.0,
+                session=session, name=name + ".attention", workspace=workspace,
+                caller_owned_placeholders=True, tuning_page_count=int(pool.memory_capacity[1].item()),
+            )
+            for projection in (self.q_proj, self.o_proj, self.k_proj, self.v_proj):
+                if projection is not None:
+                    projection.functional(session=session)
+            self._finalize(session)
+            return
+
         if self.is_sliding:
             history_key, history_value = pool.attention(layer, config, shard=shard)
             self.history_key, self.history_value = history_key, history_value
@@ -378,10 +402,13 @@ class PreparedAttention:
         for projection in (self.q_proj, self.o_proj, self.k_proj, self.v_proj):
             if projection is not None:
                 projection.functional(session=session)
+        self._finalize(session)
+
+    def _finalize(self, session):
         self.reduce.functional(session=session)
         if self.staging is not None:
             self.staging = self.staging.functional(session=session)
-        for field in ("writer_v", "writer_k"):
+        for field in ("writer", "writer_v", "writer_k"):
             operation = getattr(self, field, None)
             if operation is not None:
                 setattr(self, field, operation.functional())
@@ -443,6 +470,15 @@ class PreparedAttention:
         raw = self.q_proj(source)
         q = rms_norm(raw.view(tokens, self.heads, self.dim), self.q_norm, self.eps)
         query = apply_rotary_pos_emb(q, cos, sin)
+        if self.nvfp4:
+            if not self.shared_kv:
+                key, value = self._project_kv(source, cos, sin, tokens)
+                self.writer(key, value, cache_metadata.slots)
+            attended = self.attention(
+                query, page_table=metadata.page_table,
+                cache_seqlens=cache_metadata.lengths, cu_seqlens_q=metadata.query_start_loc,
+            )
+            return self.reduce(self.o_proj(attended.reshape(tokens, -1)))
         if self.is_sliding:
             if self.mode in ("prefill", "extend"):
                 if not self.shared_kv:

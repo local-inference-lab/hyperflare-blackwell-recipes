@@ -394,6 +394,8 @@ class ModelConfig:
     audio_config: dict | None = None
     audio_token_id: int = AUDIO_TOKEN_ID
 
+    kv_cache_dtype: str = "fp8"
+
     @classmethod
     def load(cls, snapshot):
         return cls.from_dict(json.loads((Path(snapshot) / "config.json").read_text()))
