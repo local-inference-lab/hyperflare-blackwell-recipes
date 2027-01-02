@@ -25,7 +25,7 @@ KV_HEADS = 8
 HEAD_DIM = 128
 EPS = 1e-6
 
-# At 32,768 tokens the SM120 capture pool uses 3,482 MiB. Budget 5 GiB for
+# At 32,768 tokens the SM120 capture pool uses 2,714 MiB. Budget 5 GiB for
 # the pool shared by all shapes, graph executables, I/O and rotary tables.
 RANKS = MappingProxyType({1: RankCosts(state_row_bytes=0, graph_bytes=5 << 30)})
 
@@ -51,8 +51,9 @@ def validate_config(snapshot):
     for key, value in expected.items():
         if config.get(key) != value:
             raise UsageError(f"{MODEL} requires {key}={value!r}, got {config.get(key)!r}")
-    if config.get("max_position_embeddings", 0) < CONTEXT:
-        raise UsageError(f"{MODEL} requires at least {CONTEXT} positions")
+    positions = config.get("max_position_embeddings")
+    if type(positions) is not int or positions < CONTEXT:
+        raise UsageError(f"{MODEL} requires integer max_position_embeddings >= {CONTEXT}, got {positions!r}")
 
 
 def inspect_replacement(metadata, replacement):

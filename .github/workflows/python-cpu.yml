@@ -384,6 +384,7 @@ jobs:
             tests/mistral5/ \
             tests/recipes/test_mistral5_lcm_partitions.py \
             tests/recipes/test_dots_ocr.py \
+            tests/recipes/test_qwen3_embedding_8b.py \
             tests/recipes/test_qwen38_binding_finalization.py \
             tests/recipes/test_qwen38_moe.py \
             tests/recipes/test_qwen38_shared_expert_schedule.py \

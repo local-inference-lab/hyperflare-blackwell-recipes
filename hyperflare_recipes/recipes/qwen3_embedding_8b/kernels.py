@@ -56,17 +56,17 @@ def qk_rope(qkv, wq, wk, cos, sin, eps, heads):
 
 
 @triton.jit
-def _swiglu(X, Y, Width: tl.constexpr, Block: tl.constexpr):
+def _swiglu(X, Width: tl.constexpr, Block: tl.constexpr):
     i = tl.program_id(0) * Block + tl.arange(0, Block)
     j = i + (i // Width) * Width
     x = tl.load(X + j).to(tl.float32)
     up = tl.load(X + j + Width)
-    tl.store(Y + i, (x * tl.sigmoid(x)).to(tl.bfloat16) * up)
+    tl.store(X + j, (x * tl.sigmoid(x)).to(tl.bfloat16) * up)
 
 
-def swiglu(x):
-    width = x.shape[1] // 2
-    out = x.new_empty((x.shape[0], width))
+def swiglu_(gate_up):
+    """Overwrite each gate element after its only read. The down projection accepts the row stride."""
+    width = gate_up.shape[1] // 2
     block = 1024
-    _swiglu[(out.numel() // block,)](x, out, width, block)
-    return out
+    _swiglu[(gate_up.shape[0] * width // block,)](gate_up, width, block)
+    return gate_up[:, :width]

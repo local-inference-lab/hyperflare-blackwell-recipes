@@ -16,6 +16,7 @@ from ignition.components.completion import COMPLETION_FRAMES, VECTOR_TOKENS_FIEL
 from ignition.preparation import contract, runtime_core_pb2 as pb
 from ignition.preparation.bootstrap import BasePreparationConfig
 from ignition.preparation.capture import capture_forwards
+from ignition.preparation.checkpoint import inspect_indexed_checkpoint
 from ignition.preparation.disposable import storage_ranges
 from ignition.preparation.encode import encode_server_config
 from ignition.preparation.execution import GraphSignature, OutputReadback
@@ -42,6 +43,15 @@ class PreparationConfig(BasePreparationConfig):
     parameters: EmbeddingParameters = RECIPE.parameters
     context: int = CONTEXT
 
+    def __post_init__(self):
+        if self.context != CONTEXT:
+            raise ValueError(f"{MODEL} requires a fixed context of {CONTEXT} tokens")
+        if self.prefill_chunk_size != CONTEXT:
+            raise ValueError(f"{MODEL} does not support chunked prefill")
+        request_capacity(self.max_active)
+        if self.max_active > RECIPE.max_concurrency:
+            raise ValueError(f"{MODEL} limits concurrency to {RECIPE.max_concurrency}")
+
     @property
     def speculative_round_shapes(self):
         return ()
@@ -59,7 +69,7 @@ def signatures(max_active):
     }
 
 
-def metadata(snapshot, catalog, max_active):
+def metadata(snapshot, catalog, max_active, *, shards=()):
     tokenizer = verified_file_asset(snapshot / "tokenizer.json")
     if tokenizer["sha256"] != "83cdf8c3a34f68862319cb1810ee7b1e2c0a44e0864ae930194ddb76bb7feb8d":
         raise ValueError(f"{MODEL} requires its original tokenizer with the end-of-text suffix")
@@ -73,6 +83,8 @@ def metadata(snapshot, catalog, max_active):
     identity = sha256((snapshot / "config.json").read_bytes())
     identity.update((snapshot / "model.safetensors.index.json").read_bytes())
     identity.update(tokenizer["sha256"].encode())
+    for shard in shards:
+        identity.update(bytes.fromhex(shard.header_sha256))
     return encode_server_config(
         model_id=MODEL, identity=identity.hexdigest(), served_names=[RECIPE.checkpoints[0].alias],
         model_contract=model, max_sequence_tokens=CONTEXT, max_active=max_active,
@@ -103,9 +115,10 @@ def capture(snapshot, config, *, progress=None, core_storage=None):
     device = torch.device("cuda", 0)
     torch.cuda.set_device(device)
     catalog = signatures(config.max_active)
-    server = metadata(snapshot, catalog, config.max_active)
+    manifest = inspect_indexed_checkpoint(snapshot)
+    server = metadata(snapshot, catalog, config.max_active, shards=manifest.shards)
     with transient_storage_context(core_storage):
-        weights = load_weights(snapshot, device, progress)
+        weights = load_weights(manifest, device, progress)
         tables = rotary_tables(snapshot, device)
     buf = buffers(config.max_active, device)
     forwards = {name: partial(encode, weights, tables, buf, sig.packed_token_capacity)

@@ -9,15 +9,17 @@ import torch
 import torch.nn.functional as F
 from torch.nn.attention.varlen import varlen_attn
 
-from ignition.preparation.checkpoint import inspect_indexed_checkpoint
 from ignition.preparation.persistent import persistent_empty
+from ignition.preparation.rebuild_manifest import weight_container
+from ignition.preparation.tensor_metadata import record_numeric_tensor
 
 from hyperflare_recipes.components.weights import DirectWeightLoader
 
-from .kernels import add_norm, qk_rope, swiglu
+from .kernels import add_norm, qk_rope, swiglu_
 from .recipe import CONTEXT, EPS, HEAD_DIM, HEADS, HIDDEN, INTERMEDIATE, KV_HEADS, LAYERS, VOCAB
 
 
+@weight_container(("input_norm", "qkv", "q_norm", "k_norm", "out", "post_norm", "gate_up", "down"))
 @dataclass(frozen=True)
 class Block:
     input_norm: torch.Tensor
@@ -30,6 +32,7 @@ class Block:
     down: torch.Tensor
 
 
+@weight_container(("embed", "norm", "layers"))
 @dataclass(frozen=True)
 class Weights:
     embed: torch.Tensor
@@ -37,8 +40,7 @@ class Weights:
     layers: tuple[Block, ...]
 
 
-def load_weights(snapshot, device, progress):
-    manifest = inspect_indexed_checkpoint(snapshot)
+def load_weights(manifest, device, progress):
     expected = {"embed_tokens.weight": (VOCAB, HIDDEN), "norm.weight": (HIDDEN,)}
     for i in range(LAYERS):
         prefix = f"layers.{i}."
@@ -85,8 +87,11 @@ def rotary_tables(snapshot, device):
 
     rotary = Qwen3RotaryEmbedding(Qwen3Config.from_pretrained(snapshot, local_files_only=True))
     tables = rotary(torch.empty((), dtype=torch.bfloat16), torch.arange(CONTEXT)[None])
-    return tuple(persistent_empty((CONTEXT, HEAD_DIM), torch.bfloat16, device).copy_(table[0])
-                 for table in tables)
+    stored = tuple(persistent_empty((CONTEXT, HEAD_DIM), torch.bfloat16, device).copy_(table[0])
+                   for table in tables)
+    for table in stored:
+        record_numeric_tensor(table)
+    return stored
 
 
 def layout(lengths, capacity):
@@ -103,7 +108,7 @@ def complete(buf):
     lengths = buf["query_lengths"]
     active = lengths > 0
     records = torch.zeros_like(buf["completion_records"][0])
-    records[:, 0] = buf["row_generations"]
+    records[:, 0] = buf["row_generations"] * active
     records[:, 1] = buf["submission_sequence"] * active
     records[:, 2] = lengths
     records[:, 4] = -1
@@ -135,8 +140,10 @@ def encode(weights, tables, buf, capacity):
             a = a.index_select(0, last)
         h = add_norm(x, F.linear(a, layer.out), layer.post_norm, EPS)
         del a
-        delta = F.linear(swiglu(F.linear(h, layer.gate_up)), layer.down)
+        gate_up = F.linear(h, layer.gate_up)
         del h
+        delta = F.linear(swiglu_(gate_up), layer.down)
+        del gate_up
     result = F.normalize(add_norm(x, delta, weights.norm, EPS).float(), dim=-1)
     buf["embeddings"].copy_(result)
     complete(buf)
