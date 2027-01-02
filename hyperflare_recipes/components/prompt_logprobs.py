@@ -221,11 +221,14 @@ class PreparedPromptScoring:
         self.offset = persistent_copy(torch.tensor([rank * local], dtype=torch.int32, device=source.device))
         from b12x.gemm.blockscaled import NVFP4LinearWeight
         from .bf12_csr import BF12CSRProjection, is_bf12_csr_weight
+        from .residual_head import ResidualHead, ResidualProjection
         from .tensor_fp8 import TensorFP8Projection, TensorFP8Weight
 
         self.parts = []
         if isinstance(weight, torch.Tensor):
             projection_type, options = UnquantizedProjection, {}
+        elif isinstance(weight, ResidualHead):
+            projection_type, options = ResidualProjection, {}
         elif is_bf12_csr_weight(weight):
             projection_type, options = BF12CSRProjection, {}
         elif isinstance(weight, TensorFP8Weight):

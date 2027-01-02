@@ -65,6 +65,7 @@ def _steering_sidecar_fingerprint(path: str | Path | None) -> str | None:
 _TRELLISMX_HEADROOM_OVERHEAD = 4 << 30
 _STANDARD_HEADROOM_OVERHEAD = 8 << 30
 _DS41_WORLD_SIZES = (1, 2, 3, 4, 6)
+RESIDUAL_HEAD_LAYOUT = "nvfp4-indexed-residual-v1"
 
 
 def _rank_costs_table(
@@ -181,6 +182,17 @@ class DeepSeek41Parameters(RecipeParameters):
         draft_head_choices=("nvfp4", "mxfp8"),
         draft_body_choices=("mxfp8",),
         markov_head_choices=("nvfp4", "fp8"),
+    )
+    pack_vocabulary_head: bool = param(
+        False,
+        flag="--pack-vocabulary-head",
+        group="advanced options",
+        scope=ParameterScope.TARGET_WEIGHT,
+        requires_speculation=True,
+        default_label="off",
+        help="pack the BF16 target head losslessly using NVFP4 DSpark codes and scales for TP1 offload. "
+             "Keep the full BF16 head if the residuals do not fit",
+        status_label=lambda v: "lossless vocabulary packing" if v else None,
     )
     engram_quantization: str = param(
         "fp8",
@@ -363,6 +375,8 @@ class DeepSeek41Parameters(RecipeParameters):
         )
 
     def __post_init__(self):
+        if type(self.pack_vocabulary_head) is not bool:
+            raise TypeError("pack_vocabulary_head must be a boolean")
         if type(self.shard_embed_tokens) is not bool or type(self.zero_rep_attention) is not bool:
             raise TypeError("shard_embed_tokens and zero_rep_attention must be booleans")
         if type(self.row_shard_prefill) is not bool:
@@ -583,6 +597,8 @@ class DeepSeek41Parameters(RecipeParameters):
 
     def filter_world_sizes(self, world_sizes: tuple[int, ...], context: ParameterContext) -> tuple[int, ...]:
         sizes = super().filter_world_sizes(world_sizes, context)
+        if self.pack_vocabulary_head:
+            sizes = tuple(size for size in sizes if size == 1)
         is_trellismx = _trellismx_sidecar_bytes(context.checkpoint) is not None
         is_exl3 = _is_exl3_checkpoint(context.checkpoint)
         is_sm103 = bool(context.gpus and all(gpu.capability == (10, 3) for gpu in context.gpus))
@@ -642,6 +658,15 @@ class DeepSeek41Parameters(RecipeParameters):
 
     def validate(self, context: ParameterContext) -> None:
         super().validate(context)
+        if self.pack_vocabulary_head:
+            spec = self.speculation
+            if (spec is None or spec.method not in (None, "dspark") or spec.draft_tokens < 1
+                    or self.draft_quantization.draft_head_quantization != "nvfp4"):
+                raise UsageError("--pack-vocabulary-head requires DSpark with --draft-head-quantization nvfp4")
+            if (not self.tiered_moe_offload.offload_only or self.tensor_parallel not in (None, 1)
+                    or context.world_size not in (None, 1) or context.lcm_shards not in (None, 1)
+                    or any(size != 1 for size in context.tp_sizes)):
+                raise UsageError("--pack-vocabulary-head requires TP1 --enable-offload --offload-only")
         if self.engram_quantization == "nvfp4":
             # Mirror EXL3 mixed-host handling: allow single-GPU automatic selection probes on
             # SM103 to be disqualified in adjust_headroom_bytes so mixed hosts pick eligible
@@ -1147,7 +1172,8 @@ class DeepSeek41Parameters(RecipeParameters):
         else:
             entries.append(("dcp", ParameterScope.DEPLOYMENT, False))
         # Preserve the manifest of existing replicated exports, including target-weight reuse.
-        entries = [item for item in entries if item[0] not in ("shard_embed_tokens", "zero_rep_attention") or item[2]]
+        entries = [item for item in entries
+                   if item[0] not in ("shard_embed_tokens", "zero_rep_attention", "pack_vocabulary_head") or item[2]]
         steering_sha: str | None = None
         if self.steering_sidecar is not None:
             from hashlib import file_digest
@@ -1195,10 +1221,15 @@ class DeepSeek41Parameters(RecipeParameters):
                 ParameterScope.DRAFT_WEIGHT,
                 policy.draft_weight_layout_fingerprint(),
             ))
+        if self.pack_vocabulary_head:
+            entries.append(("deepseek41.vocabulary_predictor", ParameterScope.TARGET_WEIGHT,
+                            RESIDUAL_HEAD_LAYOUT))
         return entries
 
     def to_dict(self, context: ParameterContext | None = None) -> dict[str, Any]:
         result = super().to_dict(context)
+        if not self.pack_vocabulary_head:
+            result.pop("pack_vocabulary_head", None)
         dcp_world = (
             self.tensor_parallel
             if self.tensor_parallel is not None

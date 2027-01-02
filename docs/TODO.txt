@@ -93,6 +93,12 @@
 [ ] Qualify standalone resident `deepseek-v4.1-flash` TP3 end to end with
     at most 100 GiB per rank: export the core and serve it with `flare run`.
 
+[ ] Qualify DeepSeek V4.1 `--pack-vocabulary-head` with TP1 offload and NVFP4
+    DSpark on SM120 and SM121. Compare target logits and prompt scores with
+    the dense BF16 head across decode, verification, resume and scored prefill.
+    Check graph replay, fixed memory and latency on matching exported cores
+    under `flare run`.
+
 [ ] Qualify DeepSeek V4.1 `--trellismx-duo-layout local512` on 96 GiB SM120
     GPUs: run cold-cache `ignition export` and live `flare run` for TP2
     resident (with and without DCP=2) and unified LCM=2 TP1/TP2 offload,
