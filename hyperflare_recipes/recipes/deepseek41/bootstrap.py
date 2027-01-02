@@ -108,6 +108,7 @@ from hyperflare_recipes.components.packed_prefill import (
     packed_prefill_max_tokens,
     packed_prefill_shapes as _packed_prefill_shapes,
 )
+from hyperflare_recipes.components.expert_recording import ExpertUseRecorder
 from hyperflare_recipes.components.paged_batch import BatchInputs, Metadata, PreparedBatch
 from hyperflare_recipes.components.vocabulary_sampling import sampling_policy_uses_filters
 from .recipe import DeepSeek41Parameters, RECIPE
@@ -646,11 +647,14 @@ def _context_gather_runtime(config, group, device, *, coordinator, core_storage,
 
 
 def _prepare_draft(*args, draft_vocabulary_runtime, vocabulary_runtime=None,
-                   logit_slice=None, backbone=None, **kwargs):
+                   logit_slice=None, backbone=None, recorder=None, **kwargs):
     # Fixed-width PCIe channels distinguish FP32 target words from BF16 proposals.
     runtime = vocabulary_runtime if draft_vocabulary_runtime is None else draft_vocabulary_runtime
-    return PreparedDraft(*args, vocabulary_runtime=runtime,
-                         logit_slice=logit_slice, backbone=backbone, **kwargs)
+    draft = PreparedDraft(*args, vocabulary_runtime=runtime,
+                          logit_slice=logit_slice, backbone=backbone, **kwargs)
+    if recorder is not None:
+        recorder.attach(draft.layers)
+    return draft
 
 
 def _forward_factories(mla_compute_mode, *, vision,
@@ -4360,6 +4364,15 @@ def _prepare_rank_impl(
             dfly2=config.is_dfly2,
             policy=policy,
             dcp_context=dcp_context)
+        draft_recorder = None
+        if config.parameters.record_draft_experts is not None and rank == 0:
+            if config.parameters.compiled_forwards or not config.dspark or config.is_dfly2:
+                raise ValueError("--record-draft-experts requires DSpark with uncompiled forwards")
+            draft_recorder = ExpertUseRecorder(
+                Path(config.parameters.record_draft_experts).expanduser(),
+                layers=weights.config.draft.layers, experts=weights.config.draft.experts, device=device,
+            )
+            draft_factory = partial(draft_factory, recorder=draft_recorder)
         buffers = dict(inputs.buffers(), **tables.buffers(), **commands.buffers(), **{
             name: getattr(admission, name) for name in admission.__dataclass_fields__},
             state_pool=pool.backing, memory_capacity=pool.memory_capacity,
@@ -5042,6 +5055,8 @@ def _prepare_rank_impl(
         weight_components += ("steering",)
     if weights.replicated_attention is not None:
         weight_components += ("replicated_attention",)
+    if draft_recorder is not None:
+        draft_recorder.reset()
     model = PreparedModel(rebuild_weights=declare_weights(weights, components=weight_components), device=config.devices[rank], graphs=graphs, buffers=buffers, signatures=signatures,
         max_active=config.max_active, session=session, server_config=server_config, memory_report=memory,
         **tiered_export,
@@ -5069,7 +5084,7 @@ def _prepare_rank_impl(
             tables, getattr(weights, "embedding_host_region", None),
             getattr(weights, "vision_host_region", None),
             *(r for r in extra_host_regions if hasattr(r, "close")),
-            *tiered.close_resources(),
+            *tiered.close_resources(), draft_recorder,
         )))
     if confidence is not None:
         model.proposal_confidence = confidence.host_view

@@ -149,6 +149,12 @@ defaulting to thinking enabled with `high` effort (`low`, `high`, `xhigh`,
     SM120/SM121 (enables TP1 and TP2 on standard checkpoints, and rate-grouped
     TrellisMX P8 offload / canonical multi-TP LCM sharing when a snapshot-local
     TrellisMX sidecar is present).
+  - `--record-draft-experts PATH`: count how many draft steps use each routed
+    DSpark expert. Works only with `ignition debug-serve --no-compile`, on
+    deployments whose drafter routes in a separate kernel, such as TrellisMX
+    with `--enable-offload`. When the server stops, it writes a safetensors
+    file with an int64 `expert_counts` tensor, indexed by DSpark layer and
+    checkpoint expert ID.
   - `--trellismx-duo-layout local512`: share a weight layout across TrellisMX
     deployments by projecting Engram locally in chunks of up to 512 rows.
     Requires a TrellisMX checkpoint and discrete SM120 GPUs on one host. TP1

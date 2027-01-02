@@ -170,6 +170,17 @@ class DeepSeek41Parameters(RecipeParameters):
 
     native_dense_activations: NativeDenseActivationsParameters = NativeDenseActivationsParameters()
     stream_overlap: StreamOverlapParameters = StreamOverlapParameters()
+    record_draft_experts: str | None = param(
+        None,
+        flag="--record-draft-experts",
+        group="advanced options",
+        metavar="PATH",
+        value_type=str,
+        scope=ParameterScope.DEPLOYMENT,
+        requires_speculation=True,
+        help="debug-serve only: count the draft steps that use each routed DSpark expert, and write the counts to "
+             "this safetensors file when the server stops (requires --no-compile)",
+    )
     expert_scale_compression: ExpertScaleCompressionParameters = _DeepSeek41ScaleCompressionParameters(
         encoding="csf", implicit_default=True,
     )
@@ -642,6 +653,16 @@ class DeepSeek41Parameters(RecipeParameters):
 
     def validate(self, context: ParameterContext) -> None:
         super().validate(context)
+        if self.record_draft_experts is not None:
+            spec = self.speculation
+            if context.command not in (None, "debug-serve"):
+                raise UsageError("--record-draft-experts works only with ignition debug-serve")
+            if self.compiled_forwards:
+                raise UsageError("--record-draft-experts requires --no-compile")
+            if spec is None or spec.method not in (None, "dspark") or spec.draft_tokens < 1:
+                raise UsageError("--record-draft-experts requires positive DSpark draft depth")
+            if not Path(self.record_draft_experts).expanduser().absolute().parent.is_dir():
+                raise UsageError(f"--record-draft-experts has no such folder: {self.record_draft_experts}")
         if self.engram_quantization == "nvfp4":
             # Mirror EXL3 mixed-host handling: allow single-GPU automatic selection probes on
             # SM103 to be disqualified in adjust_headroom_bytes so mixed hosts pick eligible
