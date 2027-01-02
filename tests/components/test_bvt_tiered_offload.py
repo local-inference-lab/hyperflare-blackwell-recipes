@@ -32,6 +32,7 @@ from hyperflare_recipes.components.tiered_moe.packer import (
     ALIGN_4K,
     BVT_N32K64_RATE_IDS,
     BVT_N32K64_RATE_K_STEP,
+    BVT_N32K64_RATE_S_BITS,
     BvtSlabLayout,
     OffloadedBvtLayer,
     TieredExpertExtentPacker,
@@ -802,6 +803,7 @@ def test_deepseek41_bvt_offload_and_unified_lcm2_policy(tmp_path: Path) -> None:
             torch.ones((8, 128), dtype=torch.float16),
         ),
         lut_u16=torch.zeros((8192,), dtype=torch.uint16),
+        w2_lut_u16=torch.zeros((4096,), dtype=torch.uint16),
         rate_classes=DS41_BVT_RATE_CLASSES,
         rate_w1_bytes=(4096,) * 7,
         rate_atom_bytes=(8192,) * 7,
@@ -824,6 +826,7 @@ def test_deepseek41_bvt_offload_and_unified_lcm2_policy(tmp_path: Path) -> None:
     assert isinstance(partition_of(lay.w1_expert_rates), Replicated)
     assert isinstance(partition_of(lay.w2_expert_rates), Replicated)
     assert isinstance(partition_of(lay.lut_u16), Replicated)
+    assert isinstance(partition_of(lay.w2_lut_u16), Replicated)
 
 
 def test_bvt_host_pool_aligns_up_to_2mib_hugepage(tmp_path: Path) -> None:
@@ -913,3 +916,182 @@ def test_release_ckpt_scan_bvt_rate_classes() -> None:
     assert len(src.layers) == 40
     classes = scan_bvt_rate_classes(src, verify_ranks=True)
     assert classes == DS41_BVT_RATE_CLASSES
+
+
+def test_bvt_tiered_offload_dual2_per_matrix_modes_and_w2_lut_parity(tmp_path: Path, monkeypatch) -> None:
+    """Tiered BVT offload supports 10-rate dual-plane sizes, per-matrix sign-XOR, and validated W1/W2 LUTs."""
+    from hyperflare_recipes.components.tiered_moe import packer as packer_mod
+
+    H, atom_inter, E = 512, 256, 4
+    # 10-rate canonical sizes (including dual-plane {8, 9, 10, 12}) work even with 6-entry rate_ids.
+    for rid, expected_sb in ((8, 1280), (9, 1408), (10, 1536), (12, 1152)):
+        w1_b, w2_b = bvt_rate_w1_w2_bytes(
+            H, atom_inter, rid, rid, gated=True, rate_ids=BVT_N32K64_RATE_IDS, rate_k_step=BVT_N32K64_RATE_K_STEP
+        )
+        assert w1_b == ((2 * atom_inter) // 32) * (H // 64) * expected_sb
+        assert w2_b == (H // 32) * (atom_inter // 64) * expected_sb
+
+    lut_w1 = (torch.arange(4096, dtype=torch.int32) & 0x7E7E).to(torch.uint16)
+    lut_w2 = (((torch.arange(4096, dtype=torch.int32) + 9) & 0x7E7E)).to(torch.uint16)
+
+    def _make_dual2_atom_payload(
+        *,
+        w1_rates: list[int],
+        w2_rates: list[int],
+        meta_overrides: dict[str, object] | None = None,
+        lut_tensor_name: str = "codebook_lut_u8",
+        lut_override: torch.Tensor | None = None,
+        include_w2_lut: bool = True,
+    ) -> tuple[dict[str, torch.Tensor], dict[str, object]]:
+        w1_parts, w2_parts, w1_offs, w2_offs = [], [], [], []
+        c1, c2 = 0, 0
+        for r1, r2 in zip(w1_rates, w2_rates, strict=True):
+            b1, b2 = bvt_rate_w1_w2_bytes(H, atom_inter, r1, r2, gated=True)
+            w1_offs.append(c1)
+            w2_offs.append(c2)
+            w1_parts.append(torch.zeros((b1,), dtype=torch.uint8))
+            w2_parts.append(torch.zeros((b2,), dtype=torch.uint8))
+            c1 += b1
+            c2 += b2
+        tensors: dict[str, torch.Tensor] = {
+            "w1_codes": torch.cat(w1_parts),
+            "w1_expert_offsets": torch.tensor(w1_offs, dtype=torch.int64),
+            "w1_expert_rates": torch.tensor(w1_rates, dtype=torch.uint8),
+            "w1_row_scales": torch.ones((E, 2 * atom_inter), dtype=torch.float16),
+            "w2_codes": torch.cat(w2_parts),
+            "w2_expert_offsets": torch.tensor(w2_offs, dtype=torch.int64),
+            "w2_expert_rates": torch.tensor(w2_rates, dtype=torch.uint8),
+            "w2_row_scales": torch.ones((E, H), dtype=torch.float16),
+            lut_tensor_name: (lut_w1.view(torch.uint8) if lut_tensor_name.endswith("_u8") else lut_w1.clone())
+            if lut_override is None
+            else lut_override,
+        }
+        if include_w2_lut:
+            tensors["w2_codebook_lut_u16"] = lut_w2.clone()
+        meta: dict[str, object] = {
+            "codec_contract": "bvt_pair_e4m3_v1",
+            "tile_layout": "hyb_n32k64",
+            "activation": "silu",
+            "gated": True,
+            "lut": {"tensor_name": lut_tensor_name, "sign_xor_mode": "hash_msb_d2", "lut_entries": 4096},
+            "w2_lut": {"tensor_name": "w2_codebook_lut_u16", "sign_xor_mode": "pair_msb_swap", "lut_entries": 4096}
+            if include_w2_lut
+            else None,
+            "rate_ids": list(BVT_N32K64_RATE_IDS),
+            "rate_k_step": list(BVT_N32K64_RATE_K_STEP),
+            "rate_s_bits": list(BVT_N32K64_RATE_S_BITS),
+        }
+        if meta_overrides:
+            meta.update(meta_overrides)
+        return tensors, meta
+
+    monkeypatch.setattr(packer_mod, "_runtime_supported_dual2_rates", lambda: frozenset({8, 9, 10, 12}))
+
+    cfg = TieredMoeConfig(
+        num_layers=1,
+        num_experts=E,
+        top_k=2,
+        hidden_size=H,
+        intermediate_size=atom_inter,
+        extents_dir=tmp_path / "dual2_ok",
+        world_size=1,
+        rank=0,
+    )
+    packer = TieredExpertExtentPacker(cfg)
+    payload = _make_dual2_atom_payload(w1_rates=[5, 6, 7, 5], w2_rates=[7, 8, 9, 10])
+    layer = packer.ingest_bvt_layer(
+        0,
+        lambda _l, _a, _nw: payload,
+        global_intermediate_size=atom_inter,
+        swiglu_limit=10.0,
+        device=torch.device("cpu"),
+        manifest_sha256="a" * 64,
+    )
+    assert layer.bvt_meta["sign_xor_mode"] == "hash_msb_d2"
+    assert layer.bvt_meta["w1_sign_xor_mode"] == "hash_msb_d2"
+    assert layer.bvt_meta["w2_sign_xor_mode"] == "pair_msb_swap"
+    assert layer.w2_lut_u16 is not None and torch.equal(layer.w2_lut_u16, lut_w2)
+    assert torch.equal(layer.lut_u16, lut_w1)
+
+    restored = OffloadedBvtLayer.from_serializable_state(layer.to_serializable_state(), device="cpu")
+    assert restored.w2_lut_u16 is not None and torch.equal(restored.w2_lut_u16, lut_w2)
+
+    # Fail-closed checks:
+    # 1. Dual-plane W2 rate with hash_msb_d2 W2 mode must raise.
+    bad_mode_cfg = TieredMoeConfig(
+        num_layers=1,
+        num_experts=E,
+        top_k=2,
+        hidden_size=H,
+        intermediate_size=atom_inter,
+        extents_dir=tmp_path / "dual2_bad_mode",
+        world_size=1,
+        rank=0,
+    )
+    bad_mode_payload = _make_dual2_atom_payload(
+        w1_rates=[5, 6, 7, 5],
+        w2_rates=[7, 8, 7, 7],
+        include_w2_lut=False,
+        meta_overrides={"w2_sign_xor_mode": "hash_msb_d2"},
+    )
+    with pytest.raises(ValueError, match="pair_msb_swap"):
+        TieredExpertExtentPacker(bad_mode_cfg).ingest_bvt_layer(
+            0,
+            lambda _l, _a, _nw: bad_mode_payload,
+            global_intermediate_size=atom_inter,
+            swiglu_limit=10.0,
+            device=torch.device("cpu"),
+            manifest_sha256="b" * 64,
+        )
+
+    # 2. E4M3 NaN byte (0x7F) in LUT must raise.
+    nan_lut = lut_w1.clone()
+    nan_lut[0] = 0x007F
+    nan_cfg = TieredMoeConfig(
+        num_layers=1,
+        num_experts=E,
+        top_k=2,
+        hidden_size=H,
+        intermediate_size=atom_inter,
+        extents_dir=tmp_path / "dual2_nan_lut",
+        world_size=1,
+        rank=0,
+    )
+    nan_payload = _make_dual2_atom_payload(
+        w1_rates=[5, 6, 7, 5],
+        w2_rates=[7, 7, 7, 7],
+        include_w2_lut=False,
+        lut_tensor_name="pair8k_lut_u16",
+        lut_override=nan_lut,
+    )
+    with pytest.raises(ValueError, match="NaN/Inf"):
+        TieredExpertExtentPacker(nan_cfg).ingest_bvt_layer(
+            0,
+            lambda _l, _a, _nw: nan_payload,
+            global_intermediate_size=atom_inter,
+            swiglu_limit=10.0,
+            device=torch.device("cpu"),
+            manifest_sha256="c" * 64,
+        )
+
+    # 3. Delta=3 rates {9, 10} must fail closed when runtime does not advertise them.
+    monkeypatch.setattr(packer_mod, "_runtime_supported_dual2_rates", lambda: frozenset({8, 12}))
+    d3_cfg = TieredMoeConfig(
+        num_layers=1,
+        num_experts=E,
+        top_k=2,
+        hidden_size=H,
+        intermediate_size=atom_inter,
+        extents_dir=tmp_path / "dual2_no_d3",
+        world_size=1,
+        rank=0,
+    )
+    with pytest.raises(ValueError, match="delta=3"):
+        TieredExpertExtentPacker(d3_cfg).ingest_bvt_layer(
+            0,
+            lambda _l, _a, _nw: payload,
+            global_intermediate_size=atom_inter,
+            swiglu_limit=10.0,
+            device=torch.device("cpu"),
+            manifest_sha256="d" * 64,
+        )

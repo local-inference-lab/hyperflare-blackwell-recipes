@@ -21,6 +21,20 @@ import uuid
 import torch
 
 from b12x.moe import fused_moe
+from hyperflare_recipes.components.bvt_moe import (
+    BVT_N32K64_RATE_IDS,
+    BVT_N32K64_RATE_K_STEP,
+    BVT_N32K64_RATE_S_BITS,
+    _ALLOWED_LUT_TENSOR_KEYS,
+    _ALLOWED_W2_LUT_TENSOR_KEYS,
+    _N32K64_DUAL2_DELTA3_RATE_IDS,
+    _N32K64_DUAL2_RATE_IDS,
+    _N32K64_RATE_SB_BYTES,
+    _resolve_lut_key,
+    _resolve_matrix_sign_xor_modes,
+    _runtime_supported_dual2_rates,
+    _validate_lut_tensor,
+)
 from hyperflare_recipes.components.tiered_moe.ops import (
     require_nvfp4_w1_rows,
     temporary_expert_loading,
@@ -131,20 +145,23 @@ def trellis_min_dummy_pool_bytes(num_experts: int, hidden_size: int, intermediat
     return max(32 << 20, num_experts * max(2 * intermediate_size, hidden_size) * 16)
 
 
-BVT_N32K64_RATE_IDS: tuple[int, ...] = (0, 1, 3, 5, 6, 7)
-BVT_N32K64_RATE_K_STEP: tuple[int, ...] = (3, 4, 5, 6, 7, 8)
-BVT_N32K64_RATE_S_BITS: tuple[int, ...] = (11, 11, 11, 10, 9, 8)
-
-
 def _bvt_k_step_map(
     rate_ids: Sequence[int] | None = None,
     rate_k_step: Sequence[int] | None = None,
 ) -> dict[int, int]:
+    canonical = {int(rid): int(sb) // 128 for rid, sb in _N32K64_RATE_SB_BYTES.items()}
+    if rate_ids is None and rate_k_step is None:
+        return canonical
     ids = tuple(int(x) for x in (BVT_N32K64_RATE_IDS if rate_ids is None else rate_ids))
     steps = tuple(int(x) for x in (BVT_N32K64_RATE_K_STEP if rate_k_step is None else rate_k_step))
     if len(ids) != len(steps) or not ids:
         raise ValueError(f"BVT rate_ids {ids} and rate_k_step {steps} must be non-empty and equal length")
-    return dict(zip(ids, steps, strict=True))
+    resolved = dict(zip(ids, steps, strict=True))
+    # Preserve canonical 10-rate dual-plane sizes {8, 9, 10, 12} when manifests declare only the 6 base rates.
+    for rid, k_step in canonical.items():
+        if rid in _N32K64_DUAL2_RATE_IDS and rid not in resolved:
+            resolved[rid] = k_step
+    return resolved
 
 
 def bvt_rate_w1_w2_bytes(
@@ -1661,6 +1678,7 @@ class OffloadedTrellisLayer:
     "w1_row_scales_atoms",
     "w2_row_scales_atoms",
     "lut_u16",
+    "w2_lut_u16",
 ))
 @dataclass(frozen=True)
 class OffloadedBvtLayer:
@@ -1688,6 +1706,7 @@ class OffloadedBvtLayer:
     swiglu_limit: float
     routed_scaling_factor: float = 1.0
     layer: int = -1
+    w2_lut_u16: torch.Tensor | None = None
 
     @property
     def runtime(self) -> TieredMoeRuntime | None:
@@ -1717,6 +1736,7 @@ class OffloadedBvtLayer:
             "w1_row_scales_atoms": [t.detach().cpu() for t in self.w1_row_scales_atoms],
             "w2_row_scales_atoms": [t.detach().cpu() for t in self.w2_row_scales_atoms],
             "lut_u16": self.lut_u16.detach().cpu(),
+            "w2_lut_u16": None if self.w2_lut_u16 is None else self.w2_lut_u16.detach().cpu(),
             "rate_classes": [list(p) for p in self.rate_classes],
             "rate_w1_bytes": list(self.rate_w1_bytes),
             "rate_atom_bytes": list(self.rate_atom_bytes),
@@ -1765,6 +1785,11 @@ class OffloadedBvtLayer:
             swiglu_limit=float(state["swiglu_limit"]),
             routed_scaling_factor=float(state.get("routed_scaling_factor", 1.0)),
             layer=int(state.get("layer", -1)),
+            w2_lut_u16=(
+                None
+                if state.get("w2_lut_u16") is None
+                else state["w2_lut_u16"].to(device=dev).contiguous()
+            ),
         )
 
 
@@ -3977,7 +4002,8 @@ class TieredExpertExtentPacker:
                 probe_meta.get("gated", str(probe_meta.get("activation", "silu")).lower() != "clamped_relu2")
             )
             tile_layout_probe = str(probe_meta.get("tile_layout", "hyb_n32k64")).strip()
-            sign_xor_probe = str(probe_meta.get("sign_xor_mode", "hash_msb_d2")).strip().lower()
+            p_base, p_w1, p_w2 = _resolve_matrix_sign_xor_modes(dict(probe_meta))
+            sign_xor_probe = p_base or p_w1 or p_w2 or "hash_msb_d2"
             self._register_bvt_geometry(
                 layer_idx,
                 self._bvt_preset_rate_classes,
@@ -4001,6 +4027,52 @@ class TieredExpertExtentPacker:
                 need_w = not self._reuse_existing
             atom_payloads[c] = atom_loader(layer_idx, c, need_w)
 
+        def _extract_validated_luts(
+            tensors_map: Mapping[str, torch.Tensor],
+            meta_map: Mapping[str, Any],
+            *,
+            atom_id: int,
+        ) -> tuple[torch.Tensor, int, torch.Tensor | None, int]:
+            lut_meta = dict(meta_map["lut"]) if isinstance(meta_map.get("lut"), Mapping) else None
+            w2_lut_meta = dict(meta_map["w2_lut"]) if isinstance(meta_map.get("w2_lut"), Mapping) else None
+            lut_key = _resolve_lut_key(
+                tensors_map.keys(),
+                lut_meta,
+                _ALLOWED_LUT_TENSOR_KEYS,
+                require_declared=bool(lut_meta),
+                label="lut",
+            )
+            if lut_key is None:
+                raise ValueError(
+                    f"BVT layer {layer_idx} atom {atom_id} is missing codebook LUT tensor "
+                    f"(expected one of {_ALLOWED_LUT_TENSOR_KEYS})"
+                )
+            u16_2d, num_luts, lut_entries = _validate_lut_tensor(
+                tensors_map[lut_key], lut_meta=lut_meta, label=lut_key
+            )
+            w1_lut_t = u16_2d.reshape(-1) if num_luts == 1 else u16_2d
+
+            has_w2_lut_meta = bool(w2_lut_meta)
+            w2_lut_key = _resolve_lut_key(
+                tensors_map.keys(),
+                w2_lut_meta,
+                _ALLOWED_W2_LUT_TENSOR_KEYS,
+                require_declared=has_w2_lut_meta,
+                label="w2_lut",
+            )
+            if w2_lut_key is None:
+                if has_w2_lut_meta:
+                    raise ValueError(
+                        f"BVT layer {layer_idx} atom {atom_id} declares w2_lut metadata "
+                        f"without a W2 LUT tensor (expected one of {_ALLOWED_W2_LUT_TENSOR_KEYS})"
+                    )
+                return w1_lut_t, lut_entries, None, lut_entries
+            w2_u16_2d, w2_num_luts, w2_lut_entries = _validate_lut_tensor(
+                tensors_map[w2_lut_key], lut_meta=w2_lut_meta, label=w2_lut_key
+            )
+            w2_lut_t = w2_u16_2d.reshape(-1) if w2_num_luts == 1 else w2_u16_2d
+            return w1_lut_t, lut_entries, w2_lut_t, w2_lut_entries
+
         ref_tensors, ref_meta = atom_payloads[my_atoms[0]]
         w1_rates_cpu = ref_tensors["w1_expert_rates"].detach().to(device="cpu", dtype=torch.uint8).contiguous()
         w2_rates_cpu = ref_tensors["w2_expert_rates"].detach().to(device="cpu", dtype=torch.uint8).contiguous()
@@ -4008,35 +4080,81 @@ class TieredExpertExtentPacker:
             raise ValueError(
                 f"BVT layer {layer_idx} rate shapes {(tuple(w1_rates_cpu.shape), tuple(w2_rates_cpu.shape))} != ({E},)"
             )
-        lut_raw = None
-        for lut_key in ("pair8k_lut_u16", "codebook_lut_u16", "lut_u16"):
-            if lut_key in ref_tensors:
-                lut_raw = ref_tensors[lut_key].detach().to(device="cpu").contiguous()
-                break
-        if lut_raw is None:
-            raise ValueError(f"BVT layer {layer_idx} atom {my_atoms[0]} is missing pair8k_lut_u16 / codebook_lut_u16")
+        lut_raw, w1_lut_entries, w2_lut_raw, w2_lut_entries = _extract_validated_luts(
+            ref_tensors, ref_meta, atom_id=my_atoms[0]
+        )
+
+        ref_base_mode, ref_w1_mode, ref_w2_mode = _resolve_matrix_sign_xor_modes(dict(ref_meta))
+        sign_xor_mode = ref_base_mode or ref_w1_mode or ref_w2_mode or "hash_msb_d2"
+        eff_w1_mode = ref_w1_mode or sign_xor_mode
+        eff_w2_mode = ref_w2_mode or sign_xor_mode
 
         for c in my_atoms[1:]:
-            ct, _cm = atom_payloads[c]
+            ct, cm = atom_payloads[c]
             ow1_r = ct["w1_expert_rates"].detach().to(device="cpu", dtype=torch.uint8).contiguous()
             ow2_r = ct["w2_expert_rates"].detach().to(device="cpu", dtype=torch.uint8).contiguous()
             if not (torch.equal(w1_rates_cpu, ow1_r) and torch.equal(w2_rates_cpu, ow2_r)):
                 raise ValueError(
                     f"BVT layer {layer_idx} atom {c} expert rates differ from atom {my_atoms[0]}"
                 )
-            olut = None
-            for lut_key in ("pair8k_lut_u16", "codebook_lut_u16", "lut_u16"):
-                if lut_key in ct:
-                    olut = ct[lut_key].detach().to(device="cpu").contiguous()
-                    break
-            if olut is not None and not torch.equal(lut_raw, olut):
+            c_base, c_w1, c_w2 = _resolve_matrix_sign_xor_modes(dict(cm))
+            c_sign = c_base or c_w1 or c_w2 or "hash_msb_d2"
+            c_eff_w1 = c_w1 or c_sign
+            c_eff_w2 = c_w2 or c_sign
+            if (c_sign, c_eff_w1, c_eff_w2) != (sign_xor_mode, eff_w1_mode, eff_w2_mode):
+                raise ValueError(
+                    f"BVT layer {layer_idx} atom {c} sign_xor_mode {(c_sign, c_eff_w1, c_eff_w2)} "
+                    f"!= atom {my_atoms[0]} {(sign_xor_mode, eff_w1_mode, eff_w2_mode)}"
+                )
+            olut, _, ow2_lut, _ = _extract_validated_luts(ct, cm, atom_id=c)
+            if not torch.equal(lut_raw, olut):
                 raise ValueError(f"BVT layer {layer_idx} atom {c} LUT differs from atom {my_atoms[0]}")
+            if (w2_lut_raw is None) != (ow2_lut is None) or (
+                w2_lut_raw is not None and ow2_lut is not None and not torch.equal(w2_lut_raw, ow2_lut)
+            ):
+                raise ValueError(f"BVT layer {layer_idx} atom {c} W2 LUT differs from atom {my_atoms[0]}")
 
         layer_pairs = tuple(sorted(set(zip(w1_rates_cpu.tolist(), w2_rates_cpu.tolist(), strict=True))))
         activation = str(ref_meta.get("activation", "silu")).strip().lower()
         gated = bool(ref_meta.get("gated", activation != "clamped_relu2"))
         tile_layout = str(ref_meta.get("tile_layout", "hyb_n32k64")).strip()
-        sign_xor_mode = str(ref_meta.get("sign_xor_mode", "hash_msb_d2")).strip().lower()
+
+        # Dual-plane Vernier {8, 9, 10, 12} validation parity with bvt_moe.py.
+        w1_rates_set = {int(r1) for r1, _ in layer_pairs}
+        w2_rates_set = {int(r2) for _, r2 in layer_pairs}
+        if w1_rates_set & _N32K64_DUAL2_RATE_IDS:
+            if eff_w1_mode != "pair_msb_swap":
+                raise ValueError(
+                    f"BVT layer {layer_idx} W1 uses dual-plane rates "
+                    f"{sorted(w1_rates_set & _N32K64_DUAL2_RATE_IDS)} which require "
+                    f"w1_sign_xor_mode='pair_msb_swap'; got {eff_w1_mode!r}"
+                )
+            if w1_lut_entries < 4096:
+                raise ValueError(
+                    f"BVT layer {layer_idx} W1 dual-plane rates require lut_entries >= 4096; "
+                    f"got {w1_lut_entries}"
+                )
+        if w2_rates_set & _N32K64_DUAL2_RATE_IDS:
+            if eff_w2_mode != "pair_msb_swap":
+                raise ValueError(
+                    f"BVT layer {layer_idx} W2 uses dual-plane rates "
+                    f"{sorted(w2_rates_set & _N32K64_DUAL2_RATE_IDS)} which require "
+                    f"w2_sign_xor_mode='pair_msb_swap'; got {eff_w2_mode!r}"
+                )
+            if w2_lut_entries < 4096:
+                raise ValueError(
+                    f"BVT layer {layer_idx} W2 dual-plane rates require w2 lut_entries >= 4096; "
+                    f"got {w2_lut_entries}"
+                )
+        delta3_used = (w1_rates_set | w2_rates_set) & _N32K64_DUAL2_DELTA3_RATE_IDS
+        if delta3_used:
+            rt_dual2 = _runtime_supported_dual2_rates()
+            if not delta3_used.issubset(rt_dual2):
+                raise ValueError(
+                    f"BVT layer {layer_idx} uses dual-plane Vernier delta=3 rate_id(s) "
+                    f"{sorted(delta3_used)}, but installed b12x only declares dual2 rate_id(s) "
+                    f"{sorted(rt_dual2)}"
+                )
 
         if self._bvt_rate_classes is None or layer_idx > 0:
             eff_classes = self._register_bvt_geometry(
@@ -4186,18 +4304,24 @@ class TieredExpertExtentPacker:
             w2_r_t = persistent_copy(w2_rates_cpu.to(device=dev))
             cls_t = persistent_copy(expert_cls_cpu.to(device=dev))
             lut_t = persistent_copy(lut_raw.to(device=dev))
+            w2_lut_t = None if w2_lut_raw is None else persistent_copy(w2_lut_raw.to(device=dev))
             for t in (w1_r_t, w2_r_t, cls_t, lut_t):
                 record_numeric_tensor(t)
+            if w2_lut_t is not None:
+                record_numeric_tensor(w2_lut_t)
         else:
             w1_r_t = w1_rates_cpu.to(device=dev)
             w2_r_t = w2_rates_cpu.to(device=dev)
             cls_t = expert_cls_cpu.to(device=dev)
             lut_t = lut_raw.to(device=dev)
+            w2_lut_t = None if w2_lut_raw is None else w2_lut_raw.to(device=dev)
 
         bvt_meta: dict[str, Any] = {
             "codec_contract": str(ref_meta.get("codec_contract", "bvt_pair_e4m3_v1")),
             "tile_layout": tile_layout,
             "sign_xor_mode": sign_xor_mode,
+            "w1_sign_xor_mode": eff_w1_mode,
+            "w2_sign_xor_mode": eff_w2_mode,
             "activation": activation,
             "gated": gated,
             "apply_h128_in": bool(ref_meta.get("apply_h128_in", True)),
@@ -4213,6 +4337,8 @@ class TieredExpertExtentPacker:
         }
         if isinstance(ref_meta.get("lut"), Mapping):
             bvt_meta["lut"] = dict(ref_meta["lut"])
+        if isinstance(ref_meta.get("w2_lut"), Mapping):
+            bvt_meta["w2_lut"] = dict(ref_meta["w2_lut"])
 
         atom_payloads.clear()
         layer_obj = OffloadedBvtLayer(
@@ -4222,6 +4348,7 @@ class TieredExpertExtentPacker:
             w1_row_scales_atoms=tuple(w1_scales_atoms),
             w2_row_scales_atoms=tuple(w2_scales_atoms),
             lut_u16=lut_t,
+            w2_lut_u16=w2_lut_t,
             rate_classes=eff_classes,
             rate_w1_bytes=self._bvt_rate_w1_bytes,
             rate_atom_bytes=self._bvt_rate_atom_bytes,

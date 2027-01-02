@@ -1363,3 +1363,92 @@ def test_byte_ledger_with_separate_w2_lut_and_online_split(tmp_path: Path) -> No
     for ws in (1, 2, 3, 6):
         expected = 2 * ((sharded_per_layer + ws - 1) // ws + replicated_per_layer)
         assert estimate_bvt_rank_bytes(src, rank=ws - 1, world_size=ws) == expected
+
+
+def test_runtime_supported_dual2_rates_fails_closed_on_missing_module(monkeypatch) -> None:
+    """_runtime_supported_dual2_rates returns empty frozenset and _build_runtime_extra_kwargs fails closed."""
+    from hyperflare_recipes.components import bvt_moe as bvt_moe_mod
+
+    class _FakeRuntime:
+        def __init__(self, *, w1_sign_xor_mode=None, w2_sign_xor_mode=None, w2_codebook_lut_u16=None):
+            pass
+
+    monkeypatch.setattr(bvt_moe_mod, "_runtime_supported_dual2_rates", lambda: frozenset())
+    with pytest.raises(ValueError, match="delta=3"):
+        bvt_moe_mod._build_runtime_extra_kwargs(
+            _FakeRuntime,
+            raw_meta={},
+            eff_w1_mode="pair_msb_swap",
+            eff_w2_mode="pair_msb_swap",
+            w2_lut_u16=None,
+            active_w1_rates={9},
+            active_w2_rates={7},
+        )
+
+
+def test_load_bvt_pair8k_layer_emits_resolved_base_mode_when_top_level_sign_xor_null(
+    tmp_path: Path, monkeypatch
+) -> None:
+    """When manifest sign_xor_mode is None and lut.sign_xor_mode is set, meta_str gets resolved base_mode."""
+    import json
+    from safetensors.torch import save_file
+    from hyperflare_recipes.components import bvt_moe as bvt_moe_mod
+
+    hidden, inter, E = 256, 128, 2
+    shard_tensors, lut_u16, _ = _build_synthetic_n32k64_shard(
+        num_experts=E,
+        hidden_size=hidden,
+        intermediate=inter,
+        gated=True,
+        w1_rates=[5, 6],
+        w2_rates=[5, 6],
+        seed=41,
+    )
+    shard_tensors["codebook_lut_u16"] = lut_u16
+    ckpt = tmp_path / "null_sign_xor"
+    ckpt.mkdir()
+    shard_path = ckpt / "layer0_rank0.safetensors"
+    save_file(shard_tensors, str(shard_path))
+    manifest = {
+        "schema": "bvt-pair8k-e4m3-tp1.v1",
+        "codec_contract": "bvt_pair_e4m3_v1",
+        "tp_degree": 1,
+        "num_experts": E,
+        "hidden_in": hidden,
+        "intermediate": inter,
+        "gated": True,
+        "activation": "silu",
+        "tile_layout": "hyb_n32k64",
+        "sign_xor_mode": None,
+        "lut": {"tensor_name": "codebook_lut_u16", "sign_xor_mode": "pair_msb_swap", "lut_entries": 4096},
+        "shards": [{"layer": 0, "rank": 0, "path": shard_path.name}],
+    }
+    (ckpt / "bvt_manifest.json").write_text(json.dumps(manifest))
+    src = detect_bvt_checkpoint(ckpt, expected_layers=(0,), world_size=1)
+    assert src is not None
+
+    captured_meta: dict[str, str] = {}
+
+    class _FakeBvtRuntime:
+        persistent_tensors: tuple[str, ...] = ()
+
+        def __init__(self, tensors, meta, **kwargs):
+            captured_meta.update(meta)
+            self.tensors = tensors
+            self.kwargs = kwargs
+
+    import b12x.moe._shared.p8.bvt.runtime as _bvt_rt_mod
+
+    monkeypatch.setattr(_bvt_rt_mod, "BvtNativeTPMoE", _FakeBvtRuntime)
+    bvt_moe_mod.load_bvt_pair8k_layer(
+        src,
+        layer=0,
+        tp_rank=0,
+        world_size=1,
+        device=torch.device("cpu"),
+        topk=2,
+        hidden_size=hidden,
+        intermediate_size=inter,
+        num_experts=E,
+    )
+    assert captured_meta["sign_xor_mode"] == "pair_msb_swap"

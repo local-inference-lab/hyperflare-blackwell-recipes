@@ -90,6 +90,9 @@ _SHARDED_TENSOR_KEYS = frozenset({"w1_codes", "w2_codes", "w1_row_scales"})
 
 # All 10 canonical BVT v4 hyb_n32k64 superblock byte sizes (each a multiple of 128 B).
 # Reserved rate IDs {2, 4, 11} are intentionally absent and rejected fail-closed.
+BVT_N32K64_RATE_IDS: tuple[int, ...] = (0, 1, 3, 5, 6, 7)
+BVT_N32K64_RATE_K_STEP: tuple[int, ...] = (3, 4, 5, 6, 7, 8)
+BVT_N32K64_RATE_S_BITS: tuple[int, ...] = (11, 11, 11, 10, 9, 8)
 _N32K64_RATE_SB_BYTES: dict[int, int] = {
     0: 384,   # R150 (single-plane, k_step=3)
     1: 512,   # R200 (single-plane, k_step=4)
@@ -102,8 +105,10 @@ _N32K64_RATE_SB_BYTES: dict[int, int] = {
     9: 1408,  # R550_DUAL2 (dual-plane Vernier, delta=3, sfb=124)
     10: 1536, # R600_DUAL2 (dual-plane Vernier, delta=3, sfb=124)
 }
+_N32K64_SINGLE_RATE_IDS = frozenset(BVT_N32K64_RATE_IDS)
 _N32K64_DUAL2_RATE_IDS = frozenset({8, 9, 10, 12})
 _N32K64_DUAL2_DELTA3_RATE_IDS = frozenset({9, 10})
+_N32K64_ALL_RATE_IDS = frozenset(_N32K64_RATE_SB_BYTES)
 _SUPPORTED_SIGN_XOR_MODES = frozenset(
     {
         "pair_msb",
@@ -1474,7 +1479,7 @@ def slice_bvt_n32k64_shard(
     return out
 
 
-def _runtime_supported_dual2_rates() -> frozenset[int] | None:
+def _runtime_supported_dual2_rates() -> frozenset[int]:
     try:
         from b12x.moe._shared.p8.bvt import lut as _bvt_lut
 
@@ -1483,7 +1488,7 @@ def _runtime_supported_dual2_rates() -> frozenset[int] | None:
             return frozenset(int(r) for r in dual2_ids)
     except Exception:
         pass
-    return None
+    return frozenset()
 
 
 def _build_runtime_extra_kwargs(
@@ -1530,7 +1535,7 @@ def _build_runtime_extra_kwargs(
     delta3_used = active_all & _N32K64_DUAL2_DELTA3_RATE_IDS
     if delta3_used:
         rt_dual2 = _runtime_supported_dual2_rates()
-        if rt_dual2 is not None and not delta3_used.issubset(rt_dual2):
+        if not delta3_used.issubset(rt_dual2):
             raise ValueError(
                 f"BVT checkpoint uses dual-plane Vernier delta=3 rate_id(s) "
                 f"{sorted(delta3_used)}, but installed b12x only declares dual2 rate_id(s) "
@@ -2034,8 +2039,8 @@ def load_bvt_pair8k_layer(
         meta_str["lut"] = json.dumps(raw_meta["lut"], sort_keys=True)
     if isinstance(raw_meta.get("w2_lut"), dict):
         meta_str["w2_lut"] = json.dumps(raw_meta["w2_lut"], sort_keys=True)
-    if "sign_xor_mode" in raw_meta:
-        meta_str["sign_xor_mode"] = str(raw_meta["sign_xor_mode"])
+    if base_mode is not None:
+        meta_str["sign_xor_mode"] = base_mode
     if eff_w1_mode is not None and (
         "w1_sign_xor_mode" in raw_meta or eff_w1_mode != eff_w2_mode
     ):
@@ -2074,7 +2079,7 @@ def load_bvt_pair8k_layer(
         # Persist any runtime tensor not already backed by a pre-staged CoreStorage allocation
         # (checked by live object identity and persistent storage pointer, deduplicating aliases).
         persist_attrs = list(runtime.persistent_tensors)
-        for extra_lut_attr in ("w2_codebook_lut_u16", "w2_pair8k_lut_u8", "w2_lut_u16"):
+        for extra_lut_attr in ("w2_codebook_lut_u16", "w2_pair8k_lut_u8", "w2_lut_u8", "w2_lut_u16"):
             if extra_lut_attr not in persist_attrs and hasattr(runtime, extra_lut_attr):
                 persist_attrs.append(extra_lut_attr)
         persisted_by_id: dict[int, torch.Tensor] = {}

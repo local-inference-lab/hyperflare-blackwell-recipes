@@ -107,13 +107,15 @@ _PERSISTENT_DECODE_HANDLES = itertools.count()
 # Persistent pre-zeroed barrier/control scratch keyed by CoreStorage and layout.
 _CORE_PERSISTENT_SCRATCH: WeakKeyDictionary[object, dict[tuple, torch.Tensor]] = WeakKeyDictionary()
 
-_BVT_N32K64_RATE_K_STEP = (3, 4, 5, 6, 7, 8)
-_BVT_N32K64_DEFAULT_RATE_S_BITS = (11, 11, 11, 10, 9, 8)
-_BVT_N32K64_SINGLE_RATE_IDS = frozenset({0, 1, 3, 5, 6, 7})
-_BVT_N32K64_DUAL2_RATE_IDS = frozenset({8, 9, 10, 12})
-_BVT_N32K64_DUAL2_DELTA3_RATE_IDS = frozenset({9, 10})
-_BVT_N32K64_ALL_RATE_IDS = _BVT_N32K64_SINGLE_RATE_IDS | _BVT_N32K64_DUAL2_RATE_IDS
-_BVT_HYB_SIGN_XOR_MODES = frozenset({"hash_msb_d2", "pair_msb_swap"})
+from hyperflare_recipes.components.bvt_moe import (
+    BVT_N32K64_RATE_K_STEP as _BVT_N32K64_RATE_K_STEP,
+    BVT_N32K64_RATE_S_BITS as _BVT_N32K64_DEFAULT_RATE_S_BITS,
+    _N32K64_ALL_RATE_IDS as _BVT_N32K64_ALL_RATE_IDS,
+    _N32K64_DUAL2_DELTA3_RATE_IDS as _BVT_N32K64_DUAL2_DELTA3_RATE_IDS,
+    _N32K64_DUAL2_RATE_IDS as _BVT_N32K64_DUAL2_RATE_IDS,
+    _N32K64_SIGN_XOR_MODES as _BVT_HYB_SIGN_XOR_MODES,
+    _N32K64_SINGLE_RATE_IDS as _BVT_N32K64_SINGLE_RATE_IDS,
+)
 
 
 def _b12x_bvt_decode_exports():
@@ -162,8 +164,6 @@ def _bvt_compile_capabilities(compile_fn) -> dict[str, bool]:
             "has_w1_w2_sign_xor_mode": False,
             "has_allow_dual2_split": False,
             "has_allow_dual2_hi_split": False,
-            "has_allow_dual2": False,
-            "has_allow_dual2_delta3": False,
             "has_w2_lut_param": False,
             "has_w2_lut": False,
         }
@@ -180,8 +180,6 @@ def _bvt_compile_capabilities(compile_fn) -> dict[str, bool]:
         "has_w1_w2_sign_xor_mode": has_w1_w2_xor,
         "has_allow_dual2_split": has_dual2_split,
         "has_allow_dual2_hi_split": has_dual2_hi_split,
-        "has_allow_dual2": "allow_dual2" in params,
-        "has_allow_dual2_delta3": "allow_dual2_delta3" in params,
         "has_w2_lut_param": has_w2_lut_param,
         "has_w2_lut": has_w2_lut_param or (has_w1_w2_xor and has_dual2_split),
     }
@@ -207,8 +205,6 @@ def _bvt_extra_compile_kwargs(
     if caps["has_allow_dual2_split"]:
         extra["allow_dual2_w1"] = bool(allow_dual2_w1)
         extra["allow_dual2_w2"] = bool(allow_dual2_w2)
-    elif caps["has_allow_dual2"]:
-        extra["allow_dual2"] = bool(allow_dual2_w1 or allow_dual2_w2)
     if caps["has_allow_dual2_hi_split"]:
         extra["allow_dual2_hi_w1"] = bool(allow_dual2_hi_w1)
         extra["allow_dual2_hi_w2"] = bool(allow_dual2_hi_w2)
@@ -932,11 +928,9 @@ def _inspect_bvt_hyb_e4m3(
     # W2 LUT into a single-plane-only megakernel; return None to fall back to 3-stage trellismx_p8.
     has_delta3 = allow_dual2_hi_w1 or allow_dual2_hi_w2
     if allow_dual2_w1 or allow_dual2_w2:
-        if not (compile_caps["has_allow_dual2_split"] or compile_caps["has_allow_dual2"]):
+        if not compile_caps["has_allow_dual2_split"]:
             return None
-        if has_delta3 and not (
-            compile_caps["has_allow_dual2_hi_split"] or compile_caps["has_allow_dual2_delta3"]
-        ):
+        if has_delta3 and not compile_caps["has_allow_dual2_hi_split"]:
             return None
     if w1_sign_xor_mode != w2_sign_xor_mode and not compile_caps["has_w1_w2_sign_xor_mode"]:
         return None

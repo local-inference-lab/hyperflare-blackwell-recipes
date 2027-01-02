@@ -1945,10 +1945,14 @@ def test_glm54_moe_prefill_skip_zero_scatter_preinit_path(monkeypatch) -> None:
 
     recorded_init_kwargs: list[dict[str, object]] = []
     recorded_expert_calls: list[dict[str, object]] = []
+    call_order: list[str] = []
 
     class _FakeUnquantizedProjection:
         def __init__(self, *_a, **_kw):
             self.plan = object()
+
+        def functional(self, *, session=None):
+            return self
 
         def __call__(self, x):
             return torch.zeros((x.shape[0], glm54_moe_mod.NUM_EXPERTS), dtype=torch.bfloat16)
@@ -1956,6 +1960,9 @@ def test_glm54_moe_prefill_skip_zero_scatter_preinit_path(monkeypatch) -> None:
     class _FakePreparedRouter:
         def __init__(self, *_a, **_kw):
             self.plan = object()
+
+        def functional(self, *, session=None):
+            return self
 
         def __call__(self, logits, *, num_valid_tokens=None):
             return SimpleNamespace(
@@ -1969,7 +1976,11 @@ def test_glm54_moe_prefill_skip_zero_scatter_preinit_path(monkeypatch) -> None:
             self.plan = object()
             self.supports_preinit_scatter = bool(kw.get("skip_zero_scatter", False))
 
+        def functional(self, *, session=None):
+            return self
+
         def __call__(self, source, ids, weights, *, num_valid_tokens=None, output=None, skip_zero_scatter=False):
+            call_order.append("routed")
             recorded_expert_calls.append(
                 {
                     "output": output,
@@ -1977,7 +1988,7 @@ def test_glm54_moe_prefill_skip_zero_scatter_preinit_path(monkeypatch) -> None:
                     "num_valid_tokens": num_valid_tokens,
                 }
             )
-            return output + 2.0 if output is not None else source
+            return output * 3.0 + 5.0 if output is not None else source
 
     class _FakePreparedMLP:
         supports_residual = True
@@ -1985,10 +1996,14 @@ def test_glm54_moe_prefill_skip_zero_scatter_preinit_path(monkeypatch) -> None:
         def __init__(self, *_a, **_kw):
             self.plan = object()
 
+        def functional(self, *, session=None):
+            return self
+
         def __call__(self, source, *, residual=None):
             if residual is not None:
                 raise AssertionError("pre-init scatter path should not invoke residual MLP add")
-            return source + 1.0
+            call_order.append("shared")
+            return source * 2.0 + 1.0
 
     monkeypatch.setattr(glm54_moe_mod, "UnquantizedProjection", _FakeUnquantizedProjection)
     monkeypatch.setattr(glm54_moe_mod, "PreparedRouter", _FakePreparedRouter)
@@ -2047,14 +2062,20 @@ def test_glm54_moe_prefill_skip_zero_scatter_preinit_path(monkeypatch) -> None:
         prefill=True,
     )
     assert recorded_init_kwargs[-1]["skip_zero_scatter"] is True
-    moe_prefill.scratch = None
+    moe_prefill.functional(session=None)
+    assert moe_prefill.scratch is None
+    call_order.clear()
     out = moe_prefill(source)
-    assert torch.equal(out, torch.full_like(source, 3.0))
+    # shared(0) = 1.0, routed(output=1.0) = 1.0 * 3.0 + 5.0 = 8.0 (asymmetric order check).
+    assert call_order == ["shared", "routed"]
+    assert torch.equal(out, torch.full_like(source, 8.0))
     assert recorded_expert_calls[-1]["skip_zero_scatter"] is True
     assert recorded_expert_calls[-1]["output"] is not None
 
+    call_order.clear()
     out_sched = moe_prefill._run_schedule(source, schedule="serial")
-    assert torch.equal(out_sched, torch.full_like(source, 3.0))
+    assert call_order == ["shared", "routed"]
+    assert torch.equal(out_sched, torch.full_like(source, 8.0))
     assert recorded_expert_calls[-1]["skip_zero_scatter"] is True
 
     glm54_moe_mod.PreparedGlm54Moe(

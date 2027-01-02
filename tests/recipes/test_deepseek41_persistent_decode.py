@@ -2517,3 +2517,25 @@ def test_bvt_dual_plane_mixed_modes_w2_lut_routing_and_safe_fallback(monkeypatch
         )
         assert res_bad is not None
         assert res_bad[0].backend == "trellismx_p8"
+
+    # Case 5: Legacy single-flag allow_dual2 / allow_dual2_delta3 without split flags fails closed to trellismx_p8.
+    from hyperflare_recipes.components import persistent_decode as _pd_mod
+
+    def _legacy_single_flag_compile(*, allow_dual2=False, allow_dual2_delta3=False):
+        return None
+
+    legacy_caps = _pd_mod._bvt_compile_capabilities(_legacy_single_flag_compile)
+    assert legacy_caps["has_allow_dual2_split"] is False
+    assert legacy_caps["has_allow_dual2_hi_split"] is False
+    assert (
+        _pd_mod._bvt_extra_compile_kwargs(
+            _legacy_single_flag_compile,
+            w1_sign_xor_mode="pair_msb_swap",
+            w2_sign_xor_mode="pair_msb_swap",
+            allow_dual2_w1=True,
+            allow_dual2_w2=True,
+            allow_dual2_hi_w1=True,
+            allow_dual2_hi_w2=True,
+        )
+        == {}
+    )

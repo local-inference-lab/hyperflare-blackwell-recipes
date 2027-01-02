@@ -16,6 +16,10 @@ from safetensors.torch import load_file
 import torch
 
 from b12x.moe import fused_moe
+from hyperflare_recipes.components.bvt_moe import (
+    _build_runtime_extra_kwargs,
+    _resolve_matrix_sign_xor_modes,
+)
 from hyperflare_recipes.components.tiered_moe.ops import (
     _op_embed_prefetch,
     _op_join_predict,
@@ -800,6 +804,15 @@ class TieredMoeRuntime:
             for lay in self.layer_scales:
                 assert isinstance(lay, OffloadedBvtLayer)
                 bmeta = lay.bvt_meta
+                base_mode, w1_mode, w2_mode = _resolve_matrix_sign_xor_modes(dict(bmeta))
+                sign_xor_mode = (
+                    base_mode
+                    or w1_mode
+                    or w2_mode
+                    or str(self.layout.sign_xor_mode or "hash_msb_d2").strip().lower()
+                )
+                eff_w1_mode = w1_mode or sign_xor_mode
+                eff_w2_mode = w2_mode or sign_xor_mode
                 meta_str: dict[str, str] = {
                     "codec_contract": str(bmeta.get("codec_contract", "bvt_pair_e4m3_v1")),
                     "gated": "1" if bmeta.get("gated", True) else "0",
@@ -811,14 +824,32 @@ class TieredMoeRuntime:
                     "tp_size": str(int(self.layout.lcm_shards)),
                     "layer": str(int(lay.layer)),
                     "tile_layout": str(bmeta.get("tile_layout", self.layout.tile_layout)),
-                    "sign_xor_mode": str(bmeta.get("sign_xor_mode", self.layout.sign_xor_mode)),
+                    "sign_xor_mode": sign_xor_mode,
                 }
+                if eff_w1_mode != sign_xor_mode or "w1_sign_xor_mode" in bmeta:
+                    meta_str["w1_sign_xor_mode"] = eff_w1_mode
+                if eff_w2_mode != sign_xor_mode or "w2_sign_xor_mode" in bmeta:
+                    meta_str["w2_sign_xor_mode"] = eff_w2_mode
                 if isinstance(bmeta.get("lut"), Mapping):
                     meta_str["lut"] = json.dumps(dict(bmeta["lut"]), sort_keys=True)
+                if isinstance(bmeta.get("w2_lut"), Mapping):
+                    meta_str["w2_lut"] = json.dumps(dict(bmeta["w2_lut"]), sort_keys=True)
                 for rate_key in ("rate_ids", "rate_k_step", "rate_s_bits"):
                     if bmeta.get(rate_key) is not None:
                         val = bmeta[rate_key]
                         meta_str[rate_key] = val if isinstance(val, str) else json.dumps(val)
+
+                active_w1_rates = {int(r1) for r1, _ in lay.rate_classes}
+                active_w2_rates = {int(r2) for _, r2 in lay.rate_classes}
+                extra_kwargs = _build_runtime_extra_kwargs(
+                    BvtNativeTPMoE,
+                    raw_meta=dict(bmeta),
+                    eff_w1_mode=eff_w1_mode,
+                    eff_w2_mode=eff_w2_mode,
+                    w2_lut_u16=lay.w2_lut_u16,
+                    active_w1_rates=active_w1_rates,
+                    active_w2_rates=active_w2_rates,
+                )
 
                 atom_rts: list[Any] = []
                 for a_idx in range(lay.atoms_per_expert):
@@ -853,9 +884,10 @@ class TieredMoeRuntime:
                         activation=str(bmeta.get("activation", "silu")),
                         swiglu_limit=float(lay.swiglu_limit),
                         external_stream_pool=True,
+                        **extra_kwargs,
                     )
                     rt_atom.sidecar_manifest_sha256 = str(bmeta.get("sidecar_manifest_sha256", ""))
-                    for attr in ("pair8k_lut_u8", "gate_up_suh", "down_svh"):
+                    for attr in ("pair8k_lut_u8", "w2_lut_u8", "gate_up_suh", "down_svh"):
                         old_t = getattr(rt_atom, attr, None)
                         if isinstance(old_t, torch.Tensor) and old_t.is_cuda:
                             pt = persistent_copy(old_t)
