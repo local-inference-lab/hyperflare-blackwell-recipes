@@ -31,6 +31,7 @@ import weakref
 import torch
 import triton
 import triton.language as tl
+from triton.language.extra.cuda import libdevice
 from b12x.norm import hyperconnection
 from b12x.preparation import PreparedCall
 from b12x.sequence import engram
@@ -3076,14 +3077,17 @@ def _engram_mix_blocks4_kernel(
     k_total = tl.sum(k_sq, axis=0)
     dot_total = tl.sum(dot_acc, axis=0)
 
-    inv_hidden = 1.0 / float(HIDDEN)
-    rstd = tl.rsqrt(h_total * inv_hidden + EPS) * tl.rsqrt(k_total * inv_hidden + EPS)
+    rstd = tl.math.div_rn(
+        1.0, tl.math.sqrt_rn(tl.math.div_rn(h_total, float(HIDDEN)) + EPS)
+    ) * tl.math.div_rn(
+        1.0, tl.math.sqrt_rn(tl.math.div_rn(k_total, float(HIDDEN)) + EPS)
+    )
     dot = dot_total * rstd * (float(HIDDEN) ** -0.5)
-    magnitude = tl.sqrt(tl.maximum(tl.abs(dot), 1.0e-6))
+    magnitude = tl.math.sqrt_rn(tl.maximum(tl.abs(dot), 1.0e-6))
     mag_bits = magnitude.to(tl.uint32, bitcast=True)
     dot_bits = dot.to(tl.uint32, bitcast=True)
     signed = ((mag_bits & 0x7FFFFFFF) | (dot_bits & 0x80000000)).to(tl.float32, bitcast=True)
-    gate = tl.sigmoid(signed)
+    gate = tl.math.div_rn(1.0, 1.0 + libdevice.exp(-signed))
     if HAS_MASK:
         tok_ok = tl.load(MASK + token).to(tl.int1)
         gate = tl.where(tok_ok, gate, 0.0)
@@ -3178,14 +3182,19 @@ def _engram_mix_flat_inplace_kernel(
         k_sq += k * k
         dot_acc += (h * w) * k
 
-    inv_hidden = 1.0 / float(HIDDEN)
-    rstd = tl.rsqrt(tl.sum(h_sq, axis=0) * inv_hidden + EPS) * tl.rsqrt(tl.sum(k_sq, axis=0) * inv_hidden + EPS)
+    rstd = tl.math.div_rn(
+        1.0,
+        tl.math.sqrt_rn(tl.math.div_rn(tl.sum(h_sq, axis=0), float(HIDDEN)) + EPS),
+    ) * tl.math.div_rn(
+        1.0,
+        tl.math.sqrt_rn(tl.math.div_rn(tl.sum(k_sq, axis=0), float(HIDDEN)) + EPS),
+    )
     dot = tl.sum(dot_acc, axis=0) * rstd * (float(HIDDEN) ** -0.5)
-    magnitude = tl.sqrt(tl.maximum(tl.abs(dot), 1.0e-6))
+    magnitude = tl.math.sqrt_rn(tl.maximum(tl.abs(dot), 1.0e-6))
     mag_bits = magnitude.to(tl.uint32, bitcast=True)
     dot_bits = dot.to(tl.uint32, bitcast=True)
     signed = ((mag_bits & 0x7FFFFFFF) | (dot_bits & 0x80000000)).to(tl.float32, bitcast=True)
-    gate = tl.sigmoid(signed)
+    gate = tl.math.div_rn(1.0, 1.0 + libdevice.exp(-signed))
     if HAS_MASK:
         tok_ok = tl.load(MASK + token).to(tl.int1)
         gate = tl.where(tok_ok, gate, 0.0)

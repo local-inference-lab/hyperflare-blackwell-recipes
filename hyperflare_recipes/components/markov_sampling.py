@@ -540,7 +540,8 @@ def _normalize_fast(
     maximum = tl.load(OutMax + row * DEPTH + step)
     total = tl.load(OutTotal + row * DEPTH + step)
     score = tl.load(Scores + (row * DEPTH + step) * V + token, inside, other=-float("inf"))
-    q = tl.exp(score - maximum) / total
+    inv_total = tl.math.div_rn(1.0, tl.where(valid, total, 1.0))
+    q = tl.exp(score - maximum) * inv_total
     final_q = tl.where(valid, q, (token == 0).to(tl.float32))
     tl.store(Scores + (row * DEPTH + step) * V + token, final_q, inside)
     if HAS_MASSES:
@@ -1123,7 +1124,8 @@ def _normalize(
     )
     valid = scores_valid & (total > 0.0) & (total < float("inf"))
     score = tl.load(Scores + (row * DEPTH + step) * V + token, token < V, other=-float("inf"))
-    q = tl.exp(score - maximum) / total
+    inv_total = tl.math.div_rn(1.0, tl.where(valid, total, 1.0))
+    q = tl.exp(score - maximum) * inv_total
     tl.store(Scores + (row * DEPTH + step) * V + token, tl.where(valid, q, (token == 0).to(tl.float32)), token < V)
     if block == 0:
         tl.store(Valid + row * DEPTH + step, valid)
