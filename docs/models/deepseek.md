@@ -101,6 +101,16 @@ defaulting to thinking enabled with `high` effort (`low`, `high`, `xhigh`,
     radix passes. Changes Markov partition layout (needs fresh
     weight export). Qualified at TP4 concurrency 1; TP2 and higher concurrency
     remain open in [docs/TODO.txt](../TODO.txt).
+  - `--mtp-single-request-min-survival P`: in rounds with one request, verifies
+    only the drafts whose cumulative confidence is at least `P`, in `(0, 1]`.
+    By default a round verifies as many drafts as its prepared row capacity
+    holds, and Helios picks that capacity before drafting from the confidence of
+    earlier rounds. With the option, one-request rounds have a single row
+    capacity, and rows past the last admitted draft stay unused. Rounds with more
+    requests are unchanged. Admitting a draft depends only on tokens before it,
+    so the sampled distribution is unchanged. A lower `P` verifies more drafts.
+    SM103 reference rounds reject the option. Implemented but not qualified; see
+    [docs/TODO.txt](../TODO.txt).
   - `--row-shard-prefill` / `--row-shard-attention`: row-sharded prefill (and
     sequence-parallel attention when both are set; `--row-shard-attention`
     requires `--row-shard-prefill`). Admits TP2 and TP4 on SM120/SM121, plus TP3

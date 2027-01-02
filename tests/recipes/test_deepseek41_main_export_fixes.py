@@ -165,10 +165,12 @@ def _make_fused_gather_packed_round(
     confidence_tensor = torch.full(
         (batch, drafts), 0.85, dtype=torch.float32, device=device
     )
+    prefix_limits = torch.full((cap,), width, dtype=torch.int32, device=device)
     packed = SimpleNamespace(
         source=source,
         target=target,
-        prefix_limits=torch.full((cap,), width, dtype=torch.int32, device=device),
+        prefix_limits=prefix_limits,
+        admission_limits=lambda confidence: prefix_limits[:confidence.shape[0]],
         confidence_output=torch.zeros(
             (2, cap, out_d), dtype=torch.float32, device=device
         ),

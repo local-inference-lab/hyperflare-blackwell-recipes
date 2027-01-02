@@ -215,6 +215,21 @@ class DeepSeek41Parameters(RecipeParameters):
         status_label=lambda v: "vocabulary-parallel block sampling" if v else None,
         in_dict=False,
     )
+    single_request_min_survival: float | None = param(
+        None,
+        flag="--mtp-single-request-min-survival",
+        metavar="P",
+        value_type=float,
+        group="advanced options",
+        scope=ParameterScope.DEPLOYMENT,
+        manifest_key="speculation.single_request_min_survival",
+        requires_speculation=True,
+        default_label="fill every prepared row",
+        help="in rounds with one request, verify only drafts whose cumulative confidence is at least P in (0, 1];"
+             " prepares one row capacity for those rounds instead of several",
+        status_label=lambda v: None if v is None else f"single-request draft survival >= {v:g}",
+        in_dict=False,
+    )
     shard_embed_tokens: bool = param(
         False, flag="--shard-embed-tokens", group="advanced options", scope=ParameterScope.TARGET_WEIGHT,
         help="partition GPU token embeddings by vocabulary row and reduce owner lookups across ranks",
@@ -394,6 +409,11 @@ class DeepSeek41Parameters(RecipeParameters):
             raise ValueError("vocabulary-parallel sampling requires positive learned draft depth")
         if self.vocabulary_parallel_sampling and self.draft_quantization.markov_head_quantization == "nvfp4":
             raise ValueError("vocabulary-parallel sampling requires BF16 or row-scaled FP8 Markov weights")
+        if self.single_request_min_survival is not None:
+            if not 0.0 < self.single_request_min_survival <= 1.0:
+                raise ValueError("single-request minimum draft survival must be greater than 0 and at most 1")
+            if self.speculation is None or self.speculation.draft_tokens < 1:
+                raise ValueError("single-request minimum draft survival requires positive learned draft depth")
 
     @property
     def dcp_enabled(self) -> bool:

@@ -916,6 +916,8 @@ class PreparationConfig(BasePreparationConfig):
         from hyperflare_recipes.components.compressed_mla import validate_mla_compute_mode
 
         validate_mla_compute_mode(self.mla_compute_mode)
+        if self.parameters.single_request_min_survival is not None and self.sm103 is not None:
+            raise ValueError("--mtp-single-request-min-survival is not implemented for SM103 reference rounds")
         self.speculative_shapes
         self.packed_speculative_shapes
         drafting = self.dspark and self.draft_tokens > 0
@@ -1249,13 +1251,18 @@ class PreparationConfig(BasePreparationConfig):
             return tuple(sorted({(batch, tokens) for batch, _, tokens in self.packed_speculative_depth_shapes}))
         if not self.draft_tokens:
             return ()
-        return packed_shapes(
+        shapes = packed_shapes(
             self.max_active,
             max(self.speculative_widths),
             self.speculative_token_capacity,
             self.speculative_graph_budget,
             getattr(self, "policy", None),
         )
+        if self.parameters.single_request_min_survival is None:
+            return shapes
+        # The round itself decides how many rows one request uses, so one row capacity covers every length.
+        widest = max(tokens for batch, tokens in shapes if batch == 1)
+        return tuple(shape for shape in shapes if shape[0] != 1 or shape[1] == widest)
 
     @property
     def packed_speculative_depth_shapes(self):
@@ -1416,7 +1423,8 @@ def _prepare_speculation_catalog(config, speculation, *, add, buffers,
         name = f"packed-speculative{batch}x{logical_width}-drafts{eff_drafts}-tokens{packed_tokens}"
         forward = PreparedPackedSpeculativeRound(proposals[(batch, eff_drafts)], target, prefix_limits,
             confidence.device_view, name=name,
-            fuse_decode_prologue=bool(policy is not None and policy.decode.fuse_decode_prologue))
+            fuse_decode_prologue=bool(policy is not None and policy.decode.fuse_decode_prologue),
+            minimum_survival=(config.parameters.single_request_min_survival or 0.0) if batch == 1 else 0.0)
         packed.append((name, forward, batch, logical_width, packed_tokens, eff_drafts))
     for batch, _ in reversed(config.speculative_shapes):
         name = f"speculative{batch}x1"
