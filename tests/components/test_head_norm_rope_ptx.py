@@ -135,7 +135,19 @@ def test_head_norm_rope_kernels_sm120_ptx_emit_evict_first():
                 "SLOT_CAPACITY": "i64",
             },
             {"KV_STRIDE": 2048, "CS_STRIDE": 128, "WINDOW": 64, "KV_HEADS": 2,
-             "HEAD_DIM": 128, "HALF": 64, "HALF_BLOCK": 64, "EPS": 1e-6, "H_PER_CTA": 2},
+             "HEAD_DIM": 128, "HALF": 64, "HALF_BLOCK": 64, "EPS": 1e-6, "H_PER_CTA": 2, "CACHE_BF16": False},
+            4,
+        ),
+        (
+            hnr._context_kv_qwen3_norm_rope_scatter,
+            {
+                "KV": "*bf16", "KWeights": "*bf16", "CosSin": "*bf16", "Slots": "*i64",
+                "CacheBase": "*u8", "KVOffsets": "*i64",
+                "CACHE_ROW_STRIDE": "i64", "CACHE_TOK_STRIDE": "i64", "CACHE_HEAD_STRIDE": "i64",
+                "SLOT_CAPACITY": "i64",
+            },
+            {"KV_STRIDE": 2048, "CS_STRIDE": 128, "WINDOW": 64, "KV_HEADS": 2,
+             "HEAD_DIM": 128, "HALF": 64, "HALF_BLOCK": 64, "EPS": 1e-6, "H_PER_CTA": 2, "CACHE_BF16": True},
             4,
         ),
     ]

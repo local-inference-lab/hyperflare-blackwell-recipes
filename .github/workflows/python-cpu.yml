@@ -165,6 +165,7 @@ jobs:
           .venv/bin/python -m pytest -q -ra \
             tests/components/test_bpe_shadow_guard.py \
             tests/recipes/test_kimi3_bpe_shadow_guard.py \
+            tests/components/test_component_extensions_741.py \
             tests/components/test_megamoe_contracts.py \
             tests/components/test_megamoe_csf_packing.py \
             tests/recipes/test_minimax_m3_nvfp4.py \

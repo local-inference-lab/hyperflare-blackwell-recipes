@@ -50,10 +50,42 @@ class DraftAttentionGeometry:
     theta: float
     window: int | None
 
+    def local_partition(self, shard) -> tuple[int, int, int, int, int, int]:
+        """Return ``(q_start, q_end, local_q, kv_start, kv_end, local_kv)``.
+
+        When ``world_size`` divides ``heads`` and cleanly divides or is a multiple
+        of ``kv_heads``, partitions exactly with zero padding. Otherwise (e.g. TP9
+        on 96Q/12KV), balances real KV heads across ranks and uniformly zero-pads
+        both Q and KV heads so every rank has identical GQA geometry. Note that
+        ``local_q`` and ``local_kv`` are padded per-rank widths
+        (``>= q_end - q_start`` and ``>= kv_end - kv_start``), not global head
+        indices.
+        """
+        w = shard.world_size
+        r = shard.rank
+        if self.heads % w == 0 and (
+            (self.kv_heads >= w and self.kv_heads % w == 0)
+            or (self.kv_heads < w and w % self.kv_heads == 0)
+        ):
+            q_start, q_end = shard.partition(self.heads)
+            kv_start, kv_end = shard.replicated_partition(self.kv_heads)
+            return q_start, q_end, q_end - q_start, kv_start, kv_end, kv_end - kv_start
+        gqa = self.heads // self.kv_heads
+        local_kv = -(-self.kv_heads // w)
+        local_q = local_kv * gqa
+        base = self.kv_heads // w
+        rem = self.kv_heads % w
+        if r < rem:
+            kv_start = r * (base + 1)
+            kv_end = kv_start + base + 1
+        else:
+            kv_start = rem * (base + 1) + (r - rem) * base
+            kv_end = kv_start + base
+        return kv_start * gqa, kv_end * gqa, local_q, kv_start, kv_end, local_kv
+
     def local(self, shard):
-        shard.partition(self.heads)
-        first, last = shard.replicated_partition(self.kv_heads)
-        return self.heads // shard.world_size, last - first
+        _, _, local_q, _, _, local_kv = self.local_partition(shard)
+        return local_q, local_kv
 
 
 @dataclass(frozen=True)
@@ -202,10 +234,30 @@ class DFlash2Config:
                 f"context {context:,} exceeds DFlash2 draft max_position_embeddings {limit:,}"
             )
 
+    def local_hidden(self, shard) -> int:
+        hidden = self.text["hidden_size"]
+        if hidden % shard.world_size == 0:
+            return hidden // shard.world_size
+        first, last = shard.padded_partition(hidden, alignment=64)
+        return last - first
+
+    def local_intermediate(self, shard) -> int:
+        inter = self.text["intermediate_size"]
+        if inter % shard.world_size == 0:
+            return inter // shard.world_size
+        first, last = shard.padded_partition(inter, alignment=128)
+        return last - first
+
     def validate_shard(self, shard):
-        self.attention.local(shard)
-        shard.partition(self.text["hidden_size"], alignment=64)
-        shard.partition(self.text["intermediate_size"], alignment=128)
+        self.attention.local_partition(shard)
+        if self.text["hidden_size"] % shard.world_size == 0:
+            shard.partition(self.text["hidden_size"], alignment=64)
+        else:
+            self.local_hidden(shard)
+        if self.text["intermediate_size"] % shard.world_size == 0:
+            shard.partition(self.text["intermediate_size"], alignment=128)
+        else:
+            self.local_intermediate(shard)
 
 
 def draft_context_specs(config, shard, *, dtype=None):

@@ -127,13 +127,17 @@ def one_shot_all_reduce_tokens(
     draft_tokens: int = 0,
     prompt_logprobs: bool = False,
     extra_tokens: int = 0,
+    scored_capacities=None,
+    hidden_size: int | None = None,
+    world_size: int | None = None,
 ) -> int:
     """Return the largest token count routed over the one-shot all-reduce channel.
 
-    Prefill capacities at or above ``dma_threshold`` use the separate DMA
-    prefill channel, so the one-shot channel only needs to cover decode,
-    speculative drafting, explicit extra bounds, and prefill or scored-prefill
-    capacities strictly below ``dma_threshold``.
+    Prefill capacities at or above ``dma_threshold`` (and DMA-divisible when
+    ``hidden_size`` and ``world_size`` are given) use the separate DMA prefill
+    channel, so the one-shot channel covers decode, speculative drafting,
+    explicit extra bounds, and every prefill or scored-prefill capacity routed
+    to one-shot.
     """
     from hyperflare_recipes.components.prompt_logprobs import scored_prefill_capacities
 
@@ -146,14 +150,33 @@ def one_shot_all_reduce_tokens(
     prefills = tuple(prefill_capacities)
     if not prefills or any(type(capacity) is not int or capacity <= 0 for capacity in prefills):
         raise ValueError("prefill_capacities must contain positive integers")
+    if (hidden_size is None) != (world_size is None):
+        raise ValueError("hidden_size and world_size must both be provided or both be None")
+    if hidden_size is not None and (
+        type(hidden_size) is not int or hidden_size <= 0 or type(world_size) is not int or world_size <= 0
+    ):
+        raise ValueError("hidden_size and world_size must be positive integers")
+    if scored_capacities is not None:
+        scored_capacities = tuple(scored_capacities)
+        if not scored_capacities or any(type(c) is not int or c <= 0 for c in scored_capacities):
+            raise ValueError("scored_capacities must contain positive integers")
+
+    def uses_dma(capacity: int) -> bool:
+        if capacity < dma_threshold:
+            return False
+        if hidden_size is not None and world_size is not None:
+            return (capacity * hidden_size) % (world_size * 8) == 0
+        return True
+
     candidates = [decode_tokens, draft_tokens, extra_tokens]
-    candidates.extend(capacity for capacity in prefills if capacity < dma_threshold)
+    candidates.extend(capacity for capacity in prefills if not uses_dma(capacity))
     if prompt_logprobs:
-        candidates.extend(
-            capacity
-            for capacity in scored_prefill_capacities(max(prefills))
-            if capacity < dma_threshold
+        scored = (
+            scored_prefill_capacities(max(prefills))
+            if scored_capacities is None
+            else tuple(scored_capacities)
         )
+        candidates.extend(capacity for capacity in scored if not uses_dma(capacity))
     return max(candidates)
 
 
@@ -290,19 +313,40 @@ def create_dma_all_reduce_runtime(
     hidden_size,
     ipc=None,
     element_bytes=2,
+    fp8=None,
+    use_memop_sync=None,
 ):
     """Allocate a b12x copy-engine ring for prefill reductions in caller-owned shared storage."""
+    import inspect
     from b12x.comm.pcie import DmaAllReduce
 
     if any(type(value) is not int or value <= 0 for value in (max_tokens, hidden_size)):
         raise ValueError("all-reduce capacities must be positive integers")
     if element_bytes not in (2, 4):
         raise ValueError("all-reduce storage must use two- or four-byte elements")
+    extra = {}
+    if fp8 is not None:
+        extra["fp8"] = fp8
+    if use_memop_sync is not None:
+        try:
+            params = inspect.signature(DmaAllReduce.__init__).parameters
+            accepts_memop = "use_memop_sync" in params or any(
+                p.kind is inspect.Parameter.VAR_KEYWORD for p in params.values()
+            )
+        except (TypeError, ValueError):
+            accepts_memop = False
+        if accepts_memop:
+            extra["use_memop_sync"] = bool(use_memop_sync)
+        elif bool(use_memop_sync):
+            raise ValueError(
+                "use_memop_sync=True requires a flashinfer b12x build supporting DmaAllReduce(use_memop_sync=...)"
+            )
     return DmaAllReduce(
         exchange_group=group,
         device=device,
         max_bytes=max_tokens * hidden_size * element_bytes,
         ipc=ipc,
+        **extra,
     )
 
 
@@ -2322,15 +2366,26 @@ class WeightedGroupSource:
         return dict(group_weights=self.weights, group_ids=self.ids, group_id_limit=self.id_limit)
 
 
+def _fused_rmsnorm_extra(*, round_before_weight: bool, use_pdl: bool) -> dict[str, bool]:
+    extra: dict[str, bool] = {}
+    if round_before_weight:
+        extra["round_before_weight"] = True
+    if use_pdl:
+        extra["use_pdl"] = True
+    return extra
+
+
 @torch.library.custom_op("flare::pcie_all_reduce_rmsnorm", mutates_args=("residual", "output"))
 def _all_reduce_rmsnorm(source: torch.Tensor, residual: torch.Tensor, weight: torch.Tensor,
                        output: torch.Tensor, handle: int, input_addend: torch.Tensor | None = None,
                        group_weights: torch.Tensor | None = None, group_ids: torch.Tensor | None = None) -> None:
     owner = _OWNERS[handle]
+    extra = _fused_rmsnorm_extra(round_before_weight=owner.round_before_weight, use_pdl=owner.use_pdl)
     owner.runtime.all_reduce_fused_add_rms_norm(source, residual, weight, owner.eps, plan=owner.plan,
-        out=output, residual_out=residual, zero_centered=owner.zero_centered, reduction_dtype=owner.reduction_dtype,
+        out=output, residual_out=residual, zero_centered=owner.zero_centered,
+        reduction_dtype=owner.reduction_dtype,
         input_addend=input_addend, group_weights=group_weights, group_ids=group_ids,
-        group_id_limit=owner.group_id_limit)
+        group_id_limit=owner.group_id_limit, **extra)
 
 
 @_all_reduce_rmsnorm.register_fake
@@ -2366,7 +2421,8 @@ class PreparedAllReduceRMSNorm:
                 and 0 < source.numel() * source.element_size() <= runtime.max_size)
 
     def __init__(self, source, residual, weight, output, *, eps, runtime, session, coordinator, name,
-                 zero_centered=False, reduction_dtype=None, input_addend=None):
+                 zero_centered=False, round_before_weight=False, use_pdl=False,
+                 reduction_dtype=None, input_addend=None):
         import torch.distributed as dist
         from b12x.comm.pcie import oneshot_prepare_fused_call as _prepare_fused_call
 
@@ -2380,10 +2436,14 @@ class PreparedAllReduceRMSNorm:
         self.group_ids = None if grouped is None else grouped.ids
         self.group_id_limit = 0 if grouped is None else grouped.id_limit
         source = source if grouped is None else grouped.values
-        self.eps, self.zero_centered, self.reduction_dtype = eps, zero_centered, reduction_dtype
+        self.eps, self.zero_centered = eps, zero_centered
+        self.round_before_weight, self.use_pdl = bool(round_before_weight), bool(use_pdl)
+        self.reduction_dtype = reduction_dtype
+        plan_extra = _fused_rmsnorm_extra(round_before_weight=self.round_before_weight, use_pdl=self.use_pdl)
         self.plan = runtime.plan(source, operation="all_reduce_fused_add_rms_norm", residual=residual,
-            weight=weight, out=output, residual_out=residual, zero_centered=zero_centered, reduction_dtype=reduction_dtype,
-            input_addend=input_addend, **group_arguments)
+            weight=weight, out=output, residual_out=residual, zero_centered=zero_centered,
+            reduction_dtype=reduction_dtype,
+            input_addend=input_addend, **group_arguments, **plan_extra)
         ranks = tuple(dist.get_process_group_ranks(runtime.exchange_group))
         declare(session, (self.plan.request(name=name,
             prepare_call=lambda state: _prepare_fused_call(state, inp=source, residual=residual, weight=weight,

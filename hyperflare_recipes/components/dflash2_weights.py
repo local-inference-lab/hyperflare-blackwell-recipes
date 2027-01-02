@@ -14,7 +14,7 @@ import torch
 
 from hyperflare_recipes.components.weights import DirectWeightLoader, MLPWeights, quantize_bf16_linear_as_mxfp8
 from ignition.preparation.checkpoint import inspect_indexed_checkpoint
-from ignition.preparation.persistent import persistent_cat
+from ignition.preparation.persistent import persistent_cat, persistent_zeros
 from ignition.preparation.rebuild_manifest import weight_container
 
 
@@ -77,15 +77,40 @@ class DraftWeights:
         linear_prefixes = validate_metadata(manifest, config)
         mxfp8 = _is_modelopt_mxfp8(config.text)
         c, a = config.text, config.attention
-        q_range = shard.partition(a.heads * a.key_dim, alignment=a.key_dim)
-        first, last = shard.replicated_partition(a.kv_heads)
-        kv_range = first * a.key_dim, last * a.key_dim
-        intermediate = shard.partition(c["intermediate_size"], alignment=128)
+        if hasattr(a, "local_partition"):
+            q_start, q_end, local_q, kv_start, kv_end, local_kv = a.local_partition(shard)
+        else:
+            q_start, q_end = shard.partition(a.heads)
+            local_q = q_end - q_start
+            kv_start, kv_end = shard.replicated_partition(a.kv_heads)
+            local_kv = kv_end - kv_start
+        q_range = q_start * a.key_dim, q_end * a.key_dim
+        kv_range = kv_start * a.key_dim, kv_end * a.key_dim
+        q_padded = local_q * a.key_dim
+        kv_padded = local_kv * a.key_dim
+        fc_start, fc_end = shard.padded_partition(c["hidden_size"], alignment=64)
+        fc_padded = fc_end - fc_start
+        fc_range = fc_start, min(fc_end, c["hidden_size"])
+        inter_start, inter_end = shard.padded_partition(c["intermediate_size"], alignment=128)
+        inter_padded = inter_end - inter_start
+        inter_range = inter_start, min(inter_end, c["intermediate_size"])
         layers, context_parts = [], []
 
         def pack(weight):
             return quantize_bf16_linear_as_mxfp8(weight) if online_mxfp8 else weight
 
+        w = shard.world_size
+        attn_exact = a.heads % w == 0 and (
+            (a.kv_heads >= w and a.kv_heads % w == 0)
+            or (a.kv_heads < w and w % a.kv_heads == 0)
+        )
+        globally_padded = (
+            not attn_exact
+            or fc_padded * w != c["hidden_size"]
+            or inter_padded * w != c["intermediate_size"]
+        )
+        if mxfp8 and globally_padded:
+            raise ValueError("padded non-divisible draft sharding is not supported for ModelOpt MXFP8 checkpoints")
         concatenate = torch.cat if online_mxfp8 else persistent_cat
         loader_cls = _DraftWeightLoader if mxfp8 else DirectWeightLoader
         loader_kwargs = {"mxfp8_prefixes": linear_prefixes} if mxfp8 else {}
@@ -93,35 +118,69 @@ class DraftWeights:
 
         with loader_cls(manifest, device, progress=progress, progress_label="Load draft weights",
                         **loader_kwargs) as loader:
-            def matrix(prefix, rows=None, columns=None, *, temporary=None):
-                return loader.load_tensor(
-                    prefix + ".weight",
-                    extent=(slice(*(rows or (None, None))), slice(*(columns or (None, None)))),
-                    temporary=online_mxfp8 if temporary is None else temporary,
+            def matrix(prefix, rows=None, columns=None, *, padded_rows=None, padded_cols=None, temporary=None):
+                temp = online_mxfp8 if temporary is None else temporary
+                needs_row_pad = padded_rows is not None and (
+                    rows is None or rows[1] - rows[0] != padded_rows
                 )
+                needs_col_pad = padded_cols is not None and (
+                    columns is None or columns[1] - columns[0] != padded_cols
+                )
+                if not needs_row_pad and not needs_col_pad:
+                    return loader.load_tensor(
+                        prefix + ".weight",
+                        extent=(slice(*(rows or (None, None))), slice(*(columns or (None, None)))),
+                        temporary=temp,
+                    )
+                meta = manifest.tensors[prefix + ".weight"]
+                total_r, total_c = int(meta.shape[0]), int(meta.shape[1])
+                r0, r1 = (0, total_r) if rows is None else (max(0, min(rows[0], total_r)), max(0, min(rows[1], total_r)))
+                c0, c1 = (0, total_c) if columns is None else (max(0, min(columns[0], total_c)), max(0, min(columns[1], total_c)))
+                real_r, real_c = max(0, r1 - r0), max(0, c1 - c0)
+                out_r = real_r if padded_rows is None else padded_rows
+                out_c = real_c if padded_cols is None else padded_cols
+                if real_r == out_r and real_c == out_c:
+                    return loader.load_tensor(
+                        prefix + ".weight",
+                        extent=(slice(r0, r1), slice(c0, c1)),
+                        temporary=temp,
+                    )
+                alloc = torch.zeros if temp else persistent_zeros
+                out = alloc((out_r, out_c), dtype=torch.bfloat16, device=device)
+                if real_r > 0 and real_c > 0:
+                    part = loader.load_tensor(
+                        prefix + ".weight",
+                        extent=(slice(r0, r1), slice(c0, c1)),
+                        temporary=True,
+                    )
+                    out[:real_r, :real_c].copy_(part)
+                    del part
+                return out
 
-            def load_linear(prefix, *, rows=None, columns=None, allow_online=True):
+            def load_linear(prefix, *, rows=None, columns=None, padded_rows=None, padded_cols=None, allow_online=True):
                 if mxfp8:
                     return loader.load_linear(prefix, rows=rows, columns=columns)
                 if not allow_online:
                     return loader.load_tensor(prefix + ".weight")
-                return pack(matrix(prefix, rows=rows, columns=columns))
+                return pack(matrix(prefix, rows=rows, columns=columns, padded_rows=padded_rows, padded_cols=padded_cols))
 
-            def load_group(prefixes, row_ranges):
+            def load_group(prefixes, row_ranges, padded_rows_seq=None):
                 if mxfp8:
                     return loader.load_linear_group(prefixes, row_ranges=row_ranges)
+                padded_seq = (None,) * len(prefixes) if padded_rows_seq is None else padded_rows_seq
                 return concatenate([
-                    matrix(prefix, rows=row_range, temporary=True)
-                    for prefix, row_range in zip(prefixes, row_ranges, strict=True)
+                    matrix(prefix, rows=row_range, padded_rows=padded, temporary=True)
+                    for prefix, row_range, padded in zip(prefixes, row_ranges, padded_seq, strict=True)
                 ])
 
-            projection = load_linear("fc", rows=shard.partition(c["hidden_size"], alignment=64))
+            projection = load_linear("fc", rows=fc_range, padded_rows=fc_padded)
             hidden_norm, norm = loader.load_tensors(("hidden_norm.weight", "norm.weight"))
             for i in range(config.layers):
                 p = f"layers.{i}"
                 qkv = load_group(
                     (f"{p}.self_attn.q_proj", f"{p}.self_attn.k_proj", f"{p}.self_attn.v_proj"),
                     (q_range, kv_range, kv_range),
+                    (q_padded, kv_padded, kv_padded),
                 )
                 if mxfp8:
                     # Packed MXFP8 qkv weights use swizzled block-scaled layouts that cannot be
@@ -129,17 +188,24 @@ class DraftWeights:
                     # load_linear_group below.
                     kv_prefixes.extend((f"{p}.self_attn.k_proj", f"{p}.self_attn.v_proj"))
                 else:
-                    context_kv = qkv[q_range[1] - q_range[0]:]
+                    context_kv = qkv[q_padded:]
                     context_parts.append(context_kv.clone() if online_mxfp8 else context_kv)
                     del context_kv
                     qkv = pack(qkv)
-                output = load_linear(f"{p}.self_attn.o_proj", columns=q_range)
+                output = load_linear(f"{p}.self_attn.o_proj", columns=q_range, padded_cols=q_padded)
                 qn, kn, inn, post = loader.load_tensors(tuple(p + n + ".weight" for n in
                     (".self_attn.q_norm", ".self_attn.k_norm", ".input_layernorm", ".post_attention_layernorm")))
-                gate_up = load_group((f"{p}.mlp.gate_proj", f"{p}.mlp.up_proj"), (intermediate, intermediate))
+                gate_up = load_group(
+                    (f"{p}.mlp.gate_proj", f"{p}.mlp.up_proj"),
+                    (inter_range, inter_range),
+                    (inter_padded, inter_padded),
+                )
                 if not mxfp8:
                     gate_up = pack(gate_up)
-                mlp = MLPWeights(gate_up, load_linear(f"{p}.mlp.down_proj", columns=intermediate))
+                mlp = MLPWeights(
+                    gate_up,
+                    load_linear(f"{p}.mlp.down_proj", columns=inter_range, padded_cols=inter_padded),
+                )
                 def conv(name):
                     return dict(
                         base=loader.load_tensor(f"{p}.{name}.base_kernel"),
