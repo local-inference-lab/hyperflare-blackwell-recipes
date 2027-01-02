@@ -270,6 +270,7 @@ jobs:
             tests/recipes/test_speculative_preparation_serialization.py \
             tests/recipes/test_qwen38_native_mxfp8_lmhead.py \
             tests/components/test_bvt_moe.py \
+            tests/components/test_bvt_lora_adapter.py \
             tests/components/test_candidate_rows.py \
             tests/components/test_published_candidates.py \
             tests/components/test_bf16_nvfp4_batch_staging.py \
