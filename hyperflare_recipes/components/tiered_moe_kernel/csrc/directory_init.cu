@@ -646,20 +646,26 @@ __global__ void tiered_moe_init_varrate_kernel(
     }
 
     int64_t max_slab = 0;
-    const bool trellis_multi = canonical_is_trellismx_multi(atom_cfg);
-    if (trellis_multi && (hidden_size <= 0 || (hidden_size % 16) != 0)) {
+    const bool multi_atom = (atom_cfg.atoms_per_expert > 1);
+    const bool trellis_multi_unpack =
+        canonical_is_trellismx_multi(atom_cfg) && (vram_slot_needs_unpack != nullptr);
+    if (trellis_multi_unpack && (hidden_size <= 0 || (hidden_size % 16) != 0)) {
         *status_out = 1;
         return;
     }
-    const int64_t k_tiles = trellis_multi ? static_cast<int64_t>(hidden_size >> 4) : 1LL;
+    const int64_t k_tiles = trellis_multi_unpack ? static_cast<int64_t>(hidden_size >> 4) : 1LL;
     for (int r = 0; r < num_rates; ++r) {
         if (rate_bytes[r] <= 0 || (rate_bytes[r] % 4096) != 0) {
             *status_out = 1;
             return;
         }
-        if (trellis_multi) {
+        if (multi_atom) {
             const int64_t C = static_cast<int64_t>(atom_cfg.atoms_per_expert);
-            if ((rate_bytes[r] % (C * 4096LL)) != 0 || (rate_bytes[r] % (3LL * C * k_tiles * 4LL)) != 0) {
+            if ((rate_bytes[r] % (C * 4096LL)) != 0) {
+                *status_out = 1;
+                return;
+            }
+            if (trellis_multi_unpack && (rate_bytes[r] % (3LL * C * k_tiles * 4LL)) != 0) {
                 *status_out = 1;
                 return;
             }
@@ -1591,7 +1597,8 @@ void tiered_moe_init_varrate(
     c10::optional<torch::Tensor> device_pool,
     c10::optional<torch::Tensor> unpack_scratch,
     int atoms_per_expert, int hidden_size, int canonicalize_ram,
-    c10::optional<torch::Tensor> comp_slot_expected
+    c10::optional<torch::Tensor> comp_slot_expected,
+    int needs_unpack
 ) {
     TORCH_CHECK(num_rates >= 1 && num_rates <= MAX_RATES, "num_rates out of range: ", num_rates);
     TORCH_CHECK(dir_meta.numel() >= static_cast<int64_t>(META_HEADER + 4 * L * (1 + num_rates)),
@@ -1609,12 +1616,13 @@ void tiered_moe_init_varrate(
     uint8_t* r_ncmds_ptr = ram_slot_n_cmds.has_value() ? ram_slot_n_cmds->data_ptr<uint8_t>() : nullptr;
     uint8_t* inf_ncmds_ptr = inflight_n_cmds.has_value() ? inflight_n_cmds->data_ptr<uint8_t>() : nullptr;
     uint8_t* rinf_ncmds_ptr = ram_inflight_n_cmds.has_value() ? ram_inflight_n_cmds->data_ptr<uint8_t>() : nullptr;
-    uint8_t* r_fmt_ptr = ram_slot_format.has_value() ? ram_slot_format->data_ptr<uint8_t>() : nullptr;
-    uint8_t* v_unpk_ptr = vram_slot_needs_unpack.has_value() ? vram_slot_needs_unpack->data_ptr<uint8_t>() : nullptr;
+    const bool do_unpack = (atoms_per_expert > 1) && (needs_unpack != 0);
+    uint8_t* r_fmt_ptr = (do_unpack && ram_slot_format.has_value()) ? ram_slot_format->data_ptr<uint8_t>() : nullptr;
+    uint8_t* v_unpk_ptr = (do_unpack && vram_slot_needs_unpack.has_value()) ? vram_slot_needs_unpack->data_ptr<uint8_t>() : nullptr;
 
     int scratch_slots = 0;
     int64_t scratch_stride = 0;
-    if (atoms_per_expert > 1) {
+    if (do_unpack) {
         TORCH_CHECK(
             device_pool.has_value() && unpack_scratch.has_value() && v_unpk_ptr != nullptr,
             "canonical multi-atom TrellisMX init requires device_pool, unpack_scratch, and vram_slot_needs_unpack");
@@ -1660,7 +1668,7 @@ void tiered_moe_init_varrate(
         L, E, num_rates, max_vram_slots, max_ram_slots, min_bypass, s_active_max,
         atom_cfg, hidden_size);
 
-    if (atoms_per_expert > 1) {
+    if (do_unpack) {
         tiered_moe_init_unpack_trellismx_kernel<<<scratch_slots, 1024, 0, stream>>>(
             dir_meta.data_ptr<int64_t>(),
             status_out.data_ptr<int32_t>(),

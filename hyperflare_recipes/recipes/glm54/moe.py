@@ -29,7 +29,13 @@ from hyperflare_recipes.components.expert_overlap import (
 )
 from hyperflare_recipes.components.linear import UnquantizedProjection
 from hyperflare_recipes.components.mlp import MLPScratch, PreparedMLP
-from hyperflare_recipes.components.moe import PreparedRoutedExperts, PreparedRouter, RouterScratch
+from hyperflare_recipes.components.moe import (
+    PreparedRoutedExperts,
+    PreparedRouter,
+    RouterScratch,
+    _b12x_p8_supports_skip_zero_scatter,
+    _is_trellismx_p8_experts,
+)
 from ignition.preparation.persistent import persistent_copy
 from ignition.preparation.tensor_metadata import record_numeric_tensor
 
@@ -272,6 +278,11 @@ class PreparedGlm54Moe:
             return
 
         use_a4_prefill = bool(prefill and weights.experts_a4_prefill)
+        use_p8_skip_zero_scatter = bool(
+            prefill
+            and _is_trellismx_p8_experts(weights.experts)
+            and _b12x_p8_supports_skip_zero_scatter()
+        )
         # Two-term residual FP4 activation quantization keeps A4 prefill accuracy
         # close to W4A16 across all routed layers.
         self.experts = PreparedRoutedExperts(
@@ -287,6 +298,7 @@ class PreparedGlm54Moe:
             a4_prefill=use_a4_prefill,
             a4_prefill_terms=2 if use_a4_prefill else None,
             reserve_sms=reserve_sms,
+            skip_zero_scatter=use_p8_skip_zero_scatter,
         )
         is_offloaded = (
             getattr(weights.experts, "_is_offloaded_layer_scales", False)
@@ -428,6 +440,21 @@ class PreparedGlm54Moe:
             if num_valid_tokens is None
             else self.routing(logits, num_valid_tokens=num_valid_tokens)
         )
+        if (
+            combine_output
+            and pending is None
+            and not self._is_bf16_experts
+            and getattr(self.experts, "supports_preinit_scatter", False)
+        ):
+            shared = self.shared(source)
+            return self.experts(
+                source,
+                routes.ids,
+                routes.weights,
+                num_valid_tokens=num_valid_tokens,
+                output=shared,
+                skip_zero_scatter=True,
+            )
         if self._is_bf16_experts:
             valid = self._default_valid_tokens if num_valid_tokens is None else num_valid_tokens
             raw_routes = self.experts.run(source, routes.ids, routes.weights, valid)
@@ -477,6 +504,21 @@ class PreparedGlm54Moe:
             if num_valid_tokens is None
             else self.routing(logits, num_valid_tokens=num_valid_tokens)
         )
+        if (
+            combine_output
+            and pending is None
+            and not self._is_bf16_experts
+            and getattr(self.experts, "supports_preinit_scatter", False)
+        ):
+            shared = self.shared(source)
+            return self.experts(
+                source,
+                routes.ids,
+                routes.weights,
+                num_valid_tokens=num_valid_tokens,
+                output=shared,
+                skip_zero_scatter=True,
+            )
         if self._is_bf16_experts:
             valid = self._default_valid_tokens if num_valid_tokens is None else num_valid_tokens
             raw_routes = self.experts.run(source, routes.ids, routes.weights, valid)

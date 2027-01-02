@@ -213,7 +213,7 @@ defaulting to thinking enabled with `high` effort (`low`, `high`, `xhigh`,
   - *SM120 persistent post-attention decode (`DecodeFusionPolicy.persistent_decode`):*
     fuses WO projection, lagged mHC residual updates, router, shared expert,
     routed experts (single-launch W4A8 MXFP4 dense or inline CSF, single-launch
-    BVT33 `hyb_n32k64` for standalone `quant_method == "bvt"` / `bvt_pair_e4m3_v1`
+    BVT `hyb_n32k64` for standalone `quant_method == "bvt"` / `bvt_pair_e4m3_v1`
     checkpoints, or 3-stage PDL TrellisMX P8 including `bvt32_h128` fallback),
     PCIe Lamport tile AllReduce, and next-layer pre-attention
     normalization/MXFP8 handoff through `b12x.decode` (`persistent_decode_max_tokens=128`,
@@ -221,8 +221,10 @@ defaulting to thinking enabled with `high` effort (`low`, `high`, `xhigh`,
     resident TP3/TP4 MXFP4 and SM120 resident TrellisMX / standalone BVT
     (`TP=1..4`) profiles, and disabled on SM103, SM121, RoCE, and tiered offload
     profiles. Standalone BVT checkpoints auto-detect from `config.json` +
-    `bvt_manifest.json`, pin TP world size to `tp_degree`, and currently reject
-    SM103, `--enable-offload`, and `--offload-extents-dir` fail-closed.
+    `bvt_manifest.json`, support resident execution at `tp_degree` or online
+    CPU TP-splitting at `world_size = S * tp_degree` (`S >= 2`), tiered MoE
+    offload / unified shared `LCM` cores at TP dividing `tp_degree`, and
+    reject SM103 fail-closed.
   - *Unified TrellisMX (implemented; locked-environment qualification open in [docs/TODO.txt](../TODO.txt)):*
     2.35 bpw (`--tp 1,2`) and 3.00 bpw (`--tp 1,2,3`) exports share canonical
     atoms across offloaded and resident deployments, apply the same host-staging

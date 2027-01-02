@@ -17,6 +17,9 @@ from ignition.preparation.tuning import declare, register_finalizer
 from hyperflare_recipes.components.moe import PreparedRoutedExperts
 from hyperflare_recipes.components.tiered_moe.ops import (
     _op_add_bf16_if_active,
+    _op_bind_bvt_hits,
+    _op_bvt_tiled_plan,
+    _op_bvt_tiled_wave_prepare,
     _op_demand_and_remap,
     _op_demand_and_wait,
     _op_expand_csf_scales,
@@ -28,6 +31,7 @@ from hyperflare_recipes.components.tiered_moe.ops import (
     _op_tile_prepare,
     _op_trellis_tiled_plan,
     _op_trellis_tiled_wave_prepare,
+    _op_wait_and_bind_bvt,
     _op_wait_and_bind_p8,
     _op_wait_and_gather,
     _op_wait_only,
@@ -37,6 +41,7 @@ from hyperflare_recipes.components.tiered_moe.ops import (
     validate_and_slice_resident_csf,
 )
 from hyperflare_recipes.components.tiered_moe.packer import (
+    OffloadedBvtLayer,
     OffloadedLayerScales,
     OffloadedTrellisLayer,
 )
@@ -81,14 +86,20 @@ class PreparedTieredRoutedExperts:
 
     _is_tiered_routed_experts: ClassVar[bool] = True
     _use_direct_pool_w4a8_decode: bool = False
+    _is_trellis_p8: bool = False
+    _is_bvt: bool = False
     accepts_draft_ctx: ClassVar[bool] = True
     _is_functional: bool = True
+
+    @property
+    def _is_varrate(self) -> bool:
+        return bool(self._is_trellis_p8 or self._is_bvt)
 
     @classmethod
     def from_offloaded_scales(
         cls,
         source: torch.Tensor,
-        experts: OffloadedLayerScales | OffloadedTrellisLayer,
+        experts: OffloadedLayerScales | OffloadedTrellisLayer | OffloadedBvtLayer,
         ids: torch.Tensor,
         weights: torch.Tensor,
         output: torch.Tensor,
@@ -106,13 +117,17 @@ class PreparedTieredRoutedExperts:
         a_scales: Any = None,
         reserve_sms: int = 0,
         exact_reserve_sms: bool = False,
+        skip_zero_scatter: bool = False,
+        async_csf_decode: bool = False,
+        moe_asym_csf: bool = False,
         spec_width: int | None = None,
         prequant_mxfp8: bool = False,
         weight_pack: str | None = None,
         local_ids: torch.Tensor | None = None,
         local_weights: torch.Tensor | None = None,
     ) -> PreparedTieredRoutedExperts:
-        """Construct from ``OffloadedLayerScales`` via ``PreparedRoutedExperts.__new__``."""
+        """Construct from offloaded layer scales/descriptors via ``PreparedRoutedExperts.__new__``."""
+        del skip_zero_scatter
         runtime = experts.runtime
         if runtime is None or experts.layer < 0:
             raise RuntimeError(
@@ -125,6 +140,10 @@ class PreparedTieredRoutedExperts:
         if routing is not None or activation_mode is not None:
             raise ValueError(
                 "tiered MoE offloading does not support custom routing specs or activation_mode overrides"
+            )
+        if async_csf_decode or moe_asym_csf:
+            raise ValueError(
+                "tiered MoE offloading does not support async_csf_decode or moe_asym_csf"
             )
         effective_width = min(int(source.shape[0]), 8) if spec_width is None else spec_width
         return cls(
@@ -195,7 +214,8 @@ class PreparedTieredRoutedExperts:
         self._is_layer_zero = layer == 0
         self._layer_handle = int(layer)
         self._is_trellis_p8 = bool(getattr(runtime, "is_trellis_p8", False))
-        if self._is_trellis_p8:
+        self._is_bvt = bool(getattr(runtime, "is_bvt", False))
+        if self._is_varrate:
             self._slab_bytes = 0
             self._b_w1 = 0
             self._b_w2 = 0
@@ -234,10 +254,10 @@ class PreparedTieredRoutedExperts:
         self.tokens = int(source.shape[0])
         self.top_k = int(ids.shape[1])
         max_dec_toks = getattr(runtime.config, "max_decode_tokens", 8)
-        if runtime.config.predictor_mode == "none" and self._is_trellis_p8:
-            # Demand-only TrellisMX P8 never runs the MAX_T=8 lookahead predictor scratch, so any
-            # batch whose worst-case active experts fit within s_active_decode runs in a single pass
-            # instead of falling into multi-wave tiled prefill.
+        if runtime.config.predictor_mode == "none" and self._is_varrate:
+            # Demand-only TrellisMX P8 / BVT never runs the MAX_T=8 lookahead predictor scratch,
+            # so any batch whose worst-case active experts fit within s_active_decode runs in a
+            # single decode pass instead of falling into multi-wave tiled prefill.
             max_dec_toks = max(max_dec_toks, runtime.config.s_active_decode // max(1, self.top_k))
         self.is_tiled_prefill = (self.tokens * self.top_k > runtime.config.s_active_decode) or (self.tokens > max_dec_toks)
         self.s_active = runtime.config.s_active_prefill if self.is_tiled_prefill else runtime.config.s_active_decode
@@ -246,11 +266,31 @@ class PreparedTieredRoutedExperts:
 
         # Snapshot immutable tensor lists for clean AOT compilation.
         lay = runtime.layer_scales[layer]
+        self._bvt_w1_offsets_0: torch.Tensor | None = None
+        self._bvt_w2_offsets_0: torch.Tensor | None = None
+        self._bvt_w1_offsets_1: torch.Tensor | None = None
+        self._bvt_w2_offsets_1: torch.Tensor | None = None
         if self._is_trellis_p8:
             assert isinstance(lay, OffloadedTrellisLayer)
             self._layer_scales_list: list[torch.Tensor] = []
             self._layer_w13_base_upload: torch.Tensor | None = lay.p8_runtime.w13_expert_base_upload
             self._layer_w2_base: torch.Tensor | None = lay.p8_runtime.w2_expert_base
+        elif self._is_bvt:
+            assert isinstance(lay, OffloadedBvtLayer)
+            bvt_rt = lay.bvt_runtime
+            if bvt_rt is None:
+                raise RuntimeError(f"OffloadedBvtLayer layer {layer} has no bound BVT runtime")
+            self._layer_scales_list = []
+            self._layer_w13_base_upload = None
+            self._layer_w2_base = None
+            if int(getattr(bvt_rt, "num_atoms", 1)) == 2:
+                self._bvt_w1_offsets_0 = bvt_rt.w1_offsets_atoms[0]
+                self._bvt_w2_offsets_0 = bvt_rt.w2_offsets_atoms[0]
+                self._bvt_w1_offsets_1 = bvt_rt.w1_offsets_atoms[1]
+                self._bvt_w2_offsets_1 = bvt_rt.w2_offsets_atoms[1]
+            else:
+                self._bvt_w1_offsets_0 = bvt_rt.w1_expert_offsets
+                self._bvt_w2_offsets_0 = bvt_rt.w2_expert_offsets
         else:
             self._layer_scales_list = [
                 lay.a1_gscale, lay.w1_alphas, lay.a2_gscale, lay.w2_alphas,
@@ -313,13 +353,13 @@ class PreparedTieredRoutedExperts:
         swiglu_clamp_after_silu = bool(getattr(impl_plan, "swiglu_clamp_after_silu", False))
         swiglu_alpha = getattr(impl_plan, "swiglu_alpha", None)
         swiglu_beta = getattr(impl_plan, "swiglu_beta", None)
-        w1_csf = None if self._is_trellis_p8 else getattr(lay, "w1_csf", None)
-        w2_csf = None if self._is_trellis_p8 else getattr(lay, "w2_csf", None)
+        w1_csf = None if self._is_varrate else getattr(lay, "w1_csf", None)
+        w2_csf = None if self._is_varrate else getattr(lay, "w2_csf", None)
         self._csf_resident = bool(w1_csf is not None and w2_csf is not None)
         if (w1_csf is None) != (w2_csf is None):
             raise ValueError(f"layer {layer}: w1_csf and w2_csf must both be set or both None")
         layout_csf_resident = bool(getattr(runtime.layout, "csf_resident_scales", False))
-        if not self._is_trellis_p8 and self._csf_resident != layout_csf_resident:
+        if not self._is_varrate and self._csf_resident != layout_csf_resident:
             raise ValueError(
                 f"layer {layer}: resident CSF scales ({self._csf_resident}) "
                 f"disagree with layout.csf_resident_scales ({layout_csf_resident})"
@@ -343,7 +383,7 @@ class PreparedTieredRoutedExperts:
 
         allow_direct_pool = bool(getattr(runtime, "direct_pool_nvfp4", False))
         base_direct_pool_ok = (
-            not self._is_trellis_p8
+            not self._is_varrate
             and not a4_prefill
             and self._csf_destination == 0
             and source.dtype == torch.bfloat16
@@ -412,7 +452,7 @@ class PreparedTieredRoutedExperts:
         self._use_direct_pool_w4a8_decode = (
             not self.is_tiled_prefill
             and allow_direct_pool_w4a8
-            and not self._is_trellis_p8
+            and not self._is_varrate
             and not self._use_direct_pool_decode
             and not self._csf_resident
             and source.dtype == torch.bfloat16
@@ -743,6 +783,8 @@ class PreparedTieredRoutedExperts:
                 )
             if self._is_trellis_p8:
                 staged_weights = runtime.trellis_layer_experts[layer]
+            elif self._is_bvt:
+                staged_weights = runtime.bvt_layer_experts[layer]
             else:
                 staged_weights = (
                     runtime.ensure_staging(min_slots=self.s_active)
@@ -759,13 +801,13 @@ class PreparedTieredRoutedExperts:
                 name=name,
                 workspace=workspace,
                 router_plan=None,  # ids/weights are rewritten by tiered_moe_demand_and_remap before b12x runs.
-                a4_prefill=False if self._is_trellis_p8 else a4_prefill,
-                a4_prefill_terms=None if self._is_trellis_p8 else a4_prefill_terms,
+                a4_prefill=False if self._is_varrate else a4_prefill,
+                a4_prefill_terms=None if self._is_varrate else a4_prefill_terms,
                 reserve_sms=reserve_sms,
                 exact_reserve_sms=exact_reserve_sms,
-                prequant_mxfp8=False if self._is_trellis_p8 else prequant_mxfp8,
+                prequant_mxfp8=False if self._is_varrate else prequant_mxfp8,
             )
-            if not self._is_trellis_p8:
+            if not self._is_varrate:
                 stg_w1 = getattr(runtime, "stg_w1", None)
                 if stg_w1 is not None and self.s_active > stg_w1.shape[0]:
                     raise RuntimeError(
@@ -820,6 +862,123 @@ class PreparedTieredRoutedExperts:
             and self.runtime.config.predictor_mode == "none"
         )
 
+    def _varrate_demand_extra(self) -> tuple[Any, ...]:
+        if not self._is_varrate:
+            return ()
+        rt = self.runtime
+        return (
+            rt.vram_slot_byte_off,
+            rt.ram_slot_byte_off,
+            rt.expert_rate_all,
+            rt.rate_bytes,
+            rt.num_rates,
+            1,
+        )
+
+    def _run_bvt_overlapped_hit_miss(
+        self,
+        source: torch.Tensor,
+        local_ids: torch.Tensor,
+        local_weights: torch.Tensor,
+        pred_order_dep: torch.Tensor,
+    ) -> torch.Tensor:
+        """Execute BVT decode with 2-pass hit/miss PCIe Gen5 overlap (or single-pass fallback)."""
+        assert self.staged is not None
+        assert self._bvt_w1_offsets_0 is not None and self._bvt_w2_offsets_0 is not None
+        rt = self.runtime
+        assert (
+            rt.vram_slot_byte_off is not None
+            and rt.expert_rate_all is not None
+            and rt.rate_w1_bytes is not None
+            and rt.rate_atom_bytes is not None
+        )
+        E = rt.config.num_experts
+        if (
+            self._is_functional
+            and not self.is_tiled_prefill
+            and getattr(self.staged, "supports_preinit_scatter", False)
+        ):
+            # Pass 1 (BEFORE DMA wait): bind ready VRAM hits (>= 0) and misses (-1), then run
+            # hits on GPU overlapped with PCIe Gen5 DMA for cold misses.
+            _op_bind_bvt_hits(
+                rt.dir_meta,
+                rt.active_count,
+                rt._active_reads,
+                rt.vram_slot_byte_off,
+                rt.expert_rate_all,
+                rt.rate_w1_bytes,
+                rt.rate_atom_bytes,
+                self._bvt_w1_offsets_0,
+                self._bvt_w2_offsets_0,
+                local_ids,
+                self._layer_handle,
+                E,
+                rt.cache_dir,
+                self._bvt_w1_offsets_1,
+                self._bvt_w2_offsets_1,
+            )
+            out_hits = self.staged(
+                source,
+                local_ids,
+                local_weights,
+                skip_zero_scatter=False,
+            )
+            # Wait for cold misses and bind ONLY misses (>= 0), setting hits to -1.
+            # Passing out_hits as pred_order_dep enforces Pass 1 -> Wait -> Pass 2 order in FX/AOT.
+            _op_wait_and_bind_bvt(
+                rt.dir_meta,
+                rt._state_reads,
+                rt.active_count,
+                rt._active_reads,
+                rt.vram_slot_byte_off,
+                rt.expert_rate_all,
+                rt.rate_w1_bytes,
+                rt.rate_atom_bytes,
+                self._bvt_w1_offsets_0,
+                self._bvt_w2_offsets_0,
+                local_ids,
+                out_hits,
+                self._layer_handle,
+                E,
+                rt.cache_dir,
+                self._bvt_w1_offsets_1,
+                self._bvt_w2_offsets_1,
+                1,
+            )
+            _sync_eager_cuda_stream(source)
+            # Pass 2 (AFTER DMA wait): accumulate cold misses into out_hits (< 1 us exit when 0 misses).
+            return self.staged(
+                source,
+                local_ids,
+                local_weights,
+                output=out_hits,
+                skip_zero_scatter=True,
+            )
+        _op_wait_and_bind_bvt(
+            rt.dir_meta,
+            rt._state_reads,
+            rt.active_count,
+            rt._active_reads,
+            rt.vram_slot_byte_off,
+            rt.expert_rate_all,
+            rt.rate_w1_bytes,
+            rt.rate_atom_bytes,
+            self._bvt_w1_offsets_0,
+            self._bvt_w2_offsets_0,
+            local_ids,
+            pred_order_dep,
+            self._layer_handle,
+            E,
+            rt.cache_dir,
+            self._bvt_w1_offsets_1,
+            self._bvt_w2_offsets_1,
+            0,
+        )
+        _sync_eager_cuda_stream(source)
+        if not self._is_functional:
+            return self.staged()
+        return self.staged(source, local_ids, local_weights)
+
     def launch_demand(
         self,
         ids: torch.Tensor,
@@ -839,12 +998,14 @@ class PreparedTieredRoutedExperts:
         else:
             local_ids = torch.empty_like(ids)
             local_weights = torch.empty_like(weights)
+        demand_extra = self._varrate_demand_extra()
         _op_demand_and_remap(
             rt.dir_meta, rt._state_reads, rt.active_count, rt._active_reads,
             ids, weights, num_valid_tokens,
             local_ids, local_weights,
             self._layer_handle, E, self.s_active, -1, -1, rt.cache_dir,
             self._atoms_per_expert, self._atom_bytes, self._sfb_bytes,
+            *demand_extra,
         )
         return local_ids, local_weights
 
@@ -909,12 +1070,14 @@ class PreparedTieredRoutedExperts:
                 raise ValueError("bound PreparedTieredRoutedExperts requires its bound source and local route buffers")
             if prequant_a_values is not None or prequant_a_scales is not None:
                 raise ValueError("bound PreparedTieredRoutedExperts does not accept prequantized activation inputs")
-        elif self._use_direct_pool_w4a8_decode and (
+        elif (self._use_direct_pool_w4a8_decode or self._is_bvt) and (
             prequant_a_values is not None or prequant_a_scales is not None
         ):
-            raise ValueError("direct-pool W4A8 decode does not accept prequantized activation inputs")
+            raise ValueError("direct-pool W4A8 / BVT decode does not accept prequantized activation inputs")
         rt = self.runtime
         E = rt.config.num_experts
+        if self._is_bvt:
+            return self._run_bvt_overlapped_hit_miss(source, local_ids, local_weights, rt.feat_scratch)
         if self._use_direct_pool_w4a8_decode:
             # Pass 1 (BEFORE wait): compute all already-resident VRAM hits while PCIe DMA transfers misses.
             out_dp = self._run_direct_pool_w4a8(
@@ -1023,7 +1186,7 @@ class PreparedTieredRoutedExperts:
         rt = self.runtime
         E = rt.config.num_experts
         pred_source = source if predictor_hidden is None else predictor_hidden
-        if self._is_trellis_p8:
+        if self._is_varrate:
             var_args: tuple[Any, ...] = (
                 rt.vram_slot_byte_off,
                 rt.ram_slot_byte_off,
@@ -1032,18 +1195,21 @@ class PreparedTieredRoutedExperts:
                 rt.num_rates,
             )
             demand_extra: tuple[Any, ...] = (*var_args, 1)
-            p8_unpack_args: tuple[Any, ...] = (
-                (
-                    rt.device_pool,
-                    rt.trellis_unpack_scratch,
-                    rt.ram_slot_byte_off,
-                    self._atoms_per_expert,
-                    self._hidden_size,
-                    1,
+            if self._is_trellis_p8:
+                p8_unpack_args: tuple[Any, ...] = (
+                    (
+                        rt.device_pool,
+                        rt.trellis_unpack_scratch,
+                        rt.ram_slot_byte_off,
+                        self._atoms_per_expert,
+                        self._hidden_size,
+                        1,
+                    )
+                    if self._atoms_per_expert > 1
+                    else (None, None, None, self._atoms_per_expert, self._hidden_size, 0)
                 )
-                if self._atoms_per_expert > 1
-                else (None, None, None, self._atoms_per_expert, self._hidden_size, 0)
-            )
+            else:
+                p8_unpack_args = ()
         else:
             var_args = ()
             demand_extra = ()
@@ -1150,6 +1316,18 @@ class PreparedTieredRoutedExperts:
                         local_weights,
                         prequant_a_values=prequant_a_values,
                         prequant_a_scales=prequant_a_scales,
+                    )
+                elif self._is_bvt:
+                    _op_demand_and_remap(
+                        rt.dir_meta, rt._state_reads, rt.active_count, rt._active_reads,
+                        ids, weights, num_valid_tokens,
+                        local_ids, local_weights,
+                        self._layer_handle, E, self.s_active, -1, -1, rt.cache_dir,
+                        self._atoms_per_expert, self._atom_bytes, self._sfb_bytes,
+                        *demand_extra,
+                    )
+                    out = self._run_bvt_overlapped_hit_miss(
+                        source, local_ids, local_weights, rt.feat_scratch,
                     )
                 else:
                     assert self.staged is not None
@@ -1281,6 +1459,39 @@ class PreparedTieredRoutedExperts:
                     prequant_a_values=prequant_a_values,
                     prequant_a_scales=prequant_a_scales,
                 )
+            elif self._is_bvt:
+                assert self.staged is not None
+                assert self._bvt_w1_offsets_0 is not None and self._bvt_w2_offsets_0 is not None
+                assert (
+                    rt.vram_slot_byte_off is not None
+                    and rt.expert_rate_all is not None
+                    and rt.rate_w1_bytes is not None
+                    and rt.rate_atom_bytes is not None
+                )
+                # 3. Wait for any Layer l misses and bind zero-copy int64 BVT offsets into device_pool.
+                _op_wait_and_bind_bvt(
+                    rt.dir_meta,
+                    rt._state_reads,
+                    rt.active_count,
+                    rt._active_reads,
+                    rt.vram_slot_byte_off,
+                    rt.expert_rate_all,
+                    rt.rate_w1_bytes,
+                    rt.rate_atom_bytes,
+                    self._bvt_w1_offsets_0,
+                    self._bvt_w2_offsets_0,
+                    local_ids,
+                    rt.feat_scratch,
+                    self._layer_handle,
+                    E,
+                    rt.cache_dir,
+                    self._bvt_w1_offsets_1,
+                    self._bvt_w2_offsets_1,
+                    0,
+                )
+                _sync_eager_cuda_stream(source)
+                # 4. Run BVT Routed Experts directly over device_pool (single-launch dual-atom kernel).
+                out = self.staged() if not self._is_functional else self.staged(source, local_ids, local_weights)
             else:
                 assert self.staged is not None
                 # 3. Wait for any Layer l misses and gather active experts into shared S_active staging.
@@ -1520,6 +1731,100 @@ class PreparedTieredRoutedExperts:
                     prequant_a_values=prequant_a_values,
                     prequant_a_scales=prequant_a_scales,
                 )
+                _op_add_bf16_if_active(out, part, rt.prefill_active_flag, rt.cache_dir)
+            return (out, None) if defer_join else out
+
+        if self._is_bvt:
+            # Zero-copy wave-batched BVT prefill: Pass 0 (hits) + overlapped Cold Waves over DEVICE_POOL.
+            # Zero unpack kernel required: canonical LCM=2 atoms are consumed directly by BVT kernels.
+            assert self.staged is not None
+            assert self._bvt_w1_offsets_0 is not None and self._bvt_w2_offsets_0 is not None
+            assert (
+                rt.vram_slot_byte_off is not None
+                and rt.ram_slot_byte_off is not None
+                and rt.expert_rate_all is not None
+                and rt.rate_bytes is not None
+                and rt.rate_w1_bytes is not None
+                and rt.rate_atom_bytes is not None
+            )
+            wave_cap = max(1, min(E, int(rt.prefill_wave_cap)))
+            max_active = min(E, self.tokens * self.top_k)
+            k_max = max(1, (max_active + wave_cap - 1) // wave_cap)
+            pass0_ids = torch.empty_like(ids)
+            pass0_weights = torch.empty_like(weights)
+            wave_ids = torch.empty_like(ids)
+            wave_weights = torch.empty_like(weights)
+            wave_n_cmds = getattr(rt, "prefill_wave_n_cmds", None)
+            _op_bvt_tiled_plan(
+                rt.dir_meta,
+                rt._state_reads,
+                ids,
+                weights,
+                num_valid_tokens,
+                pass0_ids,
+                pass0_weights,
+                rt.prefill_cold_experts,
+                rt.prefill_cold_count,
+                rt.prefill_wave_slots,
+                rt.prefill_wave_comp,
+                rt.prefill_wave_cookies,
+                rt.prefill_wave_rslots,
+                rt.vram_slot_byte_off,
+                rt.ram_slot_byte_off,
+                rt.expert_rate_all,
+                rt.rate_bytes,
+                rt.rate_w1_bytes,
+                rt.rate_atom_bytes,
+                self._bvt_w1_offsets_0,
+                self._bvt_w2_offsets_0,
+                self._layer_handle,
+                E,
+                wave_cap,
+                rt.cache_dir,
+                self._bvt_w1_offsets_1,
+                self._bvt_w2_offsets_1,
+                wave_n_cmds,
+                self._atoms_per_expert,
+            )
+            out = self.staged(source, pass0_ids, pass0_weights)
+            for wave_idx in range(k_max):
+                _op_bvt_tiled_wave_prepare(
+                    rt.dir_meta,
+                    rt._state_reads,
+                    out,
+                    ids,
+                    weights,
+                    num_valid_tokens,
+                    wave_ids,
+                    wave_weights,
+                    rt.prefill_active_flag,
+                    rt.active_count,
+                    rt._active_reads,
+                    rt.prefill_cold_experts,
+                    rt.prefill_cold_count,
+                    rt.prefill_wave_slots,
+                    rt.prefill_wave_comp,
+                    rt.prefill_wave_cookies,
+                    rt.prefill_wave_rslots,
+                    rt.vram_slot_byte_off,
+                    rt.ram_slot_byte_off,
+                    rt.expert_rate_all,
+                    rt.rate_bytes,
+                    rt.rate_w1_bytes,
+                    rt.rate_atom_bytes,
+                    self._bvt_w1_offsets_0,
+                    self._bvt_w2_offsets_0,
+                    self._layer_handle,
+                    E,
+                    wave_idx,
+                    wave_cap,
+                    rt.cache_dir,
+                    self._bvt_w1_offsets_1,
+                    self._bvt_w2_offsets_1,
+                    wave_n_cmds,
+                    self._atoms_per_expert,
+                )
+                part = self.staged(source, wave_ids, wave_weights)
                 _op_add_bf16_if_active(out, part, rt.prefill_active_flag, rt.cache_dir)
             return (out, None) if defer_join else out
 

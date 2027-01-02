@@ -1933,3 +1933,159 @@ def test_glm54_decoder_ops_do_not_retain_scratch_tensors_in_prepared_call_owners
     )
     add_call = captured_requests[-1].prepare_call(SimpleNamespace())
     assert add_call.owners == (fake_runtime,)
+
+
+def test_glm54_moe_prefill_skip_zero_scatter_preinit_path(monkeypatch) -> None:
+    """PreparedGlm54Moe enables skip_zero_scatter on prefill P8/BVT experts and accumulates into shared output."""
+    from types import SimpleNamespace
+
+    import torch
+
+    from hyperflare_recipes.recipes.glm54 import moe as glm54_moe_mod
+
+    recorded_init_kwargs: list[dict[str, object]] = []
+    recorded_expert_calls: list[dict[str, object]] = []
+    call_order: list[str] = []
+
+    class _FakeUnquantizedProjection:
+        def __init__(self, *_a, **_kw):
+            self.plan = object()
+
+        def functional(self, *, session=None):
+            return self
+
+        def __call__(self, x):
+            return torch.zeros((x.shape[0], glm54_moe_mod.NUM_EXPERTS), dtype=torch.bfloat16)
+
+    class _FakePreparedRouter:
+        def __init__(self, *_a, **_kw):
+            self.plan = object()
+
+        def functional(self, *, session=None):
+            return self
+
+        def __call__(self, logits, *, num_valid_tokens=None):
+            return SimpleNamespace(
+                ids=torch.zeros((logits.shape[0], glm54_moe_mod.TOP_K), dtype=torch.int32),
+                weights=torch.ones((logits.shape[0], glm54_moe_mod.TOP_K), dtype=torch.float32),
+            )
+
+    class _FakePreparedRoutedExperts:
+        def __init__(self, *_a, **kw):
+            recorded_init_kwargs.append(dict(kw))
+            self.plan = object()
+            self.supports_preinit_scatter = bool(kw.get("skip_zero_scatter", False))
+
+        def functional(self, *, session=None):
+            return self
+
+        def __call__(self, source, ids, weights, *, num_valid_tokens=None, output=None, skip_zero_scatter=False):
+            call_order.append("routed")
+            recorded_expert_calls.append(
+                {
+                    "output": output,
+                    "skip_zero_scatter": skip_zero_scatter,
+                    "num_valid_tokens": num_valid_tokens,
+                }
+            )
+            return output * 3.0 + 5.0 if output is not None else source
+
+    class _FakePreparedMLP:
+        supports_residual = True
+
+        def __init__(self, *_a, **_kw):
+            self.plan = object()
+
+        def functional(self, *, session=None):
+            return self
+
+        def __call__(self, source, *, residual=None):
+            if residual is not None:
+                raise AssertionError("pre-init scatter path should not invoke residual MLP add")
+            call_order.append("shared")
+            return source * 2.0 + 1.0
+
+    monkeypatch.setattr(glm54_moe_mod, "UnquantizedProjection", _FakeUnquantizedProjection)
+    monkeypatch.setattr(glm54_moe_mod, "PreparedRouter", _FakePreparedRouter)
+    monkeypatch.setattr(glm54_moe_mod, "PreparedRoutedExperts", _FakePreparedRoutedExperts)
+    monkeypatch.setattr(glm54_moe_mod, "PreparedMLP", _FakePreparedMLP)
+    monkeypatch.setattr(glm54_moe_mod, "_shared_activation_mode", lambda _w: "silu")
+    monkeypatch.setattr(
+        glm54_moe_mod,
+        "_expert_geometry",
+        lambda _e: (glm54_moe_mod.NUM_EXPERTS, glm54_moe_mod.HIDDEN_SIZE, 512),
+    )
+    monkeypatch.setattr(glm54_moe_mod, "_is_trellismx_p8_experts", lambda _e: True)
+    monkeypatch.setattr(glm54_moe_mod, "_b12x_p8_supports_skip_zero_scatter", lambda: True)
+
+    fake_module = SimpleNamespace(
+        gate=SimpleNamespace(
+            num_experts=glm54_moe_mod.NUM_EXPERTS,
+            top_k=glm54_moe_mod.TOP_K,
+            routed_scaling_factor=glm54_moe_mod.ROUTED_SCALING_FACTOR,
+            num_group=1,
+            topk_group=1,
+            norm_topk_prob=True,
+        )
+    )
+    fake_weights = SimpleNamespace(
+        shared=object(),
+        router=torch.zeros((glm54_moe_mod.NUM_EXPERTS, glm54_moe_mod.HIDDEN_SIZE), dtype=torch.bfloat16),
+        correction=torch.zeros((glm54_moe_mod.NUM_EXPERTS,), dtype=torch.float32),
+        experts=object(),
+        experts_a4_prefill=False,
+    )
+    source = torch.zeros((4, glm54_moe_mod.HIDDEN_SIZE), dtype=torch.bfloat16)
+    fake_scratch = SimpleNamespace(
+        output=torch.zeros_like(source),
+        router_logits=torch.zeros((4, glm54_moe_mod.NUM_EXPERTS), dtype=torch.bfloat16),
+        router=SimpleNamespace(
+            ids=torch.zeros((4, glm54_moe_mod.TOP_K), dtype=torch.int32),
+            weights=torch.zeros((4, glm54_moe_mod.TOP_K), dtype=torch.float32),
+        ),
+        routed=torch.zeros_like(source),
+        shared=SimpleNamespace(
+            gate_up=torch.zeros((4, 1024), dtype=torch.bfloat16),
+            intermediate=torch.zeros((4, 512), dtype=torch.bfloat16),
+            output=torch.zeros_like(source),
+        ),
+    )
+
+    moe_prefill = glm54_moe_mod.PreparedGlm54Moe(
+        fake_module,
+        source,
+        fake_weights,
+        fake_scratch,
+        session=None,
+        name="glm54_prefill_moe",
+        workspace=None,
+        prefill=True,
+    )
+    assert recorded_init_kwargs[-1]["skip_zero_scatter"] is True
+    moe_prefill.functional(session=None)
+    assert moe_prefill.scratch is None
+    call_order.clear()
+    out = moe_prefill(source)
+    # shared(0) = 1.0, routed(output=1.0) = 1.0 * 3.0 + 5.0 = 8.0 (asymmetric order check).
+    assert call_order == ["shared", "routed"]
+    assert torch.equal(out, torch.full_like(source, 8.0))
+    assert recorded_expert_calls[-1]["skip_zero_scatter"] is True
+    assert recorded_expert_calls[-1]["output"] is not None
+
+    call_order.clear()
+    out_sched = moe_prefill._run_schedule(source, schedule="serial")
+    assert call_order == ["shared", "routed"]
+    assert torch.equal(out_sched, torch.full_like(source, 8.0))
+    assert recorded_expert_calls[-1]["skip_zero_scatter"] is True
+
+    glm54_moe_mod.PreparedGlm54Moe(
+        fake_module,
+        source,
+        fake_weights,
+        fake_scratch,
+        session=None,
+        name="glm54_decode_moe",
+        workspace=None,
+        prefill=False,
+    )
+    assert recorded_init_kwargs[-1]["skip_zero_scatter"] is False

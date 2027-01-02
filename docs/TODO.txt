@@ -1,9 +1,9 @@
 [ ] Qualify standalone DeepSeek V4.1 BVT (`quant_method == "bvt"`,
     `bvt_pair_e4m3_v1`, `hyb_n32k64`) checkpoints on TP=4 (`I_local=576`,
     tail-64) and in locked-environment `ignition export` + `flare run` runs
-    (TP=2 `I_local=1152` single-launch `bvt33` persistent decode and live
+    (TP=2 `I_local=1152` single-launch `bvt` persistent decode and live
     2-GPU SM120 `flare run` qualification pass against
-    `local-inference-lab/flashinfer#1006`).
+    `local-inference-lab/flashinfer#1013`).
 
 [ ] Qualify fused `stage_latent_window` in `hyperflare_recipes/recipes/kimi31/dflash.py`
     (`_stage_latent_window_kernel`) on discrete SM120 and SM103 GPUs and

@@ -4,8 +4,8 @@
 
 """SM120 persistent post-attention decode megakernel component for DeepSeek-V4.1.
 
-Wires ``b12x.decode`` (single-launch W4A8 MXFP4 Dense/CSF, single-launch BVT33
-HYB-E4M3 ``hyb_n32k64``, and 3-stage PDL TrellisMX P8 / BVT33 fallback) into
+Wires ``b12x.decode`` (single-launch W4A8 MXFP4 Dense/CSF, single-launch BVT
+HYB-E4M3 ``hyb_n32k64``, and 3-stage PDL TrellisMX P8 / BVT fallback) into
 DeepSeek-V4.1 decoder and DSpark draft layers while:
 
 - Reusing the existing single-channel ``PCIeOneshotAllReduce`` Lamport IPC
@@ -30,8 +30,10 @@ DeepSeek-V4.1 decoder and DSpark draft layers while:
 
 from __future__ import annotations
 
+from collections.abc import Mapping
 from dataclasses import dataclass, fields, is_dataclass, replace
 from functools import partial
+import inspect
 import itertools
 import weakref
 from weakref import WeakKeyDictionary
@@ -106,54 +108,145 @@ _PERSISTENT_DECODE_HANDLES = itertools.count()
 # Persistent pre-zeroed barrier/control scratch keyed by CoreStorage and layout.
 _CORE_PERSISTENT_SCRATCH: WeakKeyDictionary[object, dict[tuple, torch.Tensor]] = WeakKeyDictionary()
 
-_BVT33_N32K64_RATE_K_STEP = (3, 4, 5, 6, 7, 8)
-_BVT33_N32K64_DEFAULT_RATE_S_BITS = (11, 11, 11, 10, 9, 8)
-_BVT33_HYB_SIGN_XOR_MODES = frozenset({"hash_msb_d2", "pair_msb_swap"})
+from hyperflare_recipes.components.bvt_moe import (
+    BVT_N32K64_RATE_K_STEP as _BVT_N32K64_RATE_K_STEP,
+    BVT_N32K64_RATE_S_BITS as _BVT_N32K64_DEFAULT_RATE_S_BITS,
+    _N32K64_ALL_RATE_IDS as _BVT_N32K64_ALL_RATE_IDS,
+    _N32K64_DUAL2_DELTA3_RATE_IDS as _BVT_N32K64_DUAL2_DELTA3_RATE_IDS,
+    _N32K64_DUAL2_RATE_IDS as _BVT_N32K64_DUAL2_RATE_IDS,
+    _N32K64_SIGN_XOR_MODES as _BVT_HYB_SIGN_XOR_MODES,
+    _N32K64_SINGLE_RATE_IDS as _BVT_N32K64_SINGLE_RATE_IDS,
+)
 
 
-def _b12x_bvt33_decode_exports():
-    """Return optional single-launch BVT33 decode kernel exports from ``b12x.decode``, or None."""
-    compile_fn = getattr(_b12x_decode, "compile_bvt33_decode_layer", None)
-    init_fn = getattr(_b12x_decode, "init_bvt33_decode_scratch", None)
+def _b12x_bvt_decode_exports():
+    """Return optional single-launch BVT decode kernel exports from ``b12x.decode``, or None."""
+    compile_fn = getattr(_b12x_decode, "compile_bvt_decode_layer", None)
+    init_fn = getattr(_b12x_decode, "init_bvt_decode_scratch", None)
     if not callable(compile_fn) or not callable(init_fn):
         return None
-    kernel_cls = getattr(_b12x_decode, "Bvt33DecodeLayerKernel", None)
-    layout_fn = getattr(_b12x_decode, "compute_bvt33_decode_scratch_layout", None)
+    kernel_cls = getattr(_b12x_decode, "BvtDecodeLayerKernel", None)
+    layout_fn = getattr(_b12x_decode, "compute_bvt_decode_scratch_layout", None)
     if kernel_cls is None and not callable(layout_fn):
         return None
     return (kernel_cls, compile_fn, init_fn, layout_fn)
 
 
-def _require_bvt33_decode_exports(requirement: str | None = None):
-    """Return single-launch BVT33 decode kernel exports or raise ``RuntimeError``."""
-    exports = _b12x_bvt33_decode_exports()
+def _require_bvt_decode_exports(requirement: str | None = None):
+    """Return single-launch BVT decode kernel exports or raise ``RuntimeError``."""
+    exports = _b12x_bvt_decode_exports()
     if exports is None:
         detail = (
             requirement
-            or "b12x.decode.compile_bvt33_decode_layer and b12x.decode.init_bvt33_decode_scratch"
+            or "b12x.decode.compile_bvt_decode_layer and b12x.decode.init_bvt_decode_scratch"
         )
-        raise RuntimeError(f"backend='bvt33' requires {detail}")
+        raise RuntimeError(f"backend='bvt' requires {detail}")
     return exports
 
 
-def _pack_bvt33_rate_s_bits(
+def _extract_bvt_rate_ids(tensor: torch.Tensor) -> frozenset[int] | None:
+    """Return unique integer rate IDs from a 1D expert rate tensor, or None on error."""
+    try:
+        raw = tensor.detach()
+        if type(raw) is torch.Tensor:
+            cpu_t = raw.cpu()
+        else:
+            base = raw.as_subclass(torch.Tensor)
+            cpu_t = base.cpu() if base.is_cuda else base
+        return frozenset(int(x) for x in torch.unique(cpu_t.to(torch.int64)).tolist())
+    except Exception:
+        return None
+
+
+_BVT_COMPILE_CAPABILITIES_CACHE: WeakKeyDictionary[object, dict[str, bool]] = WeakKeyDictionary()
+
+
+def _bvt_compile_capabilities(compile_fn) -> dict[str, bool]:
+    """Inspect explicit named parameters of ``compile_bvt_decode_layer`` (fail-closed)."""
+    if compile_fn is None:
+        return {
+            "has_w1_w2_sign_xor_mode": False,
+            "has_allow_dual2_split": False,
+            "has_allow_dual2_hi_split": False,
+            "has_w2_lut_param": False,
+            "has_w2_lut": False,
+        }
+    try:
+        cached = _BVT_COMPILE_CAPABILITIES_CACHE.get(compile_fn)
+        if cached is not None:
+            return cached
+    except TypeError:
+        pass
+    try:
+        callable_obj = compile_fn.__init__ if isinstance(compile_fn, type) else compile_fn
+        params = inspect.signature(callable_obj).parameters
+    except (TypeError, ValueError):
+        params = {}
+    has_w1_w2_xor = "w1_sign_xor_mode" in params and "w2_sign_xor_mode" in params
+    has_dual2_split = "allow_dual2_w1" in params and "allow_dual2_w2" in params
+    has_dual2_hi_split = "allow_dual2_hi_w1" in params and "allow_dual2_hi_w2" in params
+    has_w2_lut_param = "has_w2_lut" in params
+    result = {
+        "has_w1_w2_sign_xor_mode": has_w1_w2_xor,
+        "has_allow_dual2_split": has_dual2_split,
+        "has_allow_dual2_hi_split": has_dual2_hi_split,
+        "has_w2_lut_param": has_w2_lut_param,
+        "has_w2_lut": has_w2_lut_param or (has_w1_w2_xor and has_dual2_split),
+    }
+    try:
+        _BVT_COMPILE_CAPABILITIES_CACHE[compile_fn] = result
+    except TypeError:
+        pass
+    return result
+
+
+def _bvt_extra_compile_kwargs(
+    target_fn,
+    *,
+    w1_sign_xor_mode: str,
+    w2_sign_xor_mode: str,
+    allow_dual2_w1: bool,
+    allow_dual2_w2: bool,
+    allow_dual2_hi_w1: bool = False,
+    allow_dual2_hi_w2: bool = False,
+    has_w2_lut: bool = False,
+    caps: Mapping[str, bool] | None = None,
+) -> dict[str, object]:
+    """Return optional per-matrix dual-plane kwargs accepted by ``target_fn``."""
+    resolved_caps = _bvt_compile_capabilities(target_fn) if caps is None else caps
+    extra: dict[str, object] = {}
+    if resolved_caps["has_w1_w2_sign_xor_mode"]:
+        extra["w1_sign_xor_mode"] = str(w1_sign_xor_mode)
+        extra["w2_sign_xor_mode"] = str(w2_sign_xor_mode)
+    if resolved_caps["has_allow_dual2_split"]:
+        extra["allow_dual2_w1"] = bool(allow_dual2_w1)
+        extra["allow_dual2_w2"] = bool(allow_dual2_w2)
+    if resolved_caps["has_allow_dual2_hi_split"]:
+        extra["allow_dual2_hi_w1"] = bool(allow_dual2_hi_w1)
+        extra["allow_dual2_hi_w2"] = bool(allow_dual2_hi_w2)
+    if resolved_caps["has_w2_lut_param"]:
+        extra["has_w2_lut"] = bool(has_w2_lut)
+    return extra
+
+
+def _pack_bvt_rate_s_bits(
     rate_s_bits: tuple[int, ...],
-    rate_k_step: tuple[int, ...] = _BVT33_N32K64_RATE_K_STEP,
+    rate_k_step: tuple[int, ...] = _BVT_N32K64_RATE_K_STEP,
 ) -> int:
     if len(rate_s_bits) != 6 or len(rate_k_step) != 6:
-        raise ValueError("BVT33 hyb_n32k64 requires 6 rate_s_bits and 6 rate_k_step entries")
+        raise ValueError("BVT hyb_n32k64 requires 6 rate_s_bits and 6 rate_k_step entries")
     packed = 0
     for idx, (sb, ks) in enumerate(zip(rate_s_bits, rate_k_step)):
         sb_i, ks_i = int(sb), int(ks)
         if not (1 <= sb_i <= 15) or sb_i + ks_i > 18:
             raise ValueError(
-                f"invalid BVT33 rate_s_bits[{idx}]={sb_i} with rate_k_step={ks_i}"
+                f"invalid BVT rate_s_bits[{idx}]={sb_i} with rate_k_step={ks_i}"
             )
         packed |= (sb_i & 0xF) << (4 * idx)
     return packed
 
 
-def _unpack_bvt33_rate_s_bits(rate_s_bits_packed: int) -> tuple[int, ...]:
+def _unpack_bvt_rate_s_bits(rate_s_bits_packed: int) -> tuple[int, ...]:
     p = int(rate_s_bits_packed)
     return tuple((p >> (4 * i)) & 0xF for i in range(6))
 
@@ -194,7 +287,7 @@ _compile_max_tokens_bucket = compile_max_tokens_bucket
 class PersistentDecodePlanQuery:
     """Complete immutable specialization query for a persistent decode layer plan."""
 
-    backend: str  # "w4a8" | "trellismx_p8" | "bvt33"
+    backend: str  # "w4a8" | "trellismx_p8" | "bvt"
     hidden_size: int
     inter_local: int
     experts: int
@@ -237,6 +330,13 @@ class PersistentDecodePlanQuery:
     p8_options_identity: str = ""
     bvt_tile_layout: str = ""
     bvt_sign_xor_mode: str = ""
+    bvt_w1_sign_xor_mode: str = ""
+    bvt_w2_sign_xor_mode: str = ""
+    bvt_allow_dual2_w1: bool = False
+    bvt_allow_dual2_w2: bool = False
+    bvt_allow_dual2_hi_w1: bool = False
+    bvt_allow_dual2_hi_w2: bool = False
+    bvt_has_w2_lut: bool = False
     bvt_apply_h128_mid: bool = False
     bvt_lut_entries: int = 0
     bvt_rate_k_step: tuple[int, ...] = ()
@@ -286,7 +386,7 @@ def _decode_plan_config(payload: FrozenMapping) -> PersistentDecodePlanConfig:
 def _validate_plan_query(query, _device=None) -> None:
     if not isinstance(query, PersistentDecodePlanQuery):
         raise TypeError("query must be a PersistentDecodePlanQuery")
-    if query.backend not in ("w4a8", "trellismx_p8", "bvt33"):
+    if query.backend not in ("w4a8", "trellismx_p8", "bvt"):
         raise ValueError(f"unsupported persistent decode backend {query.backend!r}")
     if query.world_size not in (1, 2, 3, 4):
         raise ValueError(f"unsupported persistent decode world_size {query.world_size}")
@@ -296,28 +396,48 @@ def _validate_plan_query(query, _device=None) -> None:
         raise ValueError("world_size==1 requires mlp_transport='bypass'")
     if not 1 <= query.max_tokens <= GB202_MID_M_MAX_TOKENS:
         raise ValueError(f"max_tokens {query.max_tokens} out of [1, {GB202_MID_M_MAX_TOKENS}]")
-    if query.backend == "bvt33":
+    if query.backend == "bvt":
         if query.hidden_size <= 0 or query.hidden_size % 256 != 0:
-            raise ValueError(f"bvt33 requires hidden_size % 256 == 0, got {query.hidden_size}")
+            raise ValueError(f"bvt requires hidden_size % 256 == 0, got {query.hidden_size}")
         if query.inter_local < 64 or query.inter_local % 64 != 0:
-            raise ValueError(f"bvt33 requires inter_local % 64 == 0 >= 64, got {query.inter_local}")
+            raise ValueError(f"bvt requires inter_local % 64 == 0 >= 64, got {query.inter_local}")
         if query.bvt_tile_layout != "hyb_n32k64":
             raise ValueError(
-                f"bvt33 requires bvt_tile_layout='hyb_n32k64', got {query.bvt_tile_layout!r}"
+                f"bvt requires bvt_tile_layout='hyb_n32k64', got {query.bvt_tile_layout!r}"
             )
-        if query.bvt_sign_xor_mode not in _BVT33_HYB_SIGN_XOR_MODES:
+        if query.bvt_sign_xor_mode not in _BVT_HYB_SIGN_XOR_MODES:
             raise ValueError(
-                f"bvt33 requires bvt_sign_xor_mode in {sorted(_BVT33_HYB_SIGN_XOR_MODES)}, "
+                f"bvt requires bvt_sign_xor_mode in {sorted(_BVT_HYB_SIGN_XOR_MODES)}, "
                 f"got {query.bvt_sign_xor_mode!r}"
             )
-        if int(query.bvt_lut_entries) != 4096:
-            raise ValueError(f"bvt33 requires bvt_lut_entries=4096, got {query.bvt_lut_entries}")
-        if tuple(int(x) for x in query.bvt_rate_k_step) != _BVT33_N32K64_RATE_K_STEP:
+        eff_w1_mode = query.bvt_w1_sign_xor_mode or query.bvt_sign_xor_mode
+        eff_w2_mode = query.bvt_w2_sign_xor_mode or query.bvt_sign_xor_mode
+        if eff_w1_mode not in _BVT_HYB_SIGN_XOR_MODES:
             raise ValueError(
-                f"bvt33 requires bvt_rate_k_step={_BVT33_N32K64_RATE_K_STEP}, "
+                f"bvt requires bvt_w1_sign_xor_mode in {sorted(_BVT_HYB_SIGN_XOR_MODES)}, "
+                f"got {eff_w1_mode!r}"
+            )
+        if eff_w2_mode not in _BVT_HYB_SIGN_XOR_MODES:
+            raise ValueError(
+                f"bvt requires bvt_w2_sign_xor_mode in {sorted(_BVT_HYB_SIGN_XOR_MODES)}, "
+                f"got {eff_w2_mode!r}"
+            )
+        if (query.bvt_allow_dual2_w1 or query.bvt_allow_dual2_hi_w1) and eff_w1_mode != "pair_msb_swap":
+            raise ValueError(
+                f"bvt dual-plane W1 requires bvt_w1_sign_xor_mode='pair_msb_swap', got {eff_w1_mode!r}"
+            )
+        if (query.bvt_allow_dual2_w2 or query.bvt_allow_dual2_hi_w2) and eff_w2_mode != "pair_msb_swap":
+            raise ValueError(
+                f"bvt dual-plane W2 requires bvt_w2_sign_xor_mode='pair_msb_swap', got {eff_w2_mode!r}"
+            )
+        if int(query.bvt_lut_entries) != 4096:
+            raise ValueError(f"bvt requires bvt_lut_entries=4096, got {query.bvt_lut_entries}")
+        if tuple(int(x) for x in query.bvt_rate_k_step) != _BVT_N32K64_RATE_K_STEP:
+            raise ValueError(
+                f"bvt requires bvt_rate_k_step={_BVT_N32K64_RATE_K_STEP}, "
                 f"got {query.bvt_rate_k_step!r}"
             )
-        _pack_bvt33_rate_s_bits(
+        _pack_bvt_rate_s_bits(
             tuple(int(x) for x in query.bvt_rate_s_bits),
             tuple(int(x) for x in query.bvt_rate_k_step),
         )
@@ -366,7 +486,7 @@ def _plan_parameter_space(query: PersistentDecodePlanQuery, device=None) -> Para
 
 PERSISTENT_DECODE_TUNING = TuningContract(
     component_id="decode.persistent",
-    query_schema_version=3,
+    query_schema_version=4,
     config_schema_version=2,
     query_fields=frozenset(f.name for f in fields(PersistentDecodePlanQuery)),
     config_fields=frozenset(f.name for f in fields(PersistentDecodePlanConfig)),
@@ -398,7 +518,7 @@ class _PreparedPersistentState:
 class PersistentDecodeSpec:
     """Validated static specification for a persistent post-attention decode layer."""
 
-    backend: str  # "w4a8" | "trellismx_p8" | "bvt33"
+    backend: str  # "w4a8" | "trellismx_p8" | "bvt"
     device: torch.device
     hidden_size: int
     inter_local: int
@@ -441,6 +561,13 @@ class PersistentDecodeSpec:
     p8_config: object | None = None
     bvt_tile_layout: str = ""
     bvt_sign_xor_mode: str = ""
+    bvt_w1_sign_xor_mode: str = ""
+    bvt_w2_sign_xor_mode: str = ""
+    bvt_allow_dual2_w1: bool = False
+    bvt_allow_dual2_w2: bool = False
+    bvt_allow_dual2_hi_w1: bool = False
+    bvt_allow_dual2_hi_w2: bool = False
+    bvt_has_w2_lut: bool = False
     bvt_apply_h128_in: bool = False
     bvt_apply_h128_mid: bool = False
     bvt_lut_entries: int = 0
@@ -587,7 +714,7 @@ def _check_inline_csf_payloads(
     return (first.storage, second.storage)
 
 
-def _inspect_bvt33_hyb_e4m3(
+def _inspect_bvt_hyb_e4m3(
     experts,
     *,
     tokens: int,
@@ -595,14 +722,17 @@ def _inspect_bvt33_hyb_e4m3(
     top_k: int,
     device: torch.device,
 ) -> tuple[dict[str, object], dict[str, torch.Tensor], object] | None:
-    """Inspect a live BVT33 HYB-E4M3 (``hyb_n32k64``) attachment for single-launch megakernel decode.
+    """Inspect a live BVT HYB-E4M3 (``hyb_n32k64``) attachment for single-launch megakernel decode.
 
     Returns ``None`` (allowing graceful automatic fallback to 3-stage ``trellismx_p8``) when
-    ``b12x.decode`` does not export ``compile_bvt33_decode_layer`` + ``init_bvt33_decode_scratch``
+    ``b12x.decode`` does not export ``compile_bvt_decode_layer`` + ``init_bvt_decode_scratch``
     or when the attachment does not match the single-launch ``hyb_n32k64`` E4M3 4096-entry contract.
     """
-    if _b12x_bvt33_decode_exports() is None:
+    exports = _b12x_bvt_decode_exports()
+    if exports is None:
         return None
+    compile_bvt_fn = exports[1]
+    compile_caps = _bvt_compile_capabilities(compile_bvt_fn)
     try:
         from b12x.moe.fused_moe.trellismx_p8 import trellismx_p8_attachment
     except Exception:
@@ -622,8 +752,8 @@ def _inspect_bvt33_hyb_e4m3(
     spec = spec_fn() if callable(spec_fn) else None
 
     if not (
-        bool(getattr(spec, "is_bvt33_pair8k", False))
-        or bool(getattr(p8_moe, "is_bvt33_pair8k", False))
+        bool(getattr(spec, "is_bvt_pair8k", False))
+        or bool(getattr(p8_moe, "is_bvt_pair8k", False))
     ):
         return None
     if int(contract.top_k) != int(top_k) or int(contract.hidden_size) != int(hidden_size):
@@ -667,18 +797,32 @@ def _inspect_bvt33_hyb_e4m3(
     sign_xor_mode = str(
         getattr(p8_moe, "sign_xor_mode", getattr(spec, "sign_xor_mode", ""))
     ).strip().lower()
-    if sign_xor_mode not in _BVT33_HYB_SIGN_XOR_MODES:
+    w1_sign_xor_mode = str(
+        getattr(p8_moe, "w1_sign_xor_mode", getattr(spec, "w1_sign_xor_mode", ""))
+        or sign_xor_mode
+    ).strip().lower()
+    w2_sign_xor_mode = str(
+        getattr(p8_moe, "w2_sign_xor_mode", getattr(spec, "w2_sign_xor_mode", ""))
+        or sign_xor_mode
+    ).strip().lower()
+    if not sign_xor_mode:
+        sign_xor_mode = w1_sign_xor_mode
+    if (
+        sign_xor_mode not in _BVT_HYB_SIGN_XOR_MODES
+        or w1_sign_xor_mode not in _BVT_HYB_SIGN_XOR_MODES
+        or w2_sign_xor_mode not in _BVT_HYB_SIGN_XOR_MODES
+    ):
         return None
 
     apply_h128_mid = bool(
         getattr(p8_moe, "apply_h128_mid", getattr(spec, "apply_h128_mid", True))
     )
-    raw_k_step = getattr(p8_moe, "rate_k_step", _BVT33_N32K64_RATE_K_STEP)
+    raw_k_step = getattr(p8_moe, "rate_k_step", _BVT_N32K64_RATE_K_STEP)
     try:
         rate_k_step = tuple(int(x) for x in raw_k_step)
     except Exception:
         return None
-    if rate_k_step != _BVT33_N32K64_RATE_K_STEP:
+    if rate_k_step != _BVT_N32K64_RATE_K_STEP:
         return None
 
     raw_s_bits = getattr(p8_moe, "rate_s_bits", None)
@@ -688,17 +832,17 @@ def _inspect_bvt33_hyb_e4m3(
     try:
         if raw_s_bits is not None:
             rate_s_bits = tuple(int(x) for x in raw_s_bits)
-            rate_s_bits_packed = _pack_bvt33_rate_s_bits(rate_s_bits, rate_k_step)
+            rate_s_bits_packed = _pack_bvt_rate_s_bits(rate_s_bits, rate_k_step)
             if raw_s_bits_packed is not None and int(raw_s_bits_packed) != rate_s_bits_packed:
                 return None
         elif raw_s_bits_packed is not None:
             rate_s_bits_packed = int(raw_s_bits_packed)
-            rate_s_bits = _unpack_bvt33_rate_s_bits(rate_s_bits_packed)
-            if _pack_bvt33_rate_s_bits(rate_s_bits, rate_k_step) != rate_s_bits_packed:
+            rate_s_bits = _unpack_bvt_rate_s_bits(rate_s_bits_packed)
+            if _pack_bvt_rate_s_bits(rate_s_bits, rate_k_step) != rate_s_bits_packed:
                 return None
         else:
-            rate_s_bits = _BVT33_N32K64_DEFAULT_RATE_S_BITS
-            rate_s_bits_packed = _pack_bvt33_rate_s_bits(rate_s_bits, rate_k_step)
+            rate_s_bits = _BVT_N32K64_DEFAULT_RATE_S_BITS
+            rate_s_bits_packed = _pack_bvt_rate_s_bits(rate_s_bits, rate_k_step)
     except Exception:
         return None
 
@@ -746,9 +890,98 @@ def _inspect_bvt33_hyb_e4m3(
     )
     bvt_tensors["lut_u16"] = lut_u16
 
+    w1_rate_ids = _extract_bvt_rate_ids(bvt_tensors["w1_rates"])
+    w2_rate_ids = _extract_bvt_rate_ids(bvt_tensors["w2_rates"])
+    if w1_rate_ids is None or w2_rate_ids is None:
+        return None
+    if (w1_rate_ids | w2_rate_ids) - _BVT_N32K64_ALL_RATE_IDS:
+        return None
+
+    allow_dual2_hi_w1 = bool(w1_rate_ids & _BVT_N32K64_DUAL2_DELTA3_RATE_IDS) or bool(
+        getattr(p8_moe, "allow_dual2_hi_w1", getattr(spec, "allow_dual2_hi_w1", False))
+    )
+    allow_dual2_hi_w2 = bool(w2_rate_ids & _BVT_N32K64_DUAL2_DELTA3_RATE_IDS) or bool(
+        getattr(p8_moe, "allow_dual2_hi_w2", getattr(spec, "allow_dual2_hi_w2", False))
+    )
+    allow_dual2_w1 = (
+        allow_dual2_hi_w1
+        or bool(w1_rate_ids & _BVT_N32K64_DUAL2_RATE_IDS)
+        or bool(getattr(p8_moe, "allow_dual2_w1", getattr(spec, "allow_dual2_w1", False)))
+    )
+    allow_dual2_w2 = (
+        allow_dual2_hi_w2
+        or bool(w2_rate_ids & _BVT_N32K64_DUAL2_RATE_IDS)
+        or bool(getattr(p8_moe, "allow_dual2_w2", getattr(spec, "allow_dual2_w2", False)))
+    )
+    if allow_dual2_w1 and w1_sign_xor_mode != "pair_msb_swap":
+        return None
+    if allow_dual2_w2 and w2_sign_xor_mode != "pair_msb_swap":
+        return None
+
+    w2_lut_raw = getattr(p8_moe, "w2_lut_u16", None)
+    if w2_lut_raw is None:
+        w2_lut_raw = getattr(p8_moe, "w2_codebook_lut_u16", None)
+    if w2_lut_raw is None:
+        w2_lut_raw = getattr(p8_moe, "w2_pair8k_lut_u8", None)
+    if w2_lut_raw is None:
+        w2_lut_raw = getattr(p8_moe, "w2_lut_u8", None)
+    declared_w2_lut = bool(
+        getattr(
+            p8_moe,
+            "has_w2_lut",
+            getattr(
+                p8_moe,
+                "_has_distinct_w2_lut",
+                getattr(
+                    spec,
+                    "has_w2_lut",
+                    getattr(spec, "has_distinct_w2_lut", False),
+                ),
+            ),
+        )
+    )
+    if declared_w2_lut and w2_lut_raw is None:
+        return None
+    has_w2_lut = w2_lut_raw is not None
+    if has_w2_lut:
+        if (
+            not isinstance(w2_lut_raw, torch.Tensor)
+            or not w2_lut_raw.is_cuda
+            or w2_lut_raw.device != device
+            or not w2_lut_raw.is_contiguous()
+            or w2_lut_raw.dtype not in (torch.uint16, torch.uint8, torch.int16)
+            or w2_lut_raw.numel() * w2_lut_raw.element_size() != 4096 * 2
+        ):
+            return None
+        bvt_tensors["w2_lut_u16"] = (
+            w2_lut_raw
+            if w2_lut_raw.dtype == torch.uint16
+            else w2_lut_raw.view(torch.uint16)
+        )
+
+    # Safety guard: never route dual-plane rates, distinct W1/W2 sign-XOR modes, or a separate
+    # W2 LUT into a single-plane-only megakernel; return None to fall back to 3-stage trellismx_p8.
+    has_delta3 = allow_dual2_hi_w1 or allow_dual2_hi_w2
+    if allow_dual2_w1 or allow_dual2_w2:
+        if not compile_caps["has_allow_dual2_split"]:
+            return None
+        if has_delta3 and not compile_caps["has_allow_dual2_hi_split"]:
+            return None
+    if w1_sign_xor_mode != w2_sign_xor_mode and not compile_caps["has_w1_w2_sign_xor_mode"]:
+        return None
+    if has_w2_lut and not compile_caps["has_w2_lut"]:
+        return None
+
     meta: dict[str, object] = {
         "tile_layout": tile_layout,
         "sign_xor_mode": sign_xor_mode,
+        "w1_sign_xor_mode": w1_sign_xor_mode,
+        "w2_sign_xor_mode": w2_sign_xor_mode,
+        "allow_dual2_w1": allow_dual2_w1,
+        "allow_dual2_w2": allow_dual2_w2,
+        "allow_dual2_hi_w1": allow_dual2_hi_w1,
+        "allow_dual2_hi_w2": allow_dual2_hi_w2,
+        "has_w2_lut": has_w2_lut,
         "apply_h128_in": True,
         "apply_h128_mid": apply_h128_mid,
         "lut_entries": lut_entries,
@@ -767,7 +1000,7 @@ def _inspect_trellismx_p8(
     top_k: int,
     device: torch.device,
 ) -> tuple[str, int, bool, object, object] | None:
-    """Inspect a live TrellisMX P8 or BVT32/BVT33 attachment without compiling kernels eagerly."""
+    """Inspect a live TrellisMX P8 or BVT32/BVT attachment without compiling kernels eagerly."""
     try:
         from b12x.moe._shared.p8.p8_native_kernel import (
             _select_arm,
@@ -803,16 +1036,16 @@ def _inspect_trellismx_p8(
 
     spec_fn = getattr(attachment, "program_spec", None)
     spec = spec_fn() if callable(spec_fn) else None
-    is_bvt33 = bool(getattr(spec, "is_bvt33_pair8k", False)) or bool(
-        getattr(p8_moe, "is_bvt33_pair8k", False)
+    is_bvt = bool(getattr(spec, "is_bvt_pair8k", False)) or bool(
+        getattr(p8_moe, "is_bvt_pair8k", False)
     )
     is_bvt32 = bool(getattr(spec, "is_bvt32", False)) or bool(
         getattr(p8_moe, "is_bvt32", False)
     )
     # Native Pure-CuTeDSL BVT v3.2 / v3.3 E4M3 (bvt_pair_e4m3_v1) 3-stage fallback:
     # PreFfn emits H128+K32_PERM directly (bvt32_h128) and PostFfn runs v9_direct_fp16.
-    # Supports inter_local % 64 == 0 for BVT33 PAIR8K (e.g. TP=4 DS-4.1 I_local=576).
-    if is_bvt33 or is_bvt32:
+    # Supports inter_local % 64 == 0 for BVT PAIR8K (e.g. TP=4 DS-4.1 I_local=576).
+    if is_bvt or is_bvt32:
         alpha = str(
             getattr(p8_moe, "alphabet", getattr(spec, "alphabet", "e4m3"))
         ).strip().lower()
@@ -820,7 +1053,7 @@ def _inspect_trellismx_p8(
             return None
         if hidden_size % 512 != 0:
             return None
-        inter_align = 64 if is_bvt33 else 128
+        inter_align = 64 if is_bvt else 128
         if inter_local % inter_align != 0:
             return None
         if not bool(getattr(p8_moe, "apply_h128_in", True)):
@@ -1151,18 +1384,18 @@ def inspect_persistent_decode_layer(
     fn_is_bf16 = attn_fn.dtype == torch.bfloat16
     norm_is_bf16 = ffn_norm_w.dtype == torch.bfloat16
 
-    # Detect backend: single-launch BVT33 HYB-E4M3 -> 3-stage TrellisMX P8 / BVT fallback -> W4A8 MXFP4.
-    bvt33 = _inspect_bvt33_hyb_e4m3(
+    # Detect backend: single-launch BVT HYB-E4M3 -> 3-stage TrellisMX P8 / BVT fallback -> W4A8 MXFP4.
+    bvt = _inspect_bvt_hyb_e4m3(
         experts_obj,
         tokens=tokens,
         hidden_size=hidden_size,
         top_k=top_k,
         device=dev,
     )
-    if bvt33 is not None:
-        bvt33_meta, bvt33_tensors, bvt33_attachment = bvt33
-        inter_local = int(bvt33_attachment.contract.intermediate_size)
-        if int(bvt33_attachment.contract.num_experts) == num_experts and _b12x_decode_is_supported(
+    if bvt is not None:
+        bvt_meta, bvt_tensors, bvt_attachment = bvt
+        inter_local = int(bvt_attachment.contract.intermediate_size)
+        if int(bvt_attachment.contract.num_experts) == num_experts and _b12x_decode_is_supported(
             dev,
             hidden_size=hidden_size,
             inter_local=inter_local,
@@ -1172,10 +1405,10 @@ def inspect_persistent_decode_layer(
             group_width=group_width,
             world_size=world_size,
             max_tokens=compile_max_tokens,
-            backend="bvt33",
+            backend="bvt",
         ):
             spec = PersistentDecodeSpec(
-                backend="bvt33",
+                backend="bvt",
                 device=dev,
                 hidden_size=hidden_size,
                 inter_local=inter_local,
@@ -1190,7 +1423,7 @@ def inspect_persistent_decode_layer(
                 rank=rank,
                 max_tokens=tokens,
                 compile_max_tokens=compile_max_tokens,
-                weight_pack="bvt33_hyb_n32k64",
+                weight_pack="bvt_hyb_n32k64",
                 csf_inline=False,
                 transport=transport,
                 mlp_transport=mlp_transport,
@@ -1212,14 +1445,21 @@ def inspect_persistent_decode_layer(
                 has_image_bias=image_bias is not None,
                 has_valid_tokens=bool(has_valid_tokens),
                 fuse_inv_rope=bool(fuse_inv_rope),
-                bvt_tile_layout=str(bvt33_meta["tile_layout"]),
-                bvt_sign_xor_mode=str(bvt33_meta["sign_xor_mode"]),
-                bvt_apply_h128_in=bool(bvt33_meta["apply_h128_in"]),
-                bvt_apply_h128_mid=bool(bvt33_meta["apply_h128_mid"]),
-                bvt_lut_entries=int(bvt33_meta["lut_entries"]),
-                bvt_rate_k_step=tuple(bvt33_meta["rate_k_step"]),
-                bvt_rate_s_bits=tuple(bvt33_meta["rate_s_bits"]),
-                bvt_rate_s_bits_packed=int(bvt33_meta["rate_s_bits_packed"]),
+                bvt_tile_layout=str(bvt_meta["tile_layout"]),
+                bvt_sign_xor_mode=str(bvt_meta["sign_xor_mode"]),
+                bvt_w1_sign_xor_mode=str(bvt_meta["w1_sign_xor_mode"]),
+                bvt_w2_sign_xor_mode=str(bvt_meta["w2_sign_xor_mode"]),
+                bvt_allow_dual2_w1=bool(bvt_meta["allow_dual2_w1"]),
+                bvt_allow_dual2_w2=bool(bvt_meta["allow_dual2_w2"]),
+                bvt_allow_dual2_hi_w1=bool(bvt_meta["allow_dual2_hi_w1"]),
+                bvt_allow_dual2_hi_w2=bool(bvt_meta["allow_dual2_hi_w2"]),
+                bvt_has_w2_lut=bool(bvt_meta["has_w2_lut"]),
+                bvt_apply_h128_in=bool(bvt_meta["apply_h128_in"]),
+                bvt_apply_h128_mid=bool(bvt_meta["apply_h128_mid"]),
+                bvt_lut_entries=int(bvt_meta["lut_entries"]),
+                bvt_rate_k_step=tuple(bvt_meta["rate_k_step"]),
+                bvt_rate_s_bits=tuple(bvt_meta["rate_s_bits"]),
+                bvt_rate_s_bits_packed=int(bvt_meta["rate_s_bits_packed"]),
             )
             tensors: dict[str, torch.Tensor | None] = {
                 "wo_a_w": wo_a_w,
@@ -1246,17 +1486,18 @@ def inspect_persistent_decode_layer(
                 "w2_rp": None,
                 "w2_sfb": None,
                 "alpha2": None,
-                "w1_codes": bvt33_tensors["w1_codes"],
-                "w1_offsets": bvt33_tensors["w1_offsets"],
-                "w1_rates": bvt33_tensors["w1_rates"],
-                "w1_scales": bvt33_tensors["w1_scales"],
-                "w2_codes": bvt33_tensors["w2_codes"],
-                "w2_offsets": bvt33_tensors["w2_offsets"],
-                "w2_rates": bvt33_tensors["w2_rates"],
-                "w2_scales": bvt33_tensors["w2_scales"],
-                "lut_u16": bvt33_tensors["lut_u16"],
+                "w1_codes": bvt_tensors["w1_codes"],
+                "w1_offsets": bvt_tensors["w1_offsets"],
+                "w1_rates": bvt_tensors["w1_rates"],
+                "w1_scales": bvt_tensors["w1_scales"],
+                "w2_codes": bvt_tensors["w2_codes"],
+                "w2_offsets": bvt_tensors["w2_offsets"],
+                "w2_rates": bvt_tensors["w2_rates"],
+                "w2_scales": bvt_tensors["w2_scales"],
+                "lut_u16": bvt_tensors["lut_u16"],
+                "w2_lut_u16": bvt_tensors.get("w2_lut_u16"),
             }
-            return (spec, tensors, bvt33_attachment)
+            return (spec, tensors, bvt_attachment)
 
     tmx = _inspect_trellismx_p8(
         experts_obj,
@@ -1538,11 +1779,21 @@ def _compute_scratch_layout(
             sinkhorn_iters=spec.sinkhorn_iters,
             num_banks=spec.num_banks,
         ).scratch_layout()
-    if spec.backend == "bvt33":
-        kernel_cls, _compile_fn, _init_fn, layout_fn = _require_bvt33_decode_exports(
-            "b12x.decode.Bvt33DecodeLayerKernel or compute_bvt33_decode_scratch_layout"
+    if spec.backend == "bvt":
+        kernel_cls, _compile_fn, _init_fn, layout_fn = _require_bvt_decode_exports(
+            "b12x.decode.BvtDecodeLayerKernel or compute_bvt_decode_scratch_layout"
         )
         if kernel_cls is not None:
+            extra_bvt_kw = _bvt_extra_compile_kwargs(
+                kernel_cls,
+                w1_sign_xor_mode=spec.bvt_w1_sign_xor_mode or spec.bvt_sign_xor_mode,
+                w2_sign_xor_mode=spec.bvt_w2_sign_xor_mode or spec.bvt_sign_xor_mode,
+                allow_dual2_w1=spec.bvt_allow_dual2_w1,
+                allow_dual2_w2=spec.bvt_allow_dual2_w2,
+                allow_dual2_hi_w1=getattr(spec, "bvt_allow_dual2_hi_w1", False),
+                allow_dual2_hi_w2=getattr(spec, "bvt_allow_dual2_hi_w2", False),
+                has_w2_lut=spec.bvt_has_w2_lut,
+            )
             return kernel_cls(
                 hidden_size=spec.hidden_size,
                 inter_local=spec.inter_local,
@@ -1583,6 +1834,7 @@ def _compute_scratch_layout(
                 sinkhorn_iters=spec.sinkhorn_iters,
                 swiglu_limit=spec.swiglu_limit,
                 num_banks=spec.num_banks,
+                **extra_bvt_kw,
             ).scratch_layout()
         if callable(layout_fn):
             return layout_fn(
@@ -1604,8 +1856,8 @@ def _compute_scratch_layout(
                 num_banks=spec.num_banks,
             )
         raise RuntimeError(
-            "backend='bvt33' requires b12x.decode.Bvt33DecodeLayerKernel or "
-            "compute_bvt33_decode_scratch_layout"
+            "backend='bvt' requires b12x.decode.BvtDecodeLayerKernel or "
+            "compute_bvt_decode_scratch_layout"
         )
     return W4A8DecodeLayerKernel(
         hidden_size=spec.hidden_size,
@@ -1665,7 +1917,7 @@ def _scratch_layout_key(backend: str, layout) -> tuple:
             int(layout.fc1_exp_cnt_off),
             int(layout.fc1_exp_sense_off),
         )
-    if backend == "bvt33":
+    if backend == "bvt":
         sync_bytes = int(layout.sync_bytes)
         if is_dataclass(layout):
             sync_offs = tuple(
@@ -1681,11 +1933,11 @@ def _scratch_layout_key(backend: str, layout) -> tuple:
 def _init_persistent_scratch(backend: str, buf: torch.Tensor, layout) -> None:
     if backend == "trellismx_p8":
         init_trellismx_decode_scratch(buf, layout)
-    elif backend == "bvt33":
-        _, _, init_bvt33_fn, _ = _require_bvt33_decode_exports(
-            "b12x.decode.init_bvt33_decode_scratch"
+    elif backend == "bvt":
+        _, _, init_bvt_fn, _ = _require_bvt_decode_exports(
+            "b12x.decode.init_bvt_decode_scratch"
         )
-        init_bvt33_fn(buf, layout)
+        init_bvt_fn(buf, layout)
     else:
         init_w4a8_decode_scratch(buf, layout)
 
@@ -1699,13 +1951,13 @@ def _allocate_persistent_scratch(
 ) -> torch.Tensor:
     """Allocate (or reuse) a pre-zeroed persistent scratch tensor isolated from ScratchArena.
 
-    For single-launch ``backend in ("w4a8", "bvt33")``, only the tiny self-resetting
+    For single-launch ``backend in ("w4a8", "bvt")``, only the tiny self-resetting
     control/barrier region (``layout.sync_bytes``, ~200-310 KiB) is kept persistent while
     all activation and split-K intermediates (``layout.work_bytes``) are allocated transiently
     in ``__call__`` from PyTorch's shared CUDA graph pool.
     """
     dev = torch.device(device)
-    alloc_bytes = int(layout.sync_bytes) if backend in ("w4a8", "bvt33") else int(layout.total_bytes)
+    alloc_bytes = int(layout.sync_bytes) if backend in ("w4a8", "bvt") else int(layout.total_bytes)
     key = (dev.type, dev.index, _scratch_layout_key(backend, layout))
     storage = active_core_storage()
     if storage is not None and dev.type == "cuda":
@@ -1990,7 +2242,7 @@ def _persistent_p8_benchmark_call(
 
 
 class PreparedPersistentDecodeLayer:
-    """Prepared SM120 persistent post-attention decode layer (W4A8 MXFP4, BVT33, or TrellisMX P8)."""
+    """Prepared SM120 persistent post-attention decode layer (W4A8 MXFP4, BVT, or TrellisMX P8)."""
 
     def __init__(
         self,
@@ -2054,6 +2306,13 @@ class PreparedPersistentDecodeLayer:
         self.p8_config = spec.p8_config
         self.bvt_tile_layout = spec.bvt_tile_layout
         self.bvt_sign_xor_mode = spec.bvt_sign_xor_mode
+        self.bvt_w1_sign_xor_mode = spec.bvt_w1_sign_xor_mode or spec.bvt_sign_xor_mode
+        self.bvt_w2_sign_xor_mode = spec.bvt_w2_sign_xor_mode or spec.bvt_sign_xor_mode
+        self.bvt_allow_dual2_w1 = spec.bvt_allow_dual2_w1
+        self.bvt_allow_dual2_w2 = spec.bvt_allow_dual2_w2
+        self.bvt_allow_dual2_hi_w1 = spec.bvt_allow_dual2_hi_w1
+        self.bvt_allow_dual2_hi_w2 = spec.bvt_allow_dual2_hi_w2
+        self.bvt_has_w2_lut = spec.bvt_has_w2_lut
         self.bvt_apply_h128_in = spec.bvt_apply_h128_in
         self.bvt_apply_h128_mid = spec.bvt_apply_h128_mid
         self.bvt_lut_entries = spec.bvt_lut_entries
@@ -2103,6 +2362,7 @@ class PreparedPersistentDecodeLayer:
         self.w2_rates = tensors.get("w2_rates")
         self.w2_scales = tensors.get("w2_scales")
         self.lut_u16 = tensors.get("lut_u16")
+        self.w2_lut_u16 = tensors.get("w2_lut_u16")
         self.next_norm_w = next_norm_w
 
         for t in (
@@ -2139,6 +2399,7 @@ class PreparedPersistentDecodeLayer:
             self.w2_rates,
             self.w2_scales,
             self.lut_u16,
+            self.w2_lut_u16,
             self.next_norm_w,
         ):
             if t is not None:
@@ -2267,7 +2528,7 @@ class PreparedPersistentDecodeLayer:
             "use_pdl": bool(cfg.use_pdl),
         }
 
-    def _bvt33_kwargs(
+    def _bvt_kwargs(
         self, cfg: PersistentDecodePlanConfig, *, device_slot_selection: bool, slot_bias: int
     ) -> dict:
         mlp_transport, _ = resolve_tile_ar_transport(
@@ -2276,6 +2537,18 @@ class PreparedPersistentDecodeLayer:
             wire_mode=self.wire_mode,
             transport_override=("bypass" if cfg.transport == "bypass" else None),
             kind="mlp",
+        )
+        exports = _b12x_bvt_decode_exports()
+        compile_fn = exports[1] if exports is not None else None
+        extra_bvt_kw = _bvt_extra_compile_kwargs(
+            compile_fn,
+            w1_sign_xor_mode=self.bvt_w1_sign_xor_mode or self.bvt_sign_xor_mode,
+            w2_sign_xor_mode=self.bvt_w2_sign_xor_mode or self.bvt_sign_xor_mode,
+            allow_dual2_w1=self.bvt_allow_dual2_w1,
+            allow_dual2_w2=self.bvt_allow_dual2_w2,
+            allow_dual2_hi_w1=self.bvt_allow_dual2_hi_w1,
+            allow_dual2_hi_w2=self.bvt_allow_dual2_hi_w2,
+            has_w2_lut=self.bvt_has_w2_lut,
         )
         return {
             "hidden_size": self.hidden_size,
@@ -2325,6 +2598,7 @@ class PreparedPersistentDecodeLayer:
             "num_banks": self.num_banks,
             "ffn_only": False,
             "use_pdl": bool(cfg.use_pdl),
+            **extra_bvt_kw,
         }
 
     def _trellismx_pre_kwargs(
@@ -2444,7 +2718,7 @@ class PreparedPersistentDecodeLayer:
             world_size=self.world_size,
             max_tokens=(
                 self.compile_max_tokens
-                if self.backend in ("w4a8", "bvt33")
+                if self.backend in ("w4a8", "bvt")
                 else self.max_tokens
             ),
             weight_pack=self.weight_pack,
@@ -2479,6 +2753,13 @@ class PreparedPersistentDecodeLayer:
             p8_options_identity=p8_options_id,
             bvt_tile_layout=self.bvt_tile_layout,
             bvt_sign_xor_mode=self.bvt_sign_xor_mode,
+            bvt_w1_sign_xor_mode=self.bvt_w1_sign_xor_mode,
+            bvt_w2_sign_xor_mode=self.bvt_w2_sign_xor_mode,
+            bvt_allow_dual2_w1=self.bvt_allow_dual2_w1,
+            bvt_allow_dual2_w2=self.bvt_allow_dual2_w2,
+            bvt_allow_dual2_hi_w1=self.bvt_allow_dual2_hi_w1,
+            bvt_allow_dual2_hi_w2=self.bvt_allow_dual2_hi_w2,
+            bvt_has_w2_lut=self.bvt_has_w2_lut,
             bvt_apply_h128_mid=self.bvt_apply_h128_mid,
             bvt_lut_entries=self.bvt_lut_entries,
             bvt_rate_k_step=self.bvt_rate_k_step,
@@ -2522,7 +2803,7 @@ class PreparedPersistentDecodeLayer:
         )
         scratch_bytes = (
             int(self.layout.sync_bytes)
-            if self.backend in ("w4a8", "bvt33")
+            if self.backend in ("w4a8", "bvt")
             else int(self.layout.total_bytes)
         )
 
@@ -2556,16 +2837,16 @@ class PreparedPersistentDecodeLayer:
                     jobs.extend(
                         p8_att.compile_jobs(self.max_tokens, _effective_p8_config(cfg))
                     )
-            elif self.backend == "bvt33":
-                _, compile_bvt33_fn, _, _ = _require_bvt33_decode_exports()
-                mod_name = getattr(compile_bvt33_fn, "__module__", "")
-                qual_name = getattr(compile_bvt33_fn, "__qualname__", "")
+            elif self.backend == "bvt":
+                _, compile_bvt_fn, _, _ = _require_bvt_decode_exports()
+                mod_name = getattr(compile_bvt_fn, "__module__", "")
+                qual_name = getattr(compile_bvt_fn, "__qualname__", "")
                 factory_target = (
                     f"{mod_name}:{qual_name}"
                     if mod_name and qual_name and "<locals>" not in qual_name
-                    else "b12x.decode:compile_bvt33_decode_layer"
+                    else "b12x.decode:compile_bvt_decode_layer"
                 )
-                bvt_kw = self._bvt33_kwargs(
+                bvt_kw = self._bvt_kwargs(
                     cfg, device_slot_selection=True, slot_bias=0
                 )
                 bvt_kw["rank"] = 0
@@ -2604,10 +2885,10 @@ class PreparedPersistentDecodeLayer:
                         int(p8_att.resident_nbytes),
                     )
                 )
-            elif self.backend == "bvt33" and p8_att is not None:
+            elif self.backend == "bvt" and p8_att is not None:
                 persistent_entries.append(
                     PersistentMemory(
-                        ("moe.bvt33", p8_att.backend.identity, p8_att.token),
+                        ("moe.bvt", p8_att.backend.identity, p8_att.token),
                         int(p8_att.resident_nbytes),
                         int(p8_att.resident_nbytes),
                     )
@@ -2649,7 +2930,7 @@ class PreparedPersistentDecodeLayer:
                         raw_spec
                         if (
                             getattr(raw_spec, "is_v9_e2m1", False)
-                            or getattr(raw_spec, "is_bvt33_pair8k", False)
+                            or getattr(raw_spec, "is_bvt_pair8k", False)
                             or getattr(raw_spec, "is_bvt32", False)
                         )
                         else launch_spec(raw_spec, eff_p8)
@@ -2661,12 +2942,12 @@ class PreparedPersistentDecodeLayer:
                     p8_att.runtime.install_compiled_programs(
                         programs, int(self.max_tokens), eff_p8
                     )
-            elif self.backend == "bvt33":
-                _, compile_bvt33_fn, _, _ = _require_bvt33_decode_exports()
+            elif self.backend == "bvt":
+                _, compile_bvt_fn, _, _ = _require_bvt_decode_exports()
                 for dev_sel, bias in phases:
-                    runner = compile_bvt33_fn(
+                    runner = compile_bvt_fn(
                         ordinal,
-                        **self._bvt33_kwargs(
+                        **self._bvt_kwargs(
                             cfg, device_slot_selection=dev_sel, slot_bias=bias
                         ),
                     )
@@ -2743,7 +3024,7 @@ class PreparedPersistentDecodeLayer:
                     self.p8_config = prepared_state.p8_config
             else:
                 self._runners = dict(prepared_state)
-            if self.backend in ("w4a8", "bvt33"):
+            if self.backend in ("w4a8", "bvt"):
                 # Keep ephemeral single-launch work_buf out of persistent ScratchArena slabs:
                 # allocating transiently inside __call__ pulls directly from PyTorch's
                 # shared CUDA graph pool (0 MiB net persistent VRAM across buckets & layers).
@@ -2976,10 +3257,15 @@ class PreparedPersistentDecodeLayer:
             )
             return
 
-        if self.backend == "bvt33":
-            # Single-launch monolithic BVT33 HYB-E4M3 megakernel (mirrors W4A8 persistent flow).
+        if self.backend == "bvt":
+            # Single-launch monolithic BVT HYB-E4M3 megakernel (mirrors W4A8 persistent flow).
             ipc_kwargs, phase = self._resolve_ipc_params()
             runner = self._runners[phase]
+            w2_lut_kwargs = (
+                {"w2_lut_u16": self.w2_lut_u16}
+                if getattr(self, "bvt_has_w2_lut", False) and self.w2_lut_u16 is not None
+                else {}
+            )
             runner(
                 attn_out=attn_out.contiguous(),
                 resid_in=resid_in.contiguous(),
@@ -2993,6 +3279,7 @@ class PreparedPersistentDecodeLayer:
                 w2_rates=self.w2_rates,
                 w2_scales=self.w2_scales,
                 lut_u16=self.lut_u16,
+                **w2_lut_kwargs,
                 router_w=self.router_w,
                 scratch=scratch,
                 work_scratch=work_scratch,
@@ -3226,7 +3513,7 @@ class PreparedPersistentDecodeLayer:
                 self.handle,
             )
         else:
-            # Single-launch W4A8 and BVT33 backends share identical AOT op schema and
+            # Single-launch W4A8 and BVT backends share identical AOT op schema and
             # allocate transient workspace from PyTorch's shared CUDA graph pool
             # (reused across sequential layers and buckets with 0 MiB persistent VRAM).
             work_buf = torch.empty(
