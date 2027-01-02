@@ -1404,7 +1404,9 @@ def test_load_bvt_pair8k_layer_emits_resolved_base_mode_when_top_level_sign_xor_
         w2_rates=[5, 6],
         seed=41,
     )
-    shard_tensors["codebook_lut_u16"] = lut_u16
+    shard_tensors["codebook_lut_u16"] = torch.from_numpy(
+        np.ascontiguousarray(lut_u16).view(np.int16).copy()
+    ).view(torch.uint16)
     ckpt = tmp_path / "null_sign_xor"
     ckpt.mkdir()
     shard_path = ckpt / "layer0_rank0.safetensors"
