@@ -174,7 +174,9 @@ def _context_kv_norm_rope_kernel(
     dst = Out + stage * out_stage_stride + row * out_row_stride
     x = tl.load(src + col).to(tl.float32)
     w = tl.load(Weights + stage * 512 + col).to(tl.float32)
-    inv = tl.rsqrt(tl.sum(x * x, 0) / 512.0 + EPS)
+    inv = tl.math.div_rn(
+        1.0, tl.math.sqrt_rn(tl.math.div_rn(tl.sum(x * x, 0), 512.0) + EPS)
+    )
     tl.store(dst + col, (x * inv * w).to(tl.bfloat16), mask=col < 448)
     pair = tl.arange(0, 32)
     xa = tl.load(src + 448 + 2 * pair).to(tl.float32)
@@ -223,7 +225,7 @@ def _draft_kv_write_3l_kernel(
     rounded_bits = tl.where((raw_bits & 0x007FFFFF) != 0, (raw_bits + 0x00800000) & 0x7F800000, raw_bits)
     scale = rounded_bits.to(tl.float32, bitcast=True)
     scale_byte = ((rounded_bits >> 23) & 0xFF).to(tl.uint8)
-    inv_scale = 1.0 / scale
+    inv_scale = tl.math.div_rn(1.0, scale)
     q = (v * inv_scale[:, None]).to(tl.float8e4nv).to(tl.uint8, bitcast=True)
     g_1d = tl.arange(0, 16)
     tl.store(dst + cols, q)
@@ -273,7 +275,7 @@ def _draft_kv_commit_3l_kernel(
     col_1d = tl.arange(0, 512)
     x_1d = tl.load(kv_base + col_1d).to(tl.float32)
     w_1d = tl.load(w_base + col_1d).to(tl.float32)
-    inv = tl.rsqrt(tl.sum(x_1d * x_1d, 0) / 512.0 + EPS)
+    inv = tl.math.div_rn(1.0, tl.math.sqrt_rn(tl.math.div_rn(tl.sum(x_1d * x_1d, 0), 512.0) + EPS))
     v = tl.reshape((x_1d * inv * w_1d).to(tl.bfloat16).to(tl.float32), (16, 32))
 
     g = tl.arange(0, 16)[:, None]
@@ -286,7 +288,7 @@ def _draft_kv_commit_3l_kernel(
     rounded_bits = tl.where((raw_bits & 0x007FFFFF) != 0, (raw_bits + 0x00800000) & 0x7F800000, raw_bits)
     scale = rounded_bits.to(tl.float32, bitcast=True)
     scale_byte = ((rounded_bits >> 23) & 0xFF).to(tl.uint8)
-    inv_scale = 1.0 / scale
+    inv_scale = tl.math.div_rn(1.0, scale)
     q_nope = (v * inv_scale[:, None]).to(tl.float8e4nv).to(tl.uint8, bitcast=True)
     g_1d = tl.arange(0, 16)
     tl.store(dst + cols, q_nope, mask=g < 14)
@@ -310,12 +312,12 @@ def _draft_kv_commit_3l_kernel(
     rb14 = rs14.to(tl.uint32, bitcast=True)
     rb14 = tl.where((rb14 & 0x007FFFFF) != 0, (rb14 + 0x00800000) & 0x7F800000, rb14)
     sb14 = ((rb14 >> 23) & 0xFF).to(tl.uint8)
-    inv14 = 1.0 / rb14.to(tl.float32, bitcast=True)
+    inv14 = tl.math.div_rn(1.0, rb14.to(tl.float32, bitcast=True))
     rs15 = tl.maximum(amax15, 1e-4) * (1.0 / 448.0)
     rb15 = rs15.to(tl.uint32, bitcast=True)
     rb15 = tl.where((rb15 & 0x007FFFFF) != 0, (rb15 + 0x00800000) & 0x7F800000, rb15)
     sb15 = ((rb15 >> 23) & 0xFF).to(tl.uint8)
-    inv15 = 1.0 / rb15.to(tl.float32, bitcast=True)
+    inv15 = tl.math.div_rn(1.0, rb15.to(tl.float32, bitcast=True))
     inv_r = tl.where(pair < 16, inv14, inv15)
     qe = (re * inv_r).to(tl.float8e4nv).to(tl.uint8, bitcast=True)
     qo = (ro * inv_r).to(tl.float8e4nv).to(tl.uint8, bitcast=True)

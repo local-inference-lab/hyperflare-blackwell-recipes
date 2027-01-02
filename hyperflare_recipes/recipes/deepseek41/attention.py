@@ -626,17 +626,18 @@ def _decode_prologue_fused_all_kernel(
             f_u = tl.load(FreqUncomp + pair)
             a_u = pos_f * f_u
             abase = row * 64
-            tl.store(OutUncomp + abase + pair, tl.cos(a_u))
-            tl.store(OutUncomp + abase + 32 + pair, tl.sin(a_u))
+            cos_u, sin_u = _trig_zero_stack_f32(a_u)
+            tl.store(OutUncomp + abase + pair, cos_u)
+            tl.store(OutUncomp + abase + 32 + pair, sin_u)
             if ANGLE_MODE == 2:
                 pos2_f = tl.maximum(((r_p + 1) // 2) * 2 - 2, 0).to(tl.float32)
                 f_c = tl.load(FreqComp + pair)
-                a_c0 = pos_f * f_c
-                a_c2 = pos2_f * f_c
-                tl.store(OutComp0 + abase + pair, tl.cos(a_c0))
-                tl.store(OutComp0 + abase + 32 + pair, tl.sin(a_c0))
-                tl.store(OutComp2 + abase + pair, tl.cos(a_c2))
-                tl.store(OutComp2 + abase + 32 + pair, tl.sin(a_c2))
+                cos_c0, sin_c0 = _trig_zero_stack_f32(pos_f * f_c)
+                cos_c2, sin_c2 = _trig_zero_stack_f32(pos2_f * f_c)
+                tl.store(OutComp0 + abase + pair, cos_c0)
+                tl.store(OutComp0 + abase + 32 + pair, sin_c0)
+                tl.store(OutComp2 + abase + pair, cos_c2)
+                tl.store(OutComp2 + abase + 32 + pair, sin_c2)
 
 
 @triton.jit
@@ -989,7 +990,7 @@ def _rms_norm_kernel(X, W, Out, STRIDE_X, STRIDE_OUT,
         mask = cols < WIDTH
         x = tl.load(x_row + cols, mask=mask, other=0.0).to(tl.float32)
         w = tl.load(W + cols, mask=mask, other=0.0).to(tl.float32)
-        inv = tl.extra.cuda.libdevice.rsqrt(tl.sum(x * x, 0) / WIDTH + EPS)
+        inv = tl.math.div_rn(1.0, tl.math.sqrt_rn(tl.math.div_rn(tl.sum(x * x, 0), float(WIDTH)) + EPS))
         tl.store(o_row + cols, (x * inv * w).to(Out.dtype.element_ty), mask=mask)
     else:
         sq = tl.zeros((BLOCK,), dtype=tl.float32)
@@ -998,7 +999,7 @@ def _rms_norm_kernel(X, W, Out, STRIDE_X, STRIDE_OUT,
             mask = cols < WIDTH
             x = tl.load(x_row + cols, mask=mask, other=0.0).to(tl.float32)
             sq += x * x
-        inv = tl.extra.cuda.libdevice.rsqrt(tl.sum(sq, 0) / WIDTH + EPS)
+        inv = tl.math.div_rn(1.0, tl.math.sqrt_rn(tl.math.div_rn(tl.sum(sq, 0), float(WIDTH)) + EPS))
         for start in tl.static_range(0, WIDTH, BLOCK):
             cols = start + tl.arange(0, BLOCK)
             mask = cols < WIDTH
@@ -1060,7 +1061,7 @@ def _collapse_rmsnorm_kernel(
     if (pos >= SLICE_START) & (pos < SLICE_STOP):
         out_row = (row // BLOCK_WIDTH) * (SLICE_STOP - SLICE_START) + (pos - SLICE_START)
         h = collapsed_bf16.to(tl.float32)
-        inv = libdevice.rsqrt(tl.sum(h * h, 0) / float(HIDDEN) + EPS)
+        inv = tl.math.div_rn(1.0, tl.math.sqrt_rn(tl.math.div_rn(tl.sum(h * h, 0), float(HIDDEN)) + EPS))
         w = tl.load(WEIGHT + cols, mask=mask, other=0.0).to(tl.float32)
         tl.store(OUT + out_row * HIDDEN + cols, (h * inv * w).to(tl.bfloat16), mask=mask)
 
@@ -1172,13 +1173,13 @@ def _q_kv_norm_rope_kernel(X, QW, KW, ANGLES, Q_OUT, KV_OUT, EPS: tl.constexpr):
         qm = qc < 1280
         qx = tl.load(X + row * 1792 + qc, mask=qm, other=0.0).to(tl.float32)
         qw = tl.load(QW + qc, mask=qm, other=0.0).to(tl.float32)
-        qinv = tl.rsqrt(tl.sum(qx * qx, 0) / 1280.0 + EPS)
+        qinv = tl.math.div_rn(1.0, tl.math.sqrt_rn(tl.math.div_rn(tl.sum(qx * qx, 0), 1280.0) + EPS))
         tl.store(Q_OUT + row * 1280 + qc, (qx * qinv * qw).to(tl.bfloat16), mask=qm)
     else:
         kc = tl.arange(0, 512)
         kx = tl.load(X + row * 1792 + 1280 + kc).to(tl.float32)
         kw = tl.load(KW + kc).to(tl.float32)
-        kinv = tl.rsqrt(tl.sum(kx * kx, 0) / 512.0 + EPS)
+        kinv = tl.math.div_rn(1.0, tl.math.sqrt_rn(tl.math.div_rn(tl.sum(kx * kx, 0), 512.0) + EPS))
         ky = (kx * kinv * kw).to(tl.bfloat16)
         tl.store(KV_OUT + row * 512 + kc, ky, mask=kc < 448)
         pair = tl.arange(0, 32)
@@ -1384,7 +1385,7 @@ def _index_norm_and_rotate_kernel(KEYS_IN, KW, ANGLES, KEYS_OUT, LATENT, EPS: tl
         kc = tl.arange(0, 128)
         kx = tl.load(KEYS_IN + row * 128 + kc).to(tl.float32)
         kw = tl.load(KW + kc).to(tl.float32)
-        kinv = tl.rsqrt(tl.sum(kx * kx, 0) / 128.0 + EPS)
+        kinv = tl.math.div_rn(1.0, tl.math.sqrt_rn(tl.math.div_rn(tl.sum(kx * kx, 0), 128.0) + EPS))
         tl.store(KEYS_OUT + row * 128 + kc, (kx * kinv * kw).to(tl.bfloat16), mask=kc < 64)
         xa = tl.load(KEYS_IN + row * 128 + 64 + 2 * pair).to(tl.float32)
         xb = tl.load(KEYS_IN + row * 128 + 64 + 2 * pair + 1).to(tl.float32)
@@ -1442,7 +1443,7 @@ def _index_norm_rotate_quant_kernel(
             kc = tl.arange(0, 128)
             kx = tl.load(KEYS_IN + row * 128 + kc).to(tl.float32)
             kw = tl.load(KW + kc).to(tl.float32)
-            kinv = tl.rsqrt(tl.sum(kx * kx, 0) / 128.0 + EPS)
+            kinv = tl.math.div_rn(1.0, tl.math.sqrt_rn(tl.math.div_rn(tl.sum(kx * kx, 0), 128.0) + EPS))
             ky = (kx * kinv * kw).to(tl.bfloat16)
             ky_pairs = tl.reshape(ky.to(tl.float32).to(tl.uint32, bitcast=True), (4, 16, 2))
             even_bits, odd_bits = tl.split(ky_pairs)
@@ -1626,7 +1627,7 @@ def _index_norm_rotate_quant_cache_kernel(
             kc = tl.arange(0, 128)
             kx = tl.load(KEYS_IN + row * 128 + kc).to(tl.float32)
             kw = tl.load(KW + kc).to(tl.float32)
-            kinv = tl.rsqrt(tl.sum(kx * kx, 0) / 128.0 + EPS)
+            kinv = tl.math.div_rn(1.0, tl.math.sqrt_rn(tl.math.div_rn(tl.sum(kx * kx, 0), 128.0) + EPS))
             ky = (kx * kinv * kw).to(tl.bfloat16)
             ky_pairs = tl.reshape(ky.to(tl.float32).to(tl.uint32, bitcast=True), (4, 16, 2))
             even_bits, odd_bits = tl.split(ky_pairs)
