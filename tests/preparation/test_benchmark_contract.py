@@ -287,6 +287,7 @@ _REVIEWED: dict[str, dict[str, int]] = {
     "recipes.kimi31.local_slots": {"PreparedLocalSlots:plan": 1},
     "recipes.mistral5.attention": {"PreparedSparseMQA:fp8_kv_plan": 1},  # Fixed Triton FP8 block-128 KV writer.
     "recipes.mistral5.dcp": {"PreparedMistral5DCPRecon": 1},  # Fixed pcie.owner_plan collective verified above.
+    "recipes.mistral5.mtp": {"_MTPCacheWriteLane:fp8_kv_plan": 1},  # Fixed Triton FP8 block-128 KV writer.
     "recipes.mistral5.persistent_finish": {"PreparedMistral5Finish": 1},  # Fixed single-candidate plan verified above.
     "recipes.mistral5.persistent_gdp": {"PreparedMistral5GdpWoAr": 1},  # Fixed single-candidate plan verified above.
     "recipes.mistral5.persistent_routed": {

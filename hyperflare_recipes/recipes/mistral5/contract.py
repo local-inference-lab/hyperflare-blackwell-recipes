@@ -6,6 +6,8 @@
 
 from __future__ import annotations
 
+from functools import partial
+
 from hyperflare_recipes.components.mixed_batch import mixed_contract_inputs
 from hyperflare_recipes.components.steering import bind_steering_contract
 from ignition.preparation import contract as c
@@ -24,7 +26,13 @@ VISION = dict(
 )
 
 
-def checkpoint_encoding(name: str, dtype, shape) -> c.CodecEncoding:
+def checkpoint_encoding(
+    name: str,
+    dtype,
+    shape,
+    *,
+    mtp_fp8_kv_cache: bool = False,
+) -> c.CodecEncoding:
     """Lossless KV codec encoding for one contiguous Mistral 5 checkpoint field."""
     dtype_name = str(dtype)
     dims = tuple(int(d) for d in shape)
@@ -32,8 +40,9 @@ def checkpoint_encoding(name: str, dtype, shape) -> c.CodecEncoding:
         # Planar 64-token FP8 DSA index-key pages (64 * 132 = 8448 bytes per page).
         if name.endswith(".index_k") and dims and dims[-1] == 8448:
             return c.CodecEncoding.INDEX_132
-        # MTP KV planes store BF16 elements inside uint8 byte buffers (64 * 256 * 2 = 32768 bytes per page).
-        if name.endswith(("mtp.key", "mtp.value")) and dims and dims[-1] % 2 == 0:
+        # BF16 MTP KV planes store 16-bit elements inside uint8 byte buffers (64 * 256 * 2 = 32768 bytes per page).
+        # Block-128 FP8 MTP KV and scale planes use raw byte encoding, matching target Sparse MQA FP8 planes.
+        if not mtp_fp8_kv_cache and name.endswith(("mtp.key", "mtp.value")) and dims and dims[-1] % 2 == 0:
             return c.CodecEncoding.BFLOAT16
     return c.default_field_encoding(name, dtype, shape)
 
@@ -110,13 +119,44 @@ def prepare(
 
     vision = {**VISION, "feature_slots": image_slots} if vision_enabled else None
     frontend = frontend_contract(include_vision=vision_enabled)
+    has_mtp_planes = any(name.startswith("mtp.") for name in pool.pages) or any(
+        region.name.startswith("mtp.") for region in getattr(pool.layout, "regions", ())
+    )
+    if has_mtp_planes:
+        has_mtp_scales = (
+            "mtp.key_scales" in pool.pages
+            or "mtp.value_scales" in pool.pages
+            or any(
+                region.name in ("mtp.key_scales", "mtp.value_scales")
+                for region in getattr(pool.layout, "regions", ())
+            )
+        )
+        if hasattr(pool, "mtp_uses_fp8_kv"):
+            mtp_fp8_kv_cache = bool(pool.mtp_uses_fp8_kv)
+            if mtp_fp8_kv_cache != has_mtp_scales:
+                raise ValueError(
+                    f"Mistral 5 state pool mtp_uses_fp8_kv={mtp_fp8_kv_cache} disagrees with MTP scale planes"
+                )
+        elif has_mtp_scales:
+            raise ValueError(
+                "Mistral 5 state pool with FP8 MTP scale planes must explicitly declare mtp_uses_fp8_kv"
+            )
+        else:
+            mtp_fp8_kv_cache = False
+    else:
+        mtp_fp8_kv_cache = False
+    field_encoding = (
+        partial(checkpoint_encoding, mtp_fp8_kv_cache=True)
+        if mtp_fp8_kv_cache
+        else checkpoint_encoding
+    )
 
     return c.model_contract(
         vocabulary=vocabulary,
         input_vocabulary=vocabulary,
         page_tokens=page_tokens,
         page_tables=page_tables,
-        codec_layout=c.codec_layout(pool, regions, buffers, field_encoding=checkpoint_encoding),
+        codec_layout=c.codec_layout(pool, regions, buffers, field_encoding=field_encoding),
         regions=regions,
         graphs=graphs,
         vision=vision,
