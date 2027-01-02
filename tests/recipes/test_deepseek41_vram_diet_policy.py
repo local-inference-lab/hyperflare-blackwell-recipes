@@ -16,13 +16,18 @@ Covers:
 
 from __future__ import annotations
 
-from dataclasses import replace
+from dataclasses import fields, replace
 import inspect
 import os
 from types import SimpleNamespace
 
 import pytest
 import torch
+
+from ignition import planning
+from ignition.parameters import ParameterContext, ParameterScope
+from ignition.preparation import core_snapshot, rebuild_manifest
+from ignition.registry import ResolvedModel
 
 from hyperflare_recipes.components.block_fp8_weights import BlockFP8WeightLoader
 from hyperflare_recipes.components.host_embedding import HostRowGather
@@ -36,7 +41,7 @@ from hyperflare_recipes.components.weight_gather import _precompact_wob_config
 from hyperflare_recipes.recipes.deepseek41 import bootstrap
 from hyperflare_recipes.recipes.deepseek41.decoder_prefill import encoder_capacities
 from hyperflare_recipes.recipes.deepseek41.engram import _select_engram_dual_proj_rows
-from hyperflare_recipes.recipes.deepseek41.recipe import RECIPE
+from hyperflare_recipes.recipes.deepseek41.recipe import RECIPE, DeepSeek41Checkpoint
 from hyperflare_recipes.recipes.deepseek41.tp3_policy import (
     EMBED_TOKENS_BYTES,
     MARKOV_EMBED_BYTES,
@@ -267,19 +272,101 @@ def test_trellismx_host_staging_policies_and_tp1_admission_histogram(
     assert m.vision_stage_copy == "kernel"
     assert m.vision_arena_host is True
     assert m.shared_vision_slab is True
-    assert m.markov_embed_host is True
-    assert m.markov_stage_rows is vp
+    assert m.markov_embed_host is (world > 1)
+    assert m.markov_stage_rows is (world > 1 and vp)
     assert m.engram_staging_host is True
     assert m.admission_histogram_host is True
     assert m.host_offload_bytes == (
         EMBED_TOKENS_BYTES
-        + MARKOV_EMBED_BYTES
+        + (MARKOV_EMBED_BYTES if world > 1 else 0)
         + VISION_TOWER_BYTES
         + VISION_ARENA_BYTES
     )
     # Resident overlaps host embed on side stream; offload keeps main-stream order for prepare_step_context.
     assert pol.decode.overlap_host_embed is (not offload)
     assert pol.tiered_offload is offload
+
+
+@pytest.mark.parametrize(
+    ("shards", "duo_layout"),
+    [(None, None), (1, None), (2, None), (6, None), (None, "local512"), (1, "local512")],
+)
+def test_trellismx_markov_placement_matches_plan_and_manifest(monkeypatch, shards, duo_layout):
+    monkeypatch.setattr(bootstrap, "_devices_are_discrete_sm120", lambda _devices: True)
+    base = RECIPE.checkpoints[1]
+    sidecar = 151_200_000_000
+    size = base.device_bytes - RECIPE.parameters.tiered_moe_offload.offloaded_expert_bytes + sidecar
+    metadata = {f.name: getattr(base, f.name) for f in fields(base)}
+    metadata.update(device_bytes=size, scale_compressed_device_bytes={"csf": size})
+    checkpoint = DeepSeek41Checkpoint(**metadata, trellismx_sidecar_bytes=sidecar)
+    parameters = replace(
+        RECIPE.parameters,
+        tiered_moe_offload=replace(RECIPE.parameters.tiered_moe_offload, enabled=True, offload_only=True),
+        trellismx_duo_layout=duo_layout,
+    )
+    gpu = planning.Gpu(0, "SM120", "GPU-0", 96 << 30, 96 << 30, (12, 0))
+    with core_snapshot.export_options(None, lcm_shards=shards):
+        plan = planning.fit(RECIPE, checkpoint, (gpu,), parameters=parameters)
+        assert plan.fits
+        policy = plan.parameters.resolve_policy(plan.parameter_context)
+        config = bootstrap.PreparationConfig(
+            parameters=plan.parameters, devices=(0,), is_sm121=False,
+            trellismx_sidecar_sha256="a" * 64, lcm_shards=shards,
+        )
+        manifest = rebuild_manifest.from_plan(ResolvedModel(RECIPE, checkpoint), plan)
+
+    shared = shards in (2, 6) or duo_layout is not None
+    assert policy.memory.markov_embed_host is False
+    assert config.policy.memory.markov_embed_host is False
+    if duo_layout is None:
+        assert plan.weights_bytes == (
+            RECIPE.base_weights_bytes(checkpoint, 1, parameters.speculation)
+            - checkpoint.trellismx_sidecar_bytes - policy.memory.host_offload_bytes
+        )
+    values = {p["key"]: p["value"] for p in manifest["parameters"]}
+    fingerprint = values.get("deepseek41.draft_weight_layout_fingerprint")
+    if shared:
+        peer = parameters.resolve_policy(world_size=2, trellismx=True)
+        assert fingerprint == {"string_value": peer.draft_weight_layout_fingerprint()}
+    else:
+        assert fingerprint is None
+
+
+@pytest.mark.parametrize("vp", [False, True])
+def test_shared_package_places_the_markov_table_per_deployment(monkeypatch, vp):
+    """TP1 reads the table from GPU memory and TP2 parks it, with manifests that can still be combined."""
+    monkeypatch.setattr(bootstrap, "_devices_are_discrete_sm120", lambda _devices: True)
+    base = RECIPE.checkpoints[1]
+    checkpoint = DeepSeek41Checkpoint(
+        **{f.name: getattr(base, f.name) for f in fields(base)},
+        trellismx_sidecar_bytes=151_200_000_000,
+    )
+    parameters = replace(
+        RECIPE.parameters,
+        vocabulary_parallel_sampling=vp,
+        tiered_moe_offload=replace(RECIPE.parameters.tiered_moe_offload, enabled=True, offload_only=True),
+    )
+    gpu = planning.Gpu(0, "SM120", "GPU-0", 96 << 30, 96 << 30, (12, 0))
+    shared = {}
+    for world in (1, 2):
+        context = ParameterContext(
+            recipe=RECIPE, checkpoint=checkpoint, gpus=(gpu,) * world, world_size=world, lcm_shards=2,
+        )
+        policy = parameters.resolve_policy(context)
+        config = bootstrap.PreparationConfig(
+            parameters=parameters, devices=tuple(range(world)), is_sm121=False, lcm_shards=2,
+            trellismx_sidecar_sha256="a" * 64,
+        )
+        for memory in (policy.memory, config.policy.memory):
+            assert memory.embed_host is True
+            assert memory.markov_embed_host is (world == 2)
+            assert memory.markov_stage_rows is (world == 2 and vp)
+        shared[world] = {
+            key: value for key, scope, value in parameters.manifest_parameters(context)
+            if scope != ParameterScope.DEPLOYMENT
+        }
+    assert "deepseek41.draft_weight_layout_fingerprint" in shared[2]
+    assert shared[1] == shared[2]
 
 
 def test_bootstrap_admission_host_allocator_applies_at_world_size_1():

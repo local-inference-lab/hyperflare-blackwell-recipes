@@ -2361,7 +2361,7 @@ def test_trellismx_duo_layout_lcm2_unified_compatibility_and_validation(tmp_path
                 assert pol.memory.vision_stage is True
                 assert pol.memory.vision_arena_host is True
                 assert pol.memory.shared_vision_slab is True
-                assert pol.memory.markov_embed_host is True
+                assert pol.memory.markov_embed_host is (tp > 1)
                 assert pol.memory.engram_staging_host is True
                 assert pol.memory.zero_rep_attention is False
                 assert pol.prefill.weight_prepack is False
