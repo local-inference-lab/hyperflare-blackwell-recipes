@@ -163,6 +163,12 @@ class _DeepSeek41ScaleCompressionParameters(ExpertScaleCompressionParameters):
             and not context.checkpoint.scale_compressed_device_bytes
         )
 
+    def from_manifest(self, values: Any) -> ExpertScaleCompressionParameters:
+        # DeepSeek V4.1 manifests omit the entry, or leave it null, only when expert scales are native.
+        if values.get("expert_scale_compression") is None:
+            return replace(self, encoding=None, implicit_default=False)
+        return super().from_manifest(values)
+
 
 @dataclass(frozen=True)
 class DeepSeek41Parameters(RecipeParameters):
