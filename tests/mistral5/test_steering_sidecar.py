@@ -5,6 +5,7 @@
 
 from __future__ import annotations
 
+import gc
 import hashlib
 import os
 from pathlib import Path
@@ -1553,6 +1554,10 @@ def test_mistral5_steering_cuda_graph_capture_live_scale_alloc_stability_and_sen
     meta.steering_scale.fill_(0.0)
     dec.forward_embeddings(emb)
     torch.cuda.synchronize()
+    # torch.cuda.graph() flushes idle caching-allocator segments on __enter__;
+    # clear them beforehand so prior tests in the same process do not inflate reserved_before.
+    gc.collect()
+    torch.cuda.empty_cache()
 
     alloc_before = torch.cuda.memory_allocated(device)
     reserved_before = torch.cuda.memory_reserved(device)

@@ -95,7 +95,7 @@ def _is_trellismx_p8_experts(experts) -> bool:
 
 
 def _is_bvt_external_experts(experts) -> bool:
-    """Return True when ``experts`` wraps a live external-stream-pool BVT runtime."""
+    """Return True when ``experts`` declares an external-stream-pool BVT program spec."""
     if experts is None:
         return False
     try:
@@ -105,12 +105,9 @@ def _is_bvt_external_experts(experts) -> bool:
     entry = bvt_attachment(experts)
     if entry is None:
         return False
-    try:
-        live = entry.require_live()
-    except Exception:
-        return False
-    rt = getattr(live, "runtime", None)
-    return bool(getattr(rt, "is_bvt_pair8k", False) and getattr(rt, "external_stream_pool", False))
+    programs = getattr(entry, "programs", None)
+    spec = programs[1] if isinstance(programs, tuple) and len(programs) >= 2 else None
+    return bool(getattr(spec, "is_bvt_pair8k", False) and getattr(spec, "external_stream_pool", False))
 
 
 def _b12x_p8_supports_skip_zero_scatter() -> bool:

@@ -646,20 +646,26 @@ __global__ void tiered_moe_init_varrate_kernel(
     }
 
     int64_t max_slab = 0;
-    const bool trellis_multi = canonical_is_trellismx_multi(atom_cfg);
-    if (trellis_multi && (hidden_size <= 0 || (hidden_size % 16) != 0)) {
+    const bool multi_atom = (atom_cfg.atoms_per_expert > 1);
+    const bool trellis_multi_unpack =
+        canonical_is_trellismx_multi(atom_cfg) && (vram_slot_needs_unpack != nullptr);
+    if (trellis_multi_unpack && (hidden_size <= 0 || (hidden_size % 16) != 0)) {
         *status_out = 1;
         return;
     }
-    const int64_t k_tiles = trellis_multi ? static_cast<int64_t>(hidden_size >> 4) : 1LL;
+    const int64_t k_tiles = trellis_multi_unpack ? static_cast<int64_t>(hidden_size >> 4) : 1LL;
     for (int r = 0; r < num_rates; ++r) {
         if (rate_bytes[r] <= 0 || (rate_bytes[r] % 4096) != 0) {
             *status_out = 1;
             return;
         }
-        if (trellis_multi) {
+        if (multi_atom) {
             const int64_t C = static_cast<int64_t>(atom_cfg.atoms_per_expert);
-            if ((rate_bytes[r] % (C * 4096LL)) != 0 || (rate_bytes[r] % (3LL * C * k_tiles * 4LL)) != 0) {
+            if ((rate_bytes[r] % (C * 4096LL)) != 0) {
+                *status_out = 1;
+                return;
+            }
+            if (trellis_multi_unpack && (rate_bytes[r] % (3LL * C * k_tiles * 4LL)) != 0) {
                 *status_out = 1;
                 return;
             }

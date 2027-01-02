@@ -17,15 +17,6 @@ from ignition.preparation.persistent import _ACTIVE_STORAGE
 
 _PRED_PARAMS: dict[int, tuple[float, float, float, float, float, float, float, int]] = {}
 _PRED_PARAM_HANDLES = itertools.count(1)
-_BVT_RUNTIMES: dict[int, Any] = {}
-_BVT_RUNTIME_HANDLES = itertools.count(1)
-
-
-def register_bvt_runtime(runtime: Any) -> int:
-    """Register an external-pool BVT runtime behind an integer handle for AOT-safe dispatch."""
-    handle = next(_BVT_RUNTIME_HANDLES)
-    _BVT_RUNTIMES[handle] = runtime
-    return handle
 
 
 def register_pred_params(
@@ -1573,54 +1564,6 @@ def _fake_bvt_tiled_wave_prepare(
     rate_w1_bytes, rate_atom_bytes, w1_offsets_0, w2_offsets_0,
     layer, num_experts, wave_idx, wave_cap, cache_dir,
     w1_offsets_1=None, w2_offsets_1=None, wave_n_cmds=None, atoms_per_expert=0,
-) -> None:
-    pass
-
-
-@torch.library.custom_op(
-    "flare::bvt_external_moe_run",
-    mutates_args=("output", "scratch"),
-)
-def _op_bvt_external_moe_run(
-    x: torch.Tensor,
-    topk_weights: torch.Tensor,
-    topk_ids: torch.Tensor,
-    output: torch.Tensor,
-    scratch: torch.Tensor,
-    order_deps: list[torch.Tensor],
-    handle: int,
-    accumulate_output: bool,
-    skip_negative_offsets: bool,
-) -> None:
-    del order_deps
-    rt = _BVT_RUNTIMES[int(handle)]
-    if scratch.numel() > 0:
-        eff_scratch = scratch
-    else:
-        nbytes = int(rt.scratch_specs(x.device, max(1, int(x.shape[0])))[0].nbytes)
-        eff_scratch = torch.empty((nbytes,), dtype=torch.uint8, device=x.device)
-    rt(
-        x,
-        topk_weights,
-        topk_ids,
-        output=output,
-        scratch=eff_scratch,
-        accumulate_output=bool(accumulate_output),
-        skip_negative_offsets=bool(skip_negative_offsets),
-    )
-
-
-@_op_bvt_external_moe_run.register_fake
-def _fake_bvt_external_moe_run(
-    x,
-    topk_weights,
-    topk_ids,
-    output,
-    scratch,
-    order_deps,
-    handle,
-    accumulate_output,
-    skip_negative_offsets,
 ) -> None:
     pass
 

@@ -2997,15 +2997,18 @@ class TieredExpertExtentPacker:
         ]
         return True
 
-    def _check_existing_trellis_atom(
+    def _check_existing_canonical_varrate_atom(
         self,
+        *,
         atom_idx: int,
-        rate_set: tuple[str, ...],
-        atom_rate_bytes: tuple[int, ...],
+        manifest_path: Path,
+        seg_path_fn: Callable[[int, int], Path],
+        format_name: str,
+        atom_inter: int,
         manifest_sha256: str,
+        extra_check: Callable[[dict[str, Any]], bool],
     ) -> dict[str, Any] | None:
         assert self.lcm_shards is not None and self.lcm_shards > 1
-        manifest_path = self._canonical_trellis_atom_manifest_path(atom_idx)
         if not manifest_path.exists():
             return None
         try:
@@ -3013,9 +3016,8 @@ class TieredExpertExtentPacker:
         except Exception:
             return None
         global_inter = self.config.intermediate_size * self.config.world_size
-        atom_inter = global_inter // self.lcm_shards
         if (
-            meta.get("format") != "canonical_trellismx_atom_v1"
+            meta.get("format") != format_name
             or meta.get("model_tag") != self.config.model_tag
             or meta.get("checkpoint_key") != self.config.checkpoint_key
             or meta.get("atom_index") != atom_idx
@@ -3025,9 +3027,8 @@ class TieredExpertExtentPacker:
             or meta.get("hidden_size") != self.config.hidden_size
             or meta.get("global_intermediate_size") != global_inter
             or meta.get("atom_intermediate_size") != atom_inter
-            or tuple(meta.get("rate_set", ())) != rate_set
-            or tuple(meta.get("atom_rate_bytes", ())) != atom_rate_bytes
             or meta.get("segment_max_bytes") != self._canonical_segment_max_bytes
+            or not extra_check(meta)
         ):
             return None
         saved_sha = str(meta.get("sidecar_manifest_sha256", ""))
@@ -3047,17 +3048,17 @@ class TieredExpertExtentPacker:
             return None
         for k, (seg_name, expected_size) in enumerate(zip(segments, segment_bytes, strict=True)):
             expected_name = f"atom_{atom_idx:02d}_seg_{k:03d}.bin"
-            seg_path = self._canonical_trellis_atom_seg_path(atom_idx, k)
+            seg_path = seg_path_fn(atom_idx, k)
             if seg_name != expected_name or not seg_path.exists() or seg_path.stat().st_size != int(expected_size):
                 return None
         return meta
 
-    def _check_existing_canonical_trellis_dir(
+    def _check_existing_canonical_varrate_dir(
         self,
-        rate_set: tuple[str, ...],
-        rate_bytes: tuple[int, ...],
-        atom_rate_bytes: tuple[int, ...],
+        *,
+        format_name: str,
         manifest_sha256: str,
+        extra_check: Callable[[dict[str, Any]], bool],
     ) -> bool:
         assert self.lcm_shards is not None and self.lcm_shards > 1
         if not (self._manifest_path.exists() and self._dir_path.exists()):
@@ -3073,7 +3074,7 @@ class TieredExpertExtentPacker:
         if (manifest_sha256 or saved_sha) and saved_sha != manifest_sha256:
             return False
         return (
-            meta.get("format") == "canonical_trellismx_v1"
+            meta.get("format") == format_name
             and meta.get("num_layers") == self.config.num_layers
             and meta.get("num_experts") == self.config.num_experts
             and meta.get("hidden_size") == self.config.hidden_size
@@ -3082,10 +3083,47 @@ class TieredExpertExtentPacker:
             and meta.get("world_size") == self.config.world_size
             and meta.get("lcm_shards") == self.lcm_shards
             and meta.get("atoms_per_expert") == C
-            and tuple(meta.get("rate_set", ())) == rate_set
-            and tuple(meta.get("rate_bytes", ())) == rate_bytes
-            and tuple(meta.get("atom_rate_bytes", ())) == atom_rate_bytes
+            and extra_check(meta)
             and self._dir_path.stat().st_size == expected_dir_bytes
+        )
+
+    def _check_existing_trellis_atom(
+        self,
+        atom_idx: int,
+        rate_set: tuple[str, ...],
+        atom_rate_bytes: tuple[int, ...],
+        manifest_sha256: str,
+    ) -> dict[str, Any] | None:
+        assert self.lcm_shards is not None and self.lcm_shards > 1
+        atom_inter = (self.config.intermediate_size * self.config.world_size) // self.lcm_shards
+        return self._check_existing_canonical_varrate_atom(
+            atom_idx=atom_idx,
+            manifest_path=self._canonical_trellis_atom_manifest_path(atom_idx),
+            seg_path_fn=self._canonical_trellis_atom_seg_path,
+            format_name="canonical_trellismx_atom_v1",
+            atom_inter=atom_inter,
+            manifest_sha256=manifest_sha256,
+            extra_check=lambda m: (
+                tuple(m.get("rate_set", ())) == rate_set
+                and tuple(m.get("atom_rate_bytes", ())) == atom_rate_bytes
+            ),
+        )
+
+    def _check_existing_canonical_trellis_dir(
+        self,
+        rate_set: tuple[str, ...],
+        rate_bytes: tuple[int, ...],
+        atom_rate_bytes: tuple[int, ...],
+        manifest_sha256: str,
+    ) -> bool:
+        return self._check_existing_canonical_varrate_dir(
+            format_name="canonical_trellismx_v1",
+            manifest_sha256=manifest_sha256,
+            extra_check=lambda m: (
+                tuple(m.get("rate_set", ())) == rate_set
+                and tuple(m.get("rate_bytes", ())) == rate_bytes
+                and tuple(m.get("atom_rate_bytes", ())) == atom_rate_bytes
+            ),
         )
 
     def _init_trellis_mode(
@@ -3689,55 +3727,20 @@ class TieredExpertExtentPacker:
         atom_inter: int,
         manifest_sha256: str,
     ) -> dict[str, Any] | None:
-        assert self.lcm_shards is not None and self.lcm_shards > 1
-        manifest_path = self._canonical_bvt_atom_manifest_path(atom_idx)
-        if not manifest_path.exists():
-            return None
-        try:
-            meta = json.loads(manifest_path.read_text())
-        except Exception:
-            return None
-        global_inter = self.config.intermediate_size * self.config.world_size
-        saved_classes = tuple((int(p[0]), int(p[1])) for p in meta.get("rate_classes", ()))
-        if (
-            meta.get("format") != "canonical_bvt_atom_v1"
-            or meta.get("model_tag") != self.config.model_tag
-            or meta.get("checkpoint_key") != self.config.checkpoint_key
-            or meta.get("atom_index") != atom_idx
-            or meta.get("lcm_shards") != self.lcm_shards
-            or meta.get("num_layers") != self.config.num_layers
-            or meta.get("num_experts") != self.config.num_experts
-            or meta.get("hidden_size") != self.config.hidden_size
-            or meta.get("global_intermediate_size") != global_inter
-            or meta.get("atom_intermediate_size") != atom_inter
-            or saved_classes != rate_classes
-            or tuple(int(x) for x in meta.get("rate_w1_bytes", ())) != rate_w1_bytes
-            or tuple(int(x) for x in meta.get("rate_w2_bytes", ())) != rate_w2_bytes
-            or tuple(int(x) for x in meta.get("rate_atom_bytes", ())) != rate_atom_bytes
-            or meta.get("segment_max_bytes") != self._canonical_segment_max_bytes
-        ):
-            return None
-        saved_sha = str(meta.get("sidecar_manifest_sha256", ""))
-        if (manifest_sha256 or saved_sha) and saved_sha != manifest_sha256:
-            return None
-        segments = meta.get("segments")
-        segment_bytes = meta.get("segment_bytes")
-        layer_placements = meta.get("layer_placements")
-        if (
-            not isinstance(segments, list)
-            or not isinstance(segment_bytes, list)
-            or not isinstance(layer_placements, list)
-            or not segments
-            or len(segments) != len(segment_bytes)
-            or len(layer_placements) != self.config.num_layers
-        ):
-            return None
-        for k, (seg_name, expected_size) in enumerate(zip(segments, segment_bytes, strict=True)):
-            expected_name = f"atom_{atom_idx:02d}_seg_{k:03d}.bin"
-            seg_path = self._canonical_bvt_atom_seg_path(atom_idx, k)
-            if seg_name != expected_name or not seg_path.exists() or seg_path.stat().st_size != int(expected_size):
-                return None
-        return meta
+        return self._check_existing_canonical_varrate_atom(
+            atom_idx=atom_idx,
+            manifest_path=self._canonical_bvt_atom_manifest_path(atom_idx),
+            seg_path_fn=self._canonical_bvt_atom_seg_path,
+            format_name="canonical_bvt_atom_v1",
+            atom_inter=atom_inter,
+            manifest_sha256=manifest_sha256,
+            extra_check=lambda m: (
+                tuple((int(p[0]), int(p[1])) for p in m.get("rate_classes", ())) == rate_classes
+                and tuple(int(x) for x in m.get("rate_w1_bytes", ())) == rate_w1_bytes
+                and tuple(int(x) for x in m.get("rate_w2_bytes", ())) == rate_w2_bytes
+                and tuple(int(x) for x in m.get("rate_atom_bytes", ())) == rate_atom_bytes
+            ),
+        )
 
     def _check_existing_canonical_bvt_dir(
         self,
@@ -3747,35 +3750,15 @@ class TieredExpertExtentPacker:
         rate_bytes: tuple[int, ...],
         manifest_sha256: str,
     ) -> bool:
-        assert self.lcm_shards is not None and self.lcm_shards > 1
-        if not (self._manifest_path.exists() and self._dir_path.exists()):
-            return False
-        try:
-            meta = json.loads(self._manifest_path.read_text())
-        except Exception:
-            return False
-        C = self.lcm_shards // self.config.world_size
-        extents_per_expert = C if C > 1 else 1
-        expected_dir_bytes = self.config.num_layers * self.config.num_experts * extents_per_expert * 24
-        saved_sha = str(meta.get("sidecar_manifest_sha256", ""))
-        if (manifest_sha256 or saved_sha) and saved_sha != manifest_sha256:
-            return False
-        saved_classes = tuple((int(p[0]), int(p[1])) for p in meta.get("rate_classes", ()))
-        return (
-            meta.get("format") == "canonical_bvt_v1"
-            and meta.get("num_layers") == self.config.num_layers
-            and meta.get("num_experts") == self.config.num_experts
-            and meta.get("hidden_size") == self.config.hidden_size
-            and meta.get("intermediate_size") == self.config.intermediate_size
-            and meta.get("rank") == self.config.rank
-            and meta.get("world_size") == self.config.world_size
-            and meta.get("lcm_shards") == self.lcm_shards
-            and meta.get("atoms_per_expert") == C
-            and saved_classes == rate_classes
-            and tuple(int(x) for x in meta.get("rate_w1_bytes", ())) == rate_w1_bytes
-            and tuple(int(x) for x in meta.get("rate_atom_bytes", ())) == rate_atom_bytes
-            and tuple(int(x) for x in meta.get("rate_bytes", ())) == rate_bytes
-            and self._dir_path.stat().st_size == expected_dir_bytes
+        return self._check_existing_canonical_varrate_dir(
+            format_name="canonical_bvt_v1",
+            manifest_sha256=manifest_sha256,
+            extra_check=lambda m: (
+                tuple((int(p[0]), int(p[1])) for p in m.get("rate_classes", ())) == rate_classes
+                and tuple(int(x) for x in m.get("rate_w1_bytes", ())) == rate_w1_bytes
+                and tuple(int(x) for x in m.get("rate_atom_bytes", ())) == rate_atom_bytes
+                and tuple(int(x) for x in m.get("rate_bytes", ())) == rate_bytes
+            ),
         )
 
     def _init_bvt_mode(
@@ -4286,6 +4269,7 @@ class TieredExpertExtentPacker:
         tile_layout = str(getattr(bvt_rt, "tile_layout", "hyb_n32k64")).strip()
         sign_xor_mode = str(getattr(bvt_rt, "sign_xor_mode", "hash_msb_d2")).strip().lower()
         manifest_sha = str(getattr(bvt_rt, "sidecar_manifest_sha256", ""))
+        rate_ids = getattr(bvt_rt, "rate_ids", BVT_N32K64_RATE_IDS)
         rate_k_step = getattr(bvt_rt, "rate_k_step", BVT_N32K64_RATE_K_STEP)
 
         eff_classes = self._register_bvt_geometry(
@@ -4295,7 +4279,7 @@ class TieredExpertExtentPacker:
             gated=gated,
             tile_layout=tile_layout,
             sign_xor_mode=sign_xor_mode,
-            rate_ids=BVT_N32K64_RATE_IDS,
+            rate_ids=rate_ids,
             rate_k_step=rate_k_step,
             manifest_sha256=manifest_sha,
         )
@@ -5364,90 +5348,88 @@ class TieredExpertExtentPacker:
         self._finalized = True
         return (self._dir_path if has_sfb else None), tuple(self._seg_paths), layout
 
-    def _finalize_canonical_trellis(self) -> tuple[Path, tuple[Path, ...], TrellisSlabLayout]:
-        assert (
-            self.lcm_shards is not None
-            and self._trellis_rate_set is not None
-            and self._trellis_rate_bytes is not None
-            and self._trellis_atom_rate_bytes is not None
-        )
+    def _publish_canonical_varrate_atoms_and_dir(
+        self,
+        *,
+        label: str,
+        atom_format: str,
+        dir_format: str,
+        atom_inter: int,
+        manifest_sha256: str,
+        atom_reuse: dict[int, bool],
+        atom_writers: dict[int, _TrellisAtomWriterState],
+        atom_manifests: dict[int, dict[str, Any]],
+        atom_manifest_path_fn: Callable[[int], Path],
+        atom_seg_path_fn: Callable[[int, int], Path],
+        layer_dir_entries: list[list[tuple[int, int, int]]],
+        rate_bytes: tuple[int, ...],
+        atom_extra_fields: dict[str, Any],
+        dir_extra_fields: dict[str, Any],
+    ) -> tuple[int, int, int]:
+        assert self.lcm_shards is not None and self.lcm_shards > 1
         L, E = self.config.num_layers, self.config.num_experts
         M = self.lcm_shards
         C = M // self.config.world_size
         first_atom = self.config.rank * C
         my_atoms = tuple(range(first_atom, first_atom + C))
         global_inter = self.config.intermediate_size * self.config.world_size
-        atom_inter = global_inter // M
 
         num_atom_segs: int | None = None
         for c in my_atoms:
-            if not self._trellis_atom_reuse[c]:
-                writer = self._trellis_atom_writers[c]
+            if not atom_reuse[c]:
+                writer = atom_writers[c]
                 writer.close()
                 if len(writer.layer_placements) != L:
                     raise RuntimeError(
-                        f"canonical TrellisMX atom {c} wrote {len(writer.layer_placements)} layers, expected {L}"
+                        f"canonical {label} atom {c} wrote {len(writer.layer_placements)} layers, expected {L}"
                     )
                 n_segs = len(writer.segment_bytes)
                 if num_atom_segs is None:
                     num_atom_segs = n_segs
                 elif n_segs != num_atom_segs:
                     raise RuntimeError(
-                        f"canonical TrellisMX atom {c} produced {n_segs} segments, expected {num_atom_segs}"
+                        f"canonical {label} atom {c} produced {n_segs} segments, expected {num_atom_segs}"
                     )
-                _write_json_atomic(
-                    self._canonical_trellis_atom_manifest_path(c),
-                    {
-                        "format": "canonical_trellismx_atom_v1",
-                        "model_tag": self.config.model_tag,
-                        "checkpoint_key": self.config.checkpoint_key,
-                        "sidecar_manifest_sha256": self._trellis_manifest_sha256,
-                        "atom_index": c,
-                        "lcm_shards": M,
-                        "num_layers": L,
-                        "num_experts": E,
-                        "hidden_size": self.config.hidden_size,
-                        "global_intermediate_size": global_inter,
-                        "atom_intermediate_size": atom_inter,
-                        "rate_set": list(self._trellis_rate_set),
-                        "atom_rate_bytes": list(self._trellis_atom_rate_bytes),
-                        "segment_max_bytes": self._canonical_segment_max_bytes,
-                        "segments": [f"atom_{c:02d}_seg_{k:03d}.bin" for k in range(n_segs)],
-                        "segment_bytes": list(writer.segment_bytes),
-                        "layer_placements": writer.layer_placements,
-                    },
-                )
+                manifest_payload = {
+                    "format": atom_format,
+                    "model_tag": self.config.model_tag,
+                    "checkpoint_key": self.config.checkpoint_key,
+                    "sidecar_manifest_sha256": manifest_sha256,
+                    "atom_index": c,
+                    "lcm_shards": M,
+                    "num_layers": L,
+                    "num_experts": E,
+                    "hidden_size": self.config.hidden_size,
+                    "global_intermediate_size": global_inter,
+                    "atom_intermediate_size": atom_inter,
+                    **atom_extra_fields,
+                    "segment_max_bytes": self._canonical_segment_max_bytes,
+                    "segments": [atom_seg_path_fn(c, k).name for k in range(n_segs)],
+                    "segment_bytes": list(writer.segment_bytes),
+                    "layer_placements": list(writer.layer_placements),
+                }
+                _write_json_atomic(atom_manifest_path_fn(c), manifest_payload)
+                atom_manifests[c] = manifest_payload
             else:
-                n_segs = len(self._trellis_atom_manifests[c]["segments"])
+                n_segs = len(atom_manifests[c]["segments"])
                 if num_atom_segs is None:
                     num_atom_segs = n_segs
                 elif n_segs != num_atom_segs:
                     raise RuntimeError(
-                        f"existing canonical TrellisMX atom {c} has {n_segs} segments, expected {num_atom_segs}"
+                        f"existing canonical {label} atom {c} has {n_segs} segments, expected {num_atom_segs}"
                     )
         assert num_atom_segs is not None and num_atom_segs > 0
 
         total_model_bytes = sum(
-            self._trellis_rate_bytes[r]
+            rate_bytes[r]
             for lr in self.expert_rates_cpu
             for r in lr.tolist()
         )
-        self.trellis_layout = TrellisSlabLayout(
-            rate_bytes=self._trellis_rate_bytes,
-            max_slab_bytes=max(self._trellis_rate_bytes),
-            total_model_bytes=total_model_bytes,
-            atoms_per_expert=C,
-            first_atom=first_atom,
-            lcm_shards=M,
-            rate_set=self._trellis_rate_set,
-            atom_rate_bytes=self._trellis_atom_rate_bytes,
-        )
-
         seg_paths: list[Path] = []
         seg_names: list[str] = []
         for c in my_atoms:
             for k in range(num_atom_segs):
-                seg_paths.append(self._canonical_trellis_atom_seg_path(c, k))
+                seg_paths.append(atom_seg_path_fn(c, k))
                 seg_names.append(f"shard-{c:02d}/extents-experts-seg-{k:03d}")
         self._seg_paths = seg_paths
         self._seg_names = seg_names
@@ -5456,10 +5438,10 @@ class TieredExpertExtentPacker:
             extents_per_expert = C if C > 1 else 1
             dir_buf = bytearray(L * E * extents_per_expert * 24)
             pos = 0
-            for layer_entries in self._trellis_layer_dir_entries:
+            for layer_entries in layer_dir_entries:
                 if len(layer_entries) != E:
                     raise RuntimeError(
-                        f"canonical TrellisMX layer directory has {len(layer_entries)} entries, expected {E}"
+                        f"canonical {label} layer directory has {len(layer_entries)} entries, expected {E}"
                     )
                 for ak, a_off, a_len in layer_entries:
                     if C == 1:
@@ -5473,7 +5455,7 @@ class TieredExpertExtentPacker:
             _write_json_atomic(
                 self._manifest_path,
                 {
-                    "format": "canonical_trellismx_v1",
+                    "format": dir_format,
                     "num_layers": L,
                     "num_experts": E,
                     "hidden_size": self.config.hidden_size,
@@ -5482,16 +5464,56 @@ class TieredExpertExtentPacker:
                     "world_size": self.config.world_size,
                     "lcm_shards": M,
                     "atoms_per_expert": C,
-                    "rate_set": list(self._trellis_rate_set),
-                    "rate_bytes": list(self._trellis_rate_bytes),
-                    "atom_rate_bytes": list(self._trellis_atom_rate_bytes),
-                    "max_slab_bytes": self.trellis_layout.max_slab_bytes,
+                    **dir_extra_fields,
+                    "max_slab_bytes": max(rate_bytes),
                     "total_model_bytes": total_model_bytes,
-                    "sidecar_manifest_sha256": self._trellis_manifest_sha256,
+                    "sidecar_manifest_sha256": manifest_sha256,
                     "segment_names": seg_names,
                 },
             )
+        return C, first_atom, total_model_bytes
 
+    def _finalize_canonical_trellis(self) -> tuple[Path, tuple[Path, ...], TrellisSlabLayout]:
+        assert (
+            self.lcm_shards is not None
+            and self._trellis_rate_set is not None
+            and self._trellis_rate_bytes is not None
+            and self._trellis_atom_rate_bytes is not None
+        )
+        atom_inter = (self.config.intermediate_size * self.config.world_size) // self.lcm_shards
+        C, first_atom, total_model_bytes = self._publish_canonical_varrate_atoms_and_dir(
+            label="TrellisMX",
+            atom_format="canonical_trellismx_atom_v1",
+            dir_format="canonical_trellismx_v1",
+            atom_inter=atom_inter,
+            manifest_sha256=self._trellis_manifest_sha256,
+            atom_reuse=self._trellis_atom_reuse,
+            atom_writers=self._trellis_atom_writers,
+            atom_manifests=self._trellis_atom_manifests,
+            atom_manifest_path_fn=self._canonical_trellis_atom_manifest_path,
+            atom_seg_path_fn=self._canonical_trellis_atom_seg_path,
+            layer_dir_entries=self._trellis_layer_dir_entries,
+            rate_bytes=self._trellis_rate_bytes,
+            atom_extra_fields={
+                "rate_set": list(self._trellis_rate_set),
+                "atom_rate_bytes": list(self._trellis_atom_rate_bytes),
+            },
+            dir_extra_fields={
+                "rate_set": list(self._trellis_rate_set),
+                "rate_bytes": list(self._trellis_rate_bytes),
+                "atom_rate_bytes": list(self._trellis_atom_rate_bytes),
+            },
+        )
+        self.trellis_layout = TrellisSlabLayout(
+            rate_bytes=self._trellis_rate_bytes,
+            max_slab_bytes=max(self._trellis_rate_bytes),
+            total_model_bytes=total_model_bytes,
+            atoms_per_expert=C,
+            first_atom=first_atom,
+            lcm_shards=self.lcm_shards,
+            rate_set=self._trellis_rate_set,
+            atom_rate_bytes=self._trellis_atom_rate_bytes,
+        )
         self._trellis_dummy_pool = None
         self._finalized = True
         return self._dir_path, tuple(self._seg_paths), self.trellis_layout
@@ -5507,60 +5529,33 @@ class TieredExpertExtentPacker:
             and self._bvt_rate_atom_bytes is not None
             and self._bvt_rate_bytes is not None
         )
-        L = self.config.num_layers
-        E = self.config.num_experts
-        M = self.lcm_shards
-        C = M // self.config.world_size
-        first_atom = self.config.rank * C
-        my_atoms = tuple(range(first_atom, first_atom + C))
-        global_inter = self.config.intermediate_size * self.config.world_size
-        atom_inter = self._bvt_atom_inter
-
-        for c in my_atoms:
-            if not self._bvt_atom_reuse[c]:
-                writer = self._bvt_atom_writers[c]
-                writer.close()
-                manifest_payload = {
-                    "format": "canonical_bvt_atom_v1",
-                    "model_tag": self.config.model_tag,
-                    "checkpoint_key": self.config.checkpoint_key,
-                    "atom_index": c,
-                    "lcm_shards": M,
-                    "num_layers": L,
-                    "num_experts": E,
-                    "hidden_size": self.config.hidden_size,
-                    "global_intermediate_size": global_inter,
-                    "atom_intermediate_size": atom_inter,
-                    "rate_classes": [list(p) for p in self._bvt_rate_classes],
-                    "rate_w1_bytes": list(self._bvt_rate_w1_bytes),
-                    "rate_w2_bytes": list(self._bvt_rate_w2_bytes),
-                    "rate_atom_bytes": list(self._bvt_rate_atom_bytes),
-                    "tile_layout": self._bvt_tile_layout,
-                    "sign_xor_mode": self._bvt_sign_xor_mode,
-                    "sidecar_manifest_sha256": self._bvt_manifest_sha256,
-                    "segment_max_bytes": self._canonical_segment_max_bytes,
-                    "segments": [
-                        self._canonical_bvt_atom_seg_path(c, k).name
-                        for k in range(len(writer.segment_bytes))
-                    ],
-                    "segment_bytes": list(writer.segment_bytes),
-                    "layer_placements": list(writer.layer_placements),
-                }
-                _write_json_atomic(self._canonical_bvt_atom_manifest_path(c), manifest_payload)
-                self._bvt_atom_manifests[c] = manifest_payload
-
-        num_atom_segs = len(self._bvt_atom_manifests[my_atoms[0]]["segments"])
-        for c in my_atoms[1:]:
-            if len(self._bvt_atom_manifests[c]["segments"]) != num_atom_segs:
-                raise RuntimeError(
-                    f"canonical BVT atom {c} has {len(self._bvt_atom_manifests[c]['segments'])} segments, "
-                    f"expected {num_atom_segs}"
-                )
-
-        total_model_bytes = sum(
-            self._bvt_rate_bytes[r]
-            for lr in self.expert_rates_cpu
-            for r in lr.tolist()
+        rate_meta = {
+            "rate_classes": [list(p) for p in self._bvt_rate_classes],
+            "rate_w1_bytes": list(self._bvt_rate_w1_bytes),
+            "rate_w2_bytes": list(self._bvt_rate_w2_bytes),
+            "rate_atom_bytes": list(self._bvt_rate_atom_bytes),
+            "tile_layout": self._bvt_tile_layout,
+            "sign_xor_mode": self._bvt_sign_xor_mode,
+        }
+        C, first_atom, total_model_bytes = self._publish_canonical_varrate_atoms_and_dir(
+            label="BVT",
+            atom_format="canonical_bvt_atom_v1",
+            dir_format="canonical_bvt_v1",
+            atom_inter=self._bvt_atom_inter,
+            manifest_sha256=self._bvt_manifest_sha256,
+            atom_reuse=self._bvt_atom_reuse,
+            atom_writers=self._bvt_atom_writers,
+            atom_manifests=self._bvt_atom_manifests,
+            atom_manifest_path_fn=self._canonical_bvt_atom_manifest_path,
+            atom_seg_path_fn=self._canonical_bvt_atom_seg_path,
+            layer_dir_entries=self._bvt_layer_dir_entries,
+            rate_bytes=self._bvt_rate_bytes,
+            atom_extra_fields=rate_meta,
+            dir_extra_fields={
+                "atom_intermediate_size": self._bvt_atom_inter,
+                **rate_meta,
+                "rate_bytes": list(self._bvt_rate_bytes),
+            },
         )
         self.bvt_layout = BvtSlabLayout(
             rate_classes=self._bvt_rate_classes,
@@ -5572,66 +5567,11 @@ class TieredExpertExtentPacker:
             total_model_bytes=total_model_bytes,
             atoms_per_expert=C,
             first_atom=first_atom,
-            lcm_shards=M,
-            atom_intermediate_size=atom_inter,
+            lcm_shards=self.lcm_shards,
+            atom_intermediate_size=self._bvt_atom_inter,
             tile_layout=self._bvt_tile_layout,
             sign_xor_mode=self._bvt_sign_xor_mode,
         )
-
-        seg_paths: list[Path] = []
-        seg_names: list[str] = []
-        for c in my_atoms:
-            for k in range(num_atom_segs):
-                seg_paths.append(self._canonical_bvt_atom_seg_path(c, k))
-                seg_names.append(f"shard-{c:02d}/extents-experts-seg-{k:03d}")
-        self._seg_paths = seg_paths
-        self._seg_names = seg_names
-
-        if not self._reuse_existing:
-            extents_per_expert = C if C > 1 else 1
-            dir_buf = bytearray(L * E * extents_per_expert * 24)
-            pos = 0
-            for layer_entries in self._bvt_layer_dir_entries:
-                if len(layer_entries) != E:
-                    raise RuntimeError(
-                        f"canonical BVT layer directory has {len(layer_entries)} entries, expected {E}"
-                    )
-                for ak, a_off, a_len in layer_entries:
-                    if C == 1:
-                        struct.pack_into("<IIQQ", dir_buf, pos, ak, 0, a_off, a_len)
-                        pos += 24
-                    else:
-                        for j in range(C):
-                            struct.pack_into("<IIQQ", dir_buf, pos, j * num_atom_segs + ak, 0, a_off, a_len)
-                            pos += 24
-            _write_bytes_atomic(self._dir_path, bytes(dir_buf))
-            _write_json_atomic(
-                self._manifest_path,
-                {
-                    "format": "canonical_bvt_v1",
-                    "num_layers": L,
-                    "num_experts": E,
-                    "hidden_size": self.config.hidden_size,
-                    "intermediate_size": self.config.intermediate_size,
-                    "atom_intermediate_size": atom_inter,
-                    "rank": self.config.rank,
-                    "world_size": self.config.world_size,
-                    "lcm_shards": M,
-                    "atoms_per_expert": C,
-                    "rate_classes": [list(p) for p in self._bvt_rate_classes],
-                    "rate_w1_bytes": list(self._bvt_rate_w1_bytes),
-                    "rate_w2_bytes": list(self._bvt_rate_w2_bytes),
-                    "rate_atom_bytes": list(self._bvt_rate_atom_bytes),
-                    "rate_bytes": list(self._bvt_rate_bytes),
-                    "max_slab_bytes": self.bvt_layout.max_slab_bytes,
-                    "total_model_bytes": total_model_bytes,
-                    "tile_layout": self._bvt_tile_layout,
-                    "sign_xor_mode": self._bvt_sign_xor_mode,
-                    "sidecar_manifest_sha256": self._bvt_manifest_sha256,
-                    "segment_names": seg_names,
-                },
-            )
-
         self._finalized = True
         return self._dir_path, tuple(self._seg_paths), self.bvt_layout
 

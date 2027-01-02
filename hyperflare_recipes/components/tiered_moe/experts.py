@@ -1490,7 +1490,7 @@ class PreparedTieredRoutedExperts:
                     0,
                 )
                 _sync_eager_cuda_stream(source)
-                # 4. Run BVT Routed Experts directly over device_pool (single-launch megakernel).
+                # 4. Run BVT Routed Experts directly over device_pool (single-launch dual-atom kernel).
                 out = self.staged() if not self._is_functional else self.staged(source, local_ids, local_weights)
             else:
                 assert self.staged is not None

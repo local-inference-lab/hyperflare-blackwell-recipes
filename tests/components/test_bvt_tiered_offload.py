@@ -18,16 +18,15 @@ from torch._subclasses.fake_tensor import FakeTensorMode
 from hyperflare_recipes.components.bvt_moe import (
     BvtCheckpointSource,
     detect_bvt_checkpoint,
+    get_bvt_external_runtime_classes,
     scan_bvt_rate_classes,
 )
 from hyperflare_recipes.components.moe import _is_bvt_external_experts
 from hyperflare_recipes.components.tiered_moe.ops import (
     _op_bind_bvt_hits,
-    _op_bvt_external_moe_run,
     _op_bvt_tiled_plan,
     _op_bvt_tiled_wave_prepare,
     _op_wait_and_bind_bvt,
-    register_bvt_runtime,
 )
 from hyperflare_recipes.components.tiered_moe.packer import (
     ALIGN_4K,
@@ -527,18 +526,17 @@ def test_canonical_bvt_lcm2_zero_duplication_across_all_three_deployments(tmp_pa
     assert sorted(str(p.relative_to(extents_dir)) for p in canon_dir.rglob("atom_*_seg_*.bin")) == seg_files_after_tp1
 
 
-def test_flashinfer_pr_fi3_bvt_cpu_contract() -> None:
-    """Verify exact CPU import & API alignment with FlashInfer PR-FI-3 external-pool BVT."""
-    bvt_mod = pytest.importorskip("b12x.moe._shared.p8.bvt.runtime")
+def test_flashinfer_bvt_external_pool_cpu_contract() -> None:
+    """Verify exact CPU import & API alignment with local-inference-lab/flashinfer#1009."""
+    try:
+        (
+            BvtNativeTPMoE,
+            BvtMultiAtomTPMoE,
+            prepare_bvt_external_experts,
+        ) = get_bvt_external_runtime_classes()
+    except ImportError:
+        pytest.skip("requires local-inference-lab/flashinfer#1009 BVT external-pool runtime")
     p8_mod = pytest.importorskip("b12x.moe.fused_moe.trellismx_p8")
-
-    if not hasattr(bvt_mod, "BvtMultiAtomTPMoE") or not hasattr(
-        p8_mod, "prepare_bvt_external_experts"
-    ):
-        pytest.skip("requires FlashInfer #1009 BVT external-pool runtime")
-    BvtNativeTPMoE = bvt_mod.BvtNativeTPMoE
-    BvtMultiAtomTPMoE = bvt_mod.BvtMultiAtomTPMoE
-    prepare_bvt_external_experts = p8_mod.prepare_bvt_external_experts
     bvt_attachment = p8_mod.bvt_attachment
 
     E, H, atom_inter, top_k = 8, 512, 128, 2
@@ -582,7 +580,7 @@ def test_flashinfer_pr_fi3_bvt_cpu_contract() -> None:
 
     # Single-atom C=1 prepared bundle (TP=2 pool)
     prep_c1 = prepare_bvt_external_experts(
-        atoms[0], top_k=top_k, routed_scaling_factor=1.0, global_intermediate_size=2 * atom_inter
+        atoms[0], top_k=top_k, global_intermediate_size=2 * atom_inter
     )
     assert bvt_attachment(prep_c1) is not None
     assert _bvt_runtime(prep_c1) is atoms[0]
@@ -603,7 +601,7 @@ def test_flashinfer_pr_fi3_bvt_cpu_contract() -> None:
     multi.bind_external_stream_pool(pool)
 
     prep_c2 = prepare_bvt_external_experts(
-        multi, top_k=top_k, routed_scaling_factor=1.0, global_intermediate_size=2 * atom_inter
+        multi, top_k=top_k, global_intermediate_size=2 * atom_inter
     )
     assert bvt_attachment(prep_c2) is not None
     assert _bvt_runtime(prep_c2) is multi
@@ -613,10 +611,9 @@ def test_flashinfer_pr_fi3_bvt_cpu_contract() -> None:
 
 
 def test_bvt_custom_ops_fake_tensor_mode() -> None:
-    """Verify register_fake / FakeTensorMode tracing for all 5 BVT tiered MoE custom ops."""
+    """Verify register_fake / FakeTensorMode tracing for all 4 BVT tiered MoE custom ops."""
     E, M, K, R = 16, 4, 6, 7
     S_active = 32
-    handle = register_bvt_runtime(SimpleNamespace(name="dummy"))
 
     with FakeTensorMode():
         dir_meta = torch.zeros((64,), dtype=torch.int32)
@@ -636,8 +633,6 @@ def test_bvt_custom_ops_fake_tensor_mode() -> None:
         local_ids = torch.zeros((M, K), dtype=torch.int32)
         local_weights = torch.ones((M, K), dtype=torch.float32)
         out = torch.zeros((M, 256), dtype=torch.bfloat16)
-        x = torch.zeros((M, 256), dtype=torch.bfloat16)
-        scratch = torch.zeros((1024,), dtype=torch.uint8)
         cold_experts = torch.zeros((E,), dtype=torch.int32)
         cold_count = torch.zeros((1,), dtype=torch.int32)
         wave_slots = torch.zeros((32,), dtype=torch.int32)
@@ -679,9 +674,6 @@ def test_bvt_custom_ops_fake_tensor_mode() -> None:
                 w1_off_0, w2_off_0, 0, E, 0, 16, "/tmp/fake",
                 w1_1, w2_1, wave_n_cmds, 2 if w1_1 is not None else 1,
             )
-        _op_bvt_external_moe_run(
-            x, local_weights, local_ids, out, scratch, [w1_off_0], handle, False, True,
-        )
 
 
 def test_deepseek41_bvt_offload_and_unified_lcm2_policy(tmp_path: Path) -> None:

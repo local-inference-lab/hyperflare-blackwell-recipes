@@ -789,7 +789,7 @@ class TieredMoeRuntime:
                 ) = get_bvt_external_runtime_classes()
             except ImportError as exc:
                 raise RuntimeError(
-                    "BVT tiered MoE offload requires FlashInfer PR-FI-3 with "
+                    "BVT tiered MoE offload requires local-inference-lab/flashinfer#1009 with "
                     "BvtNativeTPMoE(external_stream_pool=True), "
                     "BvtMultiAtomTPMoE, and prepare_bvt_external_experts."
                 ) from exc
@@ -880,7 +880,6 @@ class TieredMoeRuntime:
                 lay.bind_bvt_runtime(bvt_rt, meta_str)
                 prep_kw: dict[str, Any] = {
                     "top_k": int(lay.top_k),
-                    "routed_scaling_factor": float(lay.routed_scaling_factor),
                 }
                 if "global_intermediate_size" in prep_sig.parameters:
                     prep_kw["global_intermediate_size"] = int(lay.global_intermediate_size)
