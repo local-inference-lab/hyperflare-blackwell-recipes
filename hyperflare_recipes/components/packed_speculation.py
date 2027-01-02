@@ -253,8 +253,28 @@ def _mask_and_publish_confidence_kernel(
         tl.store(ValidOut + row, ok, mask=in_b)
 
 
+def survival_prefix_limits(confidence, prefix_limits, minimum):
+    """Lower each prefix ceiling to the drafts whose cumulative survival is at least ``minimum``.
+
+    The pending token is always kept. Confidence at a position depends only on
+    earlier tokens, so admitting that position never depends on its own draft.
+    Ceilings outside ``[1, D + 1]`` pass through for cohort validation to reject.
+    """
+    depth = confidence.shape[1]
+    survival = torch.ones_like(confidence[:, 0], dtype=torch.float64)
+    lengths = torch.ones_like(prefix_limits)
+    for position in range(depth):
+        survival = survival * confidence[:, position].double()
+        lengths = lengths + (survival >= minimum).to(lengths.dtype)
+    return torch.where(prefix_limits > depth + 1, prefix_limits, torch.minimum(prefix_limits, lengths))
+
+
 class PreparedPackedSpeculativeRound:
-    """Compose proposal and target tensors within one captured round."""
+    """Compose proposal and target tensors within one captured round.
+
+    A positive ``minimum_survival`` stops each request's prefix before the first
+    draft whose cumulative confidence is below it, leaving target rows unused.
+    """
 
     def __init__(
         self,
@@ -267,8 +287,12 @@ class PreparedPackedSpeculativeRound:
         on_tokens_ready: Callable[[torch.Tensor, torch.Tensor], None] | None = None,
         fuse_decode_prologue: bool | None = None,
         early_engram_publish: bool | None = None,
+        minimum_survival: float = 0.0,
     ):
         s, t = source, target
+        if not 0.0 <= minimum_survival <= 1.0:
+            raise ValueError("minimum draft survival must be between 0 and 1")
+        self.minimum_survival = float(minimum_survival)
         if (
             s.batch != t.batch
             or s.owner.inputs is not t.owner.inputs
@@ -449,6 +473,12 @@ class PreparedPackedSpeculativeRound:
                 name=name + ".confidence",
             ).functional(session=o.session)
 
+    def admission_limits(self, confidence):
+        """Return the prefix ceilings the allocator may fill in this round."""
+        limits = self.prefix_limits[:confidence.shape[0]]
+        minimum = getattr(self, "minimum_survival", 0.0)
+        return survival_prefix_limits(confidence, limits, minimum) if minimum > 0 else limits
+
     def _maybe_publish_early_engram(self, proposal, admitted, row_slots, q_lengths):
         if not getattr(self, "early_engram_publish", False):
             return None
@@ -621,7 +651,7 @@ class PreparedPackedSpeculativeRound:
             )
             confidence = masked_conf
             admitted = self.allocator(
-                confidence, slots, submitted, source_valid, self.prefix_limits[:batch], o.inputs.query_lengths[:batch]
+                confidence, slots, submitted, source_valid, self.admission_limits(confidence), o.inputs.query_lengths[:batch]
             )
             prepublished_raw_history = self._maybe_publish_early_engram(proposal, admitted, row_slots, q_lengths)
         elif self.broadcast is None:
@@ -655,7 +685,7 @@ class PreparedPackedSpeculativeRound:
                 )
                 confidence = _publish_confidence_eager(confidence)
             admitted = self.allocator(
-                confidence, slots, submitted, source_valid, self.prefix_limits[:batch], o.inputs.query_lengths[:batch]
+                confidence, slots, submitted, source_valid, self.admission_limits(confidence), o.inputs.query_lengths[:batch]
             )
             if can_defer:
                 admitted_lengths = torch.where(admitted & proposal.active, o.inputs.query_lengths[:batch], 0)
@@ -698,7 +728,7 @@ class PreparedPackedSpeculativeRound:
             else:
                 confidence = _publish_confidence_eager(confidence)
             admitted = self.allocator(
-                confidence, slots, submitted, source_valid, self.prefix_limits[:batch], o.inputs.query_lengths[:batch]
+                confidence, slots, submitted, source_valid, self.admission_limits(confidence), o.inputs.query_lengths[:batch]
             )
             if can_defer:
                 admitted_lengths = torch.where(admitted & proposal.active, o.inputs.query_lengths[:batch], 0)

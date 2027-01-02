@@ -8,7 +8,8 @@ from types import SimpleNamespace
 import pytest
 import torch
 
-from hyperflare_recipes.components.packed_speculation import PreparedPackedSpeculativeRound
+from hyperflare_recipes.components.packed_speculation import PreparedPackedSpeculativeRound, survival_prefix_limits
+from tests.components.causal_prefix_oracle import allocate
 
 
 def operands(*, distribution_confidence=False, confidence_head=None, device="cpu"):
@@ -36,6 +37,87 @@ def test_prefix_limits_cannot_alias_mutable_query_lengths(independent_descriptor
     source.owner.inputs.query_lengths = queries
     with pytest.raises(ValueError, match="must not overlap"):
         PreparedPackedSpeculativeRound(source, target, limits, torch.zeros((2, 4, 2)), name="round")
+
+
+def _survival_length(confidence, limit, minimum):
+    """Scalar reference: keep the pending token, then drafts until cumulative confidence drops below the minimum."""
+    length, survival = 1, 1.
+    for value in confidence:
+        survival *= value
+        if not survival >= minimum or length >= limit:
+            break
+        length += 1
+    return length
+
+
+def test_minimum_survival_keeps_the_pending_token_and_includes_the_boundary():
+    confidence = torch.tensor([[.5, 1., .5, 1.], [.25, 1., 1., 1.], [1., 1., 1., 1.], [0., 0., 0., 0.]])
+    limits = torch.tensor([5, 5, 3, 5], dtype=torch.int32)
+    bounded = survival_prefix_limits(confidence, limits, .5)
+    assert bounded.tolist() == [3, 1, 3, 1]
+    assert bounded.dtype == torch.int32 and bounded.is_contiguous()
+    assert limits.tolist() == [5, 5, 3, 5]
+
+
+@pytest.mark.parametrize("token_capacity", [2, 4, 6])
+def test_minimum_survival_allocates_the_reference_prefix_within_the_row_capacity(token_capacity):
+    generator = torch.Generator().manual_seed(41)
+    confidence = torch.rand((500, 5), generator=generator).sqrt()
+    limits = torch.randint(1, 7, (500,), generator=generator, dtype=torch.int32)
+    shortened = 0
+    for minimum in (.2, .45, .9):
+        bounded = survival_prefix_limits(confidence, limits, minimum)
+        assert torch.all(bounded <= limits)
+        for row, limit, new in zip(confidence.tolist(), limits.tolist(), bounded.tolist()):
+            lengths, valid = allocate([row], [0], [True], [True], [new], token_capacity, 1)
+            assert valid == [True]
+            assert lengths == [min(_survival_length(row, limit, minimum), token_capacity)]
+            shortened += lengths[0] < min(limit, token_capacity)
+    assert shortened > 0
+
+
+def test_minimum_survival_ignores_later_confidence():
+    """The decision to verify a draft must not depend on confidence computed from that draft or a later one."""
+    confidence = torch.tensor([[.9, .4, .9, .9]])
+    limits = torch.tensor([5], dtype=torch.int32)
+    for tail in (0., .5, 1.):
+        changed = confidence.clone()
+        changed[:, 2:] = tail
+        assert survival_prefix_limits(changed, limits, .5).tolist() == [2]
+
+
+@pytest.mark.parametrize("bad", [float("nan"), float("inf"), -.1, 1.1])
+@pytest.mark.parametrize("position", [0, 1, 3])
+def test_minimum_survival_leaves_invalid_cohorts_for_the_allocator_to_reject(bad, position):
+    confidence = torch.tensor([[1., .1, 1., 1.]])
+    confidence[0, position] = bad
+    limit = survival_prefix_limits(confidence, torch.tensor([5], dtype=torch.int32), .5).tolist()
+    assert allocate(confidence.tolist(), [0], [True], [True], limit, 5, 1) == ([0], [False])
+    for invalid in (-3, 0, 6):
+        limit = survival_prefix_limits(torch.ones(1, 4), torch.tensor([invalid], dtype=torch.int32), .5).tolist()
+        assert limit == [invalid]
+
+
+def test_round_without_a_minimum_hands_the_host_limits_to_the_allocator():
+    round_op = object.__new__(PreparedPackedSpeculativeRound)
+    round_op.prefix_limits = torch.tensor([5, 4, 3, 2], dtype=torch.int32)
+    confidence = torch.full((2, 4), .5)
+    for minimum in (None, 0.):
+        if minimum is not None:
+            round_op.minimum_survival = minimum
+        limits = round_op.admission_limits(confidence)
+        assert limits.data_ptr() == round_op.prefix_limits.data_ptr() and limits.tolist() == [5, 4]
+    round_op.minimum_survival = .25
+    assert round_op.admission_limits(confidence).tolist() == [3, 3]
+    assert round_op.prefix_limits.tolist() == [5, 4, 3, 2]
+
+
+@pytest.mark.parametrize("minimum", [-.1, 1.5, float("nan")])
+def test_round_rejects_a_minimum_survival_outside_the_unit_interval(minimum):
+    source, target = operands()
+    with pytest.raises(ValueError, match="minimum draft survival"):
+        PreparedPackedSpeculativeRound(source, target, torch.zeros(4, dtype=torch.int32), torch.zeros((2, 4, 2)),
+                                       name="round", minimum_survival=minimum)
 
 
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA required")

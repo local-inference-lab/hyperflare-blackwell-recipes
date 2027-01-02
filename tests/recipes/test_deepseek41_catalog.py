@@ -38,6 +38,7 @@ def register_catalog(monkeypatch):
         def __init__(self, source, target, prefix_limits, confidence_output, **options):
             self.source, self.target = source, target
             self.prefix_limits = prefix_limits
+            self.options = options
             assert source.prepared and target.prepared
             assert source.batch == target.batch
             assert confidence_output.shape[0] == 2
@@ -124,6 +125,50 @@ def test_default_catalog_contains_only_packed_rounds_and_width_one_continuations
             assert "draft_backbone" not in round.options
     assert hosts == [("proposal_confidence", (2, 32, 5), torch.float32)]
     assert storage is None
+
+
+@pytest.mark.parametrize("minimum", [.45, 1.])
+def test_single_request_minimum_survival_prepares_one_row_capacity_for_one_request(register_catalog, minimum):
+    default = PreparationConfig()
+    config = replace(default, parameters=replace(default.parameters, single_request_min_survival=minimum))
+    rounds = [forward for _, forward, signature in register_catalog(config)[0]
+              if "speculative_prefix_limits" in signature.inputs]
+    shapes = {(forward.source.batch, forward.target.options["target_token_capacity"]) for forward in rounds}
+    assert shapes == set(config.packed_speculative_shapes) and len(rounds) == len(shapes)
+    assert {shape for shape in shapes if shape[0] == 1} == {(1, 6)}
+    assert {shape for shape in shapes if shape[0] > 1} == {
+        shape for shape in default.packed_speculative_shapes if shape[0] > 1}
+    assert {(forward.source.batch == 1, forward.options["minimum_survival"]) for forward in rounds} == {
+        (True, minimum), (False, 0.)}
+    assert all(forward.source.width == 6 for forward in rounds if forward.source.batch == 1)
+
+
+def test_single_request_minimum_survival_is_off_by_default_and_recorded_only_when_set():
+    from ignition.parameters import ParameterContext
+    from hyperflare_recipes.recipes.deepseek41.recipe import RECIPE
+
+    def entries(parameters):
+        context = ParameterContext(recipe=RECIPE, root=parameters, defaults=RECIPE.parameters, world_size=4)
+        return {key: value for key, _, value in parameters.manifest_parameters(context)}
+
+    key = "speculation.single_request_min_survival"
+    assert RECIPE.parameters.single_request_min_survival is None
+    assert key not in entries(RECIPE.parameters)
+    enabled = entries(replace(RECIPE.parameters, single_request_min_survival=.45))
+    assert enabled.pop(key) == .45
+    assert enabled == entries(RECIPE.parameters)
+
+
+@pytest.mark.parametrize("minimum", [0., -.1, 1.01, float("nan")])
+def test_single_request_minimum_survival_rejects_values_outside_the_unit_interval(minimum):
+    with pytest.raises(ValueError, match="minimum draft survival"):
+        replace(PreparationConfig().parameters, single_request_min_survival=minimum)
+
+
+def test_single_request_minimum_survival_requires_learned_drafts():
+    parameters = PreparationConfig().parameters
+    with pytest.raises(ValueError, match="positive learned draft depth"):
+        replace(parameters, speculation=None, single_request_min_survival=.45)
 
 
 def test_small_physical_budget_keeps_every_width_one_batch(register_catalog):

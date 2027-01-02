@@ -1935,3 +1935,9 @@ def test_sm103_prefill_8192_ladder_and_small_rows(options, tmp_path):
         *(r for r in cfg.prefill_capacities if r <= LOW_LATENCY_FP8_MAX_ROWS),
     })
     assert 128 in target_small_rows
+
+
+def test_reference_rounds_reject_single_request_minimum_survival(options):
+    parameters = replace(PreparationConfig().parameters, single_request_min_survival=.45)
+    with pytest.raises(ValueError, match="not implemented for SM103"):
+        PreparationConfig(devices=(0,), sm103=options, parameters=parameters)

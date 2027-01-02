@@ -246,13 +246,29 @@ def _handoff(f, admitted):
     t.active.copy_(s.active)
 
 
-@pytest.mark.parametrize("depth,compiled,token_capacity", [
-    (1, False, 12), (3, False, 12), (5, False, 12), (3, True, 12),
-    (3, False, 5), (3, True, 7), (5, False, 13), (5, True, 13),
+def _survival_limits(confidence, limits, minimum):
+    """Scalar reference for the prefix ceilings of a round with a minimum draft survival."""
+    bounded = []
+    for values, limit in zip(confidence, limits, strict=True):
+        length, survival = 1, 1.
+        for value in values:
+            survival *= value
+            if not survival >= minimum:
+                break
+            length += 1
+        bounded.append(min(limit, length))
+    return bounded
+
+
+@pytest.mark.parametrize("depth,compiled,token_capacity,minimum", [
+    (1, False, 12, 0.), (3, False, 12, 0.), (5, False, 12, 0.), (3, True, 12, 0.),
+    (3, False, 5, 0.), (3, True, 7, 0.), (5, False, 13, 0.), (5, True, 13, 0.),
+    (5, False, 24, .5), (5, True, 24, .5), (5, True, 7, .5), (3, True, 12, .8),
 ])
 @torch.no_grad()
-def test_captured_packed_round_matches_prefix_oracle_state_rng_and_poison(depth, compiled, token_capacity):
+def test_captured_packed_round_matches_prefix_oracle_state_rng_and_poison(depth, compiled, token_capacity, minimum):
     f = _fixture(depth, token_capacity=token_capacity)
+    f.operation.minimum_survival = minimum
     state, inputs, owner = f.state, f.inputs, f.owner
     originals = {name: value.clone() for name, value in vars(state).items() if isinstance(value, torch.Tensor)}
     rng_originals = {name: value.clone() for name, value in vars(f.rng).items()}
@@ -330,7 +346,9 @@ def test_captured_packed_round_matches_prefix_oracle_state_rng_and_poison(depth,
                 f.source.propose(True, probabilities=f.source.probabilities)
                 f.confidence()
                 lengths, admitted = allocate(f.confidence.output.tolist(), inputs.row_slot_ids.tolist(),
-                    submitted, f.source.active.tolist(), f.prefix_limits.tolist(), token_capacity, 4)
+                    submitted, f.source.active.tolist(),
+                    _survival_limits(f.confidence.output.tolist(), f.prefix_limits.tolist(), minimum),
+                    token_capacity, 4)
                 inputs.query_lengths.copy_(torch.tensor(lengths, dtype=torch.int32, device="cuda"))
                 _handoff(f, torch.tensor(admitted, dtype=torch.bool, device="cuda"))
                 f.target.verify(torch.tensor(admitted, dtype=torch.bool, device="cuda"))

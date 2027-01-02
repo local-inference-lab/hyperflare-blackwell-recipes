@@ -2816,7 +2816,7 @@ class _PackedTargetStemStage:
         cap = p.confidence_output.shape[1]
         block_cap = triton.next_power_of_2(cap)
 
-        admitted = p.allocator(confidence, slots, submitted, source_valid, prefix_lim, q_lengths)
+        admitted = p.allocator(confidence, slots, submitted, source_valid, p.admission_limits(confidence), q_lengths)
         prepublished_raw_history = None
         if not p.fused_gather and p.validation is not None:
             stub_proposal = DraftProposalState(

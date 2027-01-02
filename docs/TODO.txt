@@ -495,6 +495,11 @@
     proposal sampling. Close when matched TP4 PCIe and RoCE export and
     serving runs pass parity and performance validation.
 
+[ ] Qualify DeepSeek V4.1 --mtp-single-request-min-survival on SM120. Close when
+    an exported core passes the packed-round GPU tests and a one-request
+    `flare run` comparison reports tokens per round and time per round with and
+    without the option.
+
 [ ] Qualify DeepSeek V4.1 --vocabulary-parallel-sampling above one concurrent
     request at TP4. Close when complete-model serving passes at the recipe's
     default concurrency.
