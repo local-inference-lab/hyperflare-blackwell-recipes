@@ -17,6 +17,13 @@
     SM120/SM103 parity and Layer-3 Kimi K3.1 DFlash-2 exported-core serving
     pass.
 
+[ ] Qualify BF16 `qwen3-embedding-8b` on SM103 and SM121 with checkpoint
+    export, native HTTP parity and memory measurements. TP greater than one
+    needs a sharded encoder and separate qualification. Extend
+    `qualify/gpu_replay.py` to cover stateless ENCODE batches. If another
+    `Qwen3ForCausalLM` recipe lands, verify local checkpoint selection by
+    encoder geometry for each size.
+
 [ ] Qualify `voxtral` (`voxtral-mini-3b-2507` and `voxtral-small-24b-2507`) on
     multi-GPU TP2/TP4 topologies, `--kv-cache-dtype bf16` exported-core serving,
     `--native-dense-activations` exported-core serving, and SM121/SM103 GPUs
