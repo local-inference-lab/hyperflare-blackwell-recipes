@@ -1488,6 +1488,7 @@ def test_slice_bvt_n32k64_shard_split_factor_1_validates_w2_row_scales_and_conti
             num_experts=E,
             hidden_size=hidden,
             src_intermediate=inter,
+            gated=True,
         )
 
     non_contig = dict(shard)
@@ -1500,6 +1501,7 @@ def test_slice_bvt_n32k64_shard_split_factor_1_validates_w2_row_scales_and_conti
         num_experts=E,
         hidden_size=hidden,
         src_intermediate=inter,
+        gated=True,
     )
     assert out["w2_row_scales"].is_contiguous()
     assert torch.equal(out["w2_row_scales"], shard["w2_row_scales"])
