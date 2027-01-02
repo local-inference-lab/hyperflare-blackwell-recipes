@@ -17,8 +17,9 @@ import torch
 
 from b12x.moe import fused_moe
 from hyperflare_recipes.components.bvt_moe import (
+    _BVT_W2_LUT_PERSIST_ATTRS,
     _build_runtime_extra_kwargs,
-    _resolve_matrix_sign_xor_modes,
+    _resolve_effective_sign_xor_modes,
 )
 from hyperflare_recipes.components.tiered_moe.ops import (
     _op_embed_prefetch,
@@ -780,144 +781,7 @@ class TieredMoeRuntime:
                 with torch.cuda.device(self.device):
                     torch.cuda.empty_cache()
         elif self.is_bvt:
-            assert isinstance(self.layout, BvtSlabLayout)
-            try:
-                from hyperflare_recipes.components.bvt_moe import (
-                    get_bvt_external_runtime_classes,
-                )
-
-                (
-                    BvtNativeTPMoE,
-                    BvtMultiAtomTPMoE,
-                    prepare_bvt_external_experts,
-                ) = get_bvt_external_runtime_classes()
-            except ImportError as exc:
-                raise RuntimeError(
-                    "BVT tiered MoE offload requires local-inference-lab/flashinfer#1009 with "
-                    "BvtNativeTPMoE(external_stream_pool=True), "
-                    "BvtMultiAtomTPMoE, and prepare_bvt_external_experts."
-                ) from exc
-
-            prep_sig = inspect.signature(prepare_bvt_external_experts)
-            pool_flat = self.device_pool.view(torch.uint8).reshape(-1)
-            attached_bvt_layers: list[fused_moe.PreparedExperts] = []
-            for lay in self.layer_scales:
-                assert isinstance(lay, OffloadedBvtLayer)
-                bmeta = lay.bvt_meta
-                base_mode, w1_mode, w2_mode = _resolve_matrix_sign_xor_modes(dict(bmeta))
-                sign_xor_mode = (
-                    base_mode
-                    or w1_mode
-                    or w2_mode
-                    or str(self.layout.sign_xor_mode or "hash_msb_d2").strip().lower()
-                )
-                eff_w1_mode = w1_mode or sign_xor_mode
-                eff_w2_mode = w2_mode or sign_xor_mode
-                meta_str: dict[str, str] = {
-                    "codec_contract": str(bmeta.get("codec_contract", "bvt_pair_e4m3_v1")),
-                    "gated": "1" if bmeta.get("gated", True) else "0",
-                    "activation": str(bmeta.get("activation", "silu")),
-                    "num_experts": str(int(lay.num_experts)),
-                    "apply_h128_in": "1" if bmeta.get("apply_h128_in", True) else "0",
-                    "apply_h128_mid": "1" if bmeta.get("apply_h128_mid", True) else "0",
-                    "w2_output_h512_fused": "1" if bmeta.get("w2_output_h512_fused", False) else "0",
-                    "tp_size": str(int(self.layout.lcm_shards)),
-                    "layer": str(int(lay.layer)),
-                    "tile_layout": str(bmeta.get("tile_layout", self.layout.tile_layout)),
-                    "sign_xor_mode": sign_xor_mode,
-                }
-                if eff_w1_mode != sign_xor_mode or "w1_sign_xor_mode" in bmeta:
-                    meta_str["w1_sign_xor_mode"] = eff_w1_mode
-                if eff_w2_mode != sign_xor_mode or "w2_sign_xor_mode" in bmeta:
-                    meta_str["w2_sign_xor_mode"] = eff_w2_mode
-                if isinstance(bmeta.get("lut"), Mapping):
-                    meta_str["lut"] = json.dumps(dict(bmeta["lut"]), sort_keys=True)
-                if isinstance(bmeta.get("w2_lut"), Mapping):
-                    meta_str["w2_lut"] = json.dumps(dict(bmeta["w2_lut"]), sort_keys=True)
-                for rate_key in ("rate_ids", "rate_k_step", "rate_s_bits"):
-                    if bmeta.get(rate_key) is not None:
-                        val = bmeta[rate_key]
-                        meta_str[rate_key] = val if isinstance(val, str) else json.dumps(val)
-
-                active_w1_rates = {int(r1) for r1, _ in lay.rate_classes}
-                active_w2_rates = {int(r2) for _, r2 in lay.rate_classes}
-                extra_kwargs = _build_runtime_extra_kwargs(
-                    BvtNativeTPMoE,
-                    raw_meta=dict(bmeta),
-                    eff_w1_mode=eff_w1_mode,
-                    eff_w2_mode=eff_w2_mode,
-                    w2_lut_u16=lay.w2_lut_u16,
-                    active_w1_rates=active_w1_rates,
-                    active_w2_rates=active_w2_rates,
-                )
-
-                atom_rts: list[Any] = []
-                for a_idx in range(lay.atoms_per_expert):
-                    atom_rank = int(self.layout.first_atom) + a_idx
-                    atom_meta = dict(meta_str, rank=str(atom_rank))
-                    w1_off = persistent_zeros((lay.num_experts,), dtype=torch.int64, device=self.device)
-                    w2_off = persistent_zeros((lay.num_experts,), dtype=torch.int64, device=self.device)
-                    record_numeric_tensor(w1_off)
-                    record_numeric_tensor(w2_off)
-                    atom_tensors = {
-                        "w1_codes": pool_flat,
-                        "w1_expert_offsets": w1_off,
-                        "w1_expert_rates": lay.w1_expert_rates,
-                        "w1_row_scales": lay.w1_row_scales_atoms[a_idx],
-                        "w2_codes": pool_flat,
-                        "w2_expert_offsets": w2_off,
-                        "w2_expert_rates": lay.w2_expert_rates,
-                        "w2_row_scales": lay.w2_row_scales_atoms[a_idx],
-                        "pair8k_lut_u16": lay.lut_u16,
-                    }
-                    rt_atom = BvtNativeTPMoE(
-                        atom_tensors,
-                        atom_meta,
-                        layer=int(lay.layer),
-                        tp_rank=atom_rank,
-                        world_size=int(self.layout.lcm_shards),
-                        device=self.device,
-                        topk=int(lay.top_k),
-                        hidden=int(lay.hidden_size),
-                        intermediate=int(self.layout.atom_intermediate_size),
-                        gated=bool(bmeta.get("gated", True)),
-                        activation=str(bmeta.get("activation", "silu")),
-                        swiglu_limit=float(lay.swiglu_limit),
-                        external_stream_pool=True,
-                        **extra_kwargs,
-                    )
-                    rt_atom.sidecar_manifest_sha256 = str(bmeta.get("sidecar_manifest_sha256", ""))
-                    for attr in ("pair8k_lut_u8", "w2_lut_u8", "gate_up_suh", "down_svh"):
-                        old_t = getattr(rt_atom, attr, None)
-                        if isinstance(old_t, torch.Tensor) and old_t.is_cuda:
-                            pt = persistent_copy(old_t)
-                            record_numeric_tensor(pt)
-                            setattr(rt_atom, attr, pt)
-                    rt_atom.bind_external_stream_pool(self.device_pool)
-                    atom_rts.append(rt_atom)
-
-                if lay.atoms_per_expert == 1:
-                    bvt_rt = atom_rts[0]
-                elif lay.atoms_per_expert == 2:
-                    bvt_rt = BvtMultiAtomTPMoE(
-                        atoms=atom_rts,
-                        tp_rank=int(self.config.rank),
-                        world_size=int(self.config.world_size),
-                    )
-                    bvt_rt.bind_external_stream_pool(self.device_pool)
-                else:
-                    raise ValueError(
-                        f"BVT external-pool offload supports atoms_per_expert in (1, 2), got {lay.atoms_per_expert}"
-                    )
-                lay.bind_bvt_runtime(bvt_rt, meta_str)
-                prep_kw: dict[str, Any] = {
-                    "top_k": int(lay.top_k),
-                }
-                if "global_intermediate_size" in prep_sig.parameters:
-                    prep_kw["global_intermediate_size"] = int(lay.global_intermediate_size)
-                attached = prepare_bvt_external_experts(bvt_rt, **prep_kw)
-                attached_bvt_layers.append(attached)
-            self.bvt_layer_experts = tuple(attached_bvt_layers)
+            self.bvt_layer_experts = self._attach_bvt_layers()
         elif not self.direct_pool_nvfp4 and not self.direct_pool_w4a8_decode:
             self.ensure_staging()
 
@@ -1058,6 +922,143 @@ class TieredMoeRuntime:
             self.stream_handle, self._prefetch_stream_raw = 0, None
         self._init_graph: Any = None
         self._closed = False
+
+    def _attach_bvt_layers(self) -> tuple[fused_moe.PreparedExperts, ...]:
+        """Instantiate external-pool BVT runtimes for all offloaded layers."""
+        assert isinstance(self.layout, BvtSlabLayout)
+        try:
+            from hyperflare_recipes.components.bvt_moe import (
+                get_bvt_external_runtime_classes,
+            )
+
+            (
+                BvtNativeTPMoE,
+                BvtMultiAtomTPMoE,
+                prepare_bvt_external_experts,
+            ) = get_bvt_external_runtime_classes()
+        except ImportError as exc:
+            raise RuntimeError(
+                "BVT tiered MoE offload requires local-inference-lab/flashinfer#1009 with "
+                "BvtNativeTPMoE(external_stream_pool=True), "
+                "BvtMultiAtomTPMoE, and prepare_bvt_external_experts."
+            ) from exc
+
+        prep_sig = inspect.signature(prepare_bvt_external_experts)
+        pool_flat = self.device_pool.view(torch.uint8).reshape(-1)
+        default_mode = str(self.layout.sign_xor_mode or "hash_msb_d2").strip().lower()
+        attached_bvt_layers: list[fused_moe.PreparedExperts] = []
+        for lay in self.layer_scales:
+            assert isinstance(lay, OffloadedBvtLayer)
+            bmeta = lay.bvt_meta
+            sign_xor_mode, eff_w1_mode, eff_w2_mode = _resolve_effective_sign_xor_modes(
+                bmeta, default_mode=default_mode
+            )
+            assert sign_xor_mode is not None and eff_w1_mode is not None and eff_w2_mode is not None
+            meta_str: dict[str, str] = {
+                "codec_contract": str(bmeta.get("codec_contract", "bvt_pair_e4m3_v1")),
+                "gated": "1" if bmeta.get("gated", True) else "0",
+                "activation": str(bmeta.get("activation", "silu")),
+                "num_experts": str(int(lay.num_experts)),
+                "apply_h128_in": "1" if bmeta.get("apply_h128_in", True) else "0",
+                "apply_h128_mid": "1" if bmeta.get("apply_h128_mid", True) else "0",
+                "w2_output_h512_fused": "1" if bmeta.get("w2_output_h512_fused", False) else "0",
+                "tp_size": str(int(self.layout.lcm_shards)),
+                "layer": str(int(lay.layer)),
+                "tile_layout": str(bmeta.get("tile_layout", self.layout.tile_layout)),
+                "sign_xor_mode": sign_xor_mode,
+            }
+            if eff_w1_mode != sign_xor_mode or "w1_sign_xor_mode" in bmeta:
+                meta_str["w1_sign_xor_mode"] = eff_w1_mode
+            if eff_w2_mode != sign_xor_mode or "w2_sign_xor_mode" in bmeta:
+                meta_str["w2_sign_xor_mode"] = eff_w2_mode
+            if isinstance(bmeta.get("lut"), Mapping):
+                meta_str["lut"] = json.dumps(dict(bmeta["lut"]), sort_keys=True)
+            if isinstance(bmeta.get("w2_lut"), Mapping):
+                meta_str["w2_lut"] = json.dumps(dict(bmeta["w2_lut"]), sort_keys=True)
+            for rate_key in ("rate_ids", "rate_k_step", "rate_s_bits"):
+                if bmeta.get(rate_key) is not None:
+                    val = bmeta[rate_key]
+                    meta_str[rate_key] = val if isinstance(val, str) else json.dumps(val)
+
+            active_w1_rates = {int(r1) for r1, _ in lay.rate_classes}
+            active_w2_rates = {int(r2) for _, r2 in lay.rate_classes}
+            extra_kwargs = _build_runtime_extra_kwargs(
+                BvtNativeTPMoE,
+                raw_meta=dict(bmeta),
+                eff_w1_mode=eff_w1_mode,
+                eff_w2_mode=eff_w2_mode,
+                w2_lut_u16=lay.w2_lut_u16,
+                active_w1_rates=active_w1_rates,
+                active_w2_rates=active_w2_rates,
+            )
+
+            atom_rts: list[Any] = []
+            for a_idx in range(lay.atoms_per_expert):
+                atom_rank = int(self.layout.first_atom) + a_idx
+                atom_meta = dict(meta_str, rank=str(atom_rank))
+                w1_off = persistent_zeros((lay.num_experts,), dtype=torch.int64, device=self.device)
+                w2_off = persistent_zeros((lay.num_experts,), dtype=torch.int64, device=self.device)
+                record_numeric_tensor(w1_off)
+                record_numeric_tensor(w2_off)
+                atom_tensors = {
+                    "w1_codes": pool_flat,
+                    "w1_expert_offsets": w1_off,
+                    "w1_expert_rates": lay.w1_expert_rates,
+                    "w1_row_scales": lay.w1_row_scales_atoms[a_idx],
+                    "w2_codes": pool_flat,
+                    "w2_expert_offsets": w2_off,
+                    "w2_expert_rates": lay.w2_expert_rates,
+                    "w2_row_scales": lay.w2_row_scales_atoms[a_idx],
+                    "pair8k_lut_u16": lay.lut_u16,
+                }
+                rt_atom = BvtNativeTPMoE(
+                    atom_tensors,
+                    atom_meta,
+                    layer=int(lay.layer),
+                    tp_rank=atom_rank,
+                    world_size=int(self.layout.lcm_shards),
+                    device=self.device,
+                    topk=int(lay.top_k),
+                    hidden=int(lay.hidden_size),
+                    intermediate=int(self.layout.atom_intermediate_size),
+                    gated=bool(bmeta.get("gated", True)),
+                    activation=str(bmeta.get("activation", "silu")),
+                    swiglu_limit=float(lay.swiglu_limit),
+                    external_stream_pool=True,
+                    **extra_kwargs,
+                )
+                rt_atom.sidecar_manifest_sha256 = str(bmeta.get("sidecar_manifest_sha256", ""))
+                for attr in ("pair8k_lut_u8", *_BVT_W2_LUT_PERSIST_ATTRS, "gate_up_suh", "down_svh"):
+                    old_t = getattr(rt_atom, attr, None)
+                    if isinstance(old_t, torch.Tensor) and old_t.is_cuda:
+                        pt = persistent_copy(old_t)
+                        record_numeric_tensor(pt)
+                        setattr(rt_atom, attr, pt)
+                rt_atom.bind_external_stream_pool(self.device_pool)
+                atom_rts.append(rt_atom)
+
+            if lay.atoms_per_expert == 1:
+                bvt_rt = atom_rts[0]
+            elif lay.atoms_per_expert == 2:
+                bvt_rt = BvtMultiAtomTPMoE(
+                    atoms=atom_rts,
+                    tp_rank=int(self.config.rank),
+                    world_size=int(self.config.world_size),
+                )
+                bvt_rt.bind_external_stream_pool(self.device_pool)
+            else:
+                raise ValueError(
+                    f"BVT external-pool offload supports atoms_per_expert in (1, 2), got {lay.atoms_per_expert}"
+                )
+            lay.bind_bvt_runtime(bvt_rt, meta_str)
+            prep_kw: dict[str, Any] = {
+                "top_k": int(lay.top_k),
+            }
+            if "global_intermediate_size" in prep_sig.parameters:
+                prep_kw["global_intermediate_size"] = int(lay.global_intermediate_size)
+            attached = prepare_bvt_external_experts(bvt_rt, **prep_kw)
+            attached_bvt_layers.append(attached)
+        return tuple(attached_bvt_layers)
 
     def ensure_staging(self, *, min_slots: int | None = None) -> fused_moe.PreparedExperts:
         """Lazily allocate the shared contiguous S_max staging buffer for staged fallback paths."""

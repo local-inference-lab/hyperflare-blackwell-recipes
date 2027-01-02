@@ -1095,3 +1095,164 @@ def test_bvt_tiered_offload_dual2_per_matrix_modes_and_w2_lut_parity(tmp_path: P
             device=torch.device("cpu"),
             manifest_sha256="d" * 64,
         )
+
+    # 4. Omitting W1 sign_xor_mode while setting W2 sign_xor_mode via w2_lut must NOT leak W2 -> W1
+    #    (in either packer.ingest_bvt_layer or TieredMoeRuntime._attach_bvt_layers).
+    monkeypatch.setattr(packer_mod, "_runtime_supported_dual2_rates", lambda: frozenset({8, 9, 10, 12}))
+    from hyperflare_recipes.components import bvt_moe as bvt_moe_mod
+    from hyperflare_recipes.components.tiered_moe import runtime as runtime_mod
+
+    monkeypatch.setattr(bvt_moe_mod, "_runtime_supported_dual2_rates", lambda: frozenset({8, 9, 10, 12}))
+    w2_only_cfg = TieredMoeConfig(
+        num_layers=1,
+        num_experts=E,
+        top_k=2,
+        hidden_size=H,
+        intermediate_size=atom_inter,
+        extents_dir=tmp_path / "dual2_w2_only_override",
+        world_size=1,
+        rank=0,
+    )
+    w2_only_payload = _make_dual2_atom_payload(
+        w1_rates=[5, 6, 7, 5],
+        w2_rates=[7, 8, 9, 10],
+        meta_overrides={
+            "lut": {"tensor_name": "codebook_lut_u8", "lut_entries": 4096},
+            "w2_lut": {
+                "tensor_name": "w2_codebook_lut_u16",
+                "sign_xor_mode": "pair_msb_swap",
+                "lut_entries": 4096,
+            },
+        },
+    )
+    w2_only_packer = TieredExpertExtentPacker(w2_only_cfg)
+    w2_only_layer = w2_only_packer.ingest_bvt_layer(
+        0,
+        lambda _l, _a, _nw: w2_only_payload,
+        global_intermediate_size=atom_inter,
+        swiglu_limit=10.0,
+        device=torch.device("cpu"),
+        manifest_sha256="e" * 64,
+    )
+    w2_only_packer.finalize()
+    assert w2_only_layer.bvt_meta["sign_xor_mode"] == "hash_msb_d2"
+    assert w2_only_layer.bvt_meta["w1_sign_xor_mode"] == "hash_msb_d2"
+    assert w2_only_layer.bvt_meta["w2_sign_xor_mode"] == "pair_msb_swap"
+    assert w2_only_packer.bvt_layout is not None
+    assert w2_only_packer.bvt_layout.sign_xor_mode == "hash_msb_d2"
+
+    class _FakeCudaLut(torch.Tensor):
+        @staticmethod
+        def __new__(cls, data: torch.Tensor):
+            return torch.Tensor._make_subclass(cls, data, require_grad=False)
+
+        @property
+        def is_cuda(self) -> bool:
+            return True
+
+    created_atoms: list[object] = []
+    persisted_tensors: list[torch.Tensor] = []
+
+    class _StubBvtNativeTPMoE:
+        def __init__(
+            self,
+            tensors,
+            meta_str,
+            *,
+            layer,
+            tp_rank,
+            world_size,
+            device,
+            topk,
+            hidden,
+            intermediate,
+            gated,
+            activation,
+            swiglu_limit,
+            external_stream_pool=False,
+            w1_sign_xor_mode=None,
+            w2_sign_xor_mode=None,
+            w2_codebook_lut_u16=None,
+        ):
+            self.tensors = dict(tensors)
+            self.meta_str = dict(meta_str)
+            self.w1_sign_xor_mode = w1_sign_xor_mode
+            self.w2_sign_xor_mode = w2_sign_xor_mode
+            self.w2_codebook_lut_u16_arg = w2_codebook_lut_u16
+            self.pair8k_lut_u8 = _FakeCudaLut(lut_w1.view(torch.uint8).clone())
+            self.w2_lut_u8 = _FakeCudaLut(lut_w2.view(torch.uint8).clone())
+            self.w2_codebook_lut_u16 = _FakeCudaLut(lut_w2.clone())
+            self.bound_pool = None
+            created_atoms.append(self)
+
+        def bind_external_stream_pool(self, pool):
+            self.bound_pool = pool
+
+    def _stub_prepare(rt, *, top_k, global_intermediate_size=None):
+        return SimpleNamespace(runtime=rt, top_k=top_k, global_intermediate_size=global_intermediate_size)
+
+    monkeypatch.setattr(
+        bvt_moe_mod,
+        "get_bvt_external_runtime_classes",
+        lambda: (_StubBvtNativeTPMoE, None, _stub_prepare),
+    )
+    monkeypatch.setattr(
+        runtime_mod,
+        "persistent_zeros",
+        lambda shape, dtype, device: torch.zeros(shape, dtype=dtype, device=device),
+    )
+
+    def _fake_persistent_copy(t: torch.Tensor) -> torch.Tensor:
+        out = t.as_subclass(torch.Tensor).clone()
+        persisted_tensors.append(out)
+        return out
+
+    monkeypatch.setattr(runtime_mod, "persistent_copy", _fake_persistent_copy)
+    monkeypatch.setattr(runtime_mod, "record_numeric_tensor", lambda _t: None)
+
+    # Also strip top-level sign_xor_mode/w1_sign_xor_mode to verify runtime._attach_bvt_layers
+    # independently avoids W2 -> W1 leakage on manifests declaring only w2_lut.sign_xor_mode.
+    stripped_layer = replace(
+        w2_only_layer,
+        bvt_meta={
+            k: v
+            for k, v in w2_only_layer.bvt_meta.items()
+            if k not in ("sign_xor_mode", "w1_sign_xor_mode", "w2_sign_xor_mode")
+        },
+    )
+    rt_stub = runtime_mod.TieredMoeRuntime.__new__(runtime_mod.TieredMoeRuntime)
+    rt_stub.layout = w2_only_packer.bvt_layout
+    rt_stub.config = w2_only_cfg
+    rt_stub.device = torch.device("cpu")
+    rt_stub.device_pool = torch.zeros((4096,), dtype=torch.uint8)
+    rt_stub.layer_scales = (stripped_layer,)
+
+    attached = rt_stub._attach_bvt_layers()
+    assert len(attached) == 1
+    assert len(created_atoms) == 1
+    atom = created_atoms[0]
+    assert atom.meta_str["sign_xor_mode"] == "hash_msb_d2"
+    assert atom.meta_str.get("w1_sign_xor_mode", "hash_msb_d2") == "hash_msb_d2"
+    assert atom.meta_str["w2_sign_xor_mode"] == "pair_msb_swap"
+    assert atom.w1_sign_xor_mode == "hash_msb_d2"
+    assert atom.w2_sign_xor_mode == "pair_msb_swap"
+    assert atom.w2_codebook_lut_u16_arg is not None
+    assert torch.equal(atom.w2_codebook_lut_u16_arg, lut_w2)
+    assert atom.bound_pool is rt_stub.device_pool
+    # All three CUDA-tagged LUT buffers (pair8k_lut_u8, w2_lut_u8, w2_codebook_lut_u16) were persisted.
+    assert len(persisted_tensors) == 3
+    assert any(t is atom.w2_lut_u8 for t in persisted_tensors)
+    assert any(t is atom.w2_codebook_lut_u16 for t in persisted_tensors)
+
+    # Legacy BvtNativeTPMoE lacking w1_sign_xor_mode / w2_sign_xor_mode / w2_codebook_lut_u16 fails closed.
+    class _LegacyBvtNativeTPMoE:
+        def __init__(self, tensors, meta_str, *, layer, tp_rank, world_size, device, topk, hidden, intermediate, gated, activation, swiglu_limit, external_stream_pool=False):
+            pass
+
+    monkeypatch.setattr(
+        bvt_moe_mod,
+        "get_bvt_external_runtime_classes",
+        lambda: (_LegacyBvtNativeTPMoE, None, _stub_prepare),
+    )
+    with pytest.raises(ValueError, match="w1_sign_xor_mode"):
+        rt_stub._attach_bvt_layers()

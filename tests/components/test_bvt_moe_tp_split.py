@@ -1464,3 +1464,42 @@ def test_load_bvt_pair8k_layer_emits_resolved_base_mode_when_top_level_sign_xor_
     )
     assert len(captured) == 1
     assert captured[0]["meta_str"]["sign_xor_mode"] == "pair_msb_swap"
+
+
+def test_slice_bvt_n32k64_shard_split_factor_1_validates_w2_row_scales_and_contiguity() -> None:
+    """split_factor=1 validates w2_row_scales shape and returns contiguous tensors."""
+    E, hidden, inter = 2, 256, 128
+    shard, _lut1, _lut2 = _build_synthetic_n32k64_shard(
+        num_experts=E,
+        hidden_size=hidden,
+        intermediate=inter,
+        gated=True,
+        w1_rates=[5, 6],
+        w2_rates=[5, 6],
+        seed=53,
+    )
+    bad = dict(shard)
+    bad["w2_row_scales"] = torch.ones((E, hidden // 2), dtype=torch.float16)
+    with pytest.raises(ValueError, match="w2_row_scales shape"):
+        slice_bvt_n32k64_shard(
+            bad,
+            split_factor=1,
+            sub_idx=0,
+            num_experts=E,
+            hidden_size=hidden,
+            src_intermediate=inter,
+        )
+
+    non_contig = dict(shard)
+    non_contig["w2_row_scales"] = shard["w2_row_scales"].t().contiguous().t()
+    assert not non_contig["w2_row_scales"].is_contiguous()
+    out = slice_bvt_n32k64_shard(
+        non_contig,
+        split_factor=1,
+        sub_idx=0,
+        num_experts=E,
+        hidden_size=hidden,
+        src_intermediate=inter,
+    )
+    assert out["w2_row_scales"].is_contiguous()
+    assert torch.equal(out["w2_row_scales"], shard["w2_row_scales"])

@@ -14,7 +14,7 @@ independent W1/W2 ``sign_xor_mode`` and optional separate W2 codebook LUTs.
 
 from __future__ import annotations
 
-from collections.abc import Iterable, Iterator
+from collections.abc import Iterable, Iterator, Mapping
 from concurrent.futures import ThreadPoolExecutor
 import dataclasses
 import gc
@@ -207,6 +207,33 @@ def _resolve_matrix_sign_xor_modes(
                     f"{sorted(_N32K64_SIGN_XOR_MODES)}; got {mode!r}"
                 )
     return base_mode, w1_mode, w2_mode
+
+
+_BVT_W2_LUT_PERSIST_ATTRS: tuple[str, ...] = (
+    "w2_codebook_lut_u16",
+    "w2_pair8k_lut_u8",
+    "w2_lut_u8",
+    "w2_lut_u16",
+)
+
+
+def _resolve_effective_sign_xor_modes(
+    meta: Mapping[str, Any],
+    *,
+    default_mode: str | None = "hash_msb_d2",
+) -> tuple[str | None, str | None, str | None]:
+    """Return effective ``(sign_xor_mode, eff_w1_mode, eff_w2_mode)`` without cross-matrix leakage.
+
+    Any declared ``base_mode`` (``sign_xor_mode`` or ``lut.sign_xor_mode``) is already
+    propagated to omitted matrix modes by ``_resolve_matrix_sign_xor_modes``. Remaining
+    ``None`` matrix modes default independently to ``default_mode`` so an override on
+    only W2 (or only W1) never leaks into the other matrix.
+    """
+    base_mode, w1_mode, w2_mode = _resolve_matrix_sign_xor_modes(dict(meta))
+    eff_w1_mode = w1_mode if w1_mode is not None else default_mode
+    eff_w2_mode = w2_mode if w2_mode is not None else default_mode
+    sign_xor_mode = base_mode if base_mode is not None else eff_w1_mode
+    return sign_xor_mode, eff_w1_mode, eff_w2_mode
 
 
 def _resolve_lut_key(
@@ -1424,14 +1451,13 @@ def slice_bvt_n32k64_shard(
         lut_entries=w2_lut_entries,
         label="w2",
     )
-    if int(split_factor) == 1:
-        return dict(tensors)
-
     w2_rs = tensors["w2_row_scales"]
     if tuple(w2_rs.shape) != (int(num_experts), int(hidden_size)):
         raise ValueError(
             f"w2_row_scales shape {tuple(w2_rs.shape)} != expected ({num_experts}, {hidden_size})"
         )
+    if int(split_factor) == 1:
+        return {k: v.contiguous() for k, v in tensors.items()}
 
     w1_codes_sub, w1_offs_sub = _slice_n32k64_w1_codes(
         tensors["w1_codes"],
@@ -1684,14 +1710,10 @@ def load_bvt_pair8k_layer(
     apply_h128_mid = bool(raw_meta.get("apply_h128_mid", True))
     tile_layout = str(raw_meta.get("tile_layout") or "").strip()
 
-    base_mode, eff_w1_mode, eff_w2_mode = _resolve_matrix_sign_xor_modes(raw_meta)
-    if tile_layout == "hyb_n32k64":
-        if eff_w1_mode is None:
-            eff_w1_mode = "hash_msb_d2"
-        if eff_w2_mode is None:
-            eff_w2_mode = eff_w1_mode
-        if base_mode is None:
-            base_mode = eff_w1_mode
+    base_mode, eff_w1_mode, eff_w2_mode = _resolve_effective_sign_xor_modes(
+        raw_meta,
+        default_mode="hash_msb_d2" if tile_layout == "hyb_n32k64" else None,
+    )
 
     w1_lut_meta = raw_meta.get("lut") if isinstance(raw_meta.get("lut"), dict) else None
     w2_lut_meta = raw_meta.get("w2_lut") if isinstance(raw_meta.get("w2_lut"), dict) else None
@@ -2079,7 +2101,7 @@ def load_bvt_pair8k_layer(
         # Persist any runtime tensor not already backed by a pre-staged CoreStorage allocation
         # (checked by live object identity and persistent storage pointer, deduplicating aliases).
         persist_attrs = list(runtime.persistent_tensors)
-        for extra_lut_attr in ("w2_codebook_lut_u16", "w2_pair8k_lut_u8", "w2_lut_u8", "w2_lut_u16"):
+        for extra_lut_attr in _BVT_W2_LUT_PERSIST_ATTRS:
             if extra_lut_attr not in persist_attrs and hasattr(runtime, extra_lut_attr):
                 persist_attrs.append(extra_lut_attr)
         persisted_by_id: dict[int, torch.Tensor] = {}

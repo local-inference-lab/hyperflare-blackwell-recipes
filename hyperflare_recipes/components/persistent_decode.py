@@ -30,6 +30,7 @@ DeepSeek-V4.1 decoder and DSpark draft layers while:
 
 from __future__ import annotations
 
+from collections.abc import Mapping
 from dataclasses import dataclass, fields, is_dataclass, replace
 from functools import partial
 import inspect
@@ -157,6 +158,9 @@ def _extract_bvt_rate_ids(tensor: torch.Tensor) -> frozenset[int] | None:
         return None
 
 
+_BVT_COMPILE_CAPABILITIES_CACHE: WeakKeyDictionary[object, dict[str, bool]] = WeakKeyDictionary()
+
+
 def _bvt_compile_capabilities(compile_fn) -> dict[str, bool]:
     """Inspect explicit named parameters of ``compile_bvt_decode_layer`` (fail-closed)."""
     if compile_fn is None:
@@ -168,6 +172,12 @@ def _bvt_compile_capabilities(compile_fn) -> dict[str, bool]:
             "has_w2_lut": False,
         }
     try:
+        cached = _BVT_COMPILE_CAPABILITIES_CACHE.get(compile_fn)
+        if cached is not None:
+            return cached
+    except TypeError:
+        pass
+    try:
         callable_obj = compile_fn.__init__ if isinstance(compile_fn, type) else compile_fn
         params = inspect.signature(callable_obj).parameters
     except (TypeError, ValueError):
@@ -176,13 +186,18 @@ def _bvt_compile_capabilities(compile_fn) -> dict[str, bool]:
     has_dual2_split = "allow_dual2_w1" in params and "allow_dual2_w2" in params
     has_dual2_hi_split = "allow_dual2_hi_w1" in params and "allow_dual2_hi_w2" in params
     has_w2_lut_param = "has_w2_lut" in params
-    return {
+    result = {
         "has_w1_w2_sign_xor_mode": has_w1_w2_xor,
         "has_allow_dual2_split": has_dual2_split,
         "has_allow_dual2_hi_split": has_dual2_hi_split,
         "has_w2_lut_param": has_w2_lut_param,
         "has_w2_lut": has_w2_lut_param or (has_w1_w2_xor and has_dual2_split),
     }
+    try:
+        _BVT_COMPILE_CAPABILITIES_CACHE[compile_fn] = result
+    except TypeError:
+        pass
+    return result
 
 
 def _bvt_extra_compile_kwargs(
@@ -195,20 +210,21 @@ def _bvt_extra_compile_kwargs(
     allow_dual2_hi_w1: bool = False,
     allow_dual2_hi_w2: bool = False,
     has_w2_lut: bool = False,
+    caps: Mapping[str, bool] | None = None,
 ) -> dict[str, object]:
     """Return optional per-matrix dual-plane kwargs accepted by ``target_fn``."""
-    caps = _bvt_compile_capabilities(target_fn)
+    resolved_caps = _bvt_compile_capabilities(target_fn) if caps is None else caps
     extra: dict[str, object] = {}
-    if caps["has_w1_w2_sign_xor_mode"]:
+    if resolved_caps["has_w1_w2_sign_xor_mode"]:
         extra["w1_sign_xor_mode"] = str(w1_sign_xor_mode)
         extra["w2_sign_xor_mode"] = str(w2_sign_xor_mode)
-    if caps["has_allow_dual2_split"]:
+    if resolved_caps["has_allow_dual2_split"]:
         extra["allow_dual2_w1"] = bool(allow_dual2_w1)
         extra["allow_dual2_w2"] = bool(allow_dual2_w2)
-    if caps["has_allow_dual2_hi_split"]:
+    if resolved_caps["has_allow_dual2_hi_split"]:
         extra["allow_dual2_hi_w1"] = bool(allow_dual2_hi_w1)
         extra["allow_dual2_hi_w2"] = bool(allow_dual2_hi_w2)
-    if caps["has_w2_lut_param"]:
+    if resolved_caps["has_w2_lut_param"]:
         extra["has_w2_lut"] = bool(has_w2_lut)
     return extra
 
@@ -907,6 +923,25 @@ def _inspect_bvt_hyb_e4m3(
         w2_lut_raw = getattr(p8_moe, "w2_codebook_lut_u16", None)
     if w2_lut_raw is None:
         w2_lut_raw = getattr(p8_moe, "w2_pair8k_lut_u8", None)
+    if w2_lut_raw is None:
+        w2_lut_raw = getattr(p8_moe, "w2_lut_u8", None)
+    declared_w2_lut = bool(
+        getattr(
+            p8_moe,
+            "has_w2_lut",
+            getattr(
+                p8_moe,
+                "_has_distinct_w2_lut",
+                getattr(
+                    spec,
+                    "has_w2_lut",
+                    getattr(spec, "has_distinct_w2_lut", False),
+                ),
+            ),
+        )
+    )
+    if declared_w2_lut and w2_lut_raw is None:
+        return None
     has_w2_lut = w2_lut_raw is not None
     if has_w2_lut:
         if (

@@ -30,8 +30,8 @@ from hyperflare_recipes.components.bvt_moe import (
     _N32K64_DUAL2_DELTA3_RATE_IDS,
     _N32K64_DUAL2_RATE_IDS,
     _N32K64_RATE_SB_BYTES,
+    _resolve_effective_sign_xor_modes,
     _resolve_lut_key,
-    _resolve_matrix_sign_xor_modes,
     _runtime_supported_dual2_rates,
     _validate_lut_tensor,
 )
@@ -4002,8 +4002,8 @@ class TieredExpertExtentPacker:
                 probe_meta.get("gated", str(probe_meta.get("activation", "silu")).lower() != "clamped_relu2")
             )
             tile_layout_probe = str(probe_meta.get("tile_layout", "hyb_n32k64")).strip()
-            p_base, p_w1, p_w2 = _resolve_matrix_sign_xor_modes(dict(probe_meta))
-            sign_xor_probe = p_base or p_w1 or p_w2 or "hash_msb_d2"
+            sign_xor_probe, _, _ = _resolve_effective_sign_xor_modes(probe_meta)
+            assert sign_xor_probe is not None
             self._register_bvt_geometry(
                 layer_idx,
                 self._bvt_preset_rate_classes,
@@ -4084,10 +4084,8 @@ class TieredExpertExtentPacker:
             ref_tensors, ref_meta, atom_id=my_atoms[0]
         )
 
-        ref_base_mode, ref_w1_mode, ref_w2_mode = _resolve_matrix_sign_xor_modes(dict(ref_meta))
-        sign_xor_mode = ref_base_mode or ref_w1_mode or ref_w2_mode or "hash_msb_d2"
-        eff_w1_mode = ref_w1_mode or sign_xor_mode
-        eff_w2_mode = ref_w2_mode or sign_xor_mode
+        sign_xor_mode, eff_w1_mode, eff_w2_mode = _resolve_effective_sign_xor_modes(ref_meta)
+        assert sign_xor_mode is not None and eff_w1_mode is not None and eff_w2_mode is not None
 
         for c in my_atoms[1:]:
             ct, cm = atom_payloads[c]
@@ -4097,10 +4095,7 @@ class TieredExpertExtentPacker:
                 raise ValueError(
                     f"BVT layer {layer_idx} atom {c} expert rates differ from atom {my_atoms[0]}"
                 )
-            c_base, c_w1, c_w2 = _resolve_matrix_sign_xor_modes(dict(cm))
-            c_sign = c_base or c_w1 or c_w2 or "hash_msb_d2"
-            c_eff_w1 = c_w1 or c_sign
-            c_eff_w2 = c_w2 or c_sign
+            c_sign, c_eff_w1, c_eff_w2 = _resolve_effective_sign_xor_modes(cm)
             if (c_sign, c_eff_w1, c_eff_w2) != (sign_xor_mode, eff_w1_mode, eff_w2_mode):
                 raise ValueError(
                     f"BVT layer {layer_idx} atom {c} sign_xor_mode {(c_sign, c_eff_w1, c_eff_w2)} "

@@ -2536,6 +2536,64 @@ def test_bvt_dual_plane_mixed_modes_w2_lut_routing_and_safe_fallback(monkeypatch
             allow_dual2_w2=True,
             allow_dual2_hi_w1=True,
             allow_dual2_hi_w2=True,
+            caps=legacy_caps,
         )
         == {}
     )
+
+    # Case 6: BvtNativeTPMoE exposing separate W2 LUT solely via w2_lut_u8 (uint8, 8192 B)
+    #         must be detected and forwarded as uint16 w2_lut_u16 to single-launch decode.
+    att_w2_u8 = _make_fake_bvt_attachment(
+        inter_local=1152,
+        num_experts=8,
+        sign_xor_mode="hash_msb_d2",
+        w1_sign_xor_mode="hash_msb_d2",
+        w2_sign_xor_mode="pair_msb_swap",
+        w1_rate_values=[0, 1, 3, 5, 6, 7, 5, 6],
+        w2_rate_values=[7, 12, 8, 9, 10, 12, 8, 9],
+        separate_w2_lut=False,
+    )
+    att_w2_u8.runtime.w2_lut_u8 = _fake_cuda((4096 * 2,), torch.uint8)
+    monkeypatch.setattr(
+        _tmx_p8_mod, "trellismx_p8_attachment", lambda _e: SimpleNamespace(require_live=lambda: att_w2_u8)
+    )
+    monkeypatch.setattr(
+        pd_mod,
+        "_b12x_bvt_decode_exports",
+        lambda: (None, _dual2_capable_compile, lambda _buf, _l: None, lambda **kw: fake_layout),
+    )
+    res_u8 = inspect_persistent_decode_layer(
+        base_w, text_config=cfg, shard=shard1, tokens=8, mode="decode", runtime=None, device=cuda0
+    )
+    assert res_u8 is not None
+    spec_u8, tensors_u8, _att_u8 = res_u8
+    assert spec_u8.backend == "bvt"
+    assert spec_u8.bvt_has_w2_lut is True
+    assert tensors_u8["w2_lut_u16"] is not None
+    assert tensors_u8["w2_lut_u16"].dtype == torch.uint16
+    assert tensors_u8["w2_lut_u16"].numel() == 4096
+
+    # Case 7: If runtime/spec advertises has_w2_lut or _has_distinct_w2_lut=True while all
+    #         W2 LUT attributes are None, fail closed to 3-stage trellismx_p8 (never decode W2 with W1 LUT).
+    for flag_attr in ("has_w2_lut", "_has_distinct_w2_lut"):
+        att_missing_w2 = _make_fake_bvt_attachment(
+            inter_local=1152,
+            num_experts=8,
+            sign_xor_mode="hash_msb_d2",
+            w1_sign_xor_mode="hash_msb_d2",
+            w2_sign_xor_mode="pair_msb_swap",
+            w1_rate_values=[0, 1, 3, 5, 6, 7, 5, 6],
+            w2_rate_values=[7, 12, 8, 9, 10, 12, 8, 9],
+            separate_w2_lut=False,
+        )
+        setattr(att_missing_w2.runtime, flag_attr, True)
+        monkeypatch.setattr(
+            _tmx_p8_mod,
+            "trellismx_p8_attachment",
+            lambda _e, _a=att_missing_w2: SimpleNamespace(require_live=lambda: _a),
+        )
+        res_missing = inspect_persistent_decode_layer(
+            base_w, text_config=cfg, shard=shard1, tokens=8, mode="decode", runtime=None, device=cuda0
+        )
+        assert res_missing is not None
+        assert res_missing[0].backend == "trellismx_p8"
