@@ -43,13 +43,7 @@ class ProjectionForward:
             self.output.copy_(destination)
 
 
-@pytest.mark.parametrize("rows,width,features", [
-    (1, 128, 256), (5, 512, 256), (8, 256, 128), (8, 128, 136)])
-@pytest.mark.parametrize("backend", ["cute-dsl:-1", "cutedsl_low_latency:-1"])
-@pytest.mark.parametrize("functional", [False, True])
-@torch.no_grad()
-def test_low_latency_packed_projection_replays_exact_binary_operands(
-        rows, width, features, backend, functional, tmp_path):
+def _exercise_packed_projection(rows, width, features, backend, functional, activation_mode, tmp_path):
     if torch.cuda.get_device_capability() != (10, 3):
         pytest.skip("requires SM103")
     device = torch.device("cuda:0")
@@ -62,9 +56,12 @@ def test_low_latency_packed_projection_replays_exact_binary_operands(
     scales = scales.view(torch.uint8)
     source = (torch.randint(-4, 5, (rows, width), device=device, generator=generator).to(torch.bfloat16) / 8)
     output = torch.empty((rows, features), dtype=torch.bfloat16, device=device)
-    query = projection.query_for(source, weight, output, workspace_form="provided")
+    query = projection.query_for(
+        source, weight, output, workspace_form="provided", activation_mode=activation_mode
+    )
     workspace = torch.empty(projection.workspace_bytes(query), dtype=torch.uint8, device=device)
-    plan = replace(projection.plan(query), override=BackendConfig(backend=backend))
+    base_plan = projection.plan(query, weight=(packed, scales)) if query.resident else projection.plan(query)
+    plan = replace(base_plan, override=BackendConfig(backend=backend))
     expected_weight = values.cpu().double() * (2.0 ** scale_exponents.cpu().double()).repeat_interleave(32, 1)
     with RecordedPreparationSession(device=device, checkpoint="binary-mxfp8",
             workload_schema="low-row-projection", numerical_policy="exact-fp64-reference",
@@ -114,3 +111,18 @@ def test_low_latency_packed_projection_replays_exact_binary_operands(
         finally:
             worker.close()
             graph.reset()
+
+
+@pytest.mark.parametrize("rows,width,features", [
+    (1, 128, 256), (5, 512, 256), (8, 256, 128), (8, 128, 136)])
+@pytest.mark.parametrize("backend", ["cute-dsl:-1", "cutedsl_low_latency:-1"])
+@pytest.mark.parametrize("functional", [False, True])
+@torch.no_grad()
+def test_low_latency_packed_projection_replays_exact_binary_operands(
+        rows, width, features, backend, functional, tmp_path):
+    _exercise_packed_projection(rows, width, features, backend, functional, "auto", tmp_path)
+
+
+@torch.no_grad()
+def test_explicit_a16_mxfp8_projection_replays_expanded_bf16_path(tmp_path):
+    _exercise_packed_projection(5, 512, 256, "cute-dsl:-1", True, "a16", tmp_path)

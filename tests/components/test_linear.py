@@ -216,6 +216,33 @@ def test_native_dense_activations_only_override_auto(monkeypatch, native, reques
     assert projection.activation_mode == expected
 
 
+@pytest.mark.parametrize("requested", ["auto", "a16", "quantized"])
+def test_sm103_query_receives_explicit_activation_mode(monkeypatch, requested):
+    session, weight, values, *_ = projection_fixture(monkeypatch)
+    source = torch.zeros((4, 6), dtype=torch.bfloat16)
+    output = torch.empty((4, 5), dtype=torch.bfloat16)
+    scales = torch.empty(1, dtype=torch.uint8)
+    modes = []
+    plan = SimpleNamespace(
+        request=lambda **kwargs: SimpleNamespace(**kwargs),
+        memory_requirements=lambda: SimpleNamespace(scratch_nbytes=12),
+    )
+
+    def query(*args, activation_mode, **kwargs):
+        modes.append(activation_mode)
+        return Query()
+
+    monkeypatch.setattr(linear.blockscaled, "weight_parts", lambda _: (values, scales, None, False))
+    monkeypatch.setattr(linear.sm103_projection, "is_sm103", lambda _: True)
+    monkeypatch.setattr(linear.sm103_projection, "query_for", query)
+    monkeypatch.setattr(linear.sm103_projection, "plan", lambda *args, **kwargs: plan)
+    projection = linear.QuantizedProjection(
+        source, weight, output, session=session, name="projection", activation_mode=requested
+    )
+    assert modes == [requested]
+    assert projection.activation_mode == requested
+
+
 @pytest.mark.parametrize("weight", [
     linear_weights.GroupedLinearWeights(parts=(torch.empty(2, 2),), widths=(2,)),
     block_fp8.BlockFP8Weight(values=torch.empty(2, 2), scales=torch.empty(1, 1)),
