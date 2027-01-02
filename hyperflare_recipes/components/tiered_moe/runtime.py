@@ -36,6 +36,7 @@ from hyperflare_recipes.components.tiered_moe.packer import (
     SHADOW_LAYER_KEYS,
     SHADOW_LAYER_QUANT_KEYS,
     SHADOW_SHARED_KEYS,
+    SizeClassLayout,
     TieredExpertExtentPacker,
     TieredMoeConfig,
     TrellisSlabLayout,
@@ -407,7 +408,20 @@ class TieredMoeRuntime:
             raise RuntimeError("TieredMoeRuntime requires a finalized directory.bin artifact")
         self.dir_path = dir_path
         self.seg_names: tuple[str, ...] = packer.segment_names
+        self.has_size_classes = isinstance(self.layout, SizeClassLayout)
+        self.num_classes = self.layout.num_classes if self.has_size_classes else 0
         self.is_trellis_p8 = isinstance(self.layout, TrellisSlabLayout)
+        if self.has_size_classes:
+            class_ids = self.layout.class_ids
+            if not class_ids:
+                if self.is_trellis_p8 and packer.expert_rates_cpu:
+                    class_ids = tuple(torch.cat(packer.expert_rates_cpu).tolist())
+                    self.layout = replace(self.layout, class_ids=class_ids)
+                else:
+                    raise ValueError("tiered offload requires explicit per-expert class_ids on SizeClassLayout")
+            expected = config.num_layers * config.num_experts
+            if len(class_ids) != expected or any(not 0 <= c < self.num_classes for c in class_ids):
+                raise ValueError(f"expected {expected} tiered expert class IDs in [0, {self.num_classes})")
         self.layer_scales: tuple[OffloadedLayerScales | OffloadedTrellisLayer, ...] = (
             tuple(packer.trellis_layers) if self.is_trellis_p8 else tuple(packer.layer_scales)
         )
@@ -459,8 +473,8 @@ class TieredMoeRuntime:
         # 1. Runtime-sized DEVICE_POOL (back only prep capacity during capture so oversized models export on 1 GPU).
         # Cap the virtual reservation to at most 192 GiB (and 1/4 of the rank's core VMM window)
         # so multi-hundred-GiB TP1 expert pools leave headroom for ContinuationPool dynamic regions.
-        if self.is_trellis_p8:
-            assert isinstance(self.layout, TrellisSlabLayout)
+        if self.has_size_classes:
+            assert isinstance(self.layout, SizeClassLayout)
             self.slab_bytes = 0
             self.direct_pool_nvfp4 = False
             self.direct_pool_w4a8_decode = False
@@ -471,7 +485,10 @@ class TieredMoeRuntime:
                 self.layout.total_model_bytes,
                 max(config.s_active_max, 64) * self.layout.max_slab_bytes,
             )
-            min_dummy_bytes = trellis_min_dummy_pool_bytes(E, config.hidden_size, config.intermediate_size)
+            min_dummy_bytes = (
+                trellis_min_dummy_pool_bytes(E, config.hidden_size, config.intermediate_size)
+                if self.is_trellis_p8 else 0
+            )
             prep_units = min(
                 max_units,
                 max((min_dummy_bytes + unit_bytes - 1) // unit_bytes, (prep_bytes + unit_bytes - 1) // unit_bytes),
@@ -523,8 +540,7 @@ class TieredMoeRuntime:
             self._owns_control_region = True
 
         # 2. Persistent completion slots, slot-ownership tracker, directory metadata, and startup status buffer.
-        self.num_rates = len(self.layout.rate_bytes) if self.is_trellis_p8 else 1
-        dir_meta_len = 16 + 4 * L * (1 + self.num_rates) if self.is_trellis_p8 else (16 + 4 * L)
+        dir_meta_len = 16 + 4 * L * (1 + self.num_classes)
         self.device_completions = persistent_zeros((config.completion_slots,), dtype=torch.int64, device=self.device)
         self.comp_slot_expected = persistent_zeros((config.completion_slots,), dtype=torch.int64, device=self.device)
         self.dir_meta = persistent_zeros((dir_meta_len,), dtype=torch.int64, device=self.device)
@@ -562,10 +578,10 @@ class TieredMoeRuntime:
         self.ram_slot_format = persistent_zeros((self.max_ram_slots,), dtype=torch.uint8, device=self.device)
         self.vram_slot_needs_unpack = persistent_zeros((self.max_vram_slots,), dtype=torch.uint8, device=self.device)
 
-        if self.is_trellis_p8:
-            assert isinstance(self.layout, TrellisSlabLayout)
+        if self.has_size_classes:
+            assert isinstance(self.layout, SizeClassLayout)
             self.expert_rate_all: torch.Tensor | None = persistent_copy(
-                torch.cat(packer.expert_rates_cpu).to(device=self.device, dtype=torch.int32).contiguous()
+                torch.tensor(class_ids, dtype=torch.int32, device=self.device)
             )
             self.rate_bytes: torch.Tensor | None = persistent_copy(
                 torch.tensor(self.layout.rate_bytes, dtype=torch.int64, device=self.device)
@@ -744,7 +760,7 @@ class TieredMoeRuntime:
             if torch.cuda.is_available():
                 with torch.cuda.device(self.device):
                     torch.cuda.empty_cache()
-        elif not self.direct_pool_nvfp4 and not self.direct_pool_w4a8_decode:
+        elif not self.has_size_classes and not self.direct_pool_nvfp4 and not self.direct_pool_w4a8_decode:
             self.ensure_staging()
 
         # 6. Upload validated knapsack weights, priority order, and ShadowRecurDepthAttn / Embed-Reshaper tensors.
@@ -1012,11 +1028,12 @@ class TieredMoeRuntime:
     def zero_ranges(self) -> tuple[tuple[int, int], ...]:
         """Exclude runtime-initialized staging and scratch buffers from the exported core snapshot."""
         tensors: list[torch.Tensor] = []
-        if self.is_trellis_p8:
+        if self.has_size_classes:
             assert self.vram_slot_byte_off is not None and self.ram_slot_byte_off is not None
             tensors.extend((self.vram_slot_byte_off, self.ram_slot_byte_off))
             if self.trellis_unpack_scratch is not None:
                 tensors.append(self.trellis_unpack_scratch)
+        if self.is_trellis_p8:
             for lay in self.layer_scales:
                 p8_rt = getattr(lay, "p8_runtime", None)
                 if p8_rt is not None:
@@ -1048,8 +1065,8 @@ class TieredMoeRuntime:
         """Build the Helios Execution.async_transfers manifest entry."""
         max_ram = self.config.max_host_pool_bytes
         if max_ram == 0:
-            if self.is_trellis_p8:
-                assert isinstance(self.layout, TrellisSlabLayout)
+            if self.has_size_classes:
+                assert isinstance(self.layout, SizeClassLayout)
                 max_ram = self.layout.total_model_bytes
             else:
                 assert isinstance(self.layout, ExpertSlabLayout)
@@ -1093,7 +1110,7 @@ class TieredMoeRuntime:
         canonical_presplit = self.canonical_presplit
 
         def _launch():
-            if self.is_trellis_p8:
+            if self.has_size_classes:
                 assert self.expert_rate_all is not None and self.rate_bytes is not None
                 assert self.vram_slot_byte_off is not None and self.ram_slot_byte_off is not None
                 self.mod.tiered_moe_init_varrate(
@@ -1108,7 +1125,7 @@ class TieredMoeRuntime:
                     self.vram_owner, self.vram_last_use, self.vram_pin_step, self.vram_slot_comp, self.vram_slot_cookie,
                     self.ram_owner, self.ram_last_use, self.ram_slot_comp, self.ram_slot_cookie,
                     self.init_status,
-                    L, E, self.num_rates, self.max_vram_slots, self.max_ram_slots,
+                    L, E, self.num_classes, self.max_vram_slots, self.max_ram_slots,
                     min_bypass, self.config.s_active_max,
                     self.vram_slot_n_cmds, self.ram_slot_n_cmds,
                     self.inflight_n_cmds, self.ram_inflight_n_cmds,
@@ -1351,9 +1368,9 @@ class TieredMoeRuntime:
                 self.ram_slot_byte_off,
                 self.expert_rate_all,
                 self.rate_bytes,
-                self.num_rates,
+                self.num_classes,
             )
-            if getattr(self, "is_trellis_p8", False)
+            if getattr(self, "has_size_classes", getattr(self, "is_trellis_p8", False))
             else ()
         )
         for el in sorted(self.embed_pred_weights):

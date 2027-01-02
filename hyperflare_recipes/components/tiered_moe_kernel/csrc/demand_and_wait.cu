@@ -490,7 +490,7 @@ __global__ void tiered_moe_demand_and_remap_kernel(
     const int64_t bypass_base = dir_meta[5];
     const int64_t bypass_cap = dir_meta[6];
     const uint64_t ring_cap = s_ring_cap;
-    const bool var_rate = (num_rates > 1 && expert_rate_all != nullptr && rate_bytes != nullptr && is_varrate_pool);
+    const bool var_rate = (is_varrate_pool && expert_rate_all != nullptr && rate_bytes != nullptr);
 
     for (int m = 0; m < M; ++m) {
         const int u = s_miss_u[m];

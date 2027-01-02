@@ -109,6 +109,40 @@ def _wait_n_cmds_read(active_reads: list[torch.Tensor]) -> torch.Tensor | None:
     return active_reads[4] if len(active_reads) >= 5 else None
 
 
+def _validate_size_classes(
+    expert_classes: torch.Tensor | None,
+    class_bytes: torch.Tensor | None,
+    num_classes: int,
+    *,
+    expected_experts: int | None = None,
+) -> None:
+    if expert_classes is None and class_bytes is None and num_classes == 1:
+        return
+    if expert_classes is None or class_bytes is None or not 1 <= num_classes <= 8:
+        raise ValueError("tiered transfers require expert IDs and 1 to 8 size classes")
+    if (
+        expert_classes.dtype != torch.int32
+        or expert_classes.ndim != 1
+        or not expert_classes.is_contiguous()
+        or expert_classes.numel() == 0
+        or (expected_experts is not None and expert_classes.numel() < expected_experts)
+    ):
+        raise ValueError(
+            "expert class IDs must be a contiguous 1D int32 tensor covering all layer experts, "
+            f"got shape {tuple(expert_classes.shape)}, stride {expert_classes.stride()}, dtype {expert_classes.dtype}"
+        )
+    if (
+        class_bytes.dtype != torch.int64
+        or class_bytes.ndim != 1
+        or class_bytes.shape != (num_classes,)
+        or not class_bytes.is_contiguous()
+    ):
+        raise ValueError(
+            f"expected contiguous 1D int64 class sizes of shape ({num_classes},), "
+            f"got shape {tuple(class_bytes.shape)}, stride {class_bytes.stride()}, dtype {class_bytes.dtype}"
+        )
+
+
 @torch.library.custom_op(
     "flare::tiered_moe_demand_and_remap",
     mutates_args=("dir_meta", "active_count", "out_local_ids", "out_weights"),
@@ -139,6 +173,9 @@ def _op_demand_and_remap(
     num_rates: int = 1,
     direct_p8_mode: int = 0,
 ) -> None:
+    _validate_size_classes(
+        expert_rate_all, rate_bytes, num_rates, expected_experts=int(state_reads[2].numel()),
+    )
     v_ncmds, r_ncmds, inf_ncmds, rinf_ncmds, r_fmt, v_unpk, comp_expected = _canonical_state_reads(state_reads)
     _kernel_mod(cache_dir).tiered_moe_demand_and_remap(
         state_reads[0], state_reads[1], dir_meta,
@@ -366,6 +403,9 @@ def _op_fork_direct_prefetch(
     rate_bytes: torch.Tensor | None = None,
     num_rates: int = 1,
 ) -> None:
+    _validate_size_classes(
+        expert_rate_all, rate_bytes, num_rates, expected_experts=int(state_reads[2].numel()),
+    )
     del pred_tok, order_dep
     v_ncmds, r_ncmds, inf_ncmds, rinf_ncmds, r_fmt, v_unpk, comp_expected = _canonical_state_reads(state_reads)
     main = torch.cuda.current_stream(source.device)
@@ -503,6 +543,9 @@ def _op_fork_predict_shadow_recur(
     rate_bytes: torch.Tensor | None = None,
     num_rates: int = 1,
 ) -> None:
+    _validate_size_classes(
+        expert_rate_all, rate_bytes, num_rates, expected_experts=int(state_reads[2].numel()),
+    )
     del order_dep
     v_ncmds, r_ncmds, inf_ncmds, rinf_ncmds, r_fmt, v_unpk, comp_expected = _canonical_state_reads(state_reads)
     main = torch.cuda.current_stream(source.device)
@@ -608,6 +651,9 @@ def _op_fork_predict_shadow_recur_handle(
     rate_bytes: torch.Tensor | None = None,
     num_rates: int = 1,
 ) -> None:
+    _validate_size_classes(
+        expert_rate_all, rate_bytes, num_rates, expected_experts=int(state_reads[2].numel()),
+    )
     (
         inv_h_scale,
         gamma_dma,
@@ -995,6 +1041,9 @@ def _op_embed_prefetch(
     rate_bytes: torch.Tensor | None = None,
     num_rates: int = 1,
 ) -> None:
+    _validate_size_classes(
+        expert_rate_all, rate_bytes, num_rates, expected_experts=int(state_reads[2].numel()),
+    )
     v_ncmds, r_ncmds, inf_ncmds, rinf_ncmds, r_fmt, v_unpk, comp_expected = _canonical_state_reads(state_reads)
     _kernel_mod(cache_dir).tiered_moe_embed_prefetch(
         state_reads[0], state_reads[1], dir_meta,
@@ -1060,6 +1109,9 @@ def _op_wait_and_bind_p8(
     enable_ram_writeback: int = 1,
 ) -> None:
     del local_ids_dep, pred_order_dep
+    _validate_size_classes(
+        expert_rate_all, rate_bytes, rate_bytes.numel(), expected_experts=state_reads[2].numel(),
+    )
     v_ncmds, r_ncmds, inf_ncmds, rinf_ncmds, r_fmt, v_unpk, comp_expected = _canonical_state_reads(state_reads)
     _kernel_mod(cache_dir).tiered_moe_wait_and_bind_p8(
         state_reads[0], state_reads[1], dir_meta,
@@ -1127,6 +1179,9 @@ def _op_trellis_tiled_plan(
     wave_n_cmds: torch.Tensor | None = None,
     atoms_per_expert: int = 0,
 ) -> None:
+    _validate_size_classes(
+        expert_rate_all, rate_bytes, rate_bytes.numel(), expected_experts=state_reads[2].numel(),
+    )
     v_ncmds, r_ncmds, inf_ncmds, rinf_ncmds, r_fmt, v_unpk, comp_expected = _canonical_state_reads(state_reads)
     _kernel_mod(cache_dir).tiered_moe_trellis_tiled_plan(
         state_reads[0], state_reads[1], dir_meta,
@@ -1212,6 +1267,9 @@ def _op_trellis_tiled_wave_prepare(
     enable_ram_writeback: int = 1,
 ) -> None:
     del order_dep
+    _validate_size_classes(
+        expert_rate_all, rate_bytes, rate_bytes.numel(), expected_experts=state_reads[2].numel(),
+    )
     v_ncmds, r_ncmds, inf_ncmds, _rinf_ncmds, r_fmt, v_unpk, comp_expected = _canonical_state_reads(state_reads)
     _kernel_mod(cache_dir).tiered_moe_trellis_tiled_wave_prepare(
         state_reads[0], state_reads[1], dir_meta,

@@ -4196,6 +4196,303 @@ def test_tiered_moe_cuda_varrate_init_demand_and_wait_bind_p8(kernel_mod):
         control.close()
 
 
+@pytest.mark.parametrize("num_classes", [1, 8])
+def test_tiered_moe_cuda_size_classes_one_and_eight(kernel_mod, num_classes: int):
+    """Exercise 1 and 8 allocation size classes through init, cold demand, eviction, and wait_and_bind."""
+    from hyperflare_recipes.components.tiered_moe import SizeClassLayout
+
+    device = torch.device("cuda:0")
+    mod = kernel_mod
+    compute_stream = torch.cuda.Stream(device=device)
+
+    L = 2
+    E = 16
+    rate_list = [12288 * (i + 1) for i in range(num_classes)]
+    # Unsorted class tables must be rejected before directory allocation.
+    if num_classes > 1:
+        with pytest.raises(ValueError, match="strictly increasing"):
+            SizeClassLayout(
+                tuple(reversed(rate_list)),
+                max(rate_list),
+                sum(rate_list),
+                format_id="test_unsorted",
+                class_ids=tuple(range(num_classes)),
+                part_offsets=((0,) * num_classes,),
+                part_bytes=((4096,) * num_classes,),
+            )
+
+    expert_rates = [i % num_classes for i in range(E)] * L
+    gen_cpu = torch.Generator().manual_seed(9100 + num_classes)
+    disk_extents = [
+        torch.randint(1, 255, (rate_list[r],), dtype=torch.uint8, generator=gen_cpu)
+        for r in expert_rates
+    ]
+    total_model_bytes = sum(int(t.numel()) for t in disk_extents)
+    max_slab = max(rate_list)
+    s_active = 4
+    # One persistent slot per class per layer makes each replacement unambiguous.
+    persist_budget = L * sum(rate_list)
+    dev_pool_bytes = s_active * max_slab + persist_budget
+
+    (
+        control,
+        device_pool,
+        status_out,
+        layer_weights,
+        priority_order,
+        vram_slot_byte_off,
+        ram_slot_byte_off,
+        state,
+        canon_meta,
+        active,
+    ) = _alloc_varrate_harness(
+        device=device,
+        L=L,
+        E=E,
+        num_rates=num_classes,
+        device_pool_bytes=dev_pool_bytes,
+        s_active=s_active,
+    )
+    expert_rate_all = torch.tensor(expert_rates, dtype=torch.int32, device=device)
+    rate_bytes_t = torch.tensor(rate_list, dtype=torch.int64, device=device)
+    layer_w13_base = torch.full((2 * E,), -1, dtype=torch.int64, device=device)
+    layer_w2_base = torch.full((E,), -1, dtype=torch.int64, device=device)
+
+    worker = _VarRateHostTransferWorker(
+        control=control,
+        device_pool=device_pool,
+        device_completions=state[1],
+        disk_extents=disk_extents,
+        host_pool_bytes=total_model_bytes,
+    )
+
+    def init(table):
+        compute_stream.wait_stream(torch.cuda.current_stream(device))
+        with torch.cuda.stream(compute_stream):
+            mod.tiered_moe_init_varrate(
+                state[0], state[1], state[2],
+                layer_weights, priority_order,
+                expert_rate_all, table,
+                vram_slot_byte_off, ram_slot_byte_off,
+                *state[3:],
+                status_out,
+                L, E, num_classes, L * E, L * E, s_active, s_active,
+                *canon_meta,
+            )
+        compute_stream.synchronize()
+        worker.wait_idle()
+
+    worker.start()
+    try:
+        if num_classes > 1:
+            init(rate_bytes_t.flip(0))
+            assert status_out.item() == 1
+            assert not worker.commands_seen
+        init(rate_bytes_t)
+        assert status_out.item() == 0
+
+        # Verify owner consistency and non-overlapping prewarmed VRAM byte ranges.
+        v_slots = state[3].cpu().tolist()
+        v_owners = state[13].cpu().tolist()
+        v_offs = vram_slot_byte_off.cpu().tolist()
+        pool_cpu = device_pool.cpu()
+        ranges: list[tuple[int, int]] = []
+        misses_l0: list[int] = []
+        for idx, vs in enumerate(v_slots):
+            nb = rate_list[expert_rates[idx]]
+            if vs >= 0:
+                assert v_owners[vs] == idx % E
+                off = v_offs[vs]
+                assert off % 4096 == 0 and off + nb <= dev_pool_bytes
+                ranges.append((off, off + nb))
+                assert torch.equal(pool_cpu[off : off + nb], disk_extents[idx])
+            elif idx < E:
+                misses_l0.append(idx)
+        ranges.sort()
+        for a, b in zip(ranges, ranges[1:]):
+            assert a[1] <= b[0]
+        assert misses_l0 == list(range(num_classes, E))
+        bypass_base = state[2][5].item()
+        assert bypass_base == L * num_classes
+
+        def demand(experts):
+            with torch.cuda.stream(compute_stream):
+                route_ids = torch.tensor([experts], dtype=torch.int32, device=device)
+                route_wts = torch.full_like(route_ids, 1.0 / len(experts), dtype=torch.float32)
+                out_ids = torch.full_like(route_ids, -99)
+                out_wts = torch.zeros_like(route_wts)
+                layer_w13_base.fill_(-1)
+                layer_w2_base.fill_(-1)
+                mod.tiered_moe_demand_and_remap(
+                    *state,
+                    route_ids, route_wts, None,
+                    out_ids, out_wts,
+                    active[0], active[1], active[2], active[3], active[4],
+                    0, E, s_active, -1, 0,
+                    *canon_meta, active[5],
+                    0, 0, 0, None,
+                    vram_slot_byte_off, ram_slot_byte_off, expert_rate_all, rate_bytes_t, num_classes, 1,
+                )
+                mod.tiered_moe_wait_and_bind_p8(
+                    state[0], state[1], state[2],
+                    state[3], state[4], state[5], state[6], state[9], state[10],
+                    state[13], state[16], state[18], state[20],
+                    active[0], active[1], active[2], active[3], active[4],
+                    vram_slot_byte_off, expert_rate_all, rate_bytes_t,
+                    layer_w13_base, layer_w2_base,
+                    0, E,
+                    canon_meta[0], canon_meta[1], canon_meta[2], canon_meta[3],
+                    canon_meta[4], canon_meta[5], active[5],
+                )
+            compute_stream.synchronize()
+            worker.wait_idle()
+            assert torch.equal(out_ids, route_ids)
+            assert torch.equal(out_wts, route_wts)
+            pool_after = device_pool.cpu()
+            w13_b = layer_w13_base.cpu().tolist()
+            w2_b = layer_w2_base.cpu().tolist()
+            for e in experts:
+                nb = rate_list[expert_rates[e]]
+                proj_b = nb // 3
+                g_off = w13_b[2 * e + 0] * 4
+                u_off = w13_b[2 * e + 1] * 4
+                d_off = w2_b[e] * 4
+                assert 0 <= g_off <= dev_pool_bytes - nb
+                assert u_off == g_off + proj_b and d_off == g_off + 2 * proj_b
+                assert torch.equal(pool_after[g_off : g_off + nb], disk_extents[e])
+            return [w13_b[2 * e] * 4 for e in experts]
+
+        # One request per cold expert goes through bypass, including an odd final request.
+        for step in range(0, len(misses_l0), 2):
+            offsets = demand(misses_l0[step : step + 2])
+            assert all(off >= v_offs[bypass_base] for off in offsets)
+        assert state[3].tolist() == v_slots
+
+        # A second request admits the expert. Reload the evicted expert into the same slot.
+        r_slots = state[4].tolist()
+        r_offs = ram_slot_byte_off.tolist()
+        for resident in range(num_classes):
+            cold = resident + num_classes
+            slot = v_slots[resident]
+            for incoming, outgoing in ((cold, resident), (resident, cold)):
+                before = len(worker.commands_seen)
+                offsets = demand([incoming])
+                assert offsets == [v_offs[slot]]
+                assert state[3][incoming].item() == slot
+                assert state[13][slot].item() == incoming
+                assert state[3][outgoing].item() == -1
+                assert r_slots[incoming] >= 0
+                nbytes = rate_list[expert_rates[incoming]]
+                assert worker.commands_seen[before:] == [
+                    (OPCODE_HOST_TO_DEV, incoming, r_offs[r_slots[incoming]], v_offs[slot], nbytes),
+                ]
+    finally:
+        worker.stop()
+        control.close()
+
+
+@pytest.mark.parametrize("predictor", ["direct", "embed"])
+@pytest.mark.parametrize("host_slots", [1, 2])
+def test_tiered_moe_cuda_size_classes_one_class_prefetch(kernel_mod, predictor, host_slots):
+    """A single size class needs a second RAM slot to demote a victim during prefetch."""
+    device = torch.device("cuda:0")
+    compute_stream = torch.cuda.Stream(device=device)
+    E, H = 128, 16
+    slab = 12288
+    persistent, bypass = 4, 64
+    (
+        control, device_pool, status_out, layer_weights, priority_order,
+        vram_slot_byte_off, ram_slot_byte_off, state, canon_meta, _,
+    ) = _alloc_varrate_harness(
+        device=device, L=1, E=E, num_rates=1,
+        device_pool_bytes=(persistent + bypass) * slab, s_active=bypass,
+    )
+    expert_rate_all = torch.zeros(E, dtype=torch.int32, device=device)
+    rate_bytes = torch.tensor([slab], dtype=torch.int64, device=device)
+    tables = dict(
+        vram_slot_byte_off=vram_slot_byte_off, ram_slot_byte_off=ram_slot_byte_off,
+        expert_rate_all=expert_rate_all, rate_bytes=rate_bytes, num_rates=1,
+    )
+    gen = torch.Generator().manual_seed(9130)
+    disk_extents = [torch.randint(1, 255, (slab,), dtype=torch.uint8, generator=gen) for _ in range(E)]
+    worker = _VarRateHostTransferWorker(
+        control=control, device_pool=device_pool, device_completions=state[1],
+        disk_extents=disk_extents, host_pool_bytes=host_slots * slab,
+    )
+    worker.start()
+    try:
+        compute_stream.wait_stream(torch.cuda.current_stream(device))
+        with torch.cuda.stream(compute_stream):
+            kernel_mod.tiered_moe_init_varrate(
+                *state[:3], layer_weights, priority_order, expert_rate_all, rate_bytes,
+                vram_slot_byte_off, ram_slot_byte_off, *state[3:], status_out,
+                1, E, 1, E, E, bypass, bypass, *canon_meta,
+            )
+        compute_stream.synchronize()
+        worker.wait_idle()
+        assert status_out.item() == 0
+        assert state[2][4:7].tolist() == [host_slots, persistent, bypass]
+        v_slots, r_slots = state[3].tolist(), state[4].tolist()
+        assert all(v < 0 or r < 0 for v, r in zip(v_slots, r_slots, strict=True))
+        # Two RAM slots allow initialization to leave one clean slot for promotion.
+        assert sum(v >= 0 for v in v_slots) == (persistent if host_slots == 1 else persistent - 1)
+        source = host_slots - 1
+        target = r_slots.index(source)
+
+        # Only the selected RAM expert scores above the prefetch threshold.
+        before = len(worker.commands_seen)
+        with torch.cuda.stream(compute_stream):
+            h = torch.ones((1, H), dtype=torch.bfloat16, device=device)
+            nv = torch.ones(1, dtype=torch.int32, device=device)
+            logits = torch.zeros(2 * 8 * E, dtype=torch.float32, device=device)
+            router = h.new_zeros((E, H))
+            if predictor == "direct":
+                router[target].fill_(1)
+                kernel_mod.tiered_moe_direct_prefetch(
+                    *state, h, nv, logits, router, None, 0, 1, None, None, -1, 0,
+                    1, 0, 48, *canon_meta, **tables,
+                )
+            else:
+                feat = h.new_zeros((8, H))
+                fc1_w, fc1_b = h.new_zeros((H, H)), h.new_zeros((H,))
+                fc2_w, fc2_b = h.new_zeros((E, H)), h.new_zeros((E,))
+                fc2_b[target] = 16
+                kernel_mod.tiered_moe_embed_prefetch(
+                    *state, h, nv, feat, logits, fc1_w, fc1_b, fc2_w, fc2_b, router, None,
+                    0, 1, 0, 1, 0, 48, 1.0, 0.0, 0.0, 0, 2, *canon_meta, **tables,
+                )
+        compute_stream.synchronize()
+        worker.wait_idle()
+
+        # The worker has copied the bytes. Demand has not yet retired the transfers.
+        dst = state[5][target].item()
+        assert 0 <= dst < persistent + bypass
+        assert state[13][dst].item() == target
+        assert torch.equal(device_pool[dst * slab : (dst + 1) * slab].cpu(), disk_extents[target])
+        expected = [(OPCODE_HOST_TO_DEV, target, source * slab, dst * slab, slab)]
+        if host_slots == 1:
+            assert dst >= persistent and state[6][target].item() == 1
+            assert state[3].tolist() == v_slots
+            assert state[4].tolist() == r_slots
+        else:
+            # Promotion uses the empty device slot. The victim goes to the other RAM slot.
+            assert dst < persistent and state[6][target].item() == 0
+            assert dst not in v_slots
+            assert state[4][target].item() == -1
+            assert state[18][source].item() == -1
+            after = state[3].tolist()
+            (victim,) = [e for e, slot in enumerate(v_slots) if slot >= 0 and after[e] == -1]
+            assert state[13][v_slots[victim]].item() == -1
+            assert state[9][victim].item() == 0
+            assert state[18][0].item() == victim
+            assert torch.equal(worker.host_pool[:slab], disk_extents[victim])
+            expected.append((OPCODE_DEV_TO_HOST, victim, 0, v_slots[victim] * slab, slab))
+        assert worker.commands_seen[before:] == expected
+    finally:
+        worker.stop()
+        control.close()
+
+
 def test_tiered_moe_cuda_unpack_trellismx_and_lazy_ram_writeback(kernel_mod):
     """Verify bit-exact tiered_moe_unpack_trellismx_from_atoms (C in {2,3,6}) + lazy 1x DEV_TO_HOST RAM writeback."""
     device = torch.device("cuda:0")

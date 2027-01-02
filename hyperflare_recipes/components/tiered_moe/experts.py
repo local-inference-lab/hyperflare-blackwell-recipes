@@ -31,6 +31,7 @@ from hyperflare_recipes.components.tiered_moe.ops import (
     _op_wait_and_bind_p8,
     _op_wait_and_gather,
     _op_wait_only,
+    _validate_size_classes,
     precompile_staged_csf_scales,
     register_pred_params,
     require_nvfp4_w1_rows,
@@ -195,7 +196,11 @@ class PreparedTieredRoutedExperts:
         self._is_layer_zero = layer == 0
         self._layer_handle = int(layer)
         self._is_trellis_p8 = bool(getattr(runtime, "is_trellis_p8", False))
-        if self._is_trellis_p8:
+        self._has_size_classes = bool(getattr(runtime, "has_size_classes", self._is_trellis_p8))
+        if self._has_size_classes and not self._is_trellis_p8:
+            format_id = getattr(runtime.layout, "format_id", type(runtime.layout).__name__)
+            raise ValueError(f"no tiered expert binding for format {format_id!r}")
+        if self._has_size_classes:
             self._slab_bytes = 0
             self._b_w1 = 0
             self._b_w2 = 0
@@ -234,8 +239,8 @@ class PreparedTieredRoutedExperts:
         self.tokens = int(source.shape[0])
         self.top_k = int(ids.shape[1])
         max_dec_toks = getattr(runtime.config, "max_decode_tokens", 8)
-        if runtime.config.predictor_mode == "none" and self._is_trellis_p8:
-            # Demand-only TrellisMX P8 never runs the MAX_T=8 lookahead predictor scratch, so any
+        if runtime.config.predictor_mode == "none" and self._has_size_classes:
+            # Demand-only external pools never use the MAX_T=8 lookahead predictor scratch, so any
             # batch whose worst-case active experts fit within s_active_decode runs in a single pass
             # instead of falling into multi-wave tiled prefill.
             max_dec_toks = max(max_dec_toks, runtime.config.s_active_decode // max(1, self.top_k))
@@ -1023,13 +1028,13 @@ class PreparedTieredRoutedExperts:
         rt = self.runtime
         E = rt.config.num_experts
         pred_source = source if predictor_hidden is None else predictor_hidden
-        if self._is_trellis_p8:
+        if self._has_size_classes:
             var_args: tuple[Any, ...] = (
                 rt.vram_slot_byte_off,
                 rt.ram_slot_byte_off,
                 rt.expert_rate_all,
                 rt.rate_bytes,
-                rt.num_rates,
+                rt.num_classes,
             )
             demand_extra: tuple[Any, ...] = (*var_args, 1)
             p8_unpack_args: tuple[Any, ...] = (
@@ -1430,6 +1435,10 @@ class PreparedTieredRoutedExperts:
                 and rt.ram_slot_byte_off is not None
                 and rt.expert_rate_all is not None
                 and rt.rate_bytes is not None
+            )
+            # Tiled prefill skips demand, and the tiled ops have no separate class count.
+            _validate_size_classes(
+                rt.expert_rate_all, rt.rate_bytes, rt.num_classes, expected_experts=rt.config.num_layers * E,
             )
             wave_cap = max(1, min(E, int(rt.prefill_wave_cap)))
             max_active = min(E, self.tokens * self.top_k)

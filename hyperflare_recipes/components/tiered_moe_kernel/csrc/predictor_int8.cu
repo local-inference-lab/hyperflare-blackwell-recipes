@@ -3169,7 +3169,7 @@ __global__ void issue_prefetch_kernel(
     const bool excl_d2h_mode = exclusive_ram && (bypass_cap >= 64)
         && (is_varrate_pool ? (s_vcap >= 4) : (s_vcap >= 8));
     const int L_meta_ex = static_cast<int>(s_L);
-    const bool var_rate_ex = (num_rates > 1 && expert_rate_all != nullptr && rate_bytes != nullptr
+    const bool var_rate_ex = (expert_rate_all != nullptr && rate_bytes != nullptr
                               && vram_slot_byte_off != nullptr && ram_slot_byte_off != nullptr);
     const float promo_thr = (use_calibrated != 0) ? 0.48f : 1.40f;
     const float direct_nv_thr = (use_calibrated != 0) ? 0.72f : 2.10f;
@@ -3651,7 +3651,7 @@ __global__ void issue_prefetch_kernel(
     __syncthreads();
 
     const int L_meta = static_cast<int>(s_L);
-    const bool var_rate = (num_rates > 1 && expert_rate_all != nullptr && rate_bytes != nullptr
+    const bool var_rate = (expert_rate_all != nullptr && rate_bytes != nullptr
                            && (do_nvme_to_ram ? (ram_slot_byte_off != nullptr) : (vram_slot_byte_off != nullptr)));
     // Parallel SMEM argmin + horizon-pinned staging + single batched ring commit (~3 us total!)
     for (int p = 0; p < top_cnt; ++p) {

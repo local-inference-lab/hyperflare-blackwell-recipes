@@ -1216,17 +1216,85 @@ class ExpertSlabLayout:
 
 
 @dataclass(frozen=True)
-class TrellisSlabLayout:
-    """Variable-rate per-expert byte geometry for zero-copy TrellisMX P8 offloading."""
+class SizeClassLayout:
+    """Slot sizes and projection byte ranges indexed by [part][layer * experts + expert].
+
+    The transfer ABI calls the class table rate_bytes. Only the checkpoint
+    format defines how to interpret the bytes in each part.
+    """
 
     rate_bytes: tuple[int, ...]
     max_slab_bytes: int
     total_model_bytes: int
+    format_id: str = field(kw_only=True)
+    class_ids: tuple[int, ...] = field(kw_only=True)
+    part_offsets: tuple[tuple[int, ...], ...] = field(kw_only=True)
+    part_bytes: tuple[tuple[int, ...], ...] = field(kw_only=True)
+
+    @property
+    def num_classes(self) -> int:
+        return len(self.rate_bytes)
+
+    def __post_init__(self) -> None:
+        self._validate_classes()
+        self._validate_parts()
+
+    def _validate_classes(self) -> None:
+        sizes = self.rate_bytes
+        if not 1 <= len(sizes) <= 8 or any(type(b) is not int or b <= 0 or b % ALIGN_4K for b in sizes):
+            raise ValueError("expected 1 to 8 positive expert sizes aligned to 4 KiB")
+        if any(a >= b for a, b in zip(sizes, sizes[1:])):
+            raise ValueError("expert size classes must be strictly increasing")
+        if self.max_slab_bytes != sizes[-1]:
+            raise ValueError("bypass slots must match the largest size class")
+        if not isinstance(self.format_id, str) or not self.format_id.strip():
+            raise ValueError("an expert weight format_id is required")
+        if any(type(c) is not int or not 0 <= c < len(sizes) for c in self.class_ids):
+            raise ValueError("expert class ID outside the size table")
+
+    def _validate_parts(self) -> None:
+        if not self.class_ids or self.total_model_bytes != sum(self.rate_bytes[c] for c in self.class_ids):
+            raise ValueError("total_model_bytes must cover exactly the assigned expert slots")
+        if not self.part_offsets or len(self.part_offsets) != len(self.part_bytes):
+            raise ValueError("each projection needs an offset and length")
+        if any(len(row) != len(self.class_ids) for row in (*self.part_offsets, *self.part_bytes)):
+            raise ValueError("projection tables must have one column per expert")
+        for e, class_id in enumerate(self.class_ids):
+            end = 0
+            for offsets, lengths in zip(self.part_offsets, self.part_bytes, strict=True):
+                offset, length = offsets[e], lengths[e]
+                if type(offset) is not int or type(length) is not int or length <= 0 or offset < end:
+                    raise ValueError(f"invalid or overlapping projection at expert {e}")
+                end = offset + length
+                if end > self.rate_bytes[class_id]:
+                    raise ValueError(f"projection exceeds the size class of expert {e}")
+
+
+@dataclass(frozen=True)
+class TrellisSlabLayout(SizeClassLayout):
+    """TrellisMX stores equal gate, up and down streams in each unpacked slot."""
+
+    format_id: str = field(default="trellismx", init=False)
+    class_ids: tuple[int, ...] = field(default=(), kw_only=True)
+    part_offsets: tuple[tuple[int, ...], ...] = field(default=(), init=False)
+    part_bytes: tuple[tuple[int, ...], ...] = field(default=(), init=False)
     atoms_per_expert: int = 0
     first_atom: int = 0
     lcm_shards: int = 0
     rate_set: tuple[str, ...] = ()
     atom_rate_bytes: tuple[int, ...] = ()
+
+    def __post_init__(self) -> None:
+        self._validate_classes()
+        # A geometry-only layout can describe a resident export without a directory.
+        if not self.class_ids:
+            return
+        if any(b % 12 for b in self.rate_bytes):
+            raise ValueError("TrellisMX requires three equal streams of 32-bit words")
+        widths = tuple(self.rate_bytes[c] // 3 for c in self.class_ids)
+        object.__setattr__(self, "part_offsets", ((0,) * len(widths), widths, tuple(2 * w for w in widths)))
+        object.__setattr__(self, "part_bytes", (widths,) * 3)
+        self._validate_parts()
 
 
 _P8_RUNTIME_PERSISTENT_ATTRS = (
@@ -4270,13 +4338,11 @@ class TieredExpertExtentPacker:
                     )
         assert num_atom_segs is not None and num_atom_segs > 0
 
-        total_model_bytes = sum(
-            self._trellis_rate_bytes[r]
-            for lr in self.expert_rates_cpu
-            for r in lr.tolist()
-        )
+        class_ids = tuple(torch.cat(self.expert_rates_cpu).tolist())
+        total_model_bytes = sum(self._trellis_rate_bytes[c] for c in class_ids)
         self.trellis_layout = TrellisSlabLayout(
             rate_bytes=self._trellis_rate_bytes,
+            class_ids=class_ids,
             max_slab_bytes=max(self._trellis_rate_bytes),
             total_model_bytes=total_model_bytes,
             atoms_per_expert=C,
@@ -4365,13 +4431,11 @@ class TieredExpertExtentPacker:
             if self._canonical_trellis_mode:
                 return self._finalize_canonical_trellis()
             assert self._trellis_rate_set is not None and self._trellis_rate_bytes is not None
-            total_model_bytes = sum(
-                self._trellis_rate_bytes[r]
-                for lr in self.expert_rates_cpu
-                for r in lr.tolist()
-            )
+            class_ids = tuple(torch.cat(self.expert_rates_cpu).tolist())
+            total_model_bytes = sum(self._trellis_rate_bytes[c] for c in class_ids)
             self.trellis_layout = TrellisSlabLayout(
                 rate_bytes=self._trellis_rate_bytes,
+                class_ids=class_ids,
                 max_slab_bytes=max(self._trellis_rate_bytes),
                 total_model_bytes=total_model_bytes,
                 rate_set=self._trellis_rate_set,

@@ -653,7 +653,8 @@ __global__ void tiered_moe_init_varrate_kernel(
     }
     const int64_t k_tiles = trellis_multi ? static_cast<int64_t>(hidden_size >> 4) : 1LL;
     for (int r = 0; r < num_rates; ++r) {
-        if (rate_bytes[r] <= 0 || (rate_bytes[r] % 4096) != 0) {
+        if (rate_bytes[r] <= 0 || (rate_bytes[r] % 4096) != 0
+            || (r > 0 && rate_bytes[r] <= rate_bytes[r - 1])) {
             *status_out = 1;
             return;
         }

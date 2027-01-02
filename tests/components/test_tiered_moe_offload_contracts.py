@@ -1807,7 +1807,7 @@ def _make_mock_runtime(
     rt.ram_slot_byte_off = None
     rt.expert_rate_all = None
     rt.rate_bytes = None
-    rt.num_rates = 1
+    rt.num_classes = 0
     return rt
 
 
@@ -2936,6 +2936,7 @@ def test_prepared_tiered_routed_experts_trellis_prefill_uses_prefill_wave_cap_fo
     rt = SimpleNamespace(
         stream_handle=0,
         is_trellis_p8=True,
+        has_size_classes=True,
         layout=SimpleNamespace(atoms_per_expert=2, atom_bytes=0, sfb_aligned_bytes=0, i_atom=0, n64_repack=False),
         config=cfg,
         layer_scales=(layer_meta,),
@@ -2960,7 +2961,7 @@ def test_prepared_tiered_routed_experts_trellis_prefill_uses_prefill_wave_cap_fo
         ram_slot_byte_off=torch.zeros((E,), dtype=torch.int64),
         expert_rate_all=torch.zeros((E,), dtype=torch.int32),
         rate_bytes=torch.zeros((2,), dtype=torch.int64),
-        num_rates=2,
+        num_classes=2,
         device_pool=torch.zeros((64,), dtype=torch.uint8),
         trellis_unpack_scratch=torch.zeros((2, 64), dtype=torch.uint8),
         cache_dir=str(tmp_path / "cache"),
@@ -2974,6 +2975,13 @@ def test_prepared_tiered_routed_experts_trellis_prefill_uses_prefill_wave_cap_fo
     assert prepared.is_tiled_prefill is True
     assert prepared.s_active == 128
 
+    # The tiled path must check the configured count even when the table still has one entry.
+    sizes = rt.rate_bytes
+    rt.rate_bytes = sizes[:1]
+    with pytest.raises(ValueError, match="class sizes"):
+        prepared(src, ids, wts)
+    assert not plan_calls
+    rt.rate_bytes = sizes
     prepared(src, ids, wts)
 
     expected_k_max = (min(E, tokens * top_k) + expected_wave_cap - 1) // expected_wave_cap
@@ -3493,7 +3501,7 @@ def test_overlapped_p8_decode_disables_ram_writeback_to_avoid_ring_race(monkeypa
             ram_slot_byte_off=ram_slot_byte_off,
             expert_rate_all=torch.zeros((4,), dtype=torch.int32),
             rate_bytes=torch.zeros((4,), dtype=torch.int64),
-            num_rates=2,
+            num_classes=2,
             device_pool=device_pool,
             trellis_unpack_scratch=unpack_scratch,
             dir_meta=torch.zeros((16,), dtype=torch.int32),
@@ -3507,6 +3515,7 @@ def test_overlapped_p8_decode_disables_ram_writeback_to_avoid_ring_race(monkeypa
         experts = PreparedTieredRoutedExperts.__new__(PreparedTieredRoutedExperts)
         experts.runtime = rt
         experts._is_trellis_p8 = True
+        experts._has_size_classes = True
         experts._atoms_per_expert = 2
         experts._atom_bytes = 64
         experts._sfb_bytes = 16
@@ -4183,6 +4192,7 @@ def test_trellis_p8_demand_only_single_pass_decode_tokens_and_capped_unpack_scra
         rt = SimpleNamespace(
             stream_handle=0,
             is_trellis_p8=True,
+            has_size_classes=True,
             layout=SimpleNamespace(atoms_per_expert=3, atom_bytes=0, sfb_aligned_bytes=0, i_atom=0, n64_repack=False),
             config=cfg,
             layer_scales=(lay,),

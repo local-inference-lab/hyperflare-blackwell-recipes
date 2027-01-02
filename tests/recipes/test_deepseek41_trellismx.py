@@ -1487,7 +1487,7 @@ def test_tiered_moe_runtime_trellis_import_error_names_flashinfer_pr228(tmp_path
         extents_dir=tmp_path / "ext", predictor_mode="none",
     )
     layout = TrellisSlabLayout(
-        rate_bytes=(4096, 8192), max_slab_bytes=8192, total_model_bytes=32768,
+        rate_bytes=(12288, 24576), max_slab_bytes=24576, total_model_bytes=49152,
         atoms_per_expert=0, lcm_shards=0,
     )
     dir_p = tmp_path / "directory.bin"
