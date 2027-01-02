@@ -2,6 +2,7 @@
 // SPDX-License-Identifier: Apache-2.0
 
 #include "abi_ring.cuh"
+#include "expert_pool.cuh"
 #include "kernels_decl.cuh"
 #include "unpack_trellismx.cuh"
 #include "unpack_w4a8.cuh"
@@ -292,6 +293,11 @@ __global__ void tiered_moe_demand_and_remap_kernel(
     for (int u = U + tid; u < s_cap; u += 256) {
         active_expert_ids[u] = -1;
     }
+    // Read the tag once, before the block can start updating per-layer ages.
+    const bool shared_slots = !full_res && expert_pool::active(dir_meta, vram_last_use);
+    if (shared_slots) {
+        expert_pool::begin_step(s_step_clock, dir_meta, admit_score);
+    }
     if (U == 0) return;
 
     // Fast path for 100%-resident VRAM: avoid PCIe ControlHeader reads completely.
@@ -320,6 +326,112 @@ __global__ void tiered_moe_demand_and_remap_kernel(
     const bool is_dev = (s_is_dev != 0);
     uint64_t* comp = s_comp;
     const uint32_t comp_slots = s_comp_slots;
+
+    if (shared_slots) {
+        // A full host mirror never changes owner. No prediction or disk
+        // transfer can be outstanding in this mode.
+        const int first = layer * E;
+        for (int u = tid; u < U; u += 256) {
+            const int idx = first + s_active_e[u];
+            const int slot = vram_slot[idx];
+            if (inflight_slot[idx] >= 0 || ram_inflight_slot[idx] >= 0) __trap();
+            if (slot >= 0) {
+                if (slot >= dir_meta[5] || vram_owner[slot] != idx ||
+                    vram_slot_comp[slot] >= 0 ||
+                    (vram_slot_needs_unpack && vram_slot_needs_unpack[slot])) __trap();
+                vram_pin_step[slot] = step_clock;
+            }
+            admit_score[idx] = expert_pool::touch(
+                admit_score[idx], expert_pool::round_at(step_clock, dir_meta));
+            gather_src_slots[u] = slot;
+            wait_comp_slots[u] = -1;
+            wait_cookies[u] = 0;
+            if (wait_n_cmds) wait_n_cmds[u] = 0;
+        }
+        __syncthreads();
+        if (tid == 0) {
+            int count = 0;
+            for (int u = 0; u < U; ++u) {
+                if (gather_src_slots[u] < 0) s_miss_u[count++] = s_active_e[u];
+            }
+            s_M = count;
+            dir_meta[13] += U - count;
+        }
+        __syncthreads();
+        if (!s_M) return;
+        if (s_M > dir_meta[6] || !comp_slot_expected ||
+            static_cast<uint32_t>(s_M) > comp_slots / 2) __trap();
+        expert_pool::reserve(s_miss_u, s_M, first, dir_meta, step_clock, vram_last_use,
+                             vram_owner, vram_slot, vram_pin_step, vram_slot_comp, admit_score,
+                             expert_rate_all, rate_bytes, vram_slot_byte_off);
+        __syncthreads();
+        if (tid == 0) {
+            const uint64_t initial = hdr->cmd_tail;
+            uint64_t tail = initial;
+            uint64_t head = ld_acquire_sys_u64(&hdr->cmd_head);
+            for (int m = 0; m < s_M; ++m) {
+                const int entry = s_miss_u[m];
+                const int e = entry % SMEM_CAP;
+                const int u = s_exp_to_loc[e];
+                const int idx = first + e;
+                const int r = ram_slot[idx];
+                const int reserved = expert_pool::reserved(entry, SMEM_CAP);
+                const int s = reserved >= 0 ? reserved : int(dir_meta[5]) + m;
+                if (r < 0 || r >= dir_meta[4] || ram_owner[r] != e ||
+                    u < 0 || u >= U || s >= dir_meta[3] ||
+                    vram_owner[s] != -1 || vram_slot_comp[s] >= 0 || ram_slot_comp[r] >= 0) __trap();
+                uint32_t ticket = 0;
+                uint64_t cookie = 0;
+                uint8_t commands = 1;
+                if (!submit_expert_host_to_dev(
+                        hdr, s_ring_cap, comp, comp_slots, is_dev, comp_slot_expected,
+                        tail, head, dir_meta, atom_cfg,
+                        idx, r, s, dir_meta[2], PRIO_DEMAND, dir_meta[10], true,
+                        ram_slot_format, vram_slot_needs_unpack, ticket, cookie, commands,
+                        vram_slot_byte_off, ram_slot_byte_off, expert_rate_all, rate_bytes)) __trap();
+                gather_src_slots[u] = s;
+                wait_comp_slots[u] = ticket;
+                wait_cookies[u] = cookie;
+                if (wait_n_cmds) wait_n_cmds[u] = commands;
+                vram_slot_cookie[s] = ram_slot_cookie[r] = cookie;
+                vram_slot_comp[s] = ram_slot_comp[r] = ticket;
+                if (vram_slot_n_cmds) vram_slot_n_cmds[s] = commands;
+                if (ram_slot_n_cmds) ram_slot_n_cmds[r] = commands;
+            }
+            dir_meta[14] += s_M;
+            commit_ring_tail(hdr, s_ring_cap, tail);
+        }
+        __syncthreads();
+        for (int m = tid; m < s_M; m += 256) {
+            const int entry = s_miss_u[m];
+            const int e = entry % SMEM_CAP;
+            const int u = s_exp_to_loc[e];
+            const int idx = first + e;
+            const int s = gather_src_slots[u], r = ram_slot[idx];
+            const int cs = wait_comp_slots[u];
+            const uint64_t ck = wait_cookies[u];
+            const int reserved = expert_pool::reserved(entry, SMEM_CAP);
+            const int64_t expected = reserved >= 0 ? reserved : dir_meta[5] + m;
+            if (s < 0 || s >= dir_meta[3] || r < 0 || r >= dir_meta[4] ||
+                vram_owner[s] != -1 || vram_slot[idx] >= 0 ||
+                !expert_pool::matches(s, expected, dir_meta[3], r, dir_meta[4], ram_slot[idx],
+                    cs, comp_slots, ck, vram_slot_comp[s], vram_slot_cookie[s],
+                    ram_slot_comp[r], ram_slot_cookie[r]) ||
+                !wait_cookie_group(hdr, comp, comp_slots, uint32_t(cs),
+                                   read_n_cmds(wait_n_cmds, u), ck, is_dev)) __trap();
+            vram_slot_comp[s] = ram_slot_comp[r] = -1;
+            if (vram_slot_n_cmds) vram_slot_n_cmds[s] = 0;
+            if (ram_slot_n_cmds) ram_slot_n_cmds[r] = 0;
+            if (reserved >= 0) {
+                vram_owner[s] = idx;
+                vram_slot[idx] = s;
+            }
+            wait_comp_slots[u] = -1;
+            wait_cookies[u] = 0;
+            if (wait_n_cmds) wait_n_cmds[u] = 0;
+        }
+        return;
+    }
 
     // Phase 2: Parallel Pass 1 across U threads — retire completed inflight transfers & pin all active hits
     if (tid < U) {

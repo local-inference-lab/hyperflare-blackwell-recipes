@@ -1126,6 +1126,7 @@ class TieredMoeConfig:
     model_tag: str = ""
     checkpoint_key: str | None = None
     include_mtp: bool = False
+    share_expert_slots: bool = False
 
     def __post_init__(self) -> None:
         if self.predictor_mode not in ("learned", "direct", "none"):

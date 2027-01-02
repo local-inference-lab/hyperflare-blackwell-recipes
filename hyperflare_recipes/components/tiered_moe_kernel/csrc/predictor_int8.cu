@@ -2,6 +2,7 @@
 // SPDX-License-Identifier: Apache-2.0
 
 #include "abi_ring.cuh"
+#include "expert_pool.cuh"
 #include "kernels_decl.cuh"
 
 namespace tiered_moe {
@@ -2680,6 +2681,9 @@ __global__ void issue_prefetch_kernel(
     if (blockIdx.x != 0 || threadIdx.x >= 256) return;
 
     if (dir_meta[0] == 0 || dir_meta[12] != 0) return;
+    // A cross-layer pool admits only demand copies. A layer-local
+    // prefetcher cannot evict or pin its slots.
+    if (expert_pool::active(dir_meta, vram_last_use)) return;
 
     const int tid = threadIdx.x;
     const int warp = tid >> 5;

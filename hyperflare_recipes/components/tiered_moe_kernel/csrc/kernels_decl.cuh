@@ -81,7 +81,8 @@ void tiered_moe_init_varrate(
     c10::optional<torch::Tensor> device_pool = c10::nullopt,
     c10::optional<torch::Tensor> unpack_scratch = c10::nullopt,
     int atoms_per_expert = 0, int hidden_size = 0, int canonicalize_ram = 0,
-    c10::optional<torch::Tensor> comp_slot_expected = c10::nullopt
+    c10::optional<torch::Tensor> comp_slot_expected = c10::nullopt,
+    int share_expert_slots = 0
 );
 
 void tiered_moe_demand_and_remap(

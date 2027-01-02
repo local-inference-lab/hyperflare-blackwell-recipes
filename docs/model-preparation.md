@@ -172,7 +172,15 @@ alongside universal `ignition` flags (`--max-concurrency`,
   while still loading published knapsack placement priorities, whereas standard
   MXFP4 multi-GPU exports keep `learned` and explicit `--offload-predictor none`
   performs no network fetch), `--offload-max-concurrency N|TP:N,...`, and
-  `--offload-extents-dir DIR`. Incompatible with `--mixed-prefill` and
+  `--offload-extents-dir DIR`. `--offload-share-expert-slots` (`deepseek41`
+  TrellisMX only, default off) lets resident slots of equal size move
+  between layers by the recent rounds that used them and turns off lookahead
+  copies, so `--offload-predictor auto` selects `none`. An explicit `learned`
+  or `direct` still runs its kernels, and `learned` still takes memory, but
+  neither copies early unless startup falls back to per-layer slots. Sharing
+  supports one GPU. Slots stay per layer when host RAM cannot hold
+  every expert or when there are fewer temporary slots than experts one step
+  can use; startup prints the reason. Incompatible with `--mixed-prefill` and
   `--row-shard-prefill`. On `qwen38` and `qwen4_35b` NVFP4 paths,
   `--expert-scale-compression csf` works alongside `--enable-offload` (including
   with `--force-moe-decode-a16`) by keeping compressed CSF scales resident in
