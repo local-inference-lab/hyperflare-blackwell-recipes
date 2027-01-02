@@ -162,6 +162,22 @@ ENGRAM_SINGLE_CHUNK_DECODE_TOKENS = 320
 FORWARD_NAMESPACE_KEYS = ("engram_chunk_rows", "steering", "trellismx_duo_layout")
 
 
+def _steering_weights(weights):
+    glp = getattr(weights, "glp", None)
+    return glp if glp is not None else getattr(weights, "steering", None)
+
+
+def _weight_components(weights) -> tuple[str, ...]:
+    components = ("embedding", "norm", "head", "vision", "draft")
+    if getattr(weights, "steering", None) is not None:
+        components += ("steering",)
+    if getattr(weights, "glp", None) is not None:
+        components += ("glp",)
+    if weights.replicated_attention is not None:
+        components += ("replicated_attention",)
+    return components
+
+
 def _dedupe_close_resources(resources) -> tuple[object, ...]:
     """Deduplicate closeable resources by object identity so unhashable containers remain valid."""
     deduped = []
@@ -185,7 +201,7 @@ def build_forward_namespace(
 ) -> dict[str, object]:
     """Return forward-only compilation namespace keys isolated from b12x kernel tuning."""
     ns: dict[str, object] = {}
-    steering = getattr(weights, "steering", None)
+    steering = _steering_weights(weights)
     if steering is not None:
         ns["steering"] = (tuple(sorted(steering.layers)), steering.sha256.hex())
     if policy is not None and policy.trellismx_duo_layout is not None:
@@ -239,8 +255,19 @@ def forward_namespace_exclude_for(
             else getattr(getattr(weights, "config", None), "decoder_start", None)
         )
         if encoder_only and decoder_start is not None:
-            steering = getattr(weights, "steering", None)
-            if steering is None or all(layer >= decoder_start for layer in steering.layers):
+            steering = _steering_weights(weights)
+            if steering is None:
+                exclude.append("steering")
+            elif hasattr(steering, "fold_sites"):
+                encoder_uses_glp = any(
+                    direction <= decoder_start
+                    or (site is not None and site <= decoder_start)
+                    for direction, site in steering.fold_sites.items()
+                    if direction in steering.layers
+                )
+                if not encoder_uses_glp:
+                    exclude.append("steering")
+            elif all(layer >= decoder_start for layer in steering.layers):
                 exclude.append("steering")
         return tuple(sorted(exclude))
     return ()
@@ -781,6 +808,10 @@ class PreparationConfig(BasePreparationConfig):
         return self.parameters.steering_sidecar
 
     @property
+    def glp(self) -> str | None:
+        return self.parameters.glp
+
+    @property
     def engram_presharded(self) -> str | None:
         return self.parameters.engram_presharded
 
@@ -887,6 +918,8 @@ class PreparationConfig(BasePreparationConfig):
     def __post_init__(self):
         if not isinstance(self.parameters, DeepSeek41Parameters):
             raise TypeError("DeepSeek V4.1 PreparationConfig requires DeepSeek41Parameters")
+        if self.parameters.steering_sidecar is not None and self.parameters.glp is not None:
+            raise ValueError("--steering-sidecar and --glp are mutually exclusive")
         if self.speculative_method not in (None, "dspark", "dfly2"):
             raise ValueError("DeepSeek V4.1 speculative method must be None, 'dspark', or 'dfly2'")
         if self.mtp_only and (not self.dspark
@@ -969,6 +1002,8 @@ class PreparationConfig(BasePreparationConfig):
                 raise ValueError("reference SM103 preparation does not support vocabulary-parallel sampling on one GPU")
             if self.is_dfly2:
                 raise ValueError("reference SM103 preparation does not support --speculative-method dfly2")
+            if self.glp is not None:
+                raise ValueError("reference SM103 preparation does not support --glp")
             if self.engram_presharded is not None:
                 raise ValueError("reference SM103 preparation does not support --engram-presharded")
             if self.draft_head_quantization not in (None, "nvfp4", "mxfp8"):
@@ -3593,6 +3628,7 @@ def _prepare_rank_impl(
             ),
             engram_full_projection=load_engram_full,
             steering_sidecar=config.steering_sidecar,
+            glp=config.glp,
             lcm_shards=lcm_shards,
             kernel_cache=config.kernel_cache,
             host_allocator=None if core_storage is None else getattr(core_storage, "host_allocate", None),
@@ -3742,6 +3778,7 @@ def _prepare_rank_impl(
                                         tiered_packer=tiered.packer,
                                         share_expert_slabs=tiered.shares_resident_slabs,
                                         steering_sidecar=config.steering_sidecar,
+                                        glp=config.glp,
                                         lcm_shards=lcm_shards,
                                         trellismx_source=tmx_source,
                                         host_allocator=None if core_storage is None else getattr(core_storage, "host_allocate", None),
@@ -3901,7 +3938,7 @@ def _prepare_rank_impl(
             dspark=config.dspark and not config.is_dfly2, dfly2=config.is_dfly2)
         if tight_tp3_resident and policy.memory.unmap_dynamic_during_compile:
             _release_dynamic_regions(core_storage, unbacked_dynamic)
-        has_steering = getattr(weights, "steering", None) is not None
+        has_steering = _steering_weights(weights) is not None
         admission_host_alloc = _admission_host_allocator(policy, core_storage.host_allocate)
         requests, requests_host = _pack_dataclass_persistent(
             DeviceRequestState.allocate(device, vocab_size=129280, capacity=slots),
@@ -4191,7 +4228,9 @@ def _prepare_rank_impl(
                 expert_scale_compression=effective_scale_compression,
                 trellismx_manifest_sha256=None,
                 dfly_identity=None,
-                steering_sidecar_sha256=None if getattr(weights, "steering", None) is None else weights.steering.sha256.hex(),
+                steering_sidecar_sha256=(
+                    None if _steering_weights(weights) is None else _steering_weights(weights).sha256.hex()
+                ),
                 embedding_rows=weights.embedding.shape[0] if config.parameters.shard_embed_tokens else None,
                 zero_rep_attention=config.parameters.zero_rep_attention,
             )
@@ -4204,7 +4243,9 @@ def _prepare_rank_impl(
                 trellismx_manifest_sha256=None if tmx_source is None else tmx_source.manifest_sha256,
                 bvt_manifest_sha256=bvt_manifest_sha256,
                 dfly_identity=dfly_identity,
-                steering_sidecar_sha256=None if getattr(weights, "steering", None) is None else weights.steering.sha256.hex(),
+                steering_sidecar_sha256=(
+                    None if _steering_weights(weights) is None else _steering_weights(weights).sha256.hex()
+                ),
                 engram_presharded_sha256=getattr(tables, "presharded_manifest_sha256", None),
                 embedding_rows=weights.embedding.shape[0] if config.parameters.shard_embed_tokens else None,
                 zero_rep_attention=config.parameters.zero_rep_attention,
@@ -5037,12 +5078,7 @@ def _prepare_rank_impl(
             forward = forward.forward
         if hasattr(forward, "completion") and hasattr(forward.completion, "scratch_tensors"):
             disposable.append(forward.completion.scratch_tensors)
-    weight_components = ("embedding", "norm", "head", "vision", "draft")
-    if getattr(weights, "steering", None) is not None:
-        weight_components += ("steering",)
-    if weights.replicated_attention is not None:
-        weight_components += ("replicated_attention",)
-    model = PreparedModel(rebuild_weights=declare_weights(weights, components=weight_components), device=config.devices[rank], graphs=graphs, buffers=buffers, signatures=signatures,
+    model = PreparedModel(rebuild_weights=declare_weights(weights, components=_weight_components(weights)), device=config.devices[rank], graphs=graphs, buffers=buffers, signatures=signatures,
         max_active=config.max_active, session=session, server_config=server_config, memory_report=memory,
         **tiered_export,
         export_zero_ranges=(*(() if scoring is None else scoring.zero_ranges()),

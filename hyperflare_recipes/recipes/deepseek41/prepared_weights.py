@@ -28,7 +28,7 @@ from ignition.preparation.persistent import allocated_tensor_bytes
 from ignition.progress import phase
 
 from .config import ModelConfig, QUALIFIED_ENCODER_SCHEDULE, TEXT_GEOMETRY
-from .steering import LayerSteering, SteeringSidecar
+from .steering import GlpSidecar, LayerSteering, SteeringSidecar
 from .weights import (
     DSparkWeights,
     ExpertWeights,
@@ -844,6 +844,7 @@ def load_prepared_model_weights(
     zero_rep_attention: bool = False,
     engram_full_projection: bool | None = None,
     steering_sidecar: str | None = None,
+    glp: str | None = None,
     lcm_shards: int | None = None,
     kernel_cache=None,
     host_allocator=None,
@@ -851,6 +852,8 @@ def load_prepared_model_weights(
     progress=None,
 ) -> ModelWeights:
     """Materialize `ModelWeights` directly from a verified `PreparedWeightCatalog`."""
+    if steering_sidecar is not None and glp is not None:
+        raise ValueError("steering_sidecar and glp are mutually exclusive")
     if row_shard_attention and shard.world_size > 1:
         config.require_planned_attention_schedule()
     mem = None if policy is None else policy.memory
@@ -861,6 +864,20 @@ def load_prepared_model_weights(
     with phase(progress, "Load prepared weights from signed core") as stage:
         catalog = importer.rank_catalog(shard.rank)
         _validate_supported_source_catalog(catalog)
+        catalog_has_glp = any(name.startswith("weights.glp.") for name in catalog.views)
+        catalog_has_steering = any(name.startswith("weights.steering.") for name in catalog.views)
+        if glp is not None and catalog_has_steering:
+            raise ValueError(
+                "prepared weight catalog contains steering sidecar views and cannot be combined with --glp"
+            )
+        if glp is None and catalog_has_glp:
+            if steering_sidecar is not None:
+                raise ValueError(
+                    "prepared weight catalog contains GLP views and cannot be combined with --steering-sidecar"
+                )
+            raise ValueError(
+                "prepared weight catalog contains GLP views; pass --glp PATH explicitly to rebuild"
+            )
         if dspark and "weights.draft.main_projection.weight.values" not in catalog.views:
             raise ValueError(
                 "DeepSeek V4.1 rebuild requested DSpark speculation, but source core has no DSpark draft views "
@@ -1073,15 +1090,39 @@ def load_prepared_model_weights(
         if rep_layers:
             replicated_attention = rep_layers
 
-    if steering_sidecar is not None:
-        steering = SteeringSidecar.load(
-            steering_sidecar,
+    has_glp_views = any(name.startswith("weights.glp.") for name in views)
+    has_steering_views = any(name.startswith("weights.steering.") for name in views)
+    glp_sidecar: GlpSidecar | None = None
+    if glp is not None:
+        if has_steering_views:
+            raise ValueError(
+                "prepared weight catalog contains steering sidecar views and cannot be combined with --glp"
+            )
+        steering = None
+        glp_sidecar = GlpSidecar.load(
+            glp,
             device,
             hidden_size=int(config.text["hidden_size"]),
             layer_count=len(layers),
         )
     else:
-        steering = _load_steering_from_views(views)
+        if has_glp_views and steering_sidecar is None:
+            raise ValueError(
+                "prepared weight catalog contains GLP views; pass --glp PATH explicitly to rebuild"
+            )
+        if has_glp_views and steering_sidecar is not None:
+            raise ValueError(
+                "prepared weight catalog contains GLP views and cannot be combined with --steering-sidecar"
+            )
+        if steering_sidecar is not None:
+            steering = SteeringSidecar.load(
+                steering_sidecar,
+                device,
+                hidden_size=int(config.text["hidden_size"]),
+                layer_count=len(layers),
+            )
+        else:
+            steering = _load_steering_from_views(views)
 
     result = ModelWeights(
         config=config,
@@ -1095,6 +1136,7 @@ def load_prepared_model_weights(
         vision=vision,
         replicated_attention=replicated_attention,
         steering=steering,
+        glp=glp_sidecar,
     )
     annotate_deepseek41_weights(
         result, lcm_shards=lcm_shards, vocabulary_parallel_sampling=vocabulary_parallel_sampling,

@@ -253,6 +253,16 @@ class DeepSeek41Parameters(RecipeParameters):
         help="path to a safetensors steering sidecar (rank-1 or schema-v2 subspace) steering attention and shared-expert (SM120/SM121) or combined FFN (SM103) outputs, scaled per request by core_parameters.steering_scale in [0, 1]",
         status_label=lambda v: f"steering sidecar ({Path(v).name})" if v else None,
     )
+    glp: str | None = param(
+        None,
+        flag="--glp",
+        metavar="PATH",
+        value_type=str,
+        group="advanced options",
+        scope=ParameterScope.COMBINE,
+        help="path to a GLP v3 hc_fold_pre_engram vector applied at hyper-connection folds and companion attention writers, scaled per request by core_parameters.steering_scale in [0, 1]",
+        status_label=lambda v: f"GLP v3 vector ({Path(v).name})" if v else None,
+    )
     engram_presharded: str | None = param(
         None,
         flag="--engram-presharded",
@@ -749,10 +759,16 @@ class DeepSeek41Parameters(RecipeParameters):
                     raise UsageError(
                         f"--vocabulary-parallel-sampling has no TP{context.world_size} gather; select {allowed} GPUs"
                     )
-        if self.steering_sidecar is not None:
-            sidecar_path = Path(self.steering_sidecar).expanduser()
+        if self.steering_sidecar is not None and self.glp is not None:
+            raise UsageError("--steering-sidecar and --glp cannot be combined")
+        for flag, value in (("--steering-sidecar", self.steering_sidecar), ("--glp", self.glp)):
+            if value is None:
+                continue
+            sidecar_path = Path(value).expanduser()
             if not sidecar_path.is_file():
-                raise UsageError(f"--steering-sidecar file does not exist: {sidecar_path}")
+                raise UsageError(f"{flag} file does not exist: {sidecar_path}")
+            if flag == "--glp" and context.world_size == 1 and any(gpu.capability == (10, 3) for gpu in context.gpus):
+                raise UsageError("reference SM103 preparation does not support --glp")
         if self.engram_presharded is not None:
             engram_manifest = Path(self.engram_presharded).expanduser()
             if not engram_manifest.is_file():
@@ -1149,20 +1165,25 @@ class DeepSeek41Parameters(RecipeParameters):
         # Preserve the manifest of existing replicated exports, including target-weight reuse.
         entries = [item for item in entries if item[0] not in ("shard_embed_tokens", "zero_rep_attention") or item[2]]
         steering_sha: str | None = None
-        if self.steering_sidecar is not None:
+        for flag, value, manifest_key in (
+            ("--steering-sidecar", self.steering_sidecar, "deepseek41.steering_sidecar_sha256"),
+            ("--glp", self.glp, "deepseek41.glp_sha256"),
+        ):
+            if value is None:
+                continue
             from hashlib import file_digest
 
-            sidecar_path = Path(self.steering_sidecar).expanduser()
+            sidecar_path = Path(value).expanduser()
             if not sidecar_path.is_file():
-                raise UsageError(f"--steering-sidecar file does not exist: {sidecar_path}")
+                raise UsageError(f"{flag} file does not exist: {sidecar_path}")
             # Weight reuse compares target-weight parameters, not the sidecar path or tuning identity.
             try:
                 with sidecar_path.open("rb") as sidecar:
                     digest = file_digest(sidecar, "sha256").hexdigest()
             except OSError as exc:
-                raise UsageError(f"failed to read --steering-sidecar file {sidecar_path}: {exc}") from exc
+                raise UsageError(f"failed to read {flag} file {sidecar_path}: {exc}") from exc
             steering_sha = digest
-            entries.append(("deepseek41.steering_sidecar_sha256", ParameterScope.TARGET_WEIGHT, digest))
+            entries.append((manifest_key, ParameterScope.TARGET_WEIGHT, digest))
         if self.engram_presharded is not None:
             from hashlib import file_digest
 

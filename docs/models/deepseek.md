@@ -172,6 +172,14 @@ defaulting to thinking enabled with `high` effort (`low`, `high`, `xhigh`,
     (`steer_shared_expert`); SM103 reference deployments steer attention and
     combined routed-and-shared FFN outputs (`steer_ffn`) and fuse eligible
     schema-v2 decode sites into the SM103 PDL shifted-mHC seam.
+  - `--glp PATH`: applies a GLP v3 `hc_fold_pre_engram` vector at each
+    materialized hyper-connection fold and its paired attention writer, including
+    the post-loop fold. Rank 1–3 bases, per-direction/layer strengths, staged
+    execution, and row-sharded paths share the existing projection operation;
+    `core_parameters.steering_scale=0` preserves the unsteered stream bit for bit.
+    GLP v1/v2, residual-site, v4, rank>3, and combined `--steering-sidecar` inputs
+    are rejected. Reference SM103 preparation is unsupported; exported-core GPU
+    qualification remains open in [docs/TODO.txt](../TODO.txt).
   - `--engram-presharded PATH`: JSON manifest (`{"layers": {"1": [...], "14": [...]}}`)
     mapping each Engram layer and canonical LCM bucket to pre-sharded
     `{"weights": {"path", "offset", "nbytes"}, "scales": {"path", "offset", "nbytes"}}`
