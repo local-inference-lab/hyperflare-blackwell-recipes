@@ -222,7 +222,7 @@ alongside universal `ignition` flags (`--max-concurrency`,
 
 ## Official recipe catalog
 
-All 30 recipes registered in
+All 34 recipes registered in
 [`hyperflare_recipes/recipes/__init__.py`](../hyperflare_recipes/recipes/__init__.py)
 (context limits, default capacities, and links to family notes with
 architecture, quirks, and qualification status):
@@ -247,6 +247,7 @@ architecture, quirks, and qualification status):
 | [Inkling 2](models/inkling2.md) | `inkling2_parallax` (`inkling-2-small-parallax`) | 1 | 1,048,576 (64) | 32 / 8192 / 7 packed (256, b=32) | Y / N / N | SM103 GB300 single-GPU Parallax (`--draft-head-quantization`, `--markov-head-quantization`) |
 | [Nemotron](models/nemotron.md) | `nemotron_h` (`nemotron-bolt-24gb`, `nemotron-3.5-super-vl-nvfp4`) | 1 (Bolt), 1–2 (Super VL) | 262,144 (128) | 32 / 4096 / 7 packed (128, b=64) | Y / Y / Y | `--no-stream-overlap`, `--native-dense-activations` |
 | [Nemotron](models/nemotron.md) | `nemotron_parse` (`nemotron-3.5-parse`, `nemotron-parse`) | 1 | 16,384 (128) | 64 / 4096 / 1 rect (128) | Y / N / N | `--online-mxfp8`, `--online-mxfp8-scope`, `--native-dense-activations` |
+| [Nemotron](models/nemotron.md) | `nemotron_3_5_{embed,rerank}_{1b,8b}` (`nemotron-3.5-{embed,rerank}-{1b,8b}-nvfp4`) | 1 | 16,384 (0, stateless ENCODE) | 8 / 0 / none | Y / N / N | `--native-dense-activations` |
 | [MiMo V2](models/mimo_v2.md) | `mimo_v2` (`mimo-v2.6-pro-mopd`, `mimo-v2.6-flash-mopd`, `mimo-v2.6-flash-rl`) | 2, 4, 8 (Pro); 2, 4 (Flash) | 1,048,576 (128) | 32 / 4096 / 7 packed (128, b=64) | Y / Y / N | `--native-dense-activations` |
 | [Step-5](models/step5.md) | `step5` (`step5-preview-nvfp4`) | 4, 8, 16 | 1,048,576 (128) | 32 / 4096 / 3 rect (128) | Y / Y / N | `--expert-scale-compression`, `--no-stream-overlap` |
 | [MiniMax M3](models/minimax_m3.md) | `minimax_m3` (`minimax-m3-1-flash`) | 4 | 1,048,576 (128) | 32 / 4096 / 5 packed (128, b=64) | Y / N / N | `--expert-scale-compression`, `--no-stream-overlap` |

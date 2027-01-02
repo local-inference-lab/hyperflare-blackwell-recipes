@@ -125,7 +125,14 @@ def test_non_speculative_recipes_reject_mtp_flags_and_disable_mtp_only(monkeypat
         for flags in (("--include-no-mtp",), ("--no-mtp",), ("--mtp-draft-tokens", "1")):
             with pytest.raises(UsageError, match="is not supported"):
                 parse_args(["export", alias, *flags], recipes=recipes())
-        name = {"qwen35_dense": "qwen38_dense", "qwen35_08b": "qwen38_dense"}.get(recipe.name, recipe.name)
+        name = {
+            "qwen35_dense": "qwen38_dense",
+            "qwen35_08b": "qwen38_dense",
+            "nemotron_3_5_embed_1b": "nemotron_retrieval",
+            "nemotron_3_5_rerank_1b": "nemotron_retrieval",
+            "nemotron_3_5_embed_8b": "nemotron_retrieval",
+            "nemotron_3_5_rerank_8b": "nemotron_retrieval",
+        }.get(recipe.name, recipe.name)
         bootstrap = import_module(f"hyperflare_recipes.recipes.{name}.bootstrap")
         world = default_world_sizes(recipe)[0]
         devices = tuple(replace(gpu(i, 4096), total_bytes=4096 << 30) for i in range(world))

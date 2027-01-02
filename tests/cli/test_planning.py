@@ -1217,6 +1217,10 @@ def test_every_recipe_inherits_base_config_and_forwards_shared_plan_fields(monke
         "qwen35_dense": "qwen38_dense",
         "qwen35_9b": "qwen38_dense",
         "qwen35_08b": "qwen38_dense",
+        "nemotron_3_5_embed_1b": "nemotron_retrieval",
+        "nemotron_3_5_rerank_1b": "nemotron_retrieval",
+        "nemotron_3_5_embed_8b": "nemotron_retrieval",
+        "nemotron_3_5_rerank_8b": "nemotron_retrieval",
     }.get(recipe.name, recipe.name)
     bootstrap = import_module(f"hyperflare_recipes.recipes.{bootstrap_name}.bootstrap")
     assert issubclass(bootstrap.PreparationConfig, BasePreparationConfig)

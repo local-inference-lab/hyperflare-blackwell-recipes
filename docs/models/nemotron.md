@@ -1,4 +1,4 @@
-# Nemotron 3.5 recipes (`nemotron_h`, `nemotron_parse`)
+# Nemotron 3.5 recipes (`nemotron_h`, `nemotron_parse`, `nemotron_retrieval`)
 
 ## Nemotron 3.5 hybrid reasoning recipes (`nemotron_h`)
 
@@ -124,3 +124,38 @@ matching the official `generation_config.json` and model card).
   (GB10), Layer 2 CUDA kernel, megakernel clamp, and FP8-TMA ViT `CUDAGraph`
   parity tests pass; Layer 3 `ignition export` and live `flare run` on SM121
   and SM103 remain open in [docs/TODO.txt](../TODO.txt).
+
+## Nemotron-3.5 multimodal retrieval recipes (`nemotron_retrieval`)
+
+Single-GPU SM120 stateless `GraphOperation::ENCODE` + `GraphOperation::VISION`
+recipes for NVIDIA's Nemotron-3.5 Embed and Rerank NVFP4 family
+(`Mistral3Model` / `Mistral3ForSequenceClassification`: bidirectional Ministral 3
+text encoder + 24-layer Pixtral vision tower), serving `/v1/embeddings` and
+`/v1/rerank` (text, image, and image+text inputs) with zero KV cache
+(`page_tokens=0`, `max_sequence_tokens=16384`, default concurrency 8).
+
+- **Checkpoints (all TP1 SM120):**
+  - `nemotron-3.5-embed-1b-nvfp4`: `nvidia/Nemotron-3.5-Embed-1B-NVFP4`
+    (`568022c49584f4b9b596f43070ec9b1f5e7480e5`, 1.18 GiB stored, `EMBEDDING_F32` `[B, 1536]`).
+  - `nemotron-3.5-rerank-1b-nvfp4`: `nvidia/Nemotron-3.5-Rerank-1B-NVFP4`
+    (`0f4b9b908e6ea0ae6669e9158672f899ef9fb307`, 1.30 GiB stored, `SCORE_F32` `[B, 1]`,
+    MXFP8 self-attention + NVFP4 MLP/vision).
+  - `nemotron-3.5-embed-8b-nvfp4`: `nvidia/Nemotron-3.5-Embed-8B-NVFP4`
+    (`4b87b4556ec5320fe8fec698c2f56c8dbd3c2040`, 5.12 GiB stored, `EMBEDDING_F32` `[B, 4096]`).
+  - `nemotron-3.5-rerank-8b-nvfp4`: `nvidia/Nemotron-3.5-Rerank-8B-NVFP4`
+    (`b96668bf1022b52a9ea357ea118104c6327bb72d`, 5.12 GiB stored, `SCORE_F32` `[B, 1]`).
+- **Execution:** Five Pixtral vision patch buckets (`64, 256, 1024, 4096, 6400`,
+  `longest_edge=1120`, 2×2 patch merger permuted to Helios `(bh, bw, dh, dw)`
+  order) publish validated BF16 features into a bounded `VisionFeatureArena` via
+  masked Triton scatter kernels. Four packed bidirectional `ENCODE` buckets
+  (`(512, 8, 512)`, `(2048, 8, 2048)`, `(8192, 8, 8192)`, `(16384, 4, 16384)`)
+  bind per-row `vision_feature_slots` (`ValueSource::IMAGE_FEATURE_SLOT`), fuse
+  projected vision features at `[IMG]` positions, run YaRN RoPE + Llama-4
+  Q-scaling + `PreparedRMSNorm` + `PreparedVarlenAttention`, and compute FP32
+  mean-pooled L2-normalized embeddings or linear relevance logits on GPU.
+- **Qualification:** Implemented and verified at TP1 on SM120 (RTX PRO 6000
+  Blackwell) across Layer 1 CPU tests, Layer 2 CUDA AOT capture/replay and HF
+  parity (`Embed-1B`, `Rerank-1B`, `Embed-8B`); full Layer 3 `ignition export`,
+  `qualify/disposable_replay.py`, live `flare run`, `Rerank-8B` GPU parity, and
+  SM121/SM103 runs remain open pending companion contract approval
+  (`NVIDIA/hyperflare-inference#1654`).
