@@ -1706,6 +1706,35 @@ def test_repeatability_hard_ceilings_fail_closed_on_outlier_and_clamp_candidate_
         eo.validate_schedule_output_close(cand_over_cap, ref_stats, rtol=2e-2, atol=2e-2)
 
 
+def test_reference_repeatability_does_not_depend_on_which_sample_came_first():
+    """BF16 atomic-add noise is measured from the median, and one bad sample still fails in full."""
+    from itertools import permutations
+
+    def measure(samples):
+        return expert_overlap.measure_reference_repeatability(
+            samples, reference_schedule="serial", rtol=2e-2, atol=2e-2,
+        )
+
+    base = torch.ones((4, 64), dtype=torch.bfloat16)
+    middle, high = base.clone(), base.clone()
+    middle[1, 3] += 3 / 128
+    high[1, 3] += 6 / 128
+
+    # Three rounding outcomes, six BF16 steps apart end to end: 0.046875 is over the 0.04 cap.
+    for samples in permutations((base, middle, high)):
+        reference, max_jitter, _, _ = measure(samples)
+        assert torch.equal(reference, middle)
+        assert max_jitter == 3 / 128
+
+    # The same distance in one sample, with the other two in agreement, is a fault wherever it lands.
+    for samples in permutations((base, base.clone(), high)):
+        with pytest.raises(AssertionError, match="max_abs=0.046875 exceeds hard cap 0.040000"):
+            measure(samples)
+
+    with pytest.raises(ValueError, match="exactly three samples, got 2"):
+        measure((base, middle))
+
+
 def test_schedule_plans_include_experts_scale_plan_and_projection_quantizer_plans(monkeypatch):
     """Should Fix 1 & Simplify 2: _schedule_plans collects scale_plan & quantizer_plan, uses bound method, clears _schedule_handle."""
     import hyperflare_recipes.components.expert_overlap as eo

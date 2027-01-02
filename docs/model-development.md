@@ -100,7 +100,9 @@ independently without a shared model framework:
     when autotuning is enabled (`deepseek4`, `deepseek41`, `ergo`, `glm53`,
     `glm54`, `minimax_m3`, `nemotron_h`, `qwen38`, and `step5` wire this after
     `session.tune()`, while `--autotune-effort off` keeps conservative defaults
-    with zero extra compilation).
+    with zero extra compilation). Schedules are compared with the elementwise
+    median of three reference runs, because BF16 atomic adds round in a
+    different order in each run. `ergo` has its own per-slice validator.
   - DeepSeek V4.1 tunes standard FFNs with stream overlap through 128 physical
     rows in decode, verify, draft, and overlap-enabled CUDA prefill. Decode,
     verify, and draft include both split-down orders through 16 rows when RoCE

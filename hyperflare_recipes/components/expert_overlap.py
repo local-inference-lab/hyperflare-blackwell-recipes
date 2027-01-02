@@ -1885,17 +1885,24 @@ def measure_reference_repeatability(
 ) -> tuple[torch.Tensor, float, float, float]:
     """Measure non-deterministic reference repeatability and enforce hard safety ceilings.
 
-    Returns ``(ref0, ref_max_jitter, ref_l2_jitter, ref_scale)``. Fails closed if reference
-    self-variance exceeds hard absolute or relative-L2 bounds so noisy references cannot
-    widen candidate acceptance gates arbitrarily.
+    Returns ``(reference, ref_max_jitter, ref_l2_jitter, ref_scale)``. ``reference`` is the
+    elementwise median of three samples: atomic adds arrive in a different order in every
+    sample, so no single sample is a fixed point to measure the others from. A fault in one
+    sample keeps its full size, because the two samples that agree set the median. Fails
+    closed if reference self-variance exceeds hard absolute or relative-L2 bounds so noisy
+    references cannot widen candidate acceptance gates arbitrarily.
     """
-    ref0 = samples[0]
-    ref_scale = max(1.0, float(ref0.float().abs().max().item()))
-    ref_max_jitter = max(
-        (float((ref0.float() - sample.float()).abs().max().item()) for sample in samples[1:]),
-        default=0.0,
+    if len(samples) != 3:
+        raise ValueError(f"reference repeatability needs exactly three samples, got {len(samples)}")
+    first, second, third = samples
+    reference = torch.maximum(
+        torch.minimum(first, second), torch.minimum(torch.maximum(first, second), third)
     )
-    ref_l2_jitter = max((_relative_l2(ref0, sample) for sample in samples[1:]), default=0.0)
+    ref_scale = max(1.0, float(reference.float().abs().max().item()))
+    ref_max_jitter = max(
+        float((reference.float() - sample.float()).abs().max().item()) for sample in samples
+    )
+    ref_l2_jitter = max(_relative_l2(sample, reference) for sample in samples)
     ref_l2_cap = min(float(rtol), 0.02)
     ref_max_cap = max(2.0 * float(atol), float(rtol) * ref_scale)
     if ref_l2_jitter > ref_l2_cap:
@@ -1908,7 +1915,7 @@ def measure_reference_repeatability(
             f"reference schedule {reference_schedule!r} self-repeatability max_abs="
             f"{ref_max_jitter:.6f} exceeds hard cap {ref_max_cap:.6f}"
         )
-    return ref0, ref_max_jitter, ref_l2_jitter, ref_scale
+    return reference, ref_max_jitter, ref_l2_jitter, ref_scale
 
 
 def validate_schedule_output_close(
