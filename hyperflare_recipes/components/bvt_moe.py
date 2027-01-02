@@ -674,6 +674,7 @@ def load_bvt_pair8k_layer(
         # (checked by live object identity and persistent storage pointer, deduplicating aliases).
         persisted_rt: dict[int, torch.Tensor] = {}
         kept_transient_refs: list[torch.Tensor] = []
+        old_t: object | None = None
         for attr in runtime.persistent_tensors:
             old_t = getattr(runtime, attr, None)
             if isinstance(old_t, torch.Tensor) and old_t.is_cuda:
@@ -699,6 +700,9 @@ def load_bvt_pair8k_layer(
                     if pt.numel() > 0:
                         staged_persistent_storage_ptrs.add(int(pt.untyped_storage().data_ptr()))
                 setattr(runtime, attr, pt)
+        # Release the loop variable and alias-dedup references so replaced transient tensors
+        # cannot remain pinned when layer_transient_scope() exits.
+        del old_t, kept_transient_refs, persisted_rt
 
         prepared = prepare_trellismx_bvt32_experts(
             runtime,
@@ -711,7 +715,7 @@ def load_bvt_pair8k_layer(
             staged_persistent_ids=staged_persistent_ids,
             staged_persistent_storage_ptrs=staged_persistent_storage_ptrs,
         )
-        del kept_transient_refs, persisted_rt, staged_persistent_refs, staged_tensors
+        del staged_persistent_refs, staged_tensors
         gc.collect()
 
     if not is_remote_shard:

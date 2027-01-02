@@ -1599,3 +1599,213 @@ def test_estimate_bvt_rank_bytes_dedups_shared_file_and_geometry_cross_check(
             local_intermediate_size=32,
             global_intermediate_size=32,
         )
+
+
+def test_load_bvt_pair8k_layer_releases_transient_tensors_before_scope_exit(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Replaced transient CUDA tensors (including the final persistent_tensors attr) must be released before layer_transient_scope exits."""
+    import gc
+    import sys
+    import weakref
+    from contextlib import contextmanager
+    from dataclasses import dataclass
+    from types import ModuleType
+
+    import torch
+    from safetensors.torch import save_file
+
+    import hyperflare_recipes.components.bvt_moe as bvt_moe_mod
+    import hyperflare_recipes.components.tiered_moe.packer as packer_mod
+
+    root = tmp_path / "transient_release_ckpt"
+    root.mkdir()
+    shard_name = "bvt_layer_00_r0.safetensors"
+    prefix = "model.layers.0.mlp.experts"
+    shard_tensors = {
+        f"{prefix}.w1_codes": torch.arange(16, dtype=torch.uint8),
+        f"{prefix}.w1_expert_offsets": torch.tensor([0, 8], dtype=torch.int64),
+        f"{prefix}.w1_expert_rates": torch.tensor([3, 3], dtype=torch.uint8),
+        f"{prefix}.w1_row_scales": torch.ones((2, 8), dtype=torch.float16),
+        f"{prefix}.w2_codes": torch.arange(16, 32, dtype=torch.uint8),
+        f"{prefix}.w2_expert_offsets": torch.tensor([0, 8], dtype=torch.int64),
+        f"{prefix}.w2_expert_rates": torch.tensor([3, 3], dtype=torch.uint8),
+        f"{prefix}.w2_row_scales": torch.full((2, 8), 2.0, dtype=torch.float16),
+        f"{prefix}.codebook_lut_u16": torch.zeros((8,), dtype=torch.uint16),
+    }
+    save_file(shard_tensors, str(root / shard_name))
+    (root / "config.json").write_text(
+        json.dumps(
+            {
+                "quantization_config": {
+                    "quant_method": "bvt",
+                    "codec_contract": "bvt_pair_e4m3_v1",
+                    "tp_degree": 1,
+                    "bvt_manifest": "bvt_manifest.json",
+                }
+            }
+        ),
+        encoding="utf-8",
+    )
+    (root / "bvt_manifest.json").write_text(
+        json.dumps(
+            {
+                "codec_contract": "bvt_pair_e4m3_v1",
+                "tp_degree": 1,
+                "shards": [
+                    {
+                        "layer": 0,
+                        "rank": 0,
+                        "file": shard_name,
+                        "key_mapping": {k.split(".")[-1]: k for k in shard_tensors},
+                        "meta": {"num_experts": 2, "hidden_in": 8, "intermediate": 4},
+                    }
+                ],
+            }
+        ),
+        encoding="utf-8",
+    )
+    src = detect_bvt_checkpoint(root, expected_layers=(0,), world_size=1)
+    assert src is not None
+
+    class _FakeCudaTensor(torch.Tensor):
+        @property
+        def is_cuda(self) -> bool:
+            return True
+
+    def _as_fake_cuda(t: torch.Tensor) -> _FakeCudaTensor:
+        return t.as_subclass(_FakeCudaTensor)
+
+    tracked_transient: list[tuple[str, weakref.ReferenceType[torch.Tensor]]] = []
+    scope_exits = 0
+
+    def _alloc_transient(label: str, tensor: torch.Tensor) -> _FakeCudaTensor:
+        fake = _as_fake_cuda(tensor)
+        tracked_transient.append((label, weakref.ref(fake)))
+        return fake
+
+    @contextmanager
+    def _strict_transient_scope():
+        nonlocal scope_exits
+        yield
+        gc.collect()
+        pinned = [label for label, ref in tracked_transient if ref() is not None]
+        if pinned:
+            raise RuntimeError(
+                f"CoreStorage.transient() exited with {len(pinned)} pinned allocation(s): {pinned}"
+            )
+        scope_exits += 1
+
+    monkeypatch.setattr(
+        bvt_moe_mod,
+        "persistent_empty",
+        lambda shape, dtype, _device: _as_fake_cuda(torch.empty(shape, dtype=dtype)),
+    )
+    monkeypatch.setattr(
+        bvt_moe_mod,
+        "persistent_copy",
+        lambda t: _as_fake_cuda(t.detach().clone()),
+    )
+    monkeypatch.setattr(bvt_moe_mod, "record_numeric_tensor", lambda _t: None)
+    monkeypatch.setattr(bvt_moe_mod, "release_page_cache", lambda _p: None)
+    monkeypatch.setattr(packer_mod, "layer_transient_scope", _strict_transient_scope)
+
+    @dataclass(frozen=True)
+    class _FakeRepVal:
+        w13: torch.Tensor
+
+    @dataclass(frozen=True)
+    class _FakeRep:
+        value: _FakeRepVal
+
+    @dataclass(frozen=True)
+    class _FakeImpl:
+        w1_fp4: torch.Tensor
+        ephemeral_scale: torch.Tensor
+        representation: _FakeRep
+
+    @dataclass(frozen=True)
+    class _FakePrepared:
+        runtime: object
+        _impl: _FakeImpl
+
+    class _FakeRuntimeWithTransientTail:
+        persistent_tensors = ("w1_codes", "gate_up_suh", "alias_a", "alias_b", "down_svh")
+
+        def __init__(self, tensors, meta, **_kw):
+            self.w1_codes = tensors["w1_codes"]
+            self.gate_up_suh = _alloc_transient(
+                "gate_up_suh", torch.full((8,), 1.5, dtype=torch.float16)
+            )
+            shared_alias = _alloc_transient("alias", torch.full((4,), 2.0, dtype=torch.float16))
+            self.alias_a = shared_alias
+            self.alias_b = shared_alias
+            self.down_svh = _alloc_transient("down_svh", torch.ones((8,), dtype=torch.float16))
+            self.meta = meta
+
+    def _fake_prepare(runtime, _meta, **_kw):
+        w13_view = runtime.w1_codes.view(torch.int16)
+        ephemeral = _alloc_transient(
+            "ephemeral_scale", torch.tensor([3.5], dtype=torch.float32)
+        )
+        return _FakePrepared(
+            runtime=runtime,
+            _impl=_FakeImpl(
+                w1_fp4=w13_view,
+                ephemeral_scale=ephemeral,
+                representation=_FakeRep(value=_FakeRepVal(w13=w13_view)),
+            ),
+        )
+
+    fake_bvt33_rt_mod = ModuleType("b12x.moe._shared.p8.bvt33.runtime")
+    fake_bvt33_rt_mod.Bvt33Pair8kNativeTPMoE = _FakeRuntimeWithTransientTail
+    fake_tmx_p8_mod = ModuleType("b12x.moe.fused_moe.trellismx_p8")
+    fake_tmx_p8_mod.prepare_trellismx_bvt32_experts = _fake_prepare
+    monkeypatch.setitem(sys.modules, "b12x.moe._shared.p8.bvt33.runtime", fake_bvt33_rt_mod)
+    monkeypatch.setitem(sys.modules, "b12x.moe.fused_moe.trellismx_p8", fake_tmx_p8_mod)
+
+    prepared = bvt_moe_mod.load_bvt_pair8k_layer(
+        src,
+        layer=0,
+        tp_rank=0,
+        world_size=1,
+        device=torch.device("cuda", 0),
+        num_experts=2,
+        top_k=1,
+        hidden_size=8,
+        local_intermediate_size=4,
+        global_intermediate_size=4,
+    )
+    assert scope_exits == 1
+    assert len(tracked_transient) == 4
+    assert all(ref() is None for _, ref in tracked_transient)
+    assert prepared.runtime.alias_a is prepared.runtime.alias_b
+    assert torch.equal(prepared.runtime.down_svh, torch.ones((8,), dtype=torch.float16))
+    assert prepared._impl.ephemeral_scale.item() == pytest.approx(3.5)
+
+    # Empty persistent_tensors must also exit cleanly without UnboundLocalError.
+    tracked_transient.clear()
+
+    class _FakeRuntimeEmptyPersistent:
+        persistent_tensors = ()
+
+        def __init__(self, tensors, meta, **_kw):
+            self.w1_codes = tensors["w1_codes"]
+            self.meta = meta
+
+    fake_bvt33_rt_mod.Bvt33Pair8kNativeTPMoE = _FakeRuntimeEmptyPersistent
+    prepared_empty = bvt_moe_mod.load_bvt_pair8k_layer(
+        src,
+        layer=0,
+        tp_rank=0,
+        world_size=1,
+        device=torch.device("cuda", 0),
+        num_experts=2,
+        top_k=1,
+        hidden_size=8,
+        local_intermediate_size=4,
+        global_intermediate_size=4,
+    )
+    assert scope_exits == 2
+    assert prepared_empty._impl.ephemeral_scale.item() == pytest.approx(3.5)
+
