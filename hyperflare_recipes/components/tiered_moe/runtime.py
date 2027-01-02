@@ -12,7 +12,6 @@ import json
 from pathlib import Path
 from typing import Any
 
-from safetensors.torch import load_file
 import torch
 
 from b12x.moe import fused_moe
@@ -40,10 +39,10 @@ from hyperflare_recipes.components.tiered_moe.packer import (
     TieredMoeConfig,
     TrellisSlabLayout,
     default_predictor_revision,
+    load_offload_checkpoint,
     quantize_rowwise_int8_packed,
     resolve_predictor_weights,
     trellis_min_dummy_pool_bytes,
-    validate_offload_checkpoint,
 )
 from hyperflare_recipes.components.tiered_moe_kernel import initialize as init_tiered_kernel
 from ignition.components import async_transfer
@@ -623,12 +622,9 @@ class TieredMoeRuntime:
             weights_path = Path(config.predictor_weights_path)
             if not weights_path.exists():
                 raise FileNotFoundError(f"offload predictor weights not found: {weights_path}")
-            raw_ckpt = load_file(str(weights_path))
-            schema_info = validate_offload_checkpoint(
-                raw_ckpt,
-                num_layers=L,
-                num_experts=E,
-                hidden_size=pred_hidden,
+            raw_ckpt, schema_info = load_offload_checkpoint(
+                weights_path, self.layout, packer.expert_rates_cpu, world_size=config.world_size,
+                num_layers=L, num_experts=E, hidden_size=pred_hidden,
                 require_shadow_recur=(config.predictor_mode == "learned"),
             )
 

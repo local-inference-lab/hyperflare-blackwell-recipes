@@ -5,7 +5,7 @@
 
 from __future__ import annotations
 
-from collections.abc import Callable, Mapping
+from collections.abc import Callable, Mapping, Sequence
 import contextlib
 from dataclasses import dataclass, field, replace
 from functools import lru_cache
@@ -18,6 +18,7 @@ import struct
 from typing import TYPE_CHECKING, Any, ClassVar
 import uuid
 
+import safetensors
 import torch
 
 from b12x.moe import fused_moe
@@ -876,6 +877,45 @@ def quantize_rowwise_int8_packed(weight: torch.Tensor) -> torch.Tensor:
     return packed
 
 
+def expert_size_digest(
+    rate_bytes: Sequence[int], expert_rates: Sequence[Sequence[int]], *, world_size: int = 1,
+) -> str:
+    """Hash the byte size of each rate over all ranks and the rate index of every expert, in layer order."""
+    payload = json.dumps([[size * world_size for size in rate_bytes], expert_rates], separators=(",", ":"))
+    return hashlib.sha256(payload.encode()).hexdigest()
+
+
+def check_placement_sizes(
+    metadata: Mapping[str, str], layout: Any, expert_rates: Sequence[torch.Tensor], *, world_size: int,
+) -> None:
+    """Reject a placement table whose ``rate_sha256`` metadata names other expert sizes.
+
+    A missing key skips only the size comparison. The checkpoint validator still checks the table.
+    """
+    expected = metadata.get("rate_sha256")
+    if expected is None:
+        return
+    if not isinstance(layout, TrellisSlabLayout):
+        raise ValueError("placement table is for TrellisMX experts, but this checkpoint has experts of one size")
+    actual = expert_size_digest(layout.rate_bytes, [row.tolist() for row in expert_rates], world_size=world_size)
+    if actual != expected:
+        raise ValueError(
+            f"placement table is for other expert sizes: rate_sha256 {expected}, this checkpoint has {actual}"
+        )
+
+
+def load_offload_checkpoint(
+    path: Path, layout: Any, expert_rates: Sequence[torch.Tensor], *, world_size: int, **shape: Any,
+) -> tuple[dict[str, torch.Tensor], dict[str, int]]:
+    """Load tensors and metadata from the same open file and validate them against this checkpoint."""
+    with safetensors.safe_open(path, framework="pt", device="cpu") as fh:
+        metadata = fh.metadata() or {}
+        raw = {key: fh.get_tensor(key) for key in fh.keys()}
+    schema_info = validate_offload_checkpoint(raw, **shape)
+    check_placement_sizes(metadata, layout, expert_rates, world_size=world_size)
+    return raw, schema_info
+
+
 def validate_offload_checkpoint(
     raw: Mapping[str, torch.Tensor],
     *,
@@ -884,11 +924,15 @@ def validate_offload_checkpoint(
     hidden_size: int,
     require_shadow_recur: bool,
 ) -> dict[str, int]:
-    """Validate knapsack and ShadowRecurDepthAttn checkpoint keys and tensor shapes."""
+    """Validate checkpoint keys, tensor shapes and knapsack placement values."""
     def _expect_shape(key: str, expected: tuple[int, ...]) -> None:
         actual = tuple(raw[key].shape)
         if actual != expected:
             raise ValueError(f"predictor checkpoint tensor {key!r} has shape {actual}, expected {expected}")
+
+    for key, tensor in raw.items():
+        if tensor.is_complex():
+            raise ValueError(f"predictor checkpoint tensor {key!r} must hold real numbers")
 
     allowed_keys: set[str] = {
         "knapsack.layer_weights",
@@ -898,8 +942,17 @@ def validate_offload_checkpoint(
     }
     if "knapsack.layer_weights" in raw:
         _expect_shape("knapsack.layer_weights", (num_layers,))
+        # directory_init.cu uses --use_fast_math. Above 2**126 the FP32 sum's reciprocal flushes to zero.
+        weights = raw["knapsack.layer_weights"].float()
+        tiny = torch.finfo(torch.float32).tiny
+        if not (weights.min().item() >= tiny and sum(weights.unbind()).item() <= 1.0 / tiny):
+            raise ValueError("knapsack.layer_weights must be positive normal FP32 values with a finite sum at most 2**126")
     if "knapsack.priority_order" in raw:
         _expect_shape("knapsack.priority_order", (num_layers, num_experts))
+        order = raw["knapsack.priority_order"]
+        expected = torch.arange(num_experts, device=order.device, dtype=torch.float64)
+        if not torch.equal(order.double().sort(dim=1).values, expected.expand_as(order)):
+            raise ValueError("knapsack.priority_order must list every expert once per layer")
     for horizon_key in ("predictor.k_dma", "predictor.k_nvme"):
         if horizon_key in raw and raw[horizon_key].numel() < 1:
             raise ValueError(f"predictor checkpoint tensor {horizon_key!r} must have at least 1 element")

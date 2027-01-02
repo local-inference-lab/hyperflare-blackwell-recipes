@@ -7,6 +7,7 @@ from __future__ import annotations
 
 from dataclasses import dataclass
 from pathlib import Path
+import re
 import struct
 import subprocess
 import sys
@@ -14,9 +15,15 @@ from types import SimpleNamespace
 import dataclasses
 
 import pytest
+import safetensors.torch
 import torch
 
 from hyperflare_recipes.components.moe import PreparedRoutedExperts
+from hyperflare_recipes.components.tiered_moe.packer import (
+    check_placement_sizes,
+    expert_size_digest,
+    load_offload_checkpoint,
+)
 from hyperflare_recipes.components.tiered_moe_offload import (
     ALIGN_4K,
     DEFAULT_PREDICTOR_REPOSITORY,
@@ -1001,6 +1008,39 @@ def test_validate_offload_checkpoint_accepts_shadow_recur_and_rejects_malformed(
             knapsack_only, num_layers=5, num_experts=16, hidden_size=32, require_shadow_recur=False,
         )
 
+    ids = torch.arange(8, dtype=torch.int32).repeat(5, 1)
+    at_limit = torch.tensor([2.0**124] * 3 + [2.0**123] * 2)
+    above_limit = at_limit.clone()
+    above_limit[-1] += 2.0**103  # One FP32 step above a sum of 2**126.
+    for key, value, message in (
+        ("layer_weights", torch.tensor([1.0, 1.0, 0.0, 1.0, 1.0]), "positive normal FP32"),
+        ("layer_weights", torch.tensor([1.0, 1e-40, 1.0, 1.0, 1.0]), "positive normal FP32"),
+        ("layer_weights", torch.tensor([1.0, float("nan"), 1.0, 1.0, 1.0]), "positive normal FP32"),
+        ("layer_weights", torch.tensor([3e38, 2e38, 1.0, 1.0, 1.0]), "finite sum"),
+        ("layer_weights", torch.full((5,), 2.0**125), "finite sum"),
+        ("layer_weights", above_limit, "finite sum"),
+        ("priority_order", torch.zeros((5, 8), dtype=torch.int32), "every expert once"),
+        ("priority_order", ids + 1, "every expert once"),
+        ("priority_order", ids + 0.5, "every expert once"),
+        ("layer_weights", torch.full((5,), complex(1, float("nan"))), "real numbers"),
+        ("priority_order", ids + 1j, "real numbers"),
+    ):
+        with pytest.raises(ValueError, match=message):
+            validate_offload_checkpoint(
+                {**knapsack_only, f"knapsack.{key}": value},
+                num_layers=5, num_experts=8, hidden_size=32, require_shadow_recur=False,
+            )
+    for key, value in (
+        ("layer_weights", torch.ones(5, dtype=torch.float64)),
+        ("layer_weights", torch.full((5,), 2.0**123)),
+        ("layer_weights", at_limit),
+        ("priority_order", ids.to(torch.int16)),
+    ):
+        validate_offload_checkpoint(
+            {**knapsack_only, f"knapsack.{key}": value},
+            num_layers=5, num_experts=8, hidden_size=32, require_shadow_recur=False,
+        )
+
     missing_layer = {k: v for k, v in valid.items() if not k.startswith("L2.")}
     with pytest.raises(ValueError, match="missing required ShadowRecurDepthAttn layer tensors for L2"):
         validate_offload_checkpoint(
@@ -1027,6 +1067,136 @@ def test_validate_offload_checkpoint_accepts_shadow_recur_and_rejects_malformed(
         validate_offload_checkpoint(
             stray_key, num_layers=5, num_experts=8, hidden_size=32, require_shadow_recur=True,
         )
+
+
+def test_placement_table_must_match_expert_sizes():
+    sizes, rates = (8192, 16384), [torch.tensor([0, 1, 0]), torch.tensor([1, 1, 0])]
+    rows = [row.tolist() for row in rates]
+    layout = TrellisSlabLayout(rate_bytes=sizes, max_slab_bytes=16384, total_model_bytes=73728)
+    metadata = {"rate_sha256": expert_size_digest(sizes, rows)}
+    check_placement_sizes(metadata, layout, rates, world_size=1)
+    # A table describes whole experts, so ranks that hold half of each accept the same file.
+    half = dataclasses.replace(layout, rate_bytes=(4096, 8192), max_slab_bytes=8192, total_model_bytes=36864)
+    check_placement_sizes(metadata, half, rates, world_size=2)
+    # A missing digest skips the size comparison.
+    check_placement_sizes({}, layout, rates, world_size=1)
+
+    for other_layout, other_rates, world_size in (
+        (dataclasses.replace(layout, rate_bytes=(4096, 16384)), rates, 1),
+        (layout, rates[::-1], 1),
+        (layout, rates[:1], 1),
+        (layout, rates, 2),
+        (half, rates, 1),
+    ):
+        with pytest.raises(ValueError, match="other expert sizes"):
+            check_placement_sizes(metadata, other_layout, other_rates, world_size=world_size)
+    with pytest.raises(ValueError, match="experts of one size"):
+        check_placement_sizes(metadata, object(), rates, world_size=1)
+
+
+@pytest.mark.parametrize("data", [
+    pytest.param(b"", id="empty"),
+    pytest.param(struct.pack("<Q", 8) + b"{", id="truncated-header"),
+    pytest.param(safetensors.torch.save({"knapsack.layer_weights": torch.ones(5)})[:-1], id="truncated-data"),
+    pytest.param(b"\xff" * 16, id="binary"),
+    pytest.param(struct.pack("<Q", 8) + b"[]      ", id="array-header"),
+    pytest.param(struct.pack("<Q", 8) + b"null    ", id="null-header"),
+])
+def test_load_offload_checkpoint_rejects_invalid_safetensors(tmp_path, data):
+    path = tmp_path / "predictor.safetensors"
+    path.write_bytes(data)
+    with pytest.raises(safetensors.SafetensorError):
+        load_offload_checkpoint(
+            path, object(), [], world_size=1, num_layers=5, num_experts=8, hidden_size=32, require_shadow_recur=False,
+        )
+
+
+def test_load_offload_checkpoint_preserves_tensors_without_metadata(tmp_path):
+    path = tmp_path / "predictor.safetensors"
+    expected = _build_synthetic_shadow_recur_ckpt()
+    safetensors.torch.save_file(expected, path)
+    raw, info = load_offload_checkpoint(
+        path, object(), [], world_size=1, num_layers=5, num_experts=8, hidden_size=32, require_shadow_recur=True,
+    )
+    torch.testing.assert_close(raw, expected, rtol=0, atol=0)
+    assert info == {"d_model": 16, "e_dim": 8, "d_attn": 256, "max_embed_r": 16}
+
+
+def test_export_reads_the_table_and_its_digest_from_one_file(tmp_path):
+    sizes, rates = (4096, 8192), [torch.tensor([0, 1, 0]), torch.tensor([1, 1, 0])]
+    layout = TrellisSlabLayout(rate_bytes=sizes, max_slab_bytes=8192, total_model_bytes=36864)
+    order = torch.tensor([[0, 1, 2], [2, 0, 1]], dtype=torch.int32)
+    path = tmp_path / "table.safetensors"
+
+    def load(digest, table=order):
+        safetensors.torch.save_file({"knapsack.priority_order": table}, path, metadata={"rate_sha256": digest})
+        return load_offload_checkpoint(
+            path, layout, rates, world_size=1, num_layers=2, num_experts=3, hidden_size=32, require_shadow_recur=False,
+        )[0]
+
+    digest = expert_size_digest(sizes, [row.tolist() for row in rates])
+    assert torch.equal(load(digest)["knapsack.priority_order"], order)
+    with pytest.raises(ValueError, match="other expert sizes"):
+        load("0" * 64)
+    with pytest.raises(ValueError, match="every expert once"):
+        load(digest, torch.zeros_like(order))
+
+
+@pytest.mark.parametrize("key", ["shared.p_in", "shared.e_up", "L0.lora_a", "embed_L0.fc1_w", "L0.gone"])
+def test_predictor_checkpoint_rejects_complex_tensors(key):
+    raw = _build_synthetic_shadow_recur_ckpt()
+    raw[key] = raw.get(key, torch.zeros(1)).to(torch.complex64)
+    with pytest.raises(ValueError, match=f"{re.escape(repr(key))} must hold real numbers"):
+        validate_offload_checkpoint(raw, num_layers=5, num_experts=8, hidden_size=32, require_shadow_recur=True)
+
+
+def test_runtime_checks_the_table_against_whole_expert_sizes(tmp_path, monkeypatch):
+    """The runtime passes its rank's layout, the packer's rates and the world size to the table check."""
+    import hyperflare_recipes.components.tiered_moe.runtime as runtime
+
+    class Loaded(Exception):
+        pass
+
+    load = runtime.load_offload_checkpoint
+
+    def load_then_stop(*args, **kwargs):
+        load(*args, **kwargs)
+        raise Loaded
+
+    monkeypatch.setattr(runtime, "load_offload_checkpoint", load_then_stop)
+    monkeypatch.setattr(runtime, "init_tiered_kernel", lambda _path: SimpleNamespace())
+    monkeypatch.setattr(runtime, "persistent_zeros", lambda shape, **kw: torch.zeros(shape, dtype=kw["dtype"]))
+    monkeypatch.setattr(runtime, "persistent_copy", lambda tensor, **kw: tensor.clone())
+    monkeypatch.setattr(runtime, "persistent_empty", lambda shape, **kw: torch.empty(shape, dtype=kw["dtype"]))
+    # Two ranks hold half of each expert. TrellisMX sizes split into three equal streams of 32-bit words.
+    layout = TrellisSlabLayout(rate_bytes=(12288, 24576), max_slab_bytes=24576, total_model_bytes=73728)
+    rates = [torch.tensor([0, 1, 0, 1], dtype=torch.int32)]
+    directory, segment = tmp_path / "directory.bin", tmp_path / "seg0.bin"
+    directory.write_bytes(bytes(24))
+    segment.write_bytes(bytes(12288))
+    packer = SimpleNamespace(finalize=lambda: (directory, (segment,), layout), segment_names=("seg0.bin",),
+                             trellis_layers=(), layer_scales=(), expert_rates_cpu=rates)
+    storage = SimpleNamespace(
+        RESERVATION_BYTES=1 << 40,
+        device_allocate=lambda _name, *, shape, dtype, **kw: torch.zeros(shape, dtype=dtype),
+        host_allocate=lambda _name, *, shape, dtype, **kw: SimpleNamespace(
+            host_view=torch.zeros(shape, dtype=dtype), device_view=torch.zeros(shape, dtype=dtype)))
+    table = tmp_path / "table.safetensors"
+
+    def build(digest):
+        safetensors.torch.save_file({"knapsack.layer_weights": torch.ones(1)}, table, metadata={"rate_sha256": digest})
+        runtime.TieredMoeRuntime(
+            config=TieredMoeConfig(
+                num_layers=1, num_experts=4, hidden_size=64, intermediate_size=32, top_k=2, world_size=2,
+                extents_dir=tmp_path / "ext", predictor_mode="none", predictor_weights_path=table),
+            packer=packer, router_weights=(), device=torch.device("cpu"), kernel_cache=tmp_path / "cache",
+            core_storage=storage)
+
+    rows = [row.tolist() for row in rates]
+    with pytest.raises(Loaded):
+        build(expert_size_digest((24576, 49152), rows))
+    with pytest.raises(ValueError, match="other expert sizes"):
+        build(expert_size_digest((12288, 24576), rows))
 
 
 def test_predictor_weights_hf_uri_and_pinned_auto_download(tmp_path, monkeypatch):
