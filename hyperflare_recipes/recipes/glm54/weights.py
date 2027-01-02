@@ -167,6 +167,46 @@ def _normalize_draft_linear_quantization(value: str | None, *, name: str) -> str
     raise ValueError(f"unsupported GLM-5.4 {name} {value!r}; expected None, 'bf16', 'mxfp8', or 'nvfp4'")
 
 
+def _dequantize_mxfp8_to_bf16(
+    values: torch.Tensor,
+    scales: torch.Tensor,
+    *,
+    name: str,
+    out: torch.Tensor | None = None,
+) -> torch.Tensor:
+    """Expand E4M3 values and per-32 UE8M0 scales bit-exactly into BF16."""
+    import torch
+
+    if values.ndim != 2 or values.dtype != torch.float8_e4m3fn:
+        raise ValueError(f"{name}: expected 2D float8_e4m3fn weights, got {tuple(values.shape)} {values.dtype}")
+    rows, cols = values.shape
+    if cols % 32 != 0:
+        raise ValueError(f"{name}: MXFP8 weight columns must be divisible by 32, got {cols}")
+    if (
+        scales.ndim != 2
+        or scales.dtype not in (torch.uint8, torch.float8_e8m0fnu)
+        or tuple(scales.shape) != (rows, cols // 32)
+    ):
+        raise ValueError(
+            f"{name}: expected UE8M0 scales ({rows}, {cols // 32}), got {tuple(scales.shape)} {scales.dtype}"
+        )
+    scale_bytes = scales.view(torch.uint8)
+    if bool((scale_bytes == 0xFF).any()):
+        raise ValueError(f"{name}: MXFP8 UE8M0 scales contain NaN (0xFF)")
+    exponents = (scale_bytes.to(torch.int32) - 127).repeat_interleave(32, dim=-1)
+    expanded = torch.ldexp(values.to(torch.float32), exponents).to(torch.bfloat16)
+    if not bool(torch.isfinite(expanded).all()):
+        raise ValueError(f"{name}: nonfinite value after MXFP8 dequantization")
+    if out is not None:
+        if tuple(out.shape) != (rows, cols) or out.dtype != torch.bfloat16:
+            raise ValueError(
+                f"{name}: expected BF16 output buffer {(rows, cols)}, got {tuple(out.shape)} {out.dtype}"
+            )
+        out.copy_(expanded)
+        return out
+    return expanded
+
+
 def _park_embedding_on_host(
     tensor: torch.Tensor,
     device: torch.device,
@@ -290,6 +330,8 @@ class ModelWeights:
             draft_projection_quantization=resolved_draft_proj,
             peers=peers,
         ) as loader:
+            if sm103 and loader.has_mxfp8_experts(mtp=mtp):
+                raise ValueError("GLM-5.4 MXFP8 routed experts require SM120/SM121 GPUs")
             embed_name = f"{TEXT_PREFIX}.embed_tokens.weight"
             if host_embedding:
                 with transient_storage_context(active_core_storage()):
@@ -517,7 +559,13 @@ class Glm54WeightLoader(DirectWeightLoader):
     ) -> object:
         fmt = self.linear_format(prefix)
         will_convert = convert is not None and fmt == "bfloat16"
-        loaded = self.load_linear(prefix, rows=rows, columns=columns, temporary=will_convert)
+        loaded = self.load_linear(
+            prefix,
+            rows=rows,
+            columns=columns,
+            temporary=will_convert,
+            retain_scale_rows=False,
+        )
         if not will_convert:
             return loaded
         result = self._convert_bf16_linear(loaded, mode=convert)
@@ -539,6 +587,7 @@ class Glm54WeightLoader(DirectWeightLoader):
             row_ranges=row_ranges,
             column_range=column_range,
             temporary=will_convert,
+            retain_scale_rows=False,
         )
         if not will_convert:
             return loaded
@@ -649,30 +698,88 @@ class Glm54WeightLoader(DirectWeightLoader):
             "kv_a_layernorm.weight": self.load_tensor(f"{prefix}.kv_a_layernorm.weight"),
         }
         # Absorbed kv_b_proj stays BF16 as [local_heads, qk_nope_head_dim + v_head_dim, kv_lora_rank].
-        if self.linear_format(f"{prefix}.kv_b_proj") != "bfloat16":
-            raise ValueError(f"{prefix}.kv_b_proj: GLM-5.4 MLA absorption requires BF16 weights")
-        kv_b = self.load_tensor(f"{prefix}.kv_b_proj.weight", extent=slice(*kv_rows))
+        kv_prefix = f"{prefix}.kv_b_proj"
+        kv_fmt = self.linear_format(kv_prefix)
         expected_kv_shape = (local_heads * kv_head_width, text.kv_lora_rank)
-        if kv_b.shape != expected_kv_shape or kv_b.dtype != torch.bfloat16:
-            raise ValueError(
-                f"{prefix}.kv_b_proj.weight: expected BF16 {expected_kv_shape}, "
-                f"got {tuple(kv_b.shape)} {kv_b.dtype}"
+        if kv_fmt == "bfloat16":
+            kv_b = self.load_tensor(f"{kv_prefix}.weight", extent=slice(*kv_rows))
+            if kv_b.shape != expected_kv_shape or kv_b.dtype != torch.bfloat16:
+                raise ValueError(
+                    f"{kv_prefix}.weight: expected BF16 {expected_kv_shape}, "
+                    f"got {tuple(kv_b.shape)} {kv_b.dtype}"
+                )
+            result["kv_b_proj"] = kv_b.view(local_heads, kv_head_width, text.kv_lora_rank)
+        elif kv_fmt == "mxfp8":
+            from ignition.preparation.tensor_metadata import record_numeric_tensor
+
+            scale_suffix = self._resolve_scale_name("weight_scale")
+            kv_w_src = self._sources[f"{kv_prefix}.weight"]
+            kv_s_src = self._sources[f"{kv_prefix}.{scale_suffix}"]
+            full_kv_shape = (text.num_attention_heads * kv_head_width, text.kv_lora_rank)
+            if kv_w_src.ndim != 2 or kv_w_src.dtype != torch.float8_e4m3fn or tuple(kv_w_src.shape) != full_kv_shape:
+                raise ValueError(
+                    f"{kv_prefix}.weight: expected float8_e4m3fn {full_kv_shape}, "
+                    f"got {tuple(kv_w_src.shape)} {kv_w_src.dtype}"
+                )
+            if (
+                kv_s_src.ndim != 2
+                or kv_s_src.dtype not in (torch.uint8, torch.float8_e8m0fnu)
+                or tuple(kv_s_src.shape) != (full_kv_shape[0], full_kv_shape[1] // 32)
+            ):
+                raise ValueError(
+                    f"{kv_prefix}.{scale_suffix}: MXFP8 block scale geometry or dtype mismatch"
+                )
+            # kv_b_proj is row-sliced per attention head (kv_rows); [1, 32] UE8M0 block scaling
+            # runs strictly along dim 1 (kv_lora_rank), so rows and scale rows slice identically.
+            r0, r1 = kv_rows
+            kv_w_tmp = torch.empty(expected_kv_shape, dtype=torch.float8_e4m3fn, device=self.device)
+            kv_s_tmp = torch.empty(
+                (expected_kv_shape[0], expected_kv_shape[1] // 32), dtype=torch.uint8, device=self.device
             )
-        result["kv_b_proj"] = kv_b.view(local_heads, kv_head_width, text.kv_lora_rank)
+            self._copy(kv_w_tmp, kv_w_src[r0:r1])
+            self._copy(kv_s_tmp, kv_s_src[r0:r1].view(torch.uint8))
+            self._session.flush()
+            kv_b_bf16 = persistent_empty(expected_kv_shape, dtype=torch.bfloat16, device=self.device)
+            _dequantize_mxfp8_to_bf16(kv_w_tmp, kv_s_tmp, name=kv_prefix, out=kv_b_bf16)
+            del kv_w_tmp, kv_s_tmp
+            record_numeric_tensor(kv_b_bf16)
+            result["kv_b_proj"] = kv_b_bf16.view(local_heads, kv_head_width, text.kv_lora_rank)
+        else:
+            raise ValueError(f"{kv_prefix}: GLM-5.4 MLA absorption requires BF16 or MXFP8 weights")
 
         if is_full_indexer_layer(self.config, layer):
             for key, expected_shape in (
                 ("indexer.wk", (text.index_head_dim, text.hidden_size)),
                 ("indexer.wq_b", (text.index_n_heads * text.index_head_dim, text.q_lora_rank)),
-                ("indexer.weights_proj", (text.index_n_heads, text.hidden_size)),
             ):
-                weight = self.load_tensor(f"{prefix}.{key}.weight")
-                if weight.shape != expected_shape or weight.dtype != torch.bfloat16:
+                proj_prefix = f"{prefix}.{key}"
+                proj_fmt = self.linear_format(proj_prefix)
+                if proj_fmt not in ("bfloat16", "mxfp8"):
+                    raise ValueError(f"{proj_prefix}: GLM-5.4 indexer requires BF16 or MXFP8 weights")
+                weight = self._load_projection(proj_prefix, convert=None)
+                actual_shape = (
+                    tuple(weight.shape)
+                    if isinstance(weight, torch.Tensor)
+                    else (int(weight.out_features), int(weight.in_features))
+                )
+                if actual_shape != expected_shape:
                     raise ValueError(
-                        f"{prefix}.{key}.weight: expected BF16 {expected_shape}, "
+                        f"{proj_prefix}: expected shape {expected_shape}, got {actual_shape}"
+                    )
+                if isinstance(weight, torch.Tensor) and weight.dtype != torch.bfloat16:
+                    raise ValueError(
+                        f"{proj_prefix}.weight: expected BF16 {expected_shape}, "
                         f"got {tuple(weight.shape)} {weight.dtype}"
                     )
                 result[key] = weight
+            weights_proj = self.load_tensor(f"{prefix}.indexer.weights_proj.weight")
+            expected_wp = (text.index_n_heads, text.hidden_size)
+            if weights_proj.shape != expected_wp or weights_proj.dtype != torch.bfloat16:
+                raise ValueError(
+                    f"{prefix}.indexer.weights_proj.weight: expected BF16 {expected_wp}, "
+                    f"got {tuple(weights_proj.shape)} {weights_proj.dtype}"
+                )
+            result["indexer.weights_proj"] = weights_proj
             for suffix in ("weight", "bias"):
                 param_name = f"{prefix}.indexer.k_norm.{suffix}"
                 # GLM-5.4 runs indexer k_norm in FP32 with eps=1e-6.
@@ -685,11 +792,9 @@ class Glm54WeightLoader(DirectWeightLoader):
         return result
 
     def _expert_format(self, prefix: str, expert_ids: tuple[int, ...]) -> tuple[str, str]:
-        """Resolve expert quantization from either group-level or per-projection checkpoint metadata."""
+        """Resolve expert quantization from either per-projection or group-level checkpoint metadata."""
         from ignition.preparation.quantization import expert_format
 
-        if prefix in self.quantization:
-            return expert_format(self.quantization, prefix)
         member_keys = tuple(f"{prefix}.{i}.{proj}" for i in expert_ids for proj in _EXPERT_PROJECTIONS)
         present = [key for key in member_keys if key in self.quantization]
         if len(present) == len(member_keys):
@@ -701,6 +806,8 @@ class Glm54WeightLoader(DirectWeightLoader):
             raise ValueError(
                 f"{prefix}: incomplete expert quantization metadata ({len(present)} of {len(member_keys)} projections)"
             )
+        if prefix in self.quantization:
+            return expert_format(self.quantization, prefix)
         if (
             f"{prefix}.gate_up_proj" in self._sources
             and f"{prefix}.down_proj" in self._sources
@@ -710,15 +817,31 @@ class Glm54WeightLoader(DirectWeightLoader):
             return "bfloat16", "bf16"
         raise ValueError(f"{prefix}: missing routed-expert weights or quantization metadata")
 
+    def has_mxfp8_experts(self, *, mtp: bool = False) -> bool:
+        """Return True when any target routed layer or enabled MTP layer stores MXFP8 experts."""
+        text = self.config.text_config
+        layers = list(range(text.first_k_dense_replace, text.num_hidden_layers))
+        if mtp:
+            layers.append(text.num_hidden_layers)
+        return any(
+            self._expert_format(f"{self._layer_prefix(layer)}.mlp.experts", (0,))[0] == "mxfp8"
+            for layer in layers
+        )
+
     def needs_expert_scale_scratch(self, *, mtp: bool = False) -> bool:
         """Return True when any target routed layer or MTP layer will retain NVFP4 CSF scales."""
         if not self.compress_expert_scales:
             return False
         text = self.config.text_config
-        first_moe = text.first_k_dense_replace
-        if first_moe < text.num_hidden_layers:
-            return True
-        return bool(mtp and self.draft_expert_quantization == "nvfp4_w4a16")
+        for layer in range(text.first_k_dense_replace, text.num_hidden_layers):
+            fmt, _ = self._expert_format(f"{self._layer_prefix(layer)}.mlp.experts", (0,))
+            if fmt in ("nvfp4", "nvfp4_csf"):
+                return True
+        if mtp:
+            fmt, _ = self._expert_format(f"{self._layer_prefix(text.num_hidden_layers)}.mlp.experts", (0,))
+            if fmt in ("nvfp4", "nvfp4_csf") or (fmt == "bfloat16" and self.draft_expert_quantization == "nvfp4_w4a16"):
+                return True
+        return False
 
     def allocate_expert_scale_scratch(self, expert_count: int | None = None) -> tuple[torch.Tensor, torch.Tensor]:
         text = self.config.text_config
@@ -773,8 +896,13 @@ class Glm54WeightLoader(DirectWeightLoader):
         )
         router = self.load_tensor(f"{prefix}.gate.weight")
         correction = self.load_tensor(f"{prefix}.gate.e_score_correction_bias", dtype=torch.float32)
+        fmt, mode = self._expert_format(prefix + ".experts", (0,))
         is_target_moe = text.first_k_dense_replace <= layer < text.num_hidden_layers
         if tiered_packer is not None and is_target_moe and not draft:
+            if fmt == "mxfp8":
+                raise ValueError(
+                    f"{prefix}.experts: tiered MoE offloading is not yet supported for MXFP8 routed experts"
+                )
             experts = tiered_packer.load_or_ingest(
                 layer - text.first_k_dense_replace,
                 lambda: self.load_experts(
@@ -788,7 +916,6 @@ class Glm54WeightLoader(DirectWeightLoader):
         else:
             experts = self.load_experts(layer, scale_scratch=scale_scratch, draft=draft)
 
-        fmt, mode = self._expert_format(prefix + ".experts", (0,))
         experts_a4_prefill = bool(
             not draft and fmt in ("nvfp4", "nvfp4_csf") and mode == "a4" and self._a4_prefill_enabled()
         )
