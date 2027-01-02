@@ -3986,6 +3986,78 @@ def _ref_unpack_trellismx_atoms(raw: torch.Tensor, *, atoms_per_expert: int, hid
     return dst
 
 
+@pytest.mark.parametrize("variable", [False, True])
+def test_tiered_moe_cuda_fill_after_layer_saturates(kernel_mod, variable):
+    """A full first layer returns spare capacity for more than four expert transfers."""
+    device = torch.device("cuda:0")
+    L, E, active, page = 2, 32, 4, 12288
+    stream = torch.cuda.Stream(device=device)
+    if variable:
+        args = _alloc_varrate_harness(
+            device=device, L=L, E=E, num_rates=2, device_pool_bytes=84 * page, s_active=active,
+        )
+        control, pool, status, weights, order, voffs, roffs, state, canon, _ = args
+        rates = torch.tensor([0, 1] * E, dtype=torch.int32, device=device)
+        sizes = torch.tensor([page, 2 * page], dtype=torch.int64, device=device)
+        slabs = [torch.full(((1 + i % 2) * page,), i + 1, dtype=torch.uint8) for i in range(L * E)]
+        worker = _VarRateHostTransferWorker(
+            control=control, device_pool=pool, device_completions=state[1],
+            disk_extents=slabs, host_pool_bytes=88 * page,
+        )
+    else:
+        control, pool, status, weights, order, state, _ = _alloc_harness(
+            device=device, L=L, E=E, slab_bytes=page, vram_slots=56, s_active=active,
+        )
+        slabs = torch.arange(1, L * E + 1, dtype=torch.uint8).unsqueeze(1).expand(-1, page).contiguous()
+        worker = _HostTransferWorker(
+            control=control, device_pool=pool, device_completions=state[1],
+            disk_slabs=slabs, host_pool_bytes=L * E * page, ring_capacity=64,
+            completion_slots=256, use_device_completions=True,
+        )
+    weights[0] = 1000
+    weights[1] = 1
+    order = order.flip(1)
+    stream.wait_stream(torch.cuda.current_stream())
+    worker.start()
+    try:
+        with torch.cuda.stream(stream):
+            if variable:
+                kernel_mod.tiered_moe_init_varrate(
+                    *state[:3], weights, order, rates, sizes, voffs, roffs, *state[3:],
+                    status, L, E, 2, L * E, L * E, active, active, *canon,
+                )
+            else:
+                kernel_mod.tiered_moe_init(
+                    *state[:3], weights, order, *state[3:], status, L, E, page, L * E, L * E, active, active,
+                )
+        stream.synchronize()
+        assert status.item() == 0
+        meta = state[2].cpu().tolist()
+        filled = 51 if variable else 52
+        assert (meta[5], meta[6]) == (filled, active)
+        assert (meta[16], meta[17], meta[20], meta[21]) == (0, E, E, filled - E)
+        slots = state[3].cpu().tolist()
+        assert sorted(s for s in slots if s >= 0) == list(range(filled))
+        starts = voffs.cpu().tolist() if variable else [i * page for i in range(filled)]
+        data = pool.cpu().view(-1)
+        for i, slot in enumerate(slots):
+            if slot >= 0:
+                start = starts[slot]
+                assert torch.equal(data[start:start + len(slabs[i])], slabs[i])
+        if variable:
+            assert starts[filled] == 76 * page
+            host_slots = state[4].cpu().tolist()
+            starts = roffs.cpu().tolist()
+            assert sum(len(slabs[i]) for i, s in enumerate(host_slots) if s >= 0) == 88 * page
+            for i, slot in enumerate(host_slots):
+                if slot >= 0:
+                    start = starts[slot]
+                    assert torch.equal(worker.host_pool[start:start + len(slabs[i])], slabs[i])
+    finally:
+        worker.stop()
+        control.close()
+
+
 def test_tiered_moe_cuda_varrate_init_demand_and_wait_bind_p8(kernel_mod):
     """End-to-end CUDA test for tiered_moe_init_varrate + direct_p8_mode + tiered_moe_wait_and_bind_p8 (+ !ok safety)."""
     device = torch.device("cuda:0")

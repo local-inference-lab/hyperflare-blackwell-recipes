@@ -193,8 +193,9 @@ __global__ void tiered_moe_init_kernel(
         m_vram_cap(dir_meta, l) = cap;
         v_assigned += cap;
     }
-    // Distribute remainder round-robin to layers below E
-    for (int pass = 0; pass < 4 && v_assigned < persist_vram; ++pass) {
+    // A capped layer can leave many more slots than a rounding remainder.
+    // Each pass adds one slot to every unsaturated layer until the pool fills.
+    for (int pass = 0; pass < E && v_assigned < persist_vram; ++pass) {
         for (int l = 0; l < L && v_assigned < persist_vram; ++l) {
             if (m_vram_cap(dir_meta, l) < E) {
                 m_vram_cap(dir_meta, l) += 1;
@@ -765,13 +766,16 @@ __global__ void tiered_moe_init_varrate_kernel(
                 }
             }
         }
-        // Greedy slack distribution pass across layers so utilization stays ~99.8%
-        for (int pass = 0; pass < 4; ++pass) {
+        // Give each layer one fitting expert per pass. Free space only shrinks,
+        // so each priority list needs one scan in total. The zeroed layer bases
+        // hold the cursors until slot assignment below.
+        for (int pass = 0; pass < E && total_persist_vram_slots < persist_slot_limit; ++pass) {
             bool added = false;
             for (int l = 0; l < L; ++l) {
                 if (total_persist_vram_slots >= persist_slot_limit) break;
-                for (int i = 0; i < E; ++i) {
-                    int e = priority_order[l * E + i];
+                int next = static_cast<int>(m_vram_base(dir_meta, l));
+                while (next < E) {
+                    int e = priority_order[l * E + next++];
                     int idx = l * E + e;
                     if ((admit_score[idx] & 2) != 0) continue;
                     int r = expert_rate_all[idx];
@@ -785,6 +789,7 @@ __global__ void tiered_moe_init_varrate_kernel(
                         break;
                     }
                 }
+                m_vram_base(dir_meta, l) = next;
             }
             if (!added) break;
         }
@@ -840,12 +845,14 @@ __global__ void tiered_moe_init_varrate_kernel(
             }
         };
         auto slack_fill_ram = [&](int skip_mask) {
-            for (int pass = 0; pass < 4; ++pass) {
+            // As on the device, use the unassigned host bases as scan positions.
+            for (int pass = 0; pass < E && total_ram_slots < max_ram_slots; ++pass) {
                 bool added = false;
                 for (int l = 0; l < L; ++l) {
                     if (total_ram_slots >= max_ram_slots) break;
-                    for (int i = 0; i < E; ++i) {
-                        int e = priority_order[l * E + i];
+                    int next = static_cast<int>(m_ram_base(dir_meta, l));
+                    while (next < E) {
+                        int e = priority_order[l * E + next++];
                         int idx = l * E + e;
                         if ((admit_score[idx] & skip_mask) != 0) continue;
                         int r = expert_rate_all[idx];
@@ -859,6 +866,7 @@ __global__ void tiered_moe_init_varrate_kernel(
                             break;
                         }
                     }
+                    m_ram_base(dir_meta, l) = next;
                 }
                 if (!added) break;
             }
