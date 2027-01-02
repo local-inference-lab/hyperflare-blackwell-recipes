@@ -1730,3 +1730,13 @@ PreparedIsoIndexSelector component (`hyperflare_recipes/components/isoindex_inde
     (`recipes/ergo/dspark.py`, `recipes/inkling2/dspark_state.py`,
     `components/dflash.py`). Close once SM103 exported-core serving parity
     and paired timing measurements pass and are recorded.
+
+[ ] Wire and qualify the SM120 all-BF16 DSA sparse indexer
+    (`hyperflare_recipes/components/bf16_dsa_indexer.py`,
+    `hyperflare_recipes/components/_bf16_indexer_cute.py`) and uncompressed
+    all-BF16 compressed sparse MLA (`hyperflare_recipes/components/bf16_compressed_mla.py`)
+    once a recipe adopts uncompressed 1024 B/token BF16 KV caches: evaluate
+    upstreaming the SM120 kernel bodies to `local-inference-lab/flashinfer`
+    (`b12x`) once stabilized, factor shared CuTeDSL scan helpers across the
+    Q4/Q2/Q1 variants, and complete SM103/SM121 qualification plus Layer-3
+    `ignition export` and live `flare run CORE` serving A/B benchmarks.
