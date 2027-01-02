@@ -46,6 +46,23 @@ def test_physical_accounting_includes_duplicate_host_and_hbm_copies(model, optio
     assert options.to_dict()["placements"]["layers.0.ffn"]["hbm"] == list(range(256))
 
 
+def test_grammar_rows_use_the_captured_speculative_catalog(options, tmp_path):
+    from hyperflare_recipes.components.grammar_delivery import recipe_max_packed_rows
+
+    defaults = PreparationConfig().parameters
+    spec = replace(defaults.speculation, draft_tokens=7, max_draft_tokens=7, token_capacity=32, graph_budget=28)
+    params = replace(defaults, max_concurrency=16, speculation=spec)
+    config = PreparationConfig(parameters=params)
+    assert len(config.packed_speculative_shapes) == 28
+    assert recipe_max_packed_rows(config.request_capacity, config) == 32
+    assert config.packed_speculative_depth_shapes == ()
+
+    # The same budget cannot cover every draft depth on SM103.
+    with pytest.raises(ValueError, match="speculative graph budget"):
+        sm103 = PreparationConfig(devices=(0,), sm103=options, kernel_cache=tmp_path, parameters=params)
+        recipe_max_packed_rows(sm103.request_capacity, sm103)
+
+
 @pytest.mark.parametrize("mutation", ["missing_target", "missing_draft", "wrong_count", "extra_draft"])
 def test_incomplete_or_mismatched_model_coverage_fails_before_allocation(model, options, mutation):
     entries = dict(options.placements)

@@ -1259,8 +1259,11 @@ class PreparationConfig(BasePreparationConfig):
 
     @property
     def packed_speculative_depth_shapes(self):
+        # Only SM103 captures a separate graph for each draft depth.
+        if self.sm103 is None or not self.draft_tokens:
+            return ()
         return _packed_speculative_depth_shapes(self.max_active, self.speculative_widths,
-            self.speculative_token_capacity, self.speculative_graph_budget) if self.draft_tokens else ()
+            self.speculative_token_capacity, self.speculative_graph_budget)
 
     @property
     def decode_tokens(self):
