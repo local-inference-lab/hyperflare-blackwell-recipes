@@ -1539,3 +1539,125 @@ def test_bf12_csr_aot_forward_exp_lut_guard_and_variant_cuda() -> None:
     cos_r3 = torch.nn.functional.cosine_similarity(fwd_r3.output.flatten(), ref_r3.flatten(), dim=0).item()
     assert torch.isfinite(fwd_r3.output).all()
     assert cos_r3 > 0.99999
+
+
+@pytest.mark.parametrize("capturing", [False, True])
+def test_bf12_csr_projection_validates_weight_eagerly_outside_capture_cpu(
+    monkeypatch: pytest.MonkeyPatch, capturing: bool
+) -> None:
+    """BF12CSRProjection eagerly validates persistent CUDA weights before CUDA graph capture."""
+    validated: list[str] = []
+
+    class _FakeCudaDevice:
+        type = "cuda"
+        index = 0
+
+    fake_cuda = _FakeCudaDevice()
+
+    class _FakeTensor:
+        def __init__(self, shape: tuple[int, ...], dtype: torch.dtype) -> None:
+            self.shape = shape
+            self.ndim = len(shape)
+            self.dtype = dtype
+            self.device = fake_cuda
+
+        def is_contiguous(self) -> bool:
+            return True
+
+    class _FakeWeight:
+        def __init__(self, *, with_validator: bool = True) -> None:
+            self.packed_dense = _FakeTensor((64, 32), torch.uint8)
+            self.csr_row_ptr = _FakeTensor((65,), torch.int32)
+            self.csr_col_val = _FakeTensor((4,), torch.uint32)
+            self.exp_lut = bytes(range(16))
+            self.out_features = 64
+            self.in_features = 32
+            if with_validator:
+                self.validate_csr = self._validate_csr
+
+        def _validate_csr(self) -> _FakeWeight:
+            validated.append("called")
+            return self
+
+    fake_weight = _FakeWeight(with_validator=True)
+    legacy_weight = _FakeWeight(with_validator=False)
+    source = _FakeTensor((2, 32), torch.bfloat16)
+    output = _FakeTensor((2, 64), torch.bfloat16)
+
+    class _FakePlan:
+        def request(self, **_kwargs):
+            return object()
+
+    monkeypatch.setattr(bf12_mod, "_as_b12x_weight", lambda w: w)
+    monkeypatch.setattr(bf12_mod, "_require_cuda_support", lambda *_args, **_kwargs: None)
+    monkeypatch.setattr(bf12_mod, "record_numeric_tensor", lambda _t: None)
+    monkeypatch.setattr(bf12_mod, "declare", lambda *_args, **_kwargs: None)
+    monkeypatch.setattr(torch.cuda, "current_device", lambda: 0)
+    monkeypatch.setattr(torch.cuda, "is_current_stream_capturing", lambda: capturing)
+    monkeypatch.setattr(bf12_csr_gemv, "query_from_call", lambda *_args, **_kwargs: object())
+    monkeypatch.setattr(bf12_csr_gemv, "plan", lambda _q: _FakePlan())
+
+    class _FakeSession:
+        pass
+
+    BF12CSRProjection(
+        source,  # type: ignore[arg-type]
+        fake_weight,  # type: ignore[arg-type]
+        output,  # type: ignore[arg-type]
+        session=_FakeSession(),  # type: ignore[arg-type]
+        name="test.bf12.eager_validate",
+    )
+    assert validated == ([] if capturing else ["called"])
+
+    # Backward-compatible no-op when running against an older b12x without validate_csr.
+    BF12CSRProjection(
+        source,  # type: ignore[arg-type]
+        legacy_weight,  # type: ignore[arg-type]
+        output,  # type: ignore[arg-type]
+        session=_FakeSession(),  # type: ignore[arg-type]
+        name="test.bf12.legacy_noop",
+    )
+    assert validated == ([] if capturing else ["called"])
+
+
+def test_bf12_csr_projection_capture_first_without_prior_eager_call_cuda() -> None:
+    """Persistent BF12+CSR weight captures directly into a CUDA graph with no prior eager call."""
+    device = _require_sm12x()
+    rows, hidden, vocab_local = 4, 256, 512
+    gen = torch.Generator(device=device).manual_seed(1703)
+    raw_head = (
+        torch.randn((vocab_local, hidden), generator=gen, device=device, dtype=torch.float32) * 0.25
+    ).to(torch.bfloat16)
+    x_live = (
+        torch.randn((rows, hidden), generator=gen, device=device, dtype=torch.float32) * 0.5
+    ).to(torch.bfloat16)
+
+    bf12_head = pack_bf12_csr_head(raw_head)
+    b12x_weight = bf12_head.as_b12x_weight()
+    assert callable(getattr(b12x_weight, "validate_csr", None))
+
+    out_live = torch.empty((rows, vocab_local), dtype=torch.float32, device=device)
+    with PreparationSession(device=device, autotune=False) as session:
+        proj = BF12CSRProjection(
+            x_live,
+            bf12_head,
+            out_live,
+            session=session,
+            name="bf12.capture_first",
+        )
+        session.freeze()
+
+        # First execution of bf12_csr_gemv happens directly inside CUDA graph capture.
+        graph = torch.cuda.CUDAGraph()
+        with session.capture(), torch.cuda.graph(graph):
+            proj(x_live)
+
+        out_live.fill_(float("nan"))
+        graph.replay()
+        torch.cuda.synchronize(device)
+        assert torch.isfinite(out_live).all()
+
+        ref_fp32 = torch.mm(x_live.float(), raw_head.float().T)
+        rel_err = ((out_live - ref_fp32).norm() / ref_fp32.norm()).item()
+        assert rel_err < 1e-5, f"rel_err={rel_err:.3e}"
+        assert torch.equal(out_live.argmax(dim=-1), ref_fp32.argmax(dim=-1))

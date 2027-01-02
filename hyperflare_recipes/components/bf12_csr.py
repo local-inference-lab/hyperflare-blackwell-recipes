@@ -400,9 +400,32 @@ def pack_bf12_csr_head(
         out_features=out_features,
         in_features=in_features,
     )
-    b12x_weight = result.as_b12x_weight()
-    b12x_weight.validate_csr()
+    _validate_bf12_csr_weight_eagerly(result.as_b12x_weight())
     return result
+
+
+def _validate_bf12_csr_weight_eagerly(b12x_weight: object) -> None:
+    """Validate persistent CUDA BF12+CSR metadata outside graph capture when supported."""
+    packed_dense = getattr(b12x_weight, "packed_dense", None)
+    if packed_dense is None or packed_dense.device.type != "cuda":
+        return
+    from contextlib import nullcontext
+    from torch._subclasses.fake_tensor import is_fake
+
+    if is_fake(packed_dense):
+        return
+    dev_index = packed_dense.device.index
+    dev_ctx = (
+        nullcontext()
+        if dev_index is None or dev_index == torch.cuda.current_device()
+        else torch.cuda.device(packed_dense.device)
+    )
+    with dev_ctx:
+        if torch.cuda.is_current_stream_capturing():
+            return
+        validate = getattr(b12x_weight, "validate_csr", None)
+        if callable(validate):
+            validate()
 
 
 class BF12CSRProjection:
@@ -443,6 +466,7 @@ class BF12CSRProjection:
             b12x_weight.csr_col_val,
         ):
             record_numeric_tensor(tensor)
+        _validate_bf12_csr_weight_eagerly(b12x_weight)
         self.weight = weight
         self._b12x_weight = b12x_weight
         self._compilation_variant = f"bf12.{bytes(b12x_weight.exp_lut).hex()}"
