@@ -712,8 +712,8 @@ def test_compile_max_tokens_bucketing_and_mlp_transport_plan_query_consistency(m
         layer.runtime = rt_full
         monkeypatch.setattr(
             pd_mod,
-            "decode_channel_sentinel_params",
-            lambda _ch: (0x10000, 0x20000, spec.shard_packs, 1024, False, 0),
+            "peek_decode_channel_sentinel_params",
+            lambda _ch, **_kw: (0x10000, 0x20000, spec.shard_packs, 1024, False, 0),
         )
         ipc, _phase = layer._resolve_ipc_params()
         _, exp_stride, exp_ag = pd_mod.tile_ar_bank_geometry(
@@ -1750,3 +1750,261 @@ def test_record_active_sm_requirement_and_l2_persistence_guards(monkeypatch):
         (0x1111, int(buf_b.data_ptr())),
         (0x2222, int(buf_b.data_ptr())),
     ]
+
+
+def _make_stub_lamport_channel(*, eager_buffer_bytes: int, region_packs: int):
+    state = SimpleNamespace(
+        eager_tables=(0x10000, 0x20000),
+        signal_table_address=0x30000,
+        eager_buffer_bytes=eager_buffer_bytes,
+        plain_payload_ready_region_packs=region_packs,
+        device_slot_selection=False,
+        slot_bias=0,
+        eager_slot=0,
+    )
+    ext = SimpleNamespace(_state=lambda _ptr: state)
+    channel = SimpleNamespace(
+        _ext=ext,
+        _ptr=1,
+        device=torch.device("cpu"),
+    )
+    return channel, state
+
+
+def _make_minimal_persistent_layer(
+    *,
+    backend: str,
+    channel,
+    num_banks: int,
+    runners: dict,
+    p8_moe=None,
+) -> PreparedPersistentDecodeLayer:
+    layer = PreparedPersistentDecodeLayer.__new__(PreparedPersistentDecodeLayer)
+    layer.backend = backend
+    layer.device = torch.device("cpu")
+    layer.world_size = 4
+    layer.max_tokens = 4
+    layer.compile_max_tokens = 4
+    layer.hidden_size = 5120
+    layer.transport = "oneshot"
+    layer.mlp_transport = "oneshot"
+    layer.num_banks = num_banks
+    layer.runtime = SimpleNamespace(
+        algorithm="oneshot",
+        single_channel=True,
+        for_stream=lambda: channel,
+    )
+    layer._runners = runners
+    layer._l2_configured_key = None
+    layer.has_image_bias = False
+    layer.has_valid_tokens = False
+    layer.fuse_inv_rope = False
+    layer.has_attn_fn = False
+    layer.run_ffn_fn = False
+    layer.has_token_scale = False
+    layer.routed_scaling_factor = 1.0
+    layer.active_wo_groups = None
+    for attr in (
+        "w13_rp",
+        "w13_sfb",
+        "alpha13",
+        "w2_rp",
+        "w2_sfb",
+        "alpha2",
+        "router_w",
+        "wo_a_w",
+        "wo_a_s",
+        "wo_b_w",
+        "wo_b_s",
+        "attn_fn",
+        "attn_scale",
+        "attn_bias",
+        "ffn_norm_w",
+        "ffn_fn",
+        "ffn_scale",
+        "ffn_bias",
+        "next_norm_w",
+        "correction_bias",
+        "image_bias",
+        "sh_gu_w",
+        "sh_gu_s",
+        "sh_down_w",
+        "sh_down_s",
+        "p8_config",
+    ):
+        setattr(layer, attr, None)
+    layer._p8_attachment = (
+        SimpleNamespace(runtime=p8_moe) if p8_moe is not None else None
+    )
+    return layer
+
+
+def _run_eager_stub_kwargs() -> dict[str, object]:
+    t = torch.zeros((2, 5120), dtype=torch.bfloat16)
+    scratch = torch.zeros((1024,), dtype=torch.uint8)
+    return dict(
+        attn_out=t,
+        resid_in=t,
+        positions=None,
+        cos_sin=None,
+        image_mask=None,
+        num_valid_tokens=None,
+        token_scale=None,
+        attn_post_in=t,
+        attn_comb_in=t,
+        attn_pre_in=t,
+        ffn_post_in=t,
+        ffn_comb_in=t,
+        scratch=scratch,
+        work_scratch=None,
+        p8_scratch=scratch,
+        resid_out=t,
+        next_pre_mix=t,
+        next_y_norm=None,
+        next_y_fp8=None,
+        next_y_sf_rows=None,
+        next_y_sf_mma=None,
+        stream_mean=None,
+        head_hidden=None,
+    )
+
+
+def test_persistent_decode_rejected_launch_preserves_lamport_eager_slot_parity(
+    monkeypatch,
+):
+    from b12x.comm.pcie import pcie_oneshot as pcie_mod
+
+    capturing_flag = {"value": False}
+    monkeypatch.setattr(
+        pcie_mod,
+        "_is_current_stream_capturing",
+        lambda _dev=None: capturing_flag["value"],
+    )
+    monkeypatch.setattr(pd_mod, "_resolve_oneshot_channel", lambda _rt: None)
+
+    shard_packs = 16384
+    expected_banks, _, _ = pd_mod.tile_ar_bank_geometry(
+        4, 5120, shard_packs, two_shot=False
+    )
+    channel, ch_state = _make_stub_lamport_channel(
+        eager_buffer_bytes=shard_packs * 16,
+        region_packs=shard_packs,
+    )
+
+    # 1. Bank-count mismatch rejects BEFORE mutating eager_slot or device_slot_selection.
+    seen_peers: list[int] = []
+    layer_bad_banks = _make_minimal_persistent_layer(
+        backend="w4a8",
+        channel=channel,
+        num_banks=expected_banks + 1,
+        runners={(False, 0): lambda **kw: seen_peers.append(kw["peer_table_address"])},
+    )
+    with pytest.raises(RuntimeError, match="PCIe channel bank count changed"):
+        layer_bad_banks.run_eager(**_run_eager_stub_kwargs())
+    assert ch_state.eager_slot == 0
+    assert ch_state.device_slot_selection is False
+    assert seen_peers == []
+
+    # Even when capturing is True, bank-count mismatch must not freeze device_slot_selection.
+    capturing_flag["value"] = True
+    with pytest.raises(RuntimeError, match="PCIe channel bank count changed"):
+        layer_bad_banks.run_eager(**_run_eager_stub_kwargs())
+    assert ch_state.eager_slot == 0
+    assert ch_state.device_slot_selection is False
+    capturing_flag["value"] = False
+
+    # 2. Rejected W4A8 runner launch (e.g. SM-floor check failure) preserves eager_slot.
+    def _reject_runner(**_kw):
+        raise ValueError("W4A8DecodeLayerKernel requires 188 co-resident SMs")
+
+    layer_reject = _make_minimal_persistent_layer(
+        backend="w4a8",
+        channel=channel,
+        num_banks=expected_banks,
+        runners={(False, 0): _reject_runner},
+    )
+    with pytest.raises(ValueError, match="co-resident SMs"):
+        layer_reject.run_eager(**_run_eager_stub_kwargs())
+    assert ch_state.eager_slot == 0
+    assert ch_state.device_slot_selection is False
+
+    # 3. Successful eager W4A8 launches commit slot parity post-launch: 0x10000 -> 0x20000.
+    layer_ok = _make_minimal_persistent_layer(
+        backend="w4a8",
+        channel=channel,
+        num_banks=expected_banks,
+        runners={(False, 0): lambda **kw: seen_peers.append(kw["peer_table_address"])},
+    )
+    layer_ok.run_eager(**_run_eager_stub_kwargs())
+    assert ch_state.eager_slot == 1
+    layer_ok.run_eager(**_run_eager_stub_kwargs())
+    assert ch_state.eager_slot == 2
+    assert seen_peers == [0x10000, 0x20000]
+
+    # 4. TrellisMX 3-stage eager path: Stage 1 uses slot 0, Stage 3 uses slot 1, commits after each stage.
+    ch_state.eager_slot = 0
+    trellis_peers: list[tuple[str, int]] = []
+    stub_p8 = SimpleNamespace(
+        scratch_views=lambda _m, _s, config=None: {
+            "gate_up_suh": None,
+            "packed_a": None,
+            "scale_flat": None,
+            "down_svh": None,
+        },
+        run_routed_fc1_fc2=lambda *_a, **_kw: (torch.zeros((2, 2, 5120)), False),
+    )
+
+    def _pre_ok(**kw):
+        trellis_peers.append(("pre", kw["peer_table_address"]))
+        return torch.zeros((2, 2)), torch.zeros((2, 2), dtype=torch.int32)
+
+    def _post_ok(**kw):
+        trellis_peers.append(("post", kw["peer_table_address"]))
+
+    layer_trellis = _make_minimal_persistent_layer(
+        backend="trellismx_p8",
+        channel=channel,
+        num_banks=expected_banks,
+        runners={(False, 0): (_pre_ok, _post_ok)},
+        p8_moe=stub_p8,
+    )
+    layer_trellis.run_eager(**_run_eager_stub_kwargs())
+    assert trellis_peers == [("pre", 0x10000), ("post", 0x20000)]
+    assert ch_state.eager_slot == 2
+
+    # 5. TrellisMX Stage-3 failure after Stage-1 launch commits Stage 1 only (eager_slot +1, not +2).
+    ch_state.eager_slot = 0
+    layer_trellis_post_fail = _make_minimal_persistent_layer(
+        backend="trellismx_p8",
+        channel=channel,
+        num_banks=expected_banks,
+        runners={
+            (False, 0): (
+                _pre_ok,
+                lambda **_kw: (_ for _ in ()).throw(ValueError("Stage 3 rejected")),
+            )
+        },
+        p8_moe=stub_p8,
+    )
+    with pytest.raises(ValueError, match="Stage 3 rejected"):
+        layer_trellis_post_fail.run_eager(**_run_eager_stub_kwargs())
+    assert ch_state.eager_slot == 1
+
+    # 6. TrellisMX capture mode freezes device_slot_selection post-launch and uses slot_offset=0 for both stages.
+    ch_state.eager_slot = 1
+    ch_state.device_slot_selection = False
+    capturing_flag["value"] = True
+    trellis_peers.clear()
+    layer_trellis_cap = _make_minimal_persistent_layer(
+        backend="trellismx_p8",
+        channel=channel,
+        num_banks=expected_banks,
+        runners={(True, 1): (_pre_ok, _post_ok)},
+        p8_moe=stub_p8,
+    )
+    layer_trellis_cap.run_eager(**_run_eager_stub_kwargs())
+    assert trellis_peers == [("pre", 0x10000), ("post", 0x10000)]
+    assert ch_state.device_slot_selection is True
+    assert ch_state.slot_bias == 1
+    assert ch_state.eager_slot == 1
+

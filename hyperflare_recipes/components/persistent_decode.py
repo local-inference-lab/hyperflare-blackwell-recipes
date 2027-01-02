@@ -29,6 +29,7 @@ TrellisMX P8) into DeepSeek-V4.1 decoder and DSpark draft layers while:
 
 from __future__ import annotations
 
+from contextlib import nullcontext
 from dataclasses import dataclass, fields, replace
 from functools import partial
 import itertools
@@ -48,11 +49,12 @@ from b12x.decode import (
     compile_trellismx_decode_post_ffn,
     compile_trellismx_decode_pre_ffn,
     compile_w4a8_decode_layer,
+    commit_decode_channel_eager_slots,
     configure_l2_persistence,
-    decode_channel_sentinel_params,
     init_trellismx_decode_scratch,
     init_w4a8_decode_scratch,
     is_supported as _b12x_decode_is_supported,
+    peek_decode_channel_sentinel_params,
     resolve_tile_ar_transport,
     tile_ar_bank_geometry,
 )
@@ -2128,19 +2130,7 @@ class PreparedPersistentDecodeLayer:
         del session
         return self
 
-    def _resolve_ipc_params(self) -> tuple[dict[str, int], tuple[bool, int]]:
-        if self.world_size == 1:
-            return (
-                {
-                    "peer_table_address": 0,
-                    "signal_table_address": 0,
-                    "shard_packs": 0,
-                    "region_packs": 0,
-                    "bank_stride_packs": 0,
-                    "ag_off_packs": 0,
-                },
-                (False, 0),
-            )
+    def _resolve_live_channel(self):
         channel = _resolve_oneshot_channel(self.runtime)
         if channel is None:
             for_stream = getattr(self.runtime, "for_stream", None)
@@ -2154,8 +2144,49 @@ class PreparedPersistentDecodeLayer:
                 raise RuntimeError(
                     "PreparedPersistentDecodeLayer requires a live single-channel PCIeOneshotAllReduce"
                 )
+        return channel
+
+    def _channel_is_capturing(self, channel) -> bool:
+        from b12x.comm.pcie.pcie_oneshot import _is_current_stream_capturing
+
+        ch_dev = getattr(channel, "device", self.device)
+        if (
+            isinstance(ch_dev, torch.device)
+            and ch_dev.type == "cuda"
+            and torch.cuda.is_initialized()
+        ):
+            with torch.cuda.device(ch_dev):
+                return bool(_is_current_stream_capturing(ch_dev))
+        return bool(_is_current_stream_capturing(ch_dev))
+
+    def _peek_ipc_params(
+        self,
+        *,
+        channel=None,
+        capturing: bool | None = None,
+        slot_offset: int = 0,
+    ) -> tuple[dict[str, int], tuple[bool, int], object | None]:
+        if self.world_size == 1:
+            return (
+                {
+                    "peer_table_address": 0,
+                    "signal_table_address": 0,
+                    "shard_packs": 0,
+                    "region_packs": 0,
+                    "bank_stride_packs": 0,
+                    "ag_off_packs": 0,
+                },
+                (False, 0),
+                None,
+            )
+        if channel is None:
+            channel = self._resolve_live_channel()
         peer_tbl, sig_tbl, shard_packs, region_packs, dev_sel, slot_bias = (
-            decode_channel_sentinel_params(channel)
+            peek_decode_channel_sentinel_params(
+                channel,
+                capturing=capturing,
+                slot_offset=slot_offset,
+            )
         )
         num_banks, bank_stride, ag_off = tile_ar_bank_geometry(
             self.compile_max_tokens,
@@ -2178,24 +2209,37 @@ class PreparedPersistentDecodeLayer:
                 "ag_off_packs": int(ag_off),
             },
             phase,
+            channel,
         )
+
+    def _resolve_ipc_params(self) -> tuple[dict[str, int], tuple[bool, int]]:
+        ipc_kwargs, phase, _channel = self._peek_ipc_params()
+        return ipc_kwargs, phase
 
     def _ensure_l2_persistence(self, scratch: torch.Tensor) -> None:
         # Skip during CUDA graph capture: b12x.decode.configure_l2_persistence calls
         # cuCtxSetLimit (which invalidates stream capture), and sticky stream-level
         # access policy windows must not leak onto downstream captured nodes.
-        if not scratch.is_cuda or torch.cuda.is_current_stream_capturing():
+        if not scratch.is_cuda:
             return
-        stream = torch.cuda.current_stream(scratch.device)
-        key = (
-            int(stream.cuda_stream),
-            int(scratch.data_ptr()),
-            int(scratch.numel() * scratch.element_size()),
+        dev_ctx = (
+            torch.cuda.device(scratch.device)
+            if torch.cuda.is_initialized()
+            else nullcontext()
         )
-        if self._l2_configured_key == key:
-            return
-        self._l2_configured_key = key
-        configure_l2_persistence(scratch, stream=stream)
+        with dev_ctx:
+            if torch.cuda.is_current_stream_capturing():
+                return
+            stream = torch.cuda.current_stream(scratch.device)
+            key = (
+                int(stream.cuda_stream),
+                int(scratch.data_ptr()),
+                int(scratch.numel() * scratch.element_size()),
+            )
+            if self._l2_configured_key == key:
+                return
+            self._l2_configured_key = key
+            configure_l2_persistence(scratch, stream=stream)
 
     def _record_active_sm_requirement(self) -> None:
         """Record the co-resident SM count required by the non-cooperative spin-barrier grid."""
@@ -2278,10 +2322,22 @@ class PreparedPersistentDecodeLayer:
             p8_moe = self._p8_attachment.runtime
             m = int(resid_in.shape[0])
             views = p8_moe.scratch_views(m, p8_scratch, config=self.p8_config)
-            # Resolve IPC independently for Stage 1 and Stage 3 so eager mode gets distinct slots
-            # while CUDA-graph capture mode stays synchronized via the GPU Lamport epoch.
-            pre_ipc, pre_phase = self._resolve_ipc_params()
+            # Peek IPC params for both Stage 1 and Stage 3 before launching so any bank
+            # mismatch or rejected launch leaves peer Lamport eager_slot parity intact.
+            channel = self._resolve_live_channel() if self.world_size > 1 else None
+            is_capturing = self._channel_is_capturing(channel) if channel is not None else False
+            pre_ipc, pre_phase, _ = self._peek_ipc_params(
+                channel=channel,
+                capturing=is_capturing,
+                slot_offset=0,
+            )
+            post_ipc, post_phase, _ = self._peek_ipc_params(
+                channel=channel,
+                capturing=is_capturing,
+                slot_offset=(0 if pre_phase[0] else 1),
+            )
             pre_runner, _ = self._runners[pre_phase]
+            _, post_runner = self._runners[post_phase]
             topk_weights, topk_ids = pre_runner(
                 attn_out=attn_out.contiguous(),
                 resid_in=resid_in.contiguous(),
@@ -2311,6 +2367,10 @@ class PreparedPersistentDecodeLayer:
                 active_wo_groups=self.active_wo_groups,
                 **pre_ipc,
             )
+            if channel is not None:
+                commit_decode_channel_eager_slots(
+                    channel, capturing=is_capturing, count=1
+                )
             route_output, _ = p8_moe.run_routed_fc1_fc2(
                 topk_weights,
                 topk_ids,
@@ -2318,8 +2378,6 @@ class PreparedPersistentDecodeLayer:
                 config=self.p8_config,
                 prepacked_input=True,
             )
-            post_ipc, post_phase = self._resolve_ipc_params()
-            _, post_runner = self._runners[post_phase]
             post_runner(
                 route_output=route_output,
                 down_svh=views["down_svh"],
@@ -2343,10 +2401,20 @@ class PreparedPersistentDecodeLayer:
                 head_hidden=head_hidden,
                 **post_ipc,
             )
+            if channel is not None:
+                commit_decode_channel_eager_slots(
+                    channel, capturing=is_capturing, count=1
+                )
             return
 
         # Single-launch W4A8 MXFP4 (Dense or inline CSF).
-        ipc_kwargs, phase = self._resolve_ipc_params()
+        channel = self._resolve_live_channel() if self.world_size > 1 else None
+        is_capturing = self._channel_is_capturing(channel) if channel is not None else False
+        ipc_kwargs, phase, _ = self._peek_ipc_params(
+            channel=channel,
+            capturing=is_capturing,
+            slot_offset=0,
+        )
         runner = self._runners[phase]
         runner(
             attn_out=attn_out.contiguous(),
@@ -2400,6 +2468,10 @@ class PreparedPersistentDecodeLayer:
             active_wo_groups=self.active_wo_groups,
             **ipc_kwargs,
         )
+        if channel is not None:
+            commit_decode_channel_eager_slots(
+                channel, capturing=is_capturing, count=1
+            )
 
     def __call__(
         self,
