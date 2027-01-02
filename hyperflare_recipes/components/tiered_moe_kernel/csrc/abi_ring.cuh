@@ -326,7 +326,7 @@ constexpr int META_HEADER = 16;
 constexpr int64_t META_DISJOINT_TIERS = int64_t{1} << 32;
 constexpr int ADMIT_THRESHOLD = 2;
 constexpr int ADMIT_MAX_FREQ = 16;
-constexpr int MAX_RATES = 8;
+constexpr int MAX_RATES = 16;
 
 // Bounded frequency-shielded LRU score for resident VRAM victim selection:
 // - Empty slot (`own < 0`) -> 0 (always picked first, preserving Exclusive 2Q clean_ring).
@@ -561,6 +561,40 @@ __device__ __forceinline__ uint8_t read_n_cmds(const uint8_t* arr, int64_t idx) 
     if (arr == nullptr) return uint8_t{1};
     uint8_t n = arr[idx];
     return (n > 0) ? n : uint8_t{1};
+}
+
+__device__ __forceinline__ void bind_bvt33_expert_offsets(
+    int e,
+    int64_t byte_off,
+    int64_t w1_b,
+    int64_t atom_b,
+    int64_t* w1_offsets_0,
+    int64_t* w2_offsets_0,
+    int64_t* w1_offsets_1,
+    int64_t* w2_offsets_1
+) {
+    w1_offsets_0[e] = byte_off;
+    w2_offsets_0[e] = byte_off + w1_b;
+    if (w1_offsets_1 != nullptr && w2_offsets_1 != nullptr) {
+        w1_offsets_1[e] = byte_off + atom_b;
+        w2_offsets_1[e] = byte_off + atom_b + w1_b;
+    }
+}
+
+__device__ __forceinline__ void clear_bvt33_expert_offsets(
+    int e,
+    int64_t sentinel,
+    int64_t* w1_offsets_0,
+    int64_t* w2_offsets_0,
+    int64_t* w1_offsets_1,
+    int64_t* w2_offsets_1
+) {
+    w1_offsets_0[e] = sentinel;
+    w2_offsets_0[e] = sentinel;
+    if (w1_offsets_1 != nullptr && w2_offsets_1 != nullptr) {
+        w1_offsets_1[e] = sentinel;
+        w2_offsets_1[e] = sentinel;
+    }
 }
 
 // Map element `k` of a completion group starting at `base` strictly within its partition:

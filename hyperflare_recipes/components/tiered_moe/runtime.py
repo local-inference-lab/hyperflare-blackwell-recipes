@@ -23,12 +23,16 @@ from hyperflare_recipes.components.tiered_moe.ops import (
     _op_shadow_init_ctx,
     nvfp4_w1_rows,
 )
+import inspect
+
 from hyperflare_recipes.components.tiered_moe.packer import (
     ALIGN_4K,
+    Bvt33SlabLayout,
     DEFAULT_PREDICTOR_MODELS,
     DEFAULT_PREDICTOR_REPOSITORY,
     EMBED_RESHAPER_KEYS,
     ExpertSlabLayout,
+    OffloadedBvt33Layer,
     OffloadedLayerScales,
     OffloadedTrellisLayer,
     SHADOW_ATTN_DIM,
@@ -39,6 +43,7 @@ from hyperflare_recipes.components.tiered_moe.packer import (
     TieredExpertExtentPacker,
     TieredMoeConfig,
     TrellisSlabLayout,
+    bvt33_min_dummy_pool_bytes,
     default_predictor_revision,
     quantize_rowwise_int8_packed,
     resolve_predictor_weights,
@@ -408,8 +413,12 @@ class TieredMoeRuntime:
         self.dir_path = dir_path
         self.seg_names: tuple[str, ...] = packer.segment_names
         self.is_trellis_p8 = isinstance(self.layout, TrellisSlabLayout)
-        self.layer_scales: tuple[OffloadedLayerScales | OffloadedTrellisLayer, ...] = (
-            tuple(packer.trellis_layers) if self.is_trellis_p8 else tuple(packer.layer_scales)
+        self.is_bvt33 = isinstance(self.layout, Bvt33SlabLayout)
+        self.is_varrate = self.is_trellis_p8 or self.is_bvt33
+        self.layer_scales: tuple[OffloadedLayerScales | OffloadedTrellisLayer | OffloadedBvt33Layer, ...] = (
+            tuple(packer.bvt33_layers)
+            if self.is_bvt33
+            else (tuple(packer.trellis_layers) if self.is_trellis_p8 else tuple(packer.layer_scales))
         )
         for scales in self.layer_scales:
             scales.bind_runtime(self)
@@ -459,8 +468,8 @@ class TieredMoeRuntime:
         # 1. Runtime-sized DEVICE_POOL (back only prep capacity during capture so oversized models export on 1 GPU).
         # Cap the virtual reservation to at most 192 GiB (and 1/4 of the rank's core VMM window)
         # so multi-hundred-GiB TP1 expert pools leave headroom for ContinuationPool dynamic regions.
-        if self.is_trellis_p8:
-            assert isinstance(self.layout, TrellisSlabLayout)
+        if self.is_varrate:
+            assert isinstance(self.layout, (TrellisSlabLayout, Bvt33SlabLayout))
             self.slab_bytes = 0
             self.direct_pool_nvfp4 = False
             self.direct_pool_w4a8_decode = False
@@ -471,7 +480,11 @@ class TieredMoeRuntime:
                 self.layout.total_model_bytes,
                 max(config.s_active_max, 64) * self.layout.max_slab_bytes,
             )
-            min_dummy_bytes = trellis_min_dummy_pool_bytes(E, config.hidden_size, config.intermediate_size)
+            min_dummy_bytes = (
+                bvt33_min_dummy_pool_bytes(self.layout.rate_bytes)
+                if self.is_bvt33
+                else trellis_min_dummy_pool_bytes(E, config.hidden_size, config.intermediate_size)
+            )
             prep_units = min(
                 max_units,
                 max((min_dummy_bytes + unit_bytes - 1) // unit_bytes, (prep_bytes + unit_bytes - 1) // unit_bytes),
@@ -523,8 +536,8 @@ class TieredMoeRuntime:
             self._owns_control_region = True
 
         # 2. Persistent completion slots, slot-ownership tracker, directory metadata, and startup status buffer.
-        self.num_rates = len(self.layout.rate_bytes) if self.is_trellis_p8 else 1
-        dir_meta_len = 16 + 4 * L * (1 + self.num_rates) if self.is_trellis_p8 else (16 + 4 * L)
+        self.num_rates = len(self.layout.rate_bytes) if self.is_varrate else 1
+        dir_meta_len = 16 + 4 * L * (1 + self.num_rates) if self.is_varrate else (16 + 4 * L)
         self.device_completions = persistent_zeros((config.completion_slots,), dtype=torch.int64, device=self.device)
         self.comp_slot_expected = persistent_zeros((config.completion_slots,), dtype=torch.int64, device=self.device)
         self.dir_meta = persistent_zeros((dir_meta_len,), dtype=torch.int64, device=self.device)
@@ -562,8 +575,8 @@ class TieredMoeRuntime:
         self.ram_slot_format = persistent_zeros((self.max_ram_slots,), dtype=torch.uint8, device=self.device)
         self.vram_slot_needs_unpack = persistent_zeros((self.max_vram_slots,), dtype=torch.uint8, device=self.device)
 
-        if self.is_trellis_p8:
-            assert isinstance(self.layout, TrellisSlabLayout)
+        if self.is_varrate:
+            assert isinstance(self.layout, (TrellisSlabLayout, Bvt33SlabLayout))
             self.expert_rate_all: torch.Tensor | None = persistent_copy(
                 torch.cat(packer.expert_rates_cpu).to(device=self.device, dtype=torch.int32).contiguous()
             )
@@ -578,19 +591,36 @@ class TieredMoeRuntime:
             )
             for t in (self.expert_rate_all, self.rate_bytes, self.vram_slot_byte_off, self.ram_slot_byte_off):
                 record_numeric_tensor(t)
-            if self.atoms_per_expert > 1:
-                unpack_slots = min(config.s_active_max, TRELLIS_UNPACK_SCRATCH_SLOTS)
-                self.trellis_unpack_scratch: torch.Tensor | None = persistent_empty(
-                    (unpack_slots, self.layout.max_slab_bytes),
-                    dtype=torch.uint8,
-                    device=self.device,
+            if self.is_bvt33:
+                assert isinstance(self.layout, Bvt33SlabLayout)
+                self.rate_w1_bytes: torch.Tensor | None = persistent_copy(
+                    torch.tensor(self.layout.rate_w1_bytes, dtype=torch.int64, device=self.device)
                 )
-                record_numeric_tensor(self.trellis_unpack_scratch)
-            else:
+                self.rate_atom_bytes: torch.Tensor | None = persistent_copy(
+                    torch.tensor(self.layout.rate_atom_bytes, dtype=torch.int64, device=self.device)
+                )
+                record_numeric_tensor(self.rate_w1_bytes)
+                record_numeric_tensor(self.rate_atom_bytes)
+                # Zero-unpack BVT33 reads canonical [atom0 | atom1] directly from DEVICE_POOL.
                 self.trellis_unpack_scratch = None
+            else:
+                self.rate_w1_bytes = None
+                self.rate_atom_bytes = None
+                if self.atoms_per_expert > 1:
+                    unpack_slots = min(config.s_active_max, TRELLIS_UNPACK_SCRATCH_SLOTS)
+                    self.trellis_unpack_scratch: torch.Tensor | None = persistent_empty(
+                        (unpack_slots, self.layout.max_slab_bytes),
+                        dtype=torch.uint8,
+                        device=self.device,
+                    )
+                    record_numeric_tensor(self.trellis_unpack_scratch)
+                else:
+                    self.trellis_unpack_scratch = None
         else:
             self.expert_rate_all = None
             self.rate_bytes = None
+            self.rate_w1_bytes = None
+            self.rate_atom_bytes = None
             self.vram_slot_byte_off = None
             self.ram_slot_byte_off = None
             self.trellis_unpack_scratch = None
@@ -701,6 +731,7 @@ class TieredMoeRuntime:
 
         # 5. Bind zero-copy external-pool P8 experts (TrellisMX) OR optional contiguous S_max staging buffer.
         self.trellis_layer_experts: tuple[fused_moe.PreparedExperts, ...] = ()
+        self.bvt33_layer_experts: tuple[fused_moe.PreparedExperts, ...] = ()
         self.stg_w1: torch.Tensor | None = None
         self.stg_w2: torch.Tensor | None = None
         self.stg_w1s: torch.Tensor | None = None
@@ -744,6 +775,117 @@ class TieredMoeRuntime:
             if torch.cuda.is_available():
                 with torch.cuda.device(self.device):
                     torch.cuda.empty_cache()
+        elif self.is_bvt33:
+            assert isinstance(self.layout, Bvt33SlabLayout)
+            try:
+                from hyperflare_recipes.components.bvt_moe import (
+                    get_bvt33_external_runtime_classes,
+                )
+
+                (
+                    Bvt33Pair8kNativeTPMoE,
+                    Bvt33Pair8kMultiAtomTPMoE,
+                    prepare_bvt33_external_experts,
+                ) = get_bvt33_external_runtime_classes()
+            except ImportError as exc:
+                raise RuntimeError(
+                    "BVT33 tiered MoE offload requires local-inference-lab/flashinfer#1009 with "
+                    "Bvt33Pair8kNativeTPMoE(external_stream_pool=True), "
+                    "Bvt33Pair8kMultiAtomTPMoE, and prepare_bvt33_external_experts."
+                ) from exc
+
+            prep_sig = inspect.signature(prepare_bvt33_external_experts)
+            pool_flat = self.device_pool.view(torch.uint8).reshape(-1)
+            attached_bvt_layers: list[fused_moe.PreparedExperts] = []
+            for lay in self.layer_scales:
+                assert isinstance(lay, OffloadedBvt33Layer)
+                bmeta = lay.bvt_meta
+                meta_str: dict[str, str] = {
+                    "codec_contract": str(bmeta.get("codec_contract", "bvt_pair_e4m3_v1")),
+                    "gated": "1" if bmeta.get("gated", True) else "0",
+                    "activation": str(bmeta.get("activation", "silu")),
+                    "num_experts": str(int(lay.num_experts)),
+                    "apply_h128_in": "1" if bmeta.get("apply_h128_in", True) else "0",
+                    "apply_h128_mid": "1" if bmeta.get("apply_h128_mid", True) else "0",
+                    "w2_output_h512_fused": "1" if bmeta.get("w2_output_h512_fused", False) else "0",
+                    "tp_size": str(int(self.layout.lcm_shards)),
+                    "layer": str(int(lay.layer)),
+                    "tile_layout": str(bmeta.get("tile_layout", self.layout.tile_layout)),
+                    "sign_xor_mode": str(bmeta.get("sign_xor_mode", self.layout.sign_xor_mode)),
+                }
+                if isinstance(bmeta.get("lut"), Mapping):
+                    meta_str["lut"] = json.dumps(dict(bmeta["lut"]), sort_keys=True)
+                for rate_key in ("rate_ids", "rate_k_step", "rate_s_bits"):
+                    if bmeta.get(rate_key) is not None:
+                        val = bmeta[rate_key]
+                        meta_str[rate_key] = val if isinstance(val, str) else json.dumps(val)
+
+                atom_rts: list[Any] = []
+                for a_idx in range(lay.atoms_per_expert):
+                    atom_rank = int(self.layout.first_atom) + a_idx
+                    atom_meta = dict(meta_str, rank=str(atom_rank))
+                    w1_off = persistent_zeros((lay.num_experts,), dtype=torch.int64, device=self.device)
+                    w2_off = persistent_zeros((lay.num_experts,), dtype=torch.int64, device=self.device)
+                    record_numeric_tensor(w1_off)
+                    record_numeric_tensor(w2_off)
+                    atom_tensors = {
+                        "w1_codes": pool_flat,
+                        "w1_expert_offsets": w1_off,
+                        "w1_expert_rates": lay.w1_expert_rates,
+                        "w1_row_scales": lay.w1_row_scales_atoms[a_idx],
+                        "w2_codes": pool_flat,
+                        "w2_expert_offsets": w2_off,
+                        "w2_expert_rates": lay.w2_expert_rates,
+                        "w2_row_scales": lay.w2_row_scales_atoms[a_idx],
+                        "pair8k_lut_u16": lay.lut_u16,
+                    }
+                    rt_atom = Bvt33Pair8kNativeTPMoE(
+                        atom_tensors,
+                        atom_meta,
+                        layer=int(lay.layer),
+                        tp_rank=atom_rank,
+                        world_size=int(self.layout.lcm_shards),
+                        device=self.device,
+                        topk=int(lay.top_k),
+                        hidden=int(lay.hidden_size),
+                        intermediate=int(self.layout.atom_intermediate_size),
+                        gated=bool(bmeta.get("gated", True)),
+                        activation=str(bmeta.get("activation", "silu")),
+                        swiglu_limit=float(lay.swiglu_limit),
+                        external_stream_pool=True,
+                    )
+                    rt_atom.sidecar_manifest_sha256 = str(bmeta.get("sidecar_manifest_sha256", ""))
+                    for attr in ("pair8k_lut_u8", "gate_up_suh", "down_svh"):
+                        old_t = getattr(rt_atom, attr, None)
+                        if isinstance(old_t, torch.Tensor) and old_t.is_cuda:
+                            pt = persistent_copy(old_t)
+                            record_numeric_tensor(pt)
+                            setattr(rt_atom, attr, pt)
+                    rt_atom.bind_external_stream_pool(self.device_pool)
+                    atom_rts.append(rt_atom)
+
+                if lay.atoms_per_expert == 1:
+                    bvt_rt = atom_rts[0]
+                elif lay.atoms_per_expert == 2:
+                    bvt_rt = Bvt33Pair8kMultiAtomTPMoE(
+                        atoms=atom_rts,
+                        tp_rank=int(self.config.rank),
+                        world_size=int(self.config.world_size),
+                    )
+                    bvt_rt.bind_external_stream_pool(self.device_pool)
+                else:
+                    raise ValueError(
+                        f"BVT33 external-pool offload supports atoms_per_expert in (1, 2), got {lay.atoms_per_expert}"
+                    )
+                lay.bind_bvt33_runtime(bvt_rt, meta_str)
+                prep_kw: dict[str, Any] = {
+                    "top_k": int(lay.top_k),
+                }
+                if "global_intermediate_size" in prep_sig.parameters:
+                    prep_kw["global_intermediate_size"] = int(lay.global_intermediate_size)
+                attached = prepare_bvt33_external_experts(bvt_rt, **prep_kw)
+                attached_bvt_layers.append(attached)
+            self.bvt33_layer_experts = tuple(attached_bvt_layers)
         elif not self.direct_pool_nvfp4 and not self.direct_pool_w4a8_decode:
             self.ensure_staging()
 
@@ -1012,7 +1154,7 @@ class TieredMoeRuntime:
     def zero_ranges(self) -> tuple[tuple[int, int], ...]:
         """Exclude runtime-initialized staging and scratch buffers from the exported core snapshot."""
         tensors: list[torch.Tensor] = []
-        if self.is_trellis_p8:
+        if self.is_varrate:
             assert self.vram_slot_byte_off is not None and self.ram_slot_byte_off is not None
             tensors.extend((self.vram_slot_byte_off, self.ram_slot_byte_off))
             if self.trellis_unpack_scratch is not None:
@@ -1021,6 +1163,14 @@ class TieredMoeRuntime:
                 p8_rt = getattr(lay, "p8_runtime", None)
                 if p8_rt is not None:
                     tensors.extend((p8_rt.w13_expert_base_upload, p8_rt.w2_expert_base))
+                bvt_rt = getattr(lay, "bvt33_runtime", None)
+                if bvt_rt is not None:
+                    w1_atoms = getattr(bvt_rt, "w1_offsets_atoms", None)
+                    w2_atoms = getattr(bvt_rt, "w2_offsets_atoms", None)
+                    if w1_atoms is not None and w2_atoms is not None:
+                        tensors.extend((*w1_atoms, *w2_atoms))
+                    else:
+                        tensors.extend((bvt_rt.w1_expert_offsets, bvt_rt.w2_expert_offsets))
         elif self.stg_w1 is not None:
             assert self.stg_w2 is not None and self.stg_w1s is not None and self.stg_w2s is not None
             tensors.extend((self.stg_w1, self.stg_w2, self.stg_w1s, self.stg_w2s))
@@ -1048,12 +1198,17 @@ class TieredMoeRuntime:
         """Build the Helios Execution.async_transfers manifest entry."""
         max_ram = self.config.max_host_pool_bytes
         if max_ram == 0:
-            if self.is_trellis_p8:
-                assert isinstance(self.layout, TrellisSlabLayout)
-                max_ram = self.layout.total_model_bytes
+            if self.is_varrate:
+                assert isinstance(self.layout, (TrellisSlabLayout, Bvt33SlabLayout))
+                # Round up to 2 MiB hugepage boundary so host pool pinning (which aligns down to 2 MiB)
+                # never falls short of total_model_bytes and disables the 100%-RAM backing tier.
+                align_2m = 2 << 20
+                max_ram = ((int(self.layout.total_model_bytes) + align_2m - 1) // align_2m) * align_2m
             else:
                 assert isinstance(self.layout, ExpertSlabLayout)
-                max_ram = self.config.num_layers * self.config.num_experts * self.layout.slab_bytes
+                align_2m = 2 << 20
+                raw_ram = self.config.num_layers * self.config.num_experts * self.layout.slab_bytes
+                max_ram = ((int(raw_ram) + align_2m - 1) // align_2m) * align_2m
         extra: dict[str, Any] = {}
         if self.seg_names:
             extra["extent_segment_names"] = self.seg_names
@@ -1092,8 +1247,10 @@ class TieredMoeRuntime:
         n64_repack = self.n64_repack
         canonical_presplit = self.canonical_presplit
 
+        needs_unpack = 0 if self.is_bvt33 else 1
+
         def _launch():
-            if self.is_trellis_p8:
+            if self.is_varrate:
                 assert self.expert_rate_all is not None and self.rate_bytes is not None
                 assert self.vram_slot_byte_off is not None and self.ram_slot_byte_off is not None
                 self.mod.tiered_moe_init_varrate(
@@ -1114,8 +1271,9 @@ class TieredMoeRuntime:
                     self.inflight_n_cmds, self.ram_inflight_n_cmds,
                     self.ram_slot_format, self.vram_slot_needs_unpack,
                     self.device_pool, self.trellis_unpack_scratch,
-                    atoms_per_expert, self.config.hidden_size, 1,
+                    atoms_per_expert, self.config.hidden_size, 0 if self.is_bvt33 else 1,
                     self.comp_slot_expected,
+                    needs_unpack,
                 )
             else:
                 assert isinstance(self.layout, ExpertSlabLayout)
@@ -1164,7 +1322,7 @@ class TieredMoeRuntime:
     @classmethod
     def from_weights(cls, weights: Any) -> TieredMoeRuntime | None:
         """Recover the bound runtime from any offloaded layer container held inside ``weights``."""
-        offloaded_types = (OffloadedLayerScales, OffloadedTrellisLayer)
+        offloaded_types = (OffloadedLayerScales, OffloadedTrellisLayer, OffloadedBvt33Layer)
         layer_containers = getattr(weights, "layers", None) or getattr(weights, "blocks", ())
         for layer in layer_containers:
             if isinstance(layer, offloaded_types) and layer.runtime is not None:
@@ -1353,7 +1511,7 @@ class TieredMoeRuntime:
                 self.rate_bytes,
                 self.num_rates,
             )
-            if getattr(self, "is_trellis_p8", False)
+            if (getattr(self, "is_varrate", False) or getattr(self, "is_trellis_p8", False))
             else ()
         )
         for el in sorted(self.embed_pred_weights):
@@ -1409,6 +1567,7 @@ class TieredMoeRuntime:
             "_init_graph",
             "staged_experts_weights",
             "trellis_layer_experts",
+            "bvt33_layer_experts",
             "layer_scales",
             "layout",
         ):
@@ -1479,6 +1638,11 @@ class TieredMoeAttachment:
         return bool(active is not None and active.uses_canonical_trellis_atoms)
 
     @property
+    def uses_canonical_bvt33_atoms(self) -> bool:
+        active = self.packer if self.packer is not None else self.slab_packer
+        return bool(active is not None and getattr(active, "uses_canonical_bvt33_atoms", False))
+
+    @property
     def resident_layer_weights(self) -> list[tuple[torch.Tensor, torch.Tensor]]:
         if self.slab_packer is None:
             return []
@@ -1497,6 +1661,11 @@ class TieredMoeAttachment:
         if active is not None and active.trellis_layout is not None:
             return active.trellis_layout
         return None
+
+    @property
+    def bvt33_layout(self) -> Bvt33SlabLayout | None:
+        active = self.packer if self.packer is not None else self.slab_packer
+        return getattr(active, "bvt33_layout", None) if active is not None else None
 
     @classmethod
     def resolve_parameters(
@@ -1726,6 +1895,7 @@ class TieredMoeAttachment:
         world_size: int = 1,
         lcm_shards: int | None = None,
         include_mtp: bool = False,
+        bvt_rate_classes: Sequence[tuple[int, int]] | None = None,
     ) -> TieredMoeAttachment:
         use_rank_subdir = world_size > 1 or (lcm_shards is not None and lcm_shards > 1)
         needs_extents = params is not None and (
@@ -1780,7 +1950,9 @@ class TieredMoeAttachment:
                 params,
                 cfg,
                 packer=None,
-                slab_packer=TieredExpertExtentPacker(cfg, lcm_shards=lcm_shards),
+                slab_packer=TieredExpertExtentPacker(
+                    cfg, lcm_shards=lcm_shards, bvt_rate_classes=bvt_rate_classes
+                ),
                 kernel_cache=kernel_cache,
             )
         mode = (
@@ -1832,7 +2004,12 @@ class TieredMoeAttachment:
             checkpoint_key=checkpoint_key,
             include_mtp=bool(include_mtp),
         )
-        return cls(params, cfg, TieredExpertExtentPacker(cfg, lcm_shards=lcm_shards), kernel_cache=kernel_cache)
+        return cls(
+            params,
+            cfg,
+            TieredExpertExtentPacker(cfg, lcm_shards=lcm_shards, bvt_rate_classes=bvt_rate_classes),
+            kernel_cache=kernel_cache,
+        )
 
     @staticmethod
     def identity_fields_for(
@@ -1887,8 +2064,15 @@ class TieredMoeAttachment:
             fields["tiered_moe_sfb_bytes"] = str(int(layout.sfb_aligned_bytes))
             fields["tiered_moe_n64_repack"] = str(int(bool(layout.n64_repack)))
         else:
+            bvt33_layout = self.bvt33_layout
             trellis_layout = self.trellis_layout
-            if trellis_layout is not None:
+            if bvt33_layout is not None:
+                fields["tiered_moe_format"] = "bvt33"
+                fields["tiered_moe_bvt33_rates"] = ",".join(str(b) for b in bvt33_layout.rate_bytes)
+                if bvt33_layout.lcm_shards > 1:
+                    fields["tiered_moe_lcm_shards"] = str(int(bvt33_layout.lcm_shards))
+                fields["tiered_moe_atoms_per_expert"] = str(int(bvt33_layout.atoms_per_expert))
+            elif trellis_layout is not None:
                 fields["tiered_moe_format"] = "trellismx_p8"
                 fields["tiered_moe_trellis_rates"] = ",".join(str(b) for b in trellis_layout.rate_bytes)
                 if trellis_layout.lcm_shards > 1:
@@ -1941,10 +2125,10 @@ class TieredMoeAttachment:
                     and self.slab_packer.lcm_shards > 1
                     and resident
                 ):
-                    from .packer import _is_mxfp4_layer, _is_w4a8_mxfp4_layer, _trellismx_p8_runtime
+                    from .packer import _is_bvt33_layer, _is_mxfp4_layer, _is_w4a8_mxfp4_layer, _trellismx_p8_runtime
 
                     def _is_non_canonical_mxfp4_csf(experts: fused_moe.PreparedExperts) -> bool:
-                        if _trellismx_p8_runtime(experts) is not None:
+                        if _is_bvt33_layer(experts) or _trellismx_p8_runtime(experts) is not None:
                             return False
                         impl = getattr(experts, "_impl", None)
                         return (
@@ -1969,7 +2153,7 @@ class TieredMoeAttachment:
         discovered: list[tuple[int, torch.Tensor, torch.Tensor | None]] = []
         for child in _iter_layer_children(weights, include_mtp=include_mtp):
             experts = getattr(child, "experts", None)
-            if isinstance(experts, (OffloadedLayerScales, OffloadedTrellisLayer)):
+            if isinstance(experts, (OffloadedLayerScales, OffloadedTrellisLayer, OffloadedBvt33Layer)):
                 router = getattr(child, "router", None)
                 if router is None:
                     router = getattr(child, "gate", None)

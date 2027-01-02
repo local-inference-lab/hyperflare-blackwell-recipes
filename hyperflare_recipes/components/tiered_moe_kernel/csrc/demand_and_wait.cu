@@ -2336,6 +2336,312 @@ void tiered_moe_wait_and_bind_p8(
     }
 }
 
+// Pre-wait zero-unpack BVT33 hit binder for overlapped Pass 1 execution:
+// Writes valid int64 byte offsets for every active expert already VRAM-resident
+// (gather_src_slots[u] >= 0 && wait_comp_slots[u] < 0) and writes -1 for cold misses
+// so Pass 1 executes VRAM hits concurrently with PCIe Gen5 DMA.
+__global__ void tiered_moe_bind_bvt33_hits_kernel(
+    const int64_t* dir_meta,
+    const int32_t* active_count_ptr,
+    const int32_t* active_expert_ids,
+    const int32_t* gather_src_slots,
+    const int32_t* wait_comp_slots,
+    const int64_t* vram_slot_byte_off,
+    const int32_t* expert_rate_all,
+    const int64_t* rate_w1_bytes,
+    const int64_t* rate_atom_bytes,
+    int64_t* w1_offsets_0,
+    int64_t* w2_offsets_0,
+    int64_t* w1_offsets_1,
+    int64_t* w2_offsets_1,
+    int layer, int E
+) {
+    if (blockIdx.x != 0) return;
+    const int tid = threadIdx.x;
+    if (dir_meta[0] == 0) {
+        for (int e = tid; e < E; e += blockDim.x) {
+            const int32_t cls = expert_rate_all[layer * E + e];
+            bind_bvt33_expert_offsets(
+                e, 0LL, rate_w1_bytes[cls], rate_atom_bytes[cls],
+                w1_offsets_0, w2_offsets_0, w1_offsets_1, w2_offsets_1);
+        }
+        return;
+    }
+
+    const int U = *active_count_ptr;
+    if (tid >= U) return;
+
+    const bool full_res = (dir_meta[12] != 0);
+    const int64_t slab_bytes = dir_meta[2];
+
+    for (int u = tid; u < U; u += blockDim.x) {
+        const int e = active_expert_ids[u];
+        const int32_t src_slot = gather_src_slots[u];
+        const int32_t cs = full_res ? -1 : wait_comp_slots[u];
+        if (src_slot >= 0 && cs < 0) {
+            const int idx = layer * E + e;
+            const int64_t byte_off = static_cast<int64_t>(
+                slot_byte_off(src_slot, slab_bytes, vram_slot_byte_off));
+            const int32_t cls = expert_rate_all[idx];
+            bind_bvt33_expert_offsets(
+                e, byte_off, rate_w1_bytes[cls], rate_atom_bytes[cls],
+                w1_offsets_0, w2_offsets_0, w1_offsets_1, w2_offsets_1);
+        } else {
+            clear_bvt33_expert_offsets(
+                e, -1LL, w1_offsets_0, w2_offsets_0, w1_offsets_1, w2_offsets_1);
+        }
+    }
+}
+
+// Zero-unpack BVT33 wait + 64-bit byte-offset binder.
+// Waits on any pending DEMAND cookies, retires inflight directory state, and binds
+// int64 byte offsets directly into DEVICE_POOL for atom 0 (and atom 1 when C=2).
+// When misses_only != 0 (Pass 2 after tiered_moe_bind_bvt33_hits), binds valid >= 0
+// offsets strictly for newly arrived misses (wait_comp_slots[u] >= 0) and writes -1
+// for already-computed hits (and failed transfers).
+__global__ void tiered_moe_wait_and_bind_bvt33_kernel(
+    uint8_t* control_raw,
+    uint64_t* dev_comp,
+    const int64_t* dir_meta,
+    int32_t* vram_slot,
+    int32_t* ram_slot,
+    int32_t* inflight_slot,
+    int32_t* inflight_is_bypass,
+    int32_t* ram_inflight_slot,
+    int32_t* ram_inflight_comp,
+    int32_t* vram_owner,
+    int32_t* vram_slot_comp,
+    int32_t* ram_owner,
+    int32_t* ram_slot_comp,
+    uint8_t* vram_slot_n_cmds,
+    uint8_t* ram_slot_n_cmds,
+    uint8_t* inflight_n_cmds,
+    uint8_t* ram_inflight_n_cmds,
+    const int32_t* active_count_ptr,
+    const int32_t* active_expert_ids,
+    int32_t* gather_src_slots,
+    const int32_t* wait_comp_slots,
+    const uint64_t* wait_cookies,
+    const uint8_t* wait_n_cmds,
+    const int64_t* vram_slot_byte_off,
+    const int32_t* expert_rate_all,
+    const int64_t* rate_w1_bytes,
+    const int64_t* rate_atom_bytes,
+    int64_t* w1_offsets_0,
+    int64_t* w2_offsets_0,
+    int64_t* w1_offsets_1,
+    int64_t* w2_offsets_1,
+    int layer, int E, int misses_only
+) {
+    if (blockIdx.x != 0) return;
+    const int tid = threadIdx.x;
+    if (dir_meta[0] == 0) {
+        for (int e = tid; e < E; e += blockDim.x) {
+            if (misses_only != 0) {
+                clear_bvt33_expert_offsets(
+                    e, -1LL, w1_offsets_0, w2_offsets_0, w1_offsets_1, w2_offsets_1);
+            } else {
+                const int32_t cls = expert_rate_all[layer * E + e];
+                bind_bvt33_expert_offsets(
+                    e, 0LL, rate_w1_bytes[cls], rate_atom_bytes[cls],
+                    w1_offsets_0, w2_offsets_0, w1_offsets_1, w2_offsets_1);
+            }
+        }
+        return;
+    }
+
+    const int U = *active_count_ptr;
+    if (tid >= U) return;
+
+    const bool full_res = (dir_meta[12] != 0);
+    const int64_t slab_bytes = dir_meta[2];
+    auto* hdr = reinterpret_cast<ControlHeader*>(control_raw);
+    const bool is_dev = full_res ? false : is_dev_completions(hdr, dev_comp);
+    uint64_t* comp = full_res ? nullptr : completions_ptr(hdr, dev_comp);
+    const uint32_t comp_slots = full_res ? 1u : hdr->completion_slots;
+
+    for (int u = tid; u < U; u += blockDim.x) {
+        const int e = active_expert_ids[u];
+        const int idx = layer * E + e;
+        const int32_t cs = full_res ? -1 : wait_comp_slots[u];
+        bool waited_miss = false;
+        if (cs >= 0) {
+            waited_miss = true;
+            if (!wait_cookie_group(
+                    hdr, comp, comp_slots, static_cast<uint32_t>(cs),
+                    read_n_cmds(wait_n_cmds, u), wait_cookies[u], is_dev)) {
+                const int32_t failed_s = inflight_slot[idx];
+                const int32_t failed_rs = ram_inflight_slot[idx];
+                const int32_t failed_rc = ram_inflight_comp[idx];
+                invalidate_failed_transfer(
+                    vram_slot, ram_slot, inflight_slot, inflight_is_bypass,
+                    ram_inflight_slot, ram_inflight_comp,
+                    vram_owner, ram_owner, inflight_n_cmds, ram_inflight_n_cmds,
+                    gather_src_slots, u, e, idx, cs);
+                if (failed_s >= 0 && vram_slot_comp[failed_s] == cs) {
+                    vram_slot_comp[failed_s] = -1;
+                    if (vram_slot_n_cmds != nullptr) vram_slot_n_cmds[failed_s] = 0;
+                }
+                if (failed_rs >= 0 && failed_rc == cs && ram_slot_comp[failed_rs] == cs) {
+                    ram_slot_comp[failed_rs] = -1;
+                    if (ram_slot_n_cmds != nullptr) ram_slot_n_cmds[failed_rs] = 0;
+                } else {
+                    const int32_t rhit = ram_slot[idx];
+                    if (rhit >= 0 && ram_slot_comp[rhit] == cs) {
+                        ram_slot_comp[rhit] = -1;
+                        if (ram_slot_n_cmds != nullptr) ram_slot_n_cmds[rhit] = 0;
+                    }
+                }
+                clear_bvt33_expert_offsets(
+                    e, -1LL, w1_offsets_0, w2_offsets_0, w1_offsets_1, w2_offsets_1);
+                continue;
+            }
+            int32_t s = inflight_slot[idx];
+            if (s >= 0) {
+                if (inflight_is_bypass[idx] == 0) {
+                    vram_slot[idx] = s;
+                    vram_owner[s] = e;
+                } else {
+                    if (vram_owner[s] == idx) vram_owner[s] = -1;
+                }
+                vram_slot_comp[s] = -1;
+                if (vram_slot_n_cmds != nullptr) vram_slot_n_cmds[s] = 0;
+                inflight_slot[idx] = -1;
+                inflight_is_bypass[idx] = 0;
+                if (inflight_n_cmds != nullptr) inflight_n_cmds[idx] = 0;
+            }
+            int32_t rs = ram_inflight_slot[idx];
+            if (rs >= 0 && ram_inflight_comp[idx] == cs) {
+                ram_slot[idx] = rs;
+                ram_owner[rs] = e;
+                ram_slot_comp[rs] = -1;
+                if (ram_slot_n_cmds != nullptr) ram_slot_n_cmds[rs] = 0;
+                ram_inflight_slot[idx] = -1;
+                if (ram_inflight_n_cmds != nullptr) ram_inflight_n_cmds[idx] = 0;
+            } else {
+                int32_t rhit = ram_slot[idx];
+                if (rhit >= 0 && ram_slot_comp[rhit] == cs) {
+                    ram_slot_comp[rhit] = -1;
+                    if (ram_slot_n_cmds != nullptr) ram_slot_n_cmds[rhit] = 0;
+                }
+            }
+        }
+        const int32_t src_slot = gather_src_slots[u];
+        const bool should_bind = (src_slot >= 0) && ((misses_only == 0) || waited_miss);
+        if (should_bind) {
+            const int64_t byte_off = static_cast<int64_t>(
+                slot_byte_off(src_slot, slab_bytes, vram_slot_byte_off));
+            const int32_t cls = expert_rate_all[idx];
+            bind_bvt33_expert_offsets(
+                e, byte_off, rate_w1_bytes[cls], rate_atom_bytes[cls],
+                w1_offsets_0, w2_offsets_0, w1_offsets_1, w2_offsets_1);
+        } else {
+            clear_bvt33_expert_offsets(
+                e, -1LL, w1_offsets_0, w2_offsets_0, w1_offsets_1, w2_offsets_1);
+        }
+    }
+}
+
+void tiered_moe_bind_bvt33_hits(
+    torch::Tensor dir_meta,
+    torch::Tensor active_count, torch::Tensor active_expert_ids,
+    torch::Tensor gather_src_slots, torch::Tensor wait_comp_slots,
+    torch::Tensor vram_slot_byte_off, torch::Tensor expert_rate_all,
+    torch::Tensor rate_w1_bytes, torch::Tensor rate_atom_bytes,
+    torch::Tensor w1_offsets_0, torch::Tensor w2_offsets_0,
+    int layer, int E,
+    c10::optional<torch::Tensor> w1_offsets_1,
+    c10::optional<torch::Tensor> w2_offsets_1
+) {
+    TORCH_CHECK(
+        w1_offsets_1.has_value() == w2_offsets_1.has_value(),
+        "tiered_moe_bind_bvt33_hits: w1_offsets_1 and w2_offsets_1 must either both be set or both be None");
+    TORCH_CHECK(rate_w1_bytes.scalar_type() == torch::kInt64 && rate_atom_bytes.scalar_type() == torch::kInt64,
+                "tiered_moe_bind_bvt33_hits: rate_w1_bytes and rate_atom_bytes must be int64");
+    TORCH_CHECK(w1_offsets_0.scalar_type() == torch::kInt64 && w2_offsets_0.scalar_type() == torch::kInt64,
+                "tiered_moe_bind_bvt33_hits: offset tensors must be int64");
+    if (w1_offsets_1.has_value()) {
+        TORCH_CHECK(w1_offsets_1->scalar_type() == torch::kInt64 && w2_offsets_1->scalar_type() == torch::kInt64,
+                    "tiered_moe_bind_bvt33_hits: atom 1 offset tensors must be int64");
+    }
+    auto stream = c10::cuda::getCurrentCUDAStream();
+    tiered_moe_bind_bvt33_hits_kernel<<<1, 128, 0, stream>>>(
+        dir_meta.data_ptr<int64_t>(),
+        active_count.data_ptr<int32_t>(), active_expert_ids.data_ptr<int32_t>(),
+        gather_src_slots.data_ptr<int32_t>(), wait_comp_slots.data_ptr<int32_t>(),
+        vram_slot_byte_off.data_ptr<int64_t>(), expert_rate_all.data_ptr<int32_t>(),
+        rate_w1_bytes.data_ptr<int64_t>(), rate_atom_bytes.data_ptr<int64_t>(),
+        w1_offsets_0.data_ptr<int64_t>(), w2_offsets_0.data_ptr<int64_t>(),
+        w1_offsets_1.has_value() ? w1_offsets_1->data_ptr<int64_t>() : nullptr,
+        w2_offsets_1.has_value() ? w2_offsets_1->data_ptr<int64_t>() : nullptr,
+        layer, E);
+}
+
+void tiered_moe_wait_and_bind_bvt33(
+    torch::Tensor control, torch::Tensor dev_comp, torch::Tensor dir_meta,
+    torch::Tensor vram_slot, torch::Tensor ram_slot,
+    torch::Tensor inflight_slot, torch::Tensor inflight_is_bypass,
+    torch::Tensor ram_inflight_slot, torch::Tensor ram_inflight_comp,
+    torch::Tensor vram_owner, torch::Tensor vram_slot_comp,
+    torch::Tensor ram_owner, torch::Tensor ram_slot_comp,
+    torch::Tensor active_count, torch::Tensor active_expert_ids,
+    torch::Tensor gather_src_slots, torch::Tensor wait_comp_slots, torch::Tensor wait_cookies,
+    torch::Tensor vram_slot_byte_off, torch::Tensor expert_rate_all,
+    torch::Tensor rate_w1_bytes, torch::Tensor rate_atom_bytes,
+    torch::Tensor w1_offsets_0, torch::Tensor w2_offsets_0,
+    int layer, int E,
+    c10::optional<torch::Tensor> w1_offsets_1,
+    c10::optional<torch::Tensor> w2_offsets_1,
+    c10::optional<torch::Tensor> vram_slot_n_cmds,
+    c10::optional<torch::Tensor> ram_slot_n_cmds,
+    c10::optional<torch::Tensor> inflight_n_cmds,
+    c10::optional<torch::Tensor> ram_inflight_n_cmds,
+    c10::optional<torch::Tensor> wait_n_cmds,
+    int misses_only
+) {
+    TORCH_CHECK(
+        w1_offsets_1.has_value() == w2_offsets_1.has_value(),
+        "tiered_moe_wait_and_bind_bvt33: w1_offsets_1 and w2_offsets_1 must either both be set or both be None");
+    TORCH_CHECK(rate_w1_bytes.scalar_type() == torch::kInt64 && rate_atom_bytes.scalar_type() == torch::kInt64,
+                "tiered_moe_wait_and_bind_bvt33: rate_w1_bytes and rate_atom_bytes must be int64");
+    TORCH_CHECK(w1_offsets_0.scalar_type() == torch::kInt64 && w2_offsets_0.scalar_type() == torch::kInt64,
+                "tiered_moe_wait_and_bind_bvt33: offset tensors must be int64");
+    if (w1_offsets_1.has_value()) {
+        TORCH_CHECK(w1_offsets_1->scalar_type() == torch::kInt64 && w2_offsets_1->scalar_type() == torch::kInt64,
+                    "tiered_moe_wait_and_bind_bvt33: atom 1 offset tensors must be int64");
+    }
+    uint8_t* v_ncmds_ptr = vram_slot_n_cmds.has_value() ? vram_slot_n_cmds->data_ptr<uint8_t>() : nullptr;
+    uint8_t* r_ncmds_ptr = ram_slot_n_cmds.has_value() ? ram_slot_n_cmds->data_ptr<uint8_t>() : nullptr;
+    uint8_t* inf_ncmds_ptr = inflight_n_cmds.has_value() ? inflight_n_cmds->data_ptr<uint8_t>() : nullptr;
+    uint8_t* rinf_ncmds_ptr = ram_inflight_n_cmds.has_value() ? ram_inflight_n_cmds->data_ptr<uint8_t>() : nullptr;
+    const uint8_t* w_ncmds_ptr = wait_n_cmds.has_value() ? wait_n_cmds->data_ptr<uint8_t>() : nullptr;
+
+    auto stream = c10::cuda::getCurrentCUDAStream();
+    tiered_moe_wait_and_bind_bvt33_kernel<<<1, 128, 0, stream>>>(
+        control.data_ptr<uint8_t>(),
+        reinterpret_cast<uint64_t*>(dev_comp.data_ptr<int64_t>()),
+        dir_meta.data_ptr<int64_t>(),
+        vram_slot.data_ptr<int32_t>(), ram_slot.data_ptr<int32_t>(),
+        inflight_slot.data_ptr<int32_t>(), inflight_is_bypass.data_ptr<int32_t>(),
+        ram_inflight_slot.data_ptr<int32_t>(), ram_inflight_comp.data_ptr<int32_t>(),
+        vram_owner.data_ptr<int32_t>(), vram_slot_comp.data_ptr<int32_t>(),
+        ram_owner.data_ptr<int32_t>(), ram_slot_comp.data_ptr<int32_t>(),
+        v_ncmds_ptr, r_ncmds_ptr, inf_ncmds_ptr, rinf_ncmds_ptr,
+        active_count.data_ptr<int32_t>(), active_expert_ids.data_ptr<int32_t>(),
+        gather_src_slots.data_ptr<int32_t>(),
+        wait_comp_slots.data_ptr<int32_t>(), reinterpret_cast<uint64_t*>(wait_cookies.data_ptr<int64_t>()),
+        w_ncmds_ptr,
+        vram_slot_byte_off.data_ptr<int64_t>(),
+        expert_rate_all.data_ptr<int32_t>(),
+        rate_w1_bytes.data_ptr<int64_t>(),
+        rate_atom_bytes.data_ptr<int64_t>(),
+        w1_offsets_0.data_ptr<int64_t>(),
+        w2_offsets_0.data_ptr<int64_t>(),
+        w1_offsets_1.has_value() ? w1_offsets_1->data_ptr<int64_t>() : nullptr,
+        w2_offsets_1.has_value() ? w2_offsets_1->data_ptr<int64_t>() : nullptr,
+        layer, E, misses_only);
+}
+
 // Mask active_expert_ids to [0 .. U-1] with valid transfers (gather_src_slots[u] >= 0),
 // writing -1 for inactive or failed slots so CSF expansion skips them.
 __global__ void tiered_moe_mask_csf_active_ids_kernel(

@@ -62,7 +62,8 @@ PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
         py::arg("device_pool") = c10::nullopt,
         py::arg("unpack_scratch") = c10::nullopt,
         py::arg("atoms_per_expert") = 0, py::arg("hidden_size") = 0, py::arg("canonicalize_ram") = 0,
-        py::arg("comp_slot_expected") = c10::nullopt);
+        py::arg("comp_slot_expected") = c10::nullopt,
+        py::arg("needs_unpack") = 1);
 
     m.def(
         "tiered_moe_demand_and_remap", &tiered_moe::tiered_moe_demand_and_remap,
@@ -334,6 +335,41 @@ PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
         py::arg("comp_slot_expected") = c10::nullopt);
 
     m.def(
+        "tiered_moe_bind_bvt33_hits", &tiered_moe::tiered_moe_bind_bvt33_hits,
+        py::arg("dir_meta"),
+        py::arg("active_count"), py::arg("active_expert_ids"),
+        py::arg("gather_src_slots"), py::arg("wait_comp_slots"),
+        py::arg("vram_slot_byte_off"), py::arg("expert_rate_all"),
+        py::arg("rate_w1_bytes"), py::arg("rate_atom_bytes"),
+        py::arg("w1_offsets_0"), py::arg("w2_offsets_0"),
+        py::arg("layer"), py::arg("E"),
+        py::arg("w1_offsets_1") = c10::nullopt,
+        py::arg("w2_offsets_1") = c10::nullopt);
+
+    m.def(
+        "tiered_moe_wait_and_bind_bvt33", &tiered_moe::tiered_moe_wait_and_bind_bvt33,
+        py::arg("control"), py::arg("dev_comp"), py::arg("dir_meta"),
+        py::arg("vram_slot"), py::arg("ram_slot"),
+        py::arg("inflight_slot"), py::arg("inflight_is_bypass"),
+        py::arg("ram_inflight_slot"), py::arg("ram_inflight_comp"),
+        py::arg("vram_owner"), py::arg("vram_slot_comp"),
+        py::arg("ram_owner"), py::arg("ram_slot_comp"),
+        py::arg("active_count"), py::arg("active_expert_ids"),
+        py::arg("gather_src_slots"), py::arg("wait_comp_slots"), py::arg("wait_cookies"),
+        py::arg("vram_slot_byte_off"), py::arg("expert_rate_all"),
+        py::arg("rate_w1_bytes"), py::arg("rate_atom_bytes"),
+        py::arg("w1_offsets_0"), py::arg("w2_offsets_0"),
+        py::arg("layer"), py::arg("E"),
+        py::arg("w1_offsets_1") = c10::nullopt,
+        py::arg("w2_offsets_1") = c10::nullopt,
+        py::arg("vram_slot_n_cmds") = c10::nullopt,
+        py::arg("ram_slot_n_cmds") = c10::nullopt,
+        py::arg("inflight_n_cmds") = c10::nullopt,
+        py::arg("ram_inflight_n_cmds") = c10::nullopt,
+        py::arg("wait_n_cmds") = c10::nullopt,
+        py::arg("misses_only") = 0);
+
+    m.def(
         "tiered_moe_prefill_plan", &tiered_moe::tiered_moe_prefill_plan,
         py::arg("control"), py::arg("dev_comp"), py::arg("dir_meta"),
         py::arg("vram_slot"), py::arg("ram_slot"),
@@ -487,6 +523,68 @@ PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
         py::arg("atoms_per_expert") = 0,
         py::arg("hidden_size") = 0,
         py::arg("enable_ram_writeback") = 1,
+        py::arg("comp_slot_expected") = c10::nullopt);
+
+    m.def(
+        "tiered_moe_bvt33_tiled_plan", &tiered_moe::tiered_moe_bvt33_tiled_plan,
+        py::arg("control"), py::arg("dev_comp"), py::arg("dir_meta"),
+        py::arg("vram_slot"), py::arg("ram_slot"),
+        py::arg("inflight_slot"), py::arg("inflight_is_bypass"),
+        py::arg("inflight_comp"), py::arg("inflight_cookie"),
+        py::arg("ram_inflight_slot"), py::arg("ram_inflight_comp"), py::arg("ram_inflight_cookie"),
+        py::arg("admit_score"),
+        py::arg("vram_owner"), py::arg("vram_last_use"), py::arg("vram_pin_step"),
+        py::arg("vram_slot_comp"), py::arg("vram_slot_cookie"),
+        py::arg("ram_owner"), py::arg("ram_last_use"),
+        py::arg("ram_slot_comp"), py::arg("ram_slot_cookie"),
+        py::arg("route_ids"), py::arg("route_weights"),
+        py::arg("num_valid_tokens"),
+        py::arg("out_pass0_ids"), py::arg("out_pass0_weights"),
+        py::arg("cold_experts"), py::arg("cold_count"),
+        py::arg("wave_slots"), py::arg("wave_comp"), py::arg("wave_cookies"), py::arg("wave_rslots"),
+        py::arg("vram_slot_byte_off"), py::arg("ram_slot_byte_off"),
+        py::arg("expert_rate_all"), py::arg("rate_bytes"),
+        py::arg("rate_w1_bytes"), py::arg("rate_atom_bytes"),
+        py::arg("w1_offsets_0"), py::arg("w2_offsets_0"),
+        py::arg("layer"), py::arg("E"), py::arg("wave_cap"),
+        py::arg("w1_offsets_1") = c10::nullopt,
+        py::arg("w2_offsets_1") = c10::nullopt,
+        py::arg("vram_slot_n_cmds") = c10::nullopt,
+        py::arg("ram_slot_n_cmds") = c10::nullopt,
+        py::arg("inflight_n_cmds") = c10::nullopt,
+        py::arg("ram_inflight_n_cmds") = c10::nullopt,
+        py::arg("wave_n_cmds") = c10::nullopt,
+        py::arg("atoms_per_expert") = 0,
+        py::arg("comp_slot_expected") = c10::nullopt);
+
+    m.def(
+        "tiered_moe_bvt33_tiled_wave_prepare", &tiered_moe::tiered_moe_bvt33_tiled_wave_prepare,
+        py::arg("control"), py::arg("dev_comp"), py::arg("dir_meta"),
+        py::arg("vram_slot"), py::arg("ram_slot"),
+        py::arg("inflight_slot"), py::arg("inflight_is_bypass"),
+        py::arg("vram_owner"), py::arg("vram_last_use"), py::arg("vram_pin_step"),
+        py::arg("vram_slot_comp"), py::arg("vram_slot_cookie"),
+        py::arg("ram_owner"), py::arg("ram_last_use"),
+        py::arg("ram_slot_comp"), py::arg("ram_slot_cookie"),
+        py::arg("route_ids"), py::arg("route_weights"),
+        py::arg("num_valid_tokens"),
+        py::arg("out_wave_ids"), py::arg("out_wave_weights"),
+        py::arg("active_flag"),
+        py::arg("active_count"), py::arg("active_expert_ids"), py::arg("gather_src_slots"),
+        py::arg("cold_experts"), py::arg("cold_count"),
+        py::arg("wave_slots"), py::arg("wave_comp"), py::arg("wave_cookies"), py::arg("wave_rslots"),
+        py::arg("vram_slot_byte_off"), py::arg("ram_slot_byte_off"),
+        py::arg("expert_rate_all"), py::arg("rate_bytes"),
+        py::arg("rate_w1_bytes"), py::arg("rate_atom_bytes"),
+        py::arg("w1_offsets_0"), py::arg("w2_offsets_0"),
+        py::arg("layer"), py::arg("E"), py::arg("wave_idx"), py::arg("wave_cap"),
+        py::arg("w1_offsets_1") = c10::nullopt,
+        py::arg("w2_offsets_1") = c10::nullopt,
+        py::arg("vram_slot_n_cmds") = c10::nullopt,
+        py::arg("ram_slot_n_cmds") = c10::nullopt,
+        py::arg("inflight_n_cmds") = c10::nullopt,
+        py::arg("wave_n_cmds") = c10::nullopt,
+        py::arg("atoms_per_expert") = 0,
         py::arg("comp_slot_expected") = c10::nullopt);
 
     m.def(
