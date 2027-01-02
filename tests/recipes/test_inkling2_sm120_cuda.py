@@ -18,7 +18,7 @@ from hyperflare_recipes.components import (
     inkling2_router_ops as router_ops,
     inkling2_vec_residual as vec_res_ops,
 )
-from hyperflare_recipes.components.native_operator import is_sm120, load_b12x_symbol
+from hyperflare_recipes.components.native_operator import is_sm120, is_sm121, is_sm12x, load_b12x_symbol
 
 
 # ---------------------------------------------------------------------------
@@ -27,6 +27,8 @@ from hyperflare_recipes.components.native_operator import is_sm120, load_b12x_sy
 
 def test_sm120_capability_gating_rejects_non_sm120(monkeypatch):
     assert not is_sm120(torch.device("cpu"))
+    assert not is_sm121(torch.device("cpu"))
+    assert not is_sm12x(torch.device("cpu"))
 
     class FakeTensor:
         def __init__(self, shape, dtype, stride=None, ptr=256):
@@ -49,26 +51,68 @@ def test_sm120_capability_gating_rejects_non_sm120(monkeypatch):
         def is_contiguous(self):
             return True
 
-    monkeypatch.setattr(torch.cuda, "get_device_capability", lambda _index=None: (12, 1))
-    assert not is_sm120(torch.device("cuda:0"))
+    decode_calls = []
+    prefill_calls = []
+
+    class FakeDecodeMod:
+        @staticmethod
+        def supports(**kwargs):
+            decode_calls.append(kwargs)
+            return True
+
+    class FakePrefillMod:
+        @staticmethod
+        def supports(**kwargs):
+            prefill_calls.append(kwargs)
+            return True
+
+    monkeypatch.setattr(decode_ops, "load_b12x_symbol", lambda *_a: FakeDecodeMod)
+    monkeypatch.setattr(prefill_ops, "load_b12x_symbol", lambda *_a: FakePrefillMod)
 
     q = FakeTensor((4, 24, 128), torch.bfloat16, stride=(24 * 128, 128, 1))
+    kv = FakeTensor((4, 4, 128), torch.bfloat16, stride=(4 * 128, 128, 1))
     kc = FakeTensor((2, 1152, 4, 128), torch.float8_e4m3fn, stride=(1152 * 4 * 128, 4 * 128, 128, 1))
+    kc_paged = FakeTensor((2, 128, 4, 128), torch.float8_e4m3fn, stride=(128 * 4 * 128, 4 * 128, 128, 1))
     bias = FakeTensor((4, 24, 1024), torch.bfloat16, stride=(24 * 1024, 1024, 1))
     sink = FakeTensor((4, 24), torch.bfloat16, stride=(24, 1))
-    assert not decode_ops.supports_relative_decode(
+
+    # SM121 (12, 1) is not SM120, but satisfies SM12x for relative decode and relative prefill guards.
+    monkeypatch.setattr(torch.cuda, "get_device_capability", lambda _index=None: (12, 1))
+    assert not is_sm120(torch.device("cuda:0"))
+    assert is_sm121(torch.device("cuda:0"))
+    assert is_sm12x(torch.device("cuda:0"))
+    assert decode_ops.supports_relative_decode(
         query=q, key_cache=kc, value_cache=kc, is_window=True, commit_ring=True,
         window=1024, rel_extent=1024, max_q_per_req=1,
+        new_key=kv, new_value=kv, relative_logits=bias, gate=q, sink=sink, gated=q,
     )
-    assert not prefill_ops.supports_relative_prefill(
-        query=q, key_cache=kc, value_cache=kc, relative_logits=bias,
+    assert prefill_ops.supports_relative_prefill(
+        query=q, key_cache=kc_paged, value_cache=kc_paged, relative_logits=bias,
         gate=q, sink=sink, gated=q, window=-1,
     )
+    assert len(decode_calls) == 1
+    assert len(prefill_calls) == 1
+
+    # Non-SM12x capability rejects relative attention, split-K router, and vectorized residual mix
+    # before querying b12x support hooks.
     src = FakeTensor((4, 2304), torch.bfloat16, stride=(2304, 1))
     w = FakeTensor((128, 2304), torch.bfloat16, stride=(2304, 1))
     b = FakeTensor((128,), torch.float32, stride=(1,))
-    # Split-K router and vectorized residual mix support both SM120 and SM121; verify non-SM12x rejection.
     monkeypatch.setattr(torch.cuda, "get_device_capability", lambda _index=None: (10, 3))
+    assert not is_sm120(torch.device("cuda:0"))
+    assert not is_sm121(torch.device("cuda:0"))
+    assert not is_sm12x(torch.device("cuda:0"))
+    assert not decode_ops.supports_relative_decode(
+        query=q, key_cache=kc, value_cache=kc, is_window=True, commit_ring=True,
+        window=1024, rel_extent=1024, max_q_per_req=1,
+        new_key=kv, new_value=kv, relative_logits=bias, gate=q, sink=sink, gated=q,
+    )
+    assert not prefill_ops.supports_relative_prefill(
+        query=q, key_cache=kc_paged, value_cache=kc_paged, relative_logits=bias,
+        gate=q, sink=sink, gated=q, window=-1,
+    )
+    assert len(decode_calls) == 1
+    assert len(prefill_calls) == 1
     assert not router_ops.splitk_router_eligible(src, w, b, top_k=8)
     assert not vec_res_ops.supports_vec_residual_mix(4, 2304, 2, torch.device("cuda:0"))
 
@@ -919,7 +963,7 @@ def test_relative_attention_benchmark_calls_provide_activation_producers(monkeyp
         new_k = torch.zeros((tokens, kv_heads, head_dim), dtype=torch.bfloat16, device=device)
         new_v = torch.zeros_like(new_k)
         metadata = SimpleNamespace(starts=torch.zeros((batch,), dtype=torch.int64, device=device))
-        decode_ops.PreparedRelativeDecodeAttention(
+        op = decode_ops.PreparedRelativeDecodeAttention(
             query=query,
             new_key=new_k,
             new_value=new_v,
@@ -941,7 +985,7 @@ def test_relative_attention_benchmark_calls_provide_activation_producers(monkeyp
         )
     else:
         lengths = torch.full((batch,), tokens // batch, dtype=torch.int32, device=device)
-        prefill_ops.PreparedRelativePrefillAttention(
+        op = prefill_ops.PreparedRelativePrefillAttention(
             query=query,
             key_cache=key_cache,
             value_cache=value_cache,
@@ -982,6 +1026,23 @@ def test_relative_attention_benchmark_calls_provide_activation_producers(monkeyp
     bench_call.produce()
     assert torch.equal(operands["q"], expected_q)
     assert any(isinstance(owner, torch.Tensor) and torch.equal(owner, expected_q) for owner in bench_call.owners)
+
+    if kind == "decode_paged":
+        page_table = operands["page_table"]
+        cache_blocks = int(operands["k_cache"].shape[0])
+        assert cache_blocks == max(batch * 2, 2)
+        assert int(operands["v_cache"].shape[0]) == cache_blocks
+        expected_page_table = torch.arange(batch * 2, dtype=torch.int32, device=device).view(batch, 2)
+        assert page_table.dtype == torch.int32
+        assert torch.equal(page_table, expected_page_table)
+        assert int(page_table.min().item()) >= 0
+        assert int(page_table.max().item()) < cache_blocks
+        assert page_table.unique().numel() == page_table.numel()
+    elif kind == "decode_window":
+        assert operands["page_table"] is op.dummy_pt
+        assert tuple(operands["page_table"].shape) == (1, 1)
+        assert operands["page_table"].dtype == torch.int32
+        assert int(operands["page_table"].item()) == 0
 
 
 def test_prepared_residual_mix_skips_triton_output_declarations_for_vec_mix(monkeypatch):
@@ -1391,6 +1452,7 @@ def _clone_pool_state(src_pool, dst_pool):
 @pytest.mark.parametrize("mode", ["decode", "verify"])
 def test_prepared_attention_sm120_decode_and_verify_match_reference(monkeypatch, local, mode):
     _require_sm120_cuda()
+    import hyperflare_recipes.recipes.inkling2.attention as attention_mod
     from hyperflare_recipes.components.paged_batch import Metadata
     from hyperflare_recipes.recipes.inkling2.attention import LayerCache, PreparedAttention
     from hyperflare_recipes.recipes.inkling2.pool import ContinuationPool, KV_DTYPE, RankGeometry
@@ -1453,20 +1515,21 @@ def test_prepared_attention_sm120_decode_and_verify_match_reference(monkeypatch,
             accept = torch.tensor([2, 1], dtype=torch.int32, device=device)
             attn_sm120.commit(actual_vals, accept, meta)
 
-    monkeypatch.setattr(torch.cuda, "get_device_capability", lambda _index=None: (12, 1))
     arena_ref = ScratchArena(device)
-    with _make_session(device, arena_ref) as session:
-        attn_ref = PreparedAttention(
-            layer, weights, text, LayerCache.of(pool_ref, layer), meta,
-            mode=mode, tokens=tokens, session=session, workspace=arena_ref, name="ref_attn",
-        )
-        assert not attn_ref.use_sm120_decode
-        assert attn_ref.gate is not None
-        session.tune()
-        ref_gated, ref_partial, ref_vals = attn_ref.attend(streams, meta)
-        if mode == "verify":
-            accept = torch.tensor([2, 1], dtype=torch.int32, device=device)
-            attn_ref.commit(ref_vals, accept, meta)
+    with monkeypatch.context() as ref_patch:
+        ref_patch.setattr(attention_mod, "supports_relative_decode", lambda **_kw: False)
+        with _make_session(device, arena_ref) as session:
+            attn_ref = PreparedAttention(
+                layer, weights, text, LayerCache.of(pool_ref, layer), meta,
+                mode=mode, tokens=tokens, session=session, workspace=arena_ref, name="ref_attn",
+            )
+            assert not attn_ref.use_sm120_decode
+            assert attn_ref.gate is not None
+            session.tune()
+            ref_gated, ref_partial, ref_vals = attn_ref.attend(streams, meta)
+            if mode == "verify":
+                accept = torch.tensor([2, 1], dtype=torch.int32, device=device)
+                attn_ref.commit(ref_vals, accept, meta)
 
     live = int(lengths.sum().item())
     torch.testing.assert_close(actual_gated[:live], ref_gated[:live], rtol=2e-2, atol=2e-2)
@@ -1493,6 +1556,7 @@ def test_prepared_attention_sm120_decode_and_verify_match_reference(monkeypatch,
 def test_prepared_attention_sm120_global_log_scaling_above_floor(monkeypatch, mode):
     """Global decode/verify at positions >= log_scaling_floor exercises non-unit tau > 1.0."""
     _require_sm120_cuda()
+    import hyperflare_recipes.recipes.inkling2.attention as attention_mod
     from hyperflare_recipes.components.paged_batch import Metadata
     from hyperflare_recipes.recipes.inkling2.arithmetic import log_scaling
     from hyperflare_recipes.recipes.inkling2.attention import LayerCache, PreparedAttention
@@ -1547,16 +1611,18 @@ def test_prepared_attention_sm120_global_log_scaling_above_floor(monkeypatch, mo
         session.tune()
         actual_gated, actual_partial, _ = attn_sm120.attend(streams, meta)
 
-    monkeypatch.setattr(torch.cuda, "get_device_capability", lambda _index=None: (12, 1))
     arena_ref = ScratchArena(device)
-    with _make_session(device, arena_ref) as session:
-        attn_ref = PreparedAttention(
-            layer, weights, text, LayerCache.of(pool_ref, layer), meta,
-            mode=mode, tokens=tokens, session=session, workspace=arena_ref, name="ref_tau_attn",
-        )
-        assert not attn_ref.use_sm120_decode
-        session.tune()
-        ref_gated, ref_partial, _ = attn_ref.attend(streams, meta)
+    with monkeypatch.context() as ref_patch:
+        ref_patch.setattr(attention_mod, "supports_relative_decode", lambda **_kw: False)
+        with _make_session(device, arena_ref) as session:
+            attn_ref = PreparedAttention(
+                layer, weights, text, LayerCache.of(pool_ref, layer), meta,
+                mode=mode, tokens=tokens, session=session, workspace=arena_ref, name="ref_tau_attn",
+            )
+            assert not attn_ref.use_sm120_decode
+            assert attn_ref.gate is not None
+            session.tune()
+            ref_gated, ref_partial, _ = attn_ref.attend(streams, meta)
 
     torch.testing.assert_close(actual_gated[:live], ref_gated[:live], rtol=2e-2, atol=2e-2)
     rel_l2 = (actual_partial[:live] - ref_partial[:live]).norm() / ref_partial[:live].norm()
@@ -1577,6 +1643,7 @@ def test_prepared_attention_sm120_global_log_scaling_above_floor(monkeypatch, mo
 )
 def test_prepared_attention_sm120_prefill_matches_reference(monkeypatch, local, starts_list, lengths_list):
     _require_sm120_cuda()
+    import hyperflare_recipes.recipes.inkling2.attention as attention_mod
     from hyperflare_recipes.components.paged_batch import Metadata
     from hyperflare_recipes.recipes.inkling2.attention import LayerCache, PreparedAttention
     from hyperflare_recipes.recipes.inkling2.pool import ContinuationPool, KV_DTYPE, RankGeometry
@@ -1632,17 +1699,18 @@ def test_prepared_attention_sm120_prefill_matches_reference(monkeypatch, local, 
         session.tune()
         actual_gated, actual_partial, _ = attn_sm120.attend(streams, meta)
 
-    monkeypatch.setattr(torch.cuda, "get_device_capability", lambda _index=None: (12, 1))
     arena_ref = ScratchArena(device)
-    with _make_session(device, arena_ref) as session:
-        attn_ref = PreparedAttention(
-            layer, weights, text, LayerCache.of(pool_ref, layer), meta,
-            mode="prefill", tokens=tokens, session=session, workspace=arena_ref, name="ref_prefill",
-        )
-        assert not attn_ref.use_sm120_prefill
-        assert attn_ref.gate is not None
-        session.tune()
-        ref_gated, ref_partial, _ = attn_ref.attend(streams, meta)
+    with monkeypatch.context() as ref_patch:
+        ref_patch.setattr(attention_mod, "supports_relative_prefill", lambda **_kw: False)
+        with _make_session(device, arena_ref) as session:
+            attn_ref = PreparedAttention(
+                layer, weights, text, LayerCache.of(pool_ref, layer), meta,
+                mode="prefill", tokens=tokens, session=session, workspace=arena_ref, name="ref_prefill",
+            )
+            assert not attn_ref.use_sm120_prefill
+            assert attn_ref.gate is not None
+            session.tune()
+            ref_gated, ref_partial, _ = attn_ref.attend(streams, meta)
 
     torch.testing.assert_close(actual_gated[:live_len], ref_gated[:live_len], rtol=2e-2, atol=2e-2)
     rel_l2 = (actual_partial[:live_len] - ref_partial[:live_len]).norm() / ref_partial[:live_len].norm()
@@ -1666,8 +1734,8 @@ def test_prepared_attention_sm120_prefill_matches_reference(monkeypatch, local, 
 @torch.no_grad()
 @pytest.mark.parametrize("local", [True, False])
 @pytest.mark.parametrize("mode", ["decode", "verify", "prefill"])
-def test_sm120_fallback_preserves_sm121_declarations_and_examples(monkeypatch, local, mode):
-    """When SM120 attention support checks return False, fallback matches SM121 declarations and examples."""
+def test_sm12x_fallback_preserves_non_relative_declarations_and_examples(monkeypatch, local, mode):
+    """When SM120 or SM121 relative-attention support checks return False, fallback matches non-relative declarations and examples."""
     _require_sm120_cuda()
     import hyperflare_recipes.recipes.inkling2.attention as attention_mod
     from hyperflare_recipes.components.paged_batch import Metadata
@@ -1685,45 +1753,74 @@ def test_sm120_fallback_preserves_sm121_declarations_and_examples(monkeypatch, l
     pool = ContinuationPool.allocate(text, geometry, slots=4, pages=16, device=device)
     meta = Metadata.allocate(tokens, requests, 8, device, max_query_tokens=max_q)
 
-    monkeypatch.setattr(attention_mod, "supports_relative_decode", lambda **_kw: False)
-    monkeypatch.setattr(attention_mod, "supports_relative_prefill", lambda **_kw: False)
-    sm120_examples = {}
-    arena_sm120 = ScratchArena(device)
-    with _make_session(device, arena_sm120) as session_sm120:
-        attn_sm120 = PreparedAttention(
-            layer, weights, text, LayerCache.of(pool, layer), meta,
-            mode=mode, tokens=tokens, session=session_sm120, workspace=arena_sm120,
-            name="fallback_attn", examples=sm120_examples,
-        )
-        assert attn_sm120.sm120
-        assert not attn_sm120.use_sm120_decode
-        assert not attn_sm120.use_sm120_prefill
-        assert attn_sm120.relative_projection is None
-        assert attn_sm120.gate is not None
-        sm120_recorded = list(session_sm120._recorded_requests)
+    baseline_examples = {}
+    arena_base = ScratchArena(device)
+    with monkeypatch.context() as base_patch:
+        base_patch.setattr(attention_mod, "is_sm12x", lambda _dev: False)
+        with _make_session(device, arena_base) as session_base:
+            attn_base = PreparedAttention(
+                layer, weights, text, LayerCache.of(pool, layer), meta,
+                mode=mode, tokens=tokens, session=session_base, workspace=arena_base,
+                name="fallback_attn", examples=baseline_examples,
+            )
+            assert not attn_base.sm120
+            assert not attn_base.use_sm120_decode
+            assert not attn_base.use_sm120_prefill
+            assert attn_base.relative_projection is None
+            assert attn_base.gate is not None
+            baseline_recorded = list(session_base._recorded_requests)
+    baseline_roles = {key[0] for key in baseline_examples if isinstance(key, tuple) and key}
 
-    monkeypatch.setattr(torch.cuda, "get_device_capability", lambda _index=None: (12, 1))
-    sm121_examples = {}
-    arena_sm121 = ScratchArena(device)
-    with _make_session(device, arena_sm121) as session_sm121:
-        PreparedAttention(
-            layer, weights, text, LayerCache.of(pool, layer), meta,
-            mode=mode, tokens=tokens, session=session_sm121, workspace=arena_sm121,
-            name="fallback_attn", examples=sm121_examples,
-        )
-        sm121_recorded = list(session_sm121._recorded_requests)
+    for cap in ((12, 0), (12, 1)):
+        cap_examples = {}
+        arena_cap = ScratchArena(device)
+        with monkeypatch.context() as cap_patch:
+            cap_patch.setattr(torch.cuda, "get_device_capability", lambda _index=None, c=cap: c)
+            cap_patch.setattr(attention_mod, "supports_relative_decode", lambda **_kw: False)
+            cap_patch.setattr(attention_mod, "supports_relative_prefill", lambda **_kw: False)
+            with _make_session(device, arena_cap) as session_cap:
+                attn_cap = PreparedAttention(
+                    layer, weights, text, LayerCache.of(pool, layer), meta,
+                    mode=mode, tokens=tokens, session=session_cap, workspace=arena_cap,
+                    name="fallback_attn", examples=cap_examples,
+                )
+                assert attn_cap.sm120
+                assert not attn_cap.use_sm120_decode
+                assert not attn_cap.use_sm120_prefill
+                assert attn_cap.relative_projection is None
+                assert attn_cap.gate is not None
+                cap_recorded = list(session_cap._recorded_requests)
+        cap_roles = {key[0] for key in cap_examples if isinstance(key, tuple) and key}
+        assert cap_recorded == baseline_recorded
+        assert cap_roles == baseline_roles
 
-    assert sm120_recorded == sm121_recorded
-    sm120_roles = {key[0] for key in sm120_examples if isinstance(key, tuple) and key}
-    sm121_roles = {key[0] for key in sm121_examples if isinstance(key, tuple) and key}
-    assert sm120_roles == sm121_roles
+    if local and mode == "prefill":
+        sm121_local_examples = {}
+        arena_local = ScratchArena(device)
+        with monkeypatch.context() as sm121_patch:
+            sm121_patch.setattr(torch.cuda, "get_device_capability", lambda _index=None: (12, 1))
+            with _make_session(device, arena_local) as session_local:
+                attn_local = PreparedAttention(
+                    layer, weights, text, LayerCache.of(pool, layer), meta,
+                    mode=mode, tokens=tokens, session=session_local, workspace=arena_local,
+                    name="fallback_attn", examples=sm121_local_examples,
+                )
+                assert attn_local.sm120
+                assert not attn_local.use_sm120_decode
+                assert not attn_local.use_sm120_prefill
+                assert attn_local.relative_projection is None
+                assert attn_local.gate is not None
+                sm121_local_recorded = list(session_local._recorded_requests)
+        sm121_local_roles = {key[0] for key in sm121_local_examples if isinstance(key, tuple) and key}
+        assert sm121_local_recorded == baseline_recorded
+        assert sm121_local_roles == baseline_roles
 
 
 @torch.no_grad()
 @pytest.mark.parametrize("local", [True, False])
 @pytest.mark.parametrize("mode", ["decode", "verify", "prefill"])
 def test_sm121_parity_zero_extra_examples_and_single_router_scratch(monkeypatch, local, mode):
-    """Monkeypatched SM121 (12, 1) bypasses SM120-only relative attention while activating eligible split-K router and two-source vectorized residual mix paths."""
+    """Monkeypatched SM121 (12, 1) activates relative decode and global relative prefill, keeps local prefill on factored paged attention, and activates eligible split-K router and two-source vectorized residual mix paths."""
     _require_sm120_cuda()
     from hyperflare_recipes.components.moe import RouterScratch
     from hyperflare_recipes.components.paged_batch import Metadata
@@ -1734,7 +1831,6 @@ def test_sm121_parity_zero_extra_examples_and_single_router_scratch(monkeypatch,
     from ignition.preparation.examples import declaration_tensor
     from ignition.preparation.scratch import ScratchArena
 
-    monkeypatch.setattr(torch.cuda, "get_device_capability", lambda _index=None: (12, 1))
     device = torch.device("cuda:0")
     layer = 0 if local else 1
     text, weights = _make_attention_fixtures(device, local=local, seed=811 + int(local) * 7)
@@ -1745,89 +1841,107 @@ def test_sm121_parity_zero_extra_examples_and_single_router_scratch(monkeypatch,
     pool = ContinuationPool.allocate(text, geometry, slots=4, pages=16, device=device)
     meta = Metadata.allocate(tokens, requests, 8, device, max_query_tokens=max_q)
 
-    examples = {}
-    arena = ScratchArena(device)
-    with _make_session(device, arena) as session:
-        attn = PreparedAttention(
-            layer, weights, text, LayerCache.of(pool, layer), meta,
-            mode=mode, tokens=tokens, session=session, workspace=arena,
-            name="sm121_attn", examples=examples,
-        )
-        assert not attn.sm120
-        assert not attn.use_sm120_decode
-        assert not attn.use_sm120_prefill
-        assert attn.relative_projection is None
-        assert attn.gate is not None
+    with monkeypatch.context() as sm121_patch:
+        sm121_patch.setattr(torch.cuda, "get_device_capability", lambda _index=None: (12, 1))
+        examples = {}
+        arena = ScratchArena(device)
+        with _make_session(device, arena) as session:
+            attn = PreparedAttention(
+                layer, weights, text, LayerCache.of(pool, layer), meta,
+                mode=mode, tokens=tokens, session=session, workspace=arena,
+                name="sm121_attn", examples=examples,
+            )
+            expect_rel_decode = mode in ("decode", "verify")
+            expect_rel_prefill = mode == "prefill" and not local
+            assert attn.sm120
+            assert attn.use_sm120_decode is expect_rel_decode
+            assert attn.use_sm120_prefill is expect_rel_prefill
+            assert (attn.relative_projection is not None) is (expect_rel_decode or expect_rel_prefill)
+            assert (attn.gate is None) is (expect_rel_decode or expect_rel_prefill)
 
-        sm120_only_roles = {
-            "inkling.attention.relative_source",
-            "inkling.attention.sm120_staged_key",
-            "inkling.attention.sm120_staged_value",
-        }
-        declared_roles = {key[0] for key in examples if isinstance(key, tuple) and key}
-        assert declared_roles.isdisjoint(sm120_only_roles)
-        if mode == "prefill":
-            assert "inkling.attention.relative_bias" not in declared_roles
-            assert "inkling.attention.relative_factor" in declared_roles
-        recorded_names = list(session._recorded_requests)
-        gate_idx = recorded_names.index("sm121_attn.gate")
-        attn_idx = recorded_names.index("sm121_attn.attention")
-        assert gate_idx < attn_idx
-        if "sm121_attn.cache_write" in recorded_names:
-            assert gate_idx < recorded_names.index("sm121_attn.cache_write") < attn_idx
+            declared_roles = {key[0] for key in examples if isinstance(key, tuple) and key}
+            recorded_names = list(session._recorded_requests)
+            assert "inkling.attention.sm120_staged_key" not in declared_roles
+            assert "inkling.attention.sm120_staged_value" not in declared_roles
+            if expect_rel_decode:
+                assert "inkling.attention.relative_bias" in declared_roles
+                assert "inkling.attention.relative_source" in declared_roles
+                assert "inkling.attention.relative_factor" not in declared_roles
+                assert attn.writer is None
+                assert "sm121_attn.gate" not in recorded_names
+                assert "sm121_attn.cache_write" not in recorded_names
+                assert recorded_names.index("sm121_attn.relative") < recorded_names.index("sm121_attn.attention")
+            elif expect_rel_prefill:
+                assert "inkling.attention.relative_bias" in declared_roles
+                assert "inkling.attention.relative_source" in declared_roles
+                assert "inkling.attention.relative_factor" not in declared_roles
+                assert attn.writer is not None
+                assert "sm121_attn.gate" not in recorded_names
+                rel_idx = recorded_names.index("sm121_attn.relative")
+                write_idx = recorded_names.index("sm121_attn.cache_write")
+                attn_idx = recorded_names.index("sm121_attn.attention")
+                assert rel_idx < write_idx < attn_idx
+            else:
+                assert "inkling.attention.relative_source" not in declared_roles
+                assert "inkling.attention.relative_bias" not in declared_roles
+                assert "inkling.attention.relative_factor" in declared_roles
+                assert "inkling.attention.staged_key" in declared_roles
+                assert "inkling.attention.staged_value" in declared_roles
+                assert "sm121_attn.relative" not in recorded_names
+                assert recorded_names.index("sm121_attn.gate") < recorded_names.index("sm121_attn.attention")
 
-        # Residual mix uses VecResidualMixKernel for eligible 2-source SM121 shapes and falls back for 3 sources.
-        src = torch.zeros((min(tokens, 8), text.hidden), dtype=torch.bfloat16, device=device)
-        queries = torch.zeros((1, text.hidden), dtype=torch.float32, device=device)
-        norms = (torch.ones((text.hidden,), dtype=torch.bfloat16, device=device),)
-        mix = PreparedResidualMix(src, queries, norms, sources=2, eps=1e-6, session=session, name="sm121_mix")
-        assert mix._vec_mix is not None
-        assert mix.fused_compiled is None
-        mix_3src = PreparedResidualMix(src, queries, norms, sources=3, eps=1e-6, session=session, name="sm121_mix_3src")
-        assert mix_3src._vec_mix is None
-        assert mix_3src.fused_compiled is not None
+            # Residual mix uses VecResidualMixKernel for eligible 2-source SM121 shapes and falls back for 3 sources.
+            src = torch.zeros((min(tokens, 8), text.hidden), dtype=torch.bfloat16, device=device)
+            queries = torch.zeros((1, text.hidden), dtype=torch.float32, device=device)
+            norms = (torch.ones((text.hidden,), dtype=torch.bfloat16, device=device),)
+            mix = PreparedResidualMix(src, queries, norms, sources=2, eps=1e-6, session=session, name="sm121_mix")
+            assert mix._vec_mix is not None
+            assert mix.fused_compiled is None
+            mix_3src = PreparedResidualMix(src, queries, norms, sources=3, eps=1e-6, session=session, name="sm121_mix_3src")
+            assert mix_3src._vec_mix is None
+            assert mix_3src.fused_compiled is not None
 
-        # PreparedLoopLayer._build_router selects split-K router on SM121 for tokens <= 8 without RouterScratch.
-        alloc_calls = 0
-        orig_allocate = RouterScratch.allocate
+            # PreparedLoopLayer._build_router selects split-K router on SM121 for tokens <= 8 without RouterScratch.
+            alloc_calls = 0
+            orig_allocate = RouterScratch.allocate
 
-        def counted_allocate(*args, **kwargs):
-            nonlocal alloc_calls
-            alloc_calls += 1
-            return orig_allocate(*args, **kwargs)
+            def counted_allocate(*args, **kwargs):
+                nonlocal alloc_calls
+                alloc_calls += 1
+                return orig_allocate(*args, **kwargs)
 
-        monkeypatch.setattr(RouterScratch, "allocate", classmethod(lambda cls, *a, **kw: counted_allocate(*a, **kw)))
-        dummy_layer = object.__new__(PreparedLoopLayer)
-        router_text = SimpleNamespace(experts=128, experts_per_token=8, route_scale=2.5)
-        router_weights = SimpleNamespace(
-            router=torch.zeros((128, text.hidden), dtype=torch.bfloat16, device=device),
-            correction=torch.zeros((128,), dtype=torch.float32, device=device),
-        )
-        router_examples = {}
+            sm121_patch.setattr(RouterScratch, "allocate", classmethod(lambda cls, *a, **kw: counted_allocate(*a, **kw)))
+            dummy_layer = object.__new__(PreparedLoopLayer)
+            router_text = SimpleNamespace(experts=128, experts_per_token=8, route_scale=2.5)
+            router_weights = SimpleNamespace(
+                router=torch.zeros((128, text.hidden), dtype=torch.bfloat16, device=device),
+                correction=torch.zeros((128,), dtype=torch.float32, device=device),
+            )
+            router_examples = {}
 
-        def router_example(role, shape, dtype=torch.bfloat16):
-            return declaration_tensor(router_examples, "inkling.mlp." + role, shape, dtype, device)
+            def router_example(role, shape, dtype=torch.bfloat16):
+                return declaration_tensor(router_examples, "inkling.mlp." + role, shape, dtype, device)
 
-        dummy_layer._build_router(
-            src, router_weights, router_text, meta,
-            tokens=src.shape[0], session=session, name="sm121_layer", example=router_example,
-        )
-        assert dummy_layer.splitk_router is not None
-        assert dummy_layer.router is None
-        assert dummy_layer.router_projection is None
-        assert alloc_calls == 0
+            dummy_layer._build_router(
+                src, router_weights, router_text, meta,
+                tokens=src.shape[0], session=session, name="sm121_layer", example=router_example,
+            )
+            assert dummy_layer.splitk_router is not None
+            assert dummy_layer.router is None
+            assert dummy_layer.router_projection is None
+            assert alloc_calls == 0
 
-        # Above the 8-token split-K ceiling, PreparedLoopLayer falls back to RouterScratch.
-        wide_src = torch.zeros((16, text.hidden), dtype=torch.bfloat16, device=device)
-        wide_layer = object.__new__(PreparedLoopLayer)
-        wide_layer._build_router(
-            wide_src, router_weights, router_text, meta,
-            tokens=wide_src.shape[0], session=session, name="sm121_layer_wide", example=router_example,
-        )
-        assert wide_layer.splitk_router is None
-        assert wide_layer.router is not None
-        assert wide_layer.router_projection is not None
-        assert alloc_calls == 1
+            # Above the 8-token split-K ceiling, PreparedLoopLayer falls back to RouterScratch.
+            wide_src = torch.zeros((16, text.hidden), dtype=torch.bfloat16, device=device)
+            wide_layer = object.__new__(PreparedLoopLayer)
+            wide_layer._build_router(
+                wide_src, router_weights, router_text, meta,
+                tokens=wide_src.shape[0], session=session, name="sm121_layer_wide", example=router_example,
+            )
+            assert wide_layer.splitk_router is None
+            assert wide_layer.router is not None
+            assert wide_layer.router_projection is not None
+            assert alloc_calls == 1
 
 
 def test_relative_attention_default_autotune_races_on_sm120(tmp_path):
