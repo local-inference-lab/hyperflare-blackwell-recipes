@@ -9,6 +9,7 @@ from dataclasses import dataclass
 import inspect
 import os
 from pathlib import Path
+import re
 import subprocess
 import sys
 from types import SimpleNamespace
@@ -20,13 +21,13 @@ from hyperflare_recipes.components.packed_speculation import (
     PreparedPackedSpeculativeRound,
     _packed_round_prologue_kernel,
 )
-from tests.components.causal_prefix_oracle import allocate as oracle_allocate
 
 
 def test_packed_speculation_prologues_exclude_error_status():
     """All packed-speculation prologue paths must exclude both FINISHED (2) and ERROR (3) slots."""
     from hyperflare_recipes.recipes.deepseek41 import reference_speculation, staged
 
+    combined_mask = re.compile(r"\([^)]*==\s*2\)\s*\|\s*\([^)]*==\s*3\)")
     for obj, label in (
         (_packed_round_prologue_kernel.fn, "_packed_round_prologue_kernel"),
         (PreparedPackedSpeculativeRound.__call__, "PreparedPackedSpeculativeRound.__call__"),
@@ -34,13 +35,14 @@ def test_packed_speculation_prologues_exclude_error_status():
         (reference_speculation.ReferenceSpeculation._run, "deepseek41.reference_speculation.ReferenceSpeculation._run"),
     ):
         src = inspect.getsource(obj)
-        assert "== 2" in src and "== 3" in src, (
-            f"{label} must exclude both FINISHED (== 2) and ERROR (== 3) slots from submitted"
+        assert combined_mask.search(src), (
+            f"{label} must exclude both FINISHED (== 2) and ERROR (== 3) in the combined finished mask"
         )
 
 
 def test_eager_packed_speculative_round_excludes_error_slot_on_cpu():
     """Running PreparedPackedSpeculativeRound on CPU with a same-gen ERROR (status==3) slot keeps all peers admitted."""
+    from tests.components.causal_prefix_oracle import allocate as oracle_allocate
     B, CAP, DEPTH, CAP_TOKENS = 8, 8, 7, 32
     WIDTH = DEPTH + 1
     LIVE = 6
@@ -174,9 +176,13 @@ def test_eager_packed_speculative_round_excludes_error_slot_on_cpu():
 
 def test_triton_kernels_error_isolation_verification_and_confidence_on_cpu_interpreter():
     """Run Triton kernels directly on CPU via TRITON_INTERPRET=1 for ERROR prologue, zero/tiny residual verify, and confidence clamping."""
+    repo_root = str(Path(__file__).resolve().parents[2])
+    env = dict(os.environ, TRITON_INTERPRET="1", CUDA_VISIBLE_DEVICES="")
+    existing_pp = env.get("PYTHONPATH", "")
+    env["PYTHONPATH"] = f"{repo_root}{os.pathsep}{existing_pp}" if existing_pp else repo_root
     result = subprocess.run(
         [sys.executable, str(Path(__file__).resolve()), "interpret"],
-        env=dict(os.environ, TRITON_INTERPRET="1", CUDA_VISIBLE_DEVICES=""),
+        env=env,
         text=True,
         capture_output=True,
         timeout=120,
