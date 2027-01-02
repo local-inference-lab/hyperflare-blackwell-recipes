@@ -70,6 +70,13 @@ jobs:
   pytest:
     needs: [resolve-depends-on]
     if: ${{ !cancelled() }}
+    # Two runners keep the suites inside the time limit. Steps up to the Depends-On
+    # overrides set up both runners. Every step after that needs an `if:` naming one
+    # part, because a step without one runs in both.
+    strategy:
+      fail-fast: false
+      matrix:
+        part: [components, recipes]
     runs-on: ubuntu-24.04
     timeout-minutes: 30
     steps:
@@ -111,6 +118,7 @@ jobs:
             --python .venv/bin/python \
             --workdir "${RUNNER_TEMP}/depends-on-src"
       - name: Verify ignition CLI entrypoint exposes official recipes
+        if: ${{ matrix.part == 'components' }}
         env:
           CUDA_VISIBLE_DEVICES: ""
           HF_HUB_OFFLINE: "1"
@@ -139,6 +147,7 @@ jobs:
           print(f"Verified {len(registered)} official recipe aliases in ignition export --help")
           PY
       - name: Run CPU CLI pytest suite
+        if: ${{ matrix.part == 'components' }}
         env:
           CUDA_VISIBLE_DEVICES: ""
           HF_HUB_OFFLINE: "1"
@@ -158,6 +167,7 @@ jobs:
             --deselect=tests/cli/test_models.py::test_declarations_import_without_model_dependencies \
             -q -ra
       - name: Run component contract tests
+        if: ${{ matrix.part == 'components' }}
         env:
           CUDA_VISIBLE_DEVICES: ""
           HF_HUB_OFFLINE: "1"
@@ -274,6 +284,7 @@ jobs:
             tests/recipes/test_qwen38_hc_layer01_fusion.py \
             tests/recipes/test_qwen38_public_qsa_api.py
       - name: Run CPU prefill-routing regressions
+        if: ${{ matrix.part == 'components' }}
         env:
           CUDA_VISIBLE_DEVICES: ""
           HF_HUB_OFFLINE: "1"
@@ -286,6 +297,7 @@ jobs:
             tests/recipes/test_pipelined_valid_tokens_and_ds4_residual.py \
             tests/recipes/test_qwen38_decoder_capacity.py
       - name: Run CPU preparation pytest suite
+        if: ${{ matrix.part == 'components' }}
         env:
           CUDA_VISIBLE_DEVICES: ""
           HF_HUB_OFFLINE: "1"
@@ -314,6 +326,7 @@ jobs:
             --deselect="tests/preparation/test_template_patches.py::test_recipe_patches_preserve_previously_exported_bytes[ling33/chat_template.patch.json]" \
             -q -ra
       - name: Run CPU recipe contract tests
+        if: ${{ matrix.part == 'recipes' }}
         env:
           CUDA_VISIBLE_DEVICES: ""
           HF_HUB_OFFLINE: "1"
@@ -403,6 +416,7 @@ jobs:
             tests/recipes/test_direct_expert_sum_writes.py \
             tests/recipes/test_mimo_minimax_vision_weights_batch.py
       - name: Run CPU Kimi draft KV layout contracts
+        if: ${{ matrix.part == 'recipes' }}
         env:
           CUDA_VISIBLE_DEVICES: ""
           HF_HUB_OFFLINE: "1"
@@ -414,6 +428,7 @@ jobs:
             tests/recipes/test_draft_and_mimo_weights_batch.py \
             tests/recipes/test_kimi_dspark_weights_batch.py
       - name: Run CPU external draft snapshot contracts
+        if: ${{ matrix.part == 'recipes' }}
         env:
           CUDA_VISIBLE_DEVICES: ""
           HF_HUB_OFFLINE: "1"
