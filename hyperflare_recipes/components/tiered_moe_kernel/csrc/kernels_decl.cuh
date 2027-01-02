@@ -81,7 +81,8 @@ void tiered_moe_init_varrate(
     c10::optional<torch::Tensor> device_pool = c10::nullopt,
     c10::optional<torch::Tensor> unpack_scratch = c10::nullopt,
     int atoms_per_expert = 0, int hidden_size = 0, int canonicalize_ram = 0,
-    c10::optional<torch::Tensor> comp_slot_expected = c10::nullopt
+    c10::optional<torch::Tensor> comp_slot_expected = c10::nullopt,
+    int needs_unpack = 1
 );
 
 void tiered_moe_demand_and_remap(
@@ -217,6 +218,41 @@ void tiered_moe_wait_and_bind_p8(
     c10::optional<torch::Tensor> comp_slot_expected = c10::nullopt
 );
 
+void tiered_moe_bind_bvt33_hits(
+    torch::Tensor dir_meta,
+    torch::Tensor active_count, torch::Tensor active_expert_ids,
+    torch::Tensor gather_src_slots, torch::Tensor wait_comp_slots,
+    torch::Tensor vram_slot_byte_off, torch::Tensor expert_rate_all,
+    torch::Tensor rate_w1_bytes, torch::Tensor rate_atom_bytes,
+    torch::Tensor w1_offsets_0, torch::Tensor w2_offsets_0,
+    int layer, int E,
+    c10::optional<torch::Tensor> w1_offsets_1 = c10::nullopt,
+    c10::optional<torch::Tensor> w2_offsets_1 = c10::nullopt
+);
+
+void tiered_moe_wait_and_bind_bvt33(
+    torch::Tensor control, torch::Tensor dev_comp, torch::Tensor dir_meta,
+    torch::Tensor vram_slot, torch::Tensor ram_slot,
+    torch::Tensor inflight_slot, torch::Tensor inflight_is_bypass,
+    torch::Tensor ram_inflight_slot, torch::Tensor ram_inflight_comp,
+    torch::Tensor vram_owner, torch::Tensor vram_slot_comp,
+    torch::Tensor ram_owner, torch::Tensor ram_slot_comp,
+    torch::Tensor active_count, torch::Tensor active_expert_ids,
+    torch::Tensor gather_src_slots, torch::Tensor wait_comp_slots, torch::Tensor wait_cookies,
+    torch::Tensor vram_slot_byte_off, torch::Tensor expert_rate_all,
+    torch::Tensor rate_w1_bytes, torch::Tensor rate_atom_bytes,
+    torch::Tensor w1_offsets_0, torch::Tensor w2_offsets_0,
+    int layer, int E,
+    c10::optional<torch::Tensor> w1_offsets_1 = c10::nullopt,
+    c10::optional<torch::Tensor> w2_offsets_1 = c10::nullopt,
+    c10::optional<torch::Tensor> vram_slot_n_cmds = c10::nullopt,
+    c10::optional<torch::Tensor> ram_slot_n_cmds = c10::nullopt,
+    c10::optional<torch::Tensor> inflight_n_cmds = c10::nullopt,
+    c10::optional<torch::Tensor> ram_inflight_n_cmds = c10::nullopt,
+    c10::optional<torch::Tensor> wait_n_cmds = c10::nullopt,
+    int misses_only = 0
+);
+
 void prematerialize_trellis_unpack_kernels();
 
 void launch_trellis_unpack_active(
@@ -312,6 +348,68 @@ void tiered_moe_trellis_tiled_wave_prepare(
     int atoms_per_expert = 0,
     int hidden_size = 0,
     int enable_ram_writeback = 1,
+    c10::optional<torch::Tensor> comp_slot_expected = c10::nullopt
+);
+
+void tiered_moe_bvt33_tiled_plan(
+    torch::Tensor control, torch::Tensor dev_comp, torch::Tensor dir_meta,
+    torch::Tensor vram_slot, torch::Tensor ram_slot,
+    torch::Tensor inflight_slot, torch::Tensor inflight_is_bypass,
+    torch::Tensor inflight_comp, torch::Tensor inflight_cookie,
+    torch::Tensor ram_inflight_slot, torch::Tensor ram_inflight_comp, torch::Tensor ram_inflight_cookie,
+    torch::Tensor admit_score,
+    torch::Tensor vram_owner, torch::Tensor vram_last_use, torch::Tensor vram_pin_step,
+    torch::Tensor vram_slot_comp, torch::Tensor vram_slot_cookie,
+    torch::Tensor ram_owner, torch::Tensor ram_last_use,
+    torch::Tensor ram_slot_comp, torch::Tensor ram_slot_cookie,
+    torch::Tensor route_ids, torch::Tensor route_weights,
+    c10::optional<torch::Tensor> num_valid_tokens,
+    torch::Tensor out_pass0_ids, torch::Tensor out_pass0_weights,
+    torch::Tensor cold_experts, torch::Tensor cold_count,
+    torch::Tensor wave_slots, torch::Tensor wave_comp, torch::Tensor wave_cookies, torch::Tensor wave_rslots,
+    torch::Tensor vram_slot_byte_off, torch::Tensor ram_slot_byte_off,
+    torch::Tensor expert_rate_all, torch::Tensor rate_bytes,
+    torch::Tensor rate_w1_bytes, torch::Tensor rate_atom_bytes,
+    torch::Tensor w1_offsets_0, torch::Tensor w2_offsets_0,
+    int layer, int E, int wave_cap,
+    c10::optional<torch::Tensor> w1_offsets_1 = c10::nullopt,
+    c10::optional<torch::Tensor> w2_offsets_1 = c10::nullopt,
+    c10::optional<torch::Tensor> vram_slot_n_cmds = c10::nullopt,
+    c10::optional<torch::Tensor> ram_slot_n_cmds = c10::nullopt,
+    c10::optional<torch::Tensor> inflight_n_cmds = c10::nullopt,
+    c10::optional<torch::Tensor> ram_inflight_n_cmds = c10::nullopt,
+    c10::optional<torch::Tensor> wave_n_cmds = c10::nullopt,
+    int atoms_per_expert = 0,
+    c10::optional<torch::Tensor> comp_slot_expected = c10::nullopt
+);
+
+void tiered_moe_bvt33_tiled_wave_prepare(
+    torch::Tensor control, torch::Tensor dev_comp, torch::Tensor dir_meta,
+    torch::Tensor vram_slot, torch::Tensor ram_slot,
+    torch::Tensor inflight_slot, torch::Tensor inflight_is_bypass,
+    torch::Tensor vram_owner, torch::Tensor vram_last_use, torch::Tensor vram_pin_step,
+    torch::Tensor vram_slot_comp, torch::Tensor vram_slot_cookie,
+    torch::Tensor ram_owner, torch::Tensor ram_last_use,
+    torch::Tensor ram_slot_comp, torch::Tensor ram_slot_cookie,
+    torch::Tensor route_ids, torch::Tensor route_weights,
+    c10::optional<torch::Tensor> num_valid_tokens,
+    torch::Tensor out_wave_ids, torch::Tensor out_wave_weights,
+    torch::Tensor active_flag,
+    torch::Tensor active_count, torch::Tensor active_expert_ids, torch::Tensor gather_src_slots,
+    torch::Tensor cold_experts, torch::Tensor cold_count,
+    torch::Tensor wave_slots, torch::Tensor wave_comp, torch::Tensor wave_cookies, torch::Tensor wave_rslots,
+    torch::Tensor vram_slot_byte_off, torch::Tensor ram_slot_byte_off,
+    torch::Tensor expert_rate_all, torch::Tensor rate_bytes,
+    torch::Tensor rate_w1_bytes, torch::Tensor rate_atom_bytes,
+    torch::Tensor w1_offsets_0, torch::Tensor w2_offsets_0,
+    int layer, int E, int wave_idx, int wave_cap,
+    c10::optional<torch::Tensor> w1_offsets_1 = c10::nullopt,
+    c10::optional<torch::Tensor> w2_offsets_1 = c10::nullopt,
+    c10::optional<torch::Tensor> vram_slot_n_cmds = c10::nullopt,
+    c10::optional<torch::Tensor> ram_slot_n_cmds = c10::nullopt,
+    c10::optional<torch::Tensor> inflight_n_cmds = c10::nullopt,
+    c10::optional<torch::Tensor> wave_n_cmds = c10::nullopt,
+    int atoms_per_expert = 0,
     c10::optional<torch::Tensor> comp_slot_expected = c10::nullopt
 );
 

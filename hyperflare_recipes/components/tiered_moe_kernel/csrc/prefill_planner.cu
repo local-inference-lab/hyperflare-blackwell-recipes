@@ -1016,6 +1016,7 @@ __device__ __forceinline__ void issue_trellis_wave_dma(
     }
 }
 
+template <bool IS_BVT33>
 __global__ void tiered_moe_trellis_tiled_plan_kernel(
     uint8_t* control_raw,
     uint64_t* dev_comp,
@@ -1064,6 +1065,10 @@ __global__ void tiered_moe_trellis_tiled_plan_kernel(
     const int64_t* rate_bytes,
     int64_t* layer_w13_base_upload,
     int64_t* layer_w2_base,
+    const int64_t* rate_w1_bytes,
+    const int64_t* rate_atom_bytes,
+    int64_t* w1_offsets_1,
+    int64_t* w2_offsets_1,
     int layer, int E, int T_cap, int top_k, int wave_cap,
     CanonicalAtomConfig atom_cfg
 ) {
@@ -1077,9 +1082,16 @@ __global__ void tiered_moe_trellis_tiled_plan_kernel(
 
     if (dir_meta[0] <= 0) {
         for (int e = tid; e < E; e += 256) {
-            layer_w13_base_upload[2 * e + 0] = 0;
-            layer_w13_base_upload[2 * e + 1] = 0;
-            layer_w2_base[e] = 0;
+            if constexpr (IS_BVT33) {
+                const int32_t cls = expert_rate_all[layer * E + e];
+                bind_bvt33_expert_offsets(
+                    e, 0LL, rate_w1_bytes[cls], rate_atom_bytes[cls],
+                    layer_w13_base_upload, layer_w2_base, w1_offsets_1, w2_offsets_1);
+            } else {
+                layer_w13_base_upload[2 * e + 0] = 0;
+                layer_w13_base_upload[2 * e + 1] = 0;
+                layer_w2_base[e] = 0;
+            }
         }
         for (int i = tid; i < total_rk; i += 256) {
             int e = (i < valid_rk) ? route_ids[i] : -1;
@@ -1134,12 +1146,19 @@ __global__ void tiered_moe_trellis_tiled_plan_kernel(
             const int32_t vs = vram_slot[idx];
             if (vs >= 0) {
                 const int64_t byte_off = static_cast<int64_t>(slot_byte_off(vs, slab_bytes, vram_slot_byte_off));
-                const int64_t nbytes = static_cast<int64_t>(expert_extent_bytes(idx, slab_bytes, expert_rate_all, rate_bytes));
-                const int64_t base_u32 = byte_off >> 2;
-                const int64_t proj_u32 = nbytes / 12;
-                layer_w13_base_upload[2 * e + 0] = base_u32;
-                layer_w13_base_upload[2 * e + 1] = base_u32 + proj_u32;
-                layer_w2_base[e] = base_u32 + 2 * proj_u32;
+                if constexpr (IS_BVT33) {
+                    const int32_t cls = expert_rate_all[idx];
+                    bind_bvt33_expert_offsets(
+                        e, byte_off, rate_w1_bytes[cls], rate_atom_bytes[cls],
+                        layer_w13_base_upload, layer_w2_base, w1_offsets_1, w2_offsets_1);
+                } else {
+                    const int64_t nbytes = static_cast<int64_t>(expert_extent_bytes(idx, slab_bytes, expert_rate_all, rate_bytes));
+                    const int64_t base_u32 = byte_off >> 2;
+                    const int64_t proj_u32 = nbytes / 12;
+                    layer_w13_base_upload[2 * e + 0] = base_u32;
+                    layer_w13_base_upload[2 * e + 1] = base_u32 + proj_u32;
+                    layer_w2_base[e] = base_u32 + 2 * proj_u32;
+                }
             }
         }
         for (int i = tid; i < total_rk; i += 256) {
@@ -1216,19 +1235,26 @@ __global__ void tiered_moe_trellis_tiled_plan_kernel(
         if (admit_score[idx] < ADMIT_MAX_FREQ) admit_score[idx] += 1;
         const int32_t vs = vram_slot[idx];
         const bool ready_hit = (vs >= 0)
-            && (vram_slot_needs_unpack == nullptr || vram_slot_needs_unpack[vs] == 0);
+            && (IS_BVT33 || vram_slot_needs_unpack == nullptr || vram_slot_needs_unpack[vs] == 0);
         if (ready_hit) {
             vram_pin_step[vs] = step_clock;
             vram_last_use[vs] = step_clock;
             int32_t rs_hit = ram_slot[idx];
             if (rs_hit >= 0) ram_last_use[rs_hit] = step_clock;
             const int64_t byte_off = static_cast<int64_t>(slot_byte_off(vs, slab_bytes, vram_slot_byte_off));
-            const int64_t nbytes = static_cast<int64_t>(expert_extent_bytes(idx, slab_bytes, expert_rate_all, rate_bytes));
-            const int64_t base_u32 = byte_off >> 2;
-            const int64_t proj_u32 = nbytes / 12;
-            layer_w13_base_upload[2 * e + 0] = base_u32;
-            layer_w13_base_upload[2 * e + 1] = base_u32 + proj_u32;
-            layer_w2_base[e] = base_u32 + 2 * proj_u32;
+            if constexpr (IS_BVT33) {
+                const int32_t cls = expert_rate_all[idx];
+                bind_bvt33_expert_offsets(
+                    e, byte_off, rate_w1_bytes[cls], rate_atom_bytes[cls],
+                    layer_w13_base_upload, layer_w2_base, w1_offsets_1, w2_offsets_1);
+            } else {
+                const int64_t nbytes = static_cast<int64_t>(expert_extent_bytes(idx, slab_bytes, expert_rate_all, rate_bytes));
+                const int64_t base_u32 = byte_off >> 2;
+                const int64_t proj_u32 = nbytes / 12;
+                layer_w13_base_upload[2 * e + 0] = base_u32;
+                layer_w13_base_upload[2 * e + 1] = base_u32 + proj_u32;
+                layer_w2_base[e] = base_u32 + 2 * proj_u32;
+            }
             s_is_hit[e] = 1;
         }
     }
@@ -1277,6 +1303,7 @@ __global__ void tiered_moe_trellis_tiled_plan_kernel(
     }
 }
 
+template <bool IS_BVT33>
 __global__ void tiered_moe_trellis_tiled_wave_prepare_kernel(
     uint8_t* control_raw,
     uint64_t* dev_comp,
@@ -1321,6 +1348,10 @@ __global__ void tiered_moe_trellis_tiled_wave_prepare_kernel(
     const int64_t* rate_bytes,
     int64_t* layer_w13_base_upload,
     int64_t* layer_w2_base,
+    const int64_t* rate_w1_bytes,
+    const int64_t* rate_atom_bytes,
+    int64_t* w1_offsets_1,
+    int64_t* w2_offsets_1,
     int layer, int E, int T_cap, int top_k, int wave_idx, int wave_cap,
     CanonicalAtomConfig atom_cfg
 ) {
@@ -1422,12 +1453,19 @@ __global__ void tiered_moe_trellis_tiled_wave_prepare_kernel(
             active_expert_ids[u] = e;
             gather_src_slots[u] = s;
             const int64_t byte_off = static_cast<int64_t>(slot_byte_off(s, slab_bytes, vram_slot_byte_off));
-            const int64_t nbytes = static_cast<int64_t>(expert_extent_bytes(idx, slab_bytes, expert_rate_all, rate_bytes));
-            const int64_t base_u32 = byte_off >> 2;
-            const int64_t proj_u32 = nbytes / 12;
-            layer_w13_base_upload[2 * e + 0] = base_u32;
-            layer_w13_base_upload[2 * e + 1] = base_u32 + proj_u32;
-            layer_w2_base[e] = base_u32 + 2 * proj_u32;
+            if constexpr (IS_BVT33) {
+                const int32_t cls = expert_rate_all[idx];
+                bind_bvt33_expert_offsets(
+                    e, byte_off, rate_w1_bytes[cls], rate_atom_bytes[cls],
+                    layer_w13_base_upload, layer_w2_base, w1_offsets_1, w2_offsets_1);
+            } else {
+                const int64_t nbytes = static_cast<int64_t>(expert_extent_bytes(idx, slab_bytes, expert_rate_all, rate_bytes));
+                const int64_t base_u32 = byte_off >> 2;
+                const int64_t proj_u32 = nbytes / 12;
+                layer_w13_base_upload[2 * e + 0] = base_u32;
+                layer_w13_base_upload[2 * e + 1] = base_u32 + proj_u32;
+                layer_w2_base[e] = base_u32 + 2 * proj_u32;
+            }
             s_in_wave[e] = 1;
             atomicOr(&s_any_valid, 1);
         } else {
@@ -1542,7 +1580,7 @@ void tiered_moe_trellis_tiled_plan(
     int T_cap = static_cast<int>(route_ids.size(0));
     int top_k = static_cast<int>(route_ids.size(1));
     const int32_t* nv_ptr = num_valid_tokens.has_value() ? num_valid_tokens->data_ptr<int32_t>() : nullptr;
-    tiered_moe_trellis_tiled_plan_kernel<<<1, 256, 0, stream>>>(
+    tiered_moe_trellis_tiled_plan_kernel<false><<<1, 256, 0, stream>>>(
         control.data_ptr<uint8_t>(),
         reinterpret_cast<uint64_t*>(dev_comp.data_ptr<int64_t>()),
         dir_meta.data_ptr<int64_t>(),
@@ -1574,6 +1612,7 @@ void tiered_moe_trellis_tiled_plan(
         vram_slot_byte_off.data_ptr<int64_t>(), ram_slot_byte_off.data_ptr<int64_t>(),
         expert_rate_all.data_ptr<int32_t>(), rate_bytes.data_ptr<int64_t>(),
         layer_w13_base_upload.data_ptr<int64_t>(), layer_w2_base.data_ptr<int64_t>(),
+        nullptr, nullptr, nullptr, nullptr,
         layer, E, T_cap, top_k, wave_cap, atom_cfg);
 }
 
@@ -1622,7 +1661,7 @@ void tiered_moe_trellis_tiled_wave_prepare(
     int T_cap = static_cast<int>(route_ids.size(0));
     int top_k = static_cast<int>(route_ids.size(1));
     const int32_t* nv_ptr = num_valid_tokens.has_value() ? num_valid_tokens->data_ptr<int32_t>() : nullptr;
-    tiered_moe_trellis_tiled_wave_prepare_kernel<<<1, 256, 0, stream>>>(
+    tiered_moe_trellis_tiled_wave_prepare_kernel<false><<<1, 256, 0, stream>>>(
         control.data_ptr<uint8_t>(),
         reinterpret_cast<uint64_t*>(dev_comp.data_ptr<int64_t>()),
         dir_meta.data_ptr<int64_t>(),
@@ -1651,6 +1690,7 @@ void tiered_moe_trellis_tiled_wave_prepare(
         vram_slot_byte_off.data_ptr<int64_t>(), ram_slot_byte_off.data_ptr<int64_t>(),
         expert_rate_all.data_ptr<int32_t>(), rate_bytes.data_ptr<int64_t>(),
         layer_w13_base_upload.data_ptr<int64_t>(), layer_w2_base.data_ptr<int64_t>(),
+        nullptr, nullptr, nullptr, nullptr,
         layer, E, T_cap, top_k, wave_idx, wave_cap, atom_cfg);
 
     if (atoms_per_expert > 1) {
@@ -1688,6 +1728,162 @@ void tiered_moe_add_bf16_if_active(
         reinterpret_cast<const __nv_bfloat16*>(src.data_ptr()),
         active_flag.data_ptr<int32_t>(),
         numel);
+}
+
+void tiered_moe_bvt33_tiled_plan(
+    torch::Tensor control, torch::Tensor dev_comp, torch::Tensor dir_meta,
+    torch::Tensor vram_slot, torch::Tensor ram_slot,
+    torch::Tensor inflight_slot, torch::Tensor inflight_is_bypass,
+    torch::Tensor inflight_comp, torch::Tensor inflight_cookie,
+    torch::Tensor ram_inflight_slot, torch::Tensor ram_inflight_comp, torch::Tensor ram_inflight_cookie,
+    torch::Tensor admit_score,
+    torch::Tensor vram_owner, torch::Tensor vram_last_use, torch::Tensor vram_pin_step,
+    torch::Tensor vram_slot_comp, torch::Tensor vram_slot_cookie,
+    torch::Tensor ram_owner, torch::Tensor ram_last_use,
+    torch::Tensor ram_slot_comp, torch::Tensor ram_slot_cookie,
+    torch::Tensor route_ids, torch::Tensor route_weights,
+    c10::optional<torch::Tensor> num_valid_tokens,
+    torch::Tensor out_pass0_ids, torch::Tensor out_pass0_weights,
+    torch::Tensor cold_experts, torch::Tensor cold_count,
+    torch::Tensor wave_slots, torch::Tensor wave_comp, torch::Tensor wave_cookies, torch::Tensor wave_rslots,
+    torch::Tensor vram_slot_byte_off, torch::Tensor ram_slot_byte_off,
+    torch::Tensor expert_rate_all, torch::Tensor rate_bytes,
+    torch::Tensor rate_w1_bytes, torch::Tensor rate_atom_bytes,
+    torch::Tensor w1_offsets_0, torch::Tensor w2_offsets_0,
+    int layer, int E, int wave_cap,
+    c10::optional<torch::Tensor> w1_offsets_1,
+    c10::optional<torch::Tensor> w2_offsets_1,
+    c10::optional<torch::Tensor> vram_slot_n_cmds,
+    c10::optional<torch::Tensor> ram_slot_n_cmds,
+    c10::optional<torch::Tensor> inflight_n_cmds,
+    c10::optional<torch::Tensor> ram_inflight_n_cmds,
+    c10::optional<torch::Tensor> wave_n_cmds,
+    int atoms_per_expert,
+    c10::optional<torch::Tensor> comp_slot_expected
+) {
+    TORCH_CHECK(
+        w1_offsets_1.has_value() == w2_offsets_1.has_value(),
+        "tiered_moe_bvt33_tiled_plan: w1_offsets_1 and w2_offsets_1 must either both be set or both be None");
+    CanonicalAtomConfig atom_cfg = make_validated_canonical_atom_config(
+        atoms_per_expert, 0, 0, "tiered_moe_bvt33_tiled_plan", true);
+    uint64_t* comp_expected_ptr = extract_comp_slot_expected_ptr(
+        comp_slot_expected, dev_comp, "tiered_moe_bvt33_tiled_plan");
+    auto stream = c10::cuda::getCurrentCUDAStream();
+    int T_cap = static_cast<int>(route_ids.size(0));
+    int top_k = static_cast<int>(route_ids.size(1));
+    const int32_t* nv_ptr = num_valid_tokens.has_value() ? num_valid_tokens->data_ptr<int32_t>() : nullptr;
+    tiered_moe_trellis_tiled_plan_kernel<true><<<1, 256, 0, stream>>>(
+        control.data_ptr<uint8_t>(),
+        reinterpret_cast<uint64_t*>(dev_comp.data_ptr<int64_t>()),
+        dir_meta.data_ptr<int64_t>(),
+        vram_slot.data_ptr<int32_t>(), ram_slot.data_ptr<int32_t>(),
+        inflight_slot.data_ptr<int32_t>(), inflight_is_bypass.data_ptr<int32_t>(),
+        inflight_comp.data_ptr<int32_t>(), reinterpret_cast<uint64_t*>(inflight_cookie.data_ptr<int64_t>()),
+        ram_inflight_slot.data_ptr<int32_t>(), ram_inflight_comp.data_ptr<int32_t>(),
+        reinterpret_cast<uint64_t*>(ram_inflight_cookie.data_ptr<int64_t>()),
+        admit_score.data_ptr<int32_t>(),
+        vram_owner.data_ptr<int32_t>(), reinterpret_cast<uint64_t*>(vram_last_use.data_ptr<int64_t>()),
+        reinterpret_cast<uint64_t*>(vram_pin_step.data_ptr<int64_t>()),
+        vram_slot_comp.data_ptr<int32_t>(), reinterpret_cast<uint64_t*>(vram_slot_cookie.data_ptr<int64_t>()),
+        ram_owner.data_ptr<int32_t>(), reinterpret_cast<uint64_t*>(ram_last_use.data_ptr<int64_t>()),
+        ram_slot_comp.data_ptr<int32_t>(), reinterpret_cast<uint64_t*>(ram_slot_cookie.data_ptr<int64_t>()),
+        vram_slot_n_cmds.has_value() ? vram_slot_n_cmds->data_ptr<uint8_t>() : nullptr,
+        ram_slot_n_cmds.has_value() ? ram_slot_n_cmds->data_ptr<uint8_t>() : nullptr,
+        inflight_n_cmds.has_value() ? inflight_n_cmds->data_ptr<uint8_t>() : nullptr,
+        ram_inflight_n_cmds.has_value() ? ram_inflight_n_cmds->data_ptr<uint8_t>() : nullptr,
+        nullptr,
+        nullptr,
+        comp_expected_ptr,
+        route_ids.data_ptr<int32_t>(), route_weights.data_ptr<float>(), nv_ptr,
+        out_pass0_ids.data_ptr<int32_t>(), out_pass0_weights.data_ptr<float>(),
+        cold_experts.data_ptr<int32_t>(), cold_count.data_ptr<int32_t>(),
+        wave_slots.data_ptr<int32_t>(), wave_comp.data_ptr<int32_t>(),
+        reinterpret_cast<uint64_t*>(wave_cookies.data_ptr<int64_t>()),
+        wave_rslots.data_ptr<int32_t>(),
+        wave_n_cmds.has_value() ? wave_n_cmds->data_ptr<uint8_t>() : nullptr,
+        vram_slot_byte_off.data_ptr<int64_t>(), ram_slot_byte_off.data_ptr<int64_t>(),
+        expert_rate_all.data_ptr<int32_t>(), rate_bytes.data_ptr<int64_t>(),
+        w1_offsets_0.data_ptr<int64_t>(), w2_offsets_0.data_ptr<int64_t>(),
+        rate_w1_bytes.data_ptr<int64_t>(), rate_atom_bytes.data_ptr<int64_t>(),
+        w1_offsets_1.has_value() ? w1_offsets_1->data_ptr<int64_t>() : nullptr,
+        w2_offsets_1.has_value() ? w2_offsets_1->data_ptr<int64_t>() : nullptr,
+        layer, E, T_cap, top_k, wave_cap, atom_cfg);
+}
+
+void tiered_moe_bvt33_tiled_wave_prepare(
+    torch::Tensor control, torch::Tensor dev_comp, torch::Tensor dir_meta,
+    torch::Tensor vram_slot, torch::Tensor ram_slot,
+    torch::Tensor inflight_slot, torch::Tensor inflight_is_bypass,
+    torch::Tensor vram_owner, torch::Tensor vram_last_use, torch::Tensor vram_pin_step,
+    torch::Tensor vram_slot_comp, torch::Tensor vram_slot_cookie,
+    torch::Tensor ram_owner, torch::Tensor ram_last_use,
+    torch::Tensor ram_slot_comp, torch::Tensor ram_slot_cookie,
+    torch::Tensor route_ids, torch::Tensor route_weights,
+    c10::optional<torch::Tensor> num_valid_tokens,
+    torch::Tensor out_wave_ids, torch::Tensor out_wave_weights,
+    torch::Tensor active_flag,
+    torch::Tensor active_count, torch::Tensor active_expert_ids, torch::Tensor gather_src_slots,
+    torch::Tensor cold_experts, torch::Tensor cold_count,
+    torch::Tensor wave_slots, torch::Tensor wave_comp, torch::Tensor wave_cookies, torch::Tensor wave_rslots,
+    torch::Tensor vram_slot_byte_off, torch::Tensor ram_slot_byte_off,
+    torch::Tensor expert_rate_all, torch::Tensor rate_bytes,
+    torch::Tensor rate_w1_bytes, torch::Tensor rate_atom_bytes,
+    torch::Tensor w1_offsets_0, torch::Tensor w2_offsets_0,
+    int layer, int E, int wave_idx, int wave_cap,
+    c10::optional<torch::Tensor> w1_offsets_1,
+    c10::optional<torch::Tensor> w2_offsets_1,
+    c10::optional<torch::Tensor> vram_slot_n_cmds,
+    c10::optional<torch::Tensor> ram_slot_n_cmds,
+    c10::optional<torch::Tensor> inflight_n_cmds,
+    c10::optional<torch::Tensor> wave_n_cmds,
+    int atoms_per_expert,
+    c10::optional<torch::Tensor> comp_slot_expected
+) {
+    (void)ram_owner;
+    TORCH_CHECK(
+        w1_offsets_1.has_value() == w2_offsets_1.has_value(),
+        "tiered_moe_bvt33_tiled_wave_prepare: w1_offsets_1 and w2_offsets_1 must either both be set or both be None");
+    CanonicalAtomConfig atom_cfg = make_validated_canonical_atom_config(
+        atoms_per_expert, 0, 0, "tiered_moe_bvt33_tiled_wave_prepare", true);
+    uint64_t* comp_expected_ptr = extract_comp_slot_expected_ptr(
+        comp_slot_expected, dev_comp, "tiered_moe_bvt33_tiled_wave_prepare");
+    auto stream = c10::cuda::getCurrentCUDAStream();
+    int T_cap = static_cast<int>(route_ids.size(0));
+    int top_k = static_cast<int>(route_ids.size(1));
+    const int32_t* nv_ptr = num_valid_tokens.has_value() ? num_valid_tokens->data_ptr<int32_t>() : nullptr;
+    tiered_moe_trellis_tiled_wave_prepare_kernel<true><<<1, 256, 0, stream>>>(
+        control.data_ptr<uint8_t>(),
+        reinterpret_cast<uint64_t*>(dev_comp.data_ptr<int64_t>()),
+        dir_meta.data_ptr<int64_t>(),
+        vram_slot.data_ptr<int32_t>(), ram_slot.data_ptr<int32_t>(),
+        inflight_slot.data_ptr<int32_t>(), inflight_is_bypass.data_ptr<int32_t>(),
+        vram_owner.data_ptr<int32_t>(), reinterpret_cast<uint64_t*>(vram_last_use.data_ptr<int64_t>()),
+        reinterpret_cast<uint64_t*>(vram_pin_step.data_ptr<int64_t>()),
+        vram_slot_comp.data_ptr<int32_t>(), reinterpret_cast<uint64_t*>(vram_slot_cookie.data_ptr<int64_t>()),
+        reinterpret_cast<uint64_t*>(ram_last_use.data_ptr<int64_t>()),
+        ram_slot_comp.data_ptr<int32_t>(), reinterpret_cast<uint64_t*>(ram_slot_cookie.data_ptr<int64_t>()),
+        vram_slot_n_cmds.has_value() ? vram_slot_n_cmds->data_ptr<uint8_t>() : nullptr,
+        ram_slot_n_cmds.has_value() ? ram_slot_n_cmds->data_ptr<uint8_t>() : nullptr,
+        inflight_n_cmds.has_value() ? inflight_n_cmds->data_ptr<uint8_t>() : nullptr,
+        nullptr,
+        nullptr,
+        comp_expected_ptr,
+        route_ids.data_ptr<int32_t>(), route_weights.data_ptr<float>(), nv_ptr,
+        out_wave_ids.data_ptr<int32_t>(), out_wave_weights.data_ptr<float>(),
+        active_flag.data_ptr<int32_t>(),
+        active_count.data_ptr<int32_t>(), active_expert_ids.data_ptr<int32_t>(), gather_src_slots.data_ptr<int32_t>(),
+        cold_experts.data_ptr<int32_t>(), cold_count.data_ptr<int32_t>(),
+        wave_slots.data_ptr<int32_t>(), wave_comp.data_ptr<int32_t>(),
+        reinterpret_cast<uint64_t*>(wave_cookies.data_ptr<int64_t>()),
+        wave_rslots.data_ptr<int32_t>(),
+        wave_n_cmds.has_value() ? wave_n_cmds->data_ptr<uint8_t>() : nullptr,
+        vram_slot_byte_off.data_ptr<int64_t>(), ram_slot_byte_off.data_ptr<int64_t>(),
+        expert_rate_all.data_ptr<int32_t>(), rate_bytes.data_ptr<int64_t>(),
+        w1_offsets_0.data_ptr<int64_t>(), w2_offsets_0.data_ptr<int64_t>(),
+        rate_w1_bytes.data_ptr<int64_t>(), rate_atom_bytes.data_ptr<int64_t>(),
+        w1_offsets_1.has_value() ? w1_offsets_1->data_ptr<int64_t>() : nullptr,
+        w2_offsets_1.has_value() ? w2_offsets_1->data_ptr<int64_t>() : nullptr,
+        layer, E, T_cap, top_k, wave_idx, wave_cap, atom_cfg);
 }
 
 }  // namespace tiered_moe

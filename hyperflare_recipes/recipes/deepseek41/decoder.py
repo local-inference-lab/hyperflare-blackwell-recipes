@@ -11640,22 +11640,44 @@ class PreparedLayer:
         prequant_kw = {"prequant_a_values": prequant_v, "prequant_a_scales": prequant_s} if prequant_v is not None else {}
         if has_draft_ctx and getattr(self.experts, "accepts_draft_ctx", False):
             prequant_kw["has_draft_ctx"] = True
-        routed = self.experts(
-            normalized,
-            ids,
-            route.weights,
-            router_logits=router_logits,
-            selected_logits=route.selected_logits,
-            image_mask=image_mask,
-            **prequant_kw,
+        split_tiered_shared = (
+            getattr(self.experts, "can_split_demand", False)
+            and self.concurrent_shared is None
+            and prequant_v is None
+            and not has_draft_ctx
         )
+        prefetched_shared = None
+        if split_tiered_shared:
+            # Launch PCIe demand DMA before running the dense shared expert so shared MLP
+            # and VRAM-resident routed experts overlap cold-miss PCIe transfers.
+            local_ids, local_weights = self.experts.launch_demand(
+                ids,
+                route.weights,
+                num_valid_tokens=router_kwargs.get("num_valid_tokens"),
+            )
+            prefetched_shared = self.shared(normalized)
+            routed = self.experts.finish_staged(normalized, local_ids, local_weights)
+        else:
+            routed = self.experts(
+                normalized,
+                ids,
+                route.weights,
+                router_logits=router_logits,
+                selected_logits=route.selected_logits,
+                image_mask=image_mask,
+                **prequant_kw,
+            )
         packed_blk0_dep = None
         if p_packed_blk0 is not None:
             joined_blk0 = p_eng_b0.finish_proj_block_prefetch(p_packed_blk0, routed)
             p_eng_handoff.append(joined_blk0)
             packed_blk0_dep = p_eng_b0.proj_block_dep(joined_blk0)
         if getattr(self, "defer_ffn_sinkhorn", False):
-            shared = self.shared(normalized) if self.concurrent_shared is None else self.concurrent_shared.finish(pending, routed)
+            shared = (
+                prefetched_shared
+                if prefetched_shared is not None
+                else (self.shared(normalized) if self.concurrent_shared is None else self.concurrent_shared.finish(pending, routed))
+            )
             if steering is not None:
                 owner = self.shared if self.concurrent_shared is None else self.concurrent_shared
                 shared = _steer_shared_output(owner, shared, routed, steering, token_scale)
@@ -11665,7 +11687,11 @@ class PreparedLayer:
             observations.update({"attention_hc.normalized": attention_normalized, "router.ids": route.ids, "output": incoming[0]})
             return incoming, next_mix, records, selection, observations
         if pending_ffn_hc is not None:
-            shared = self.shared(normalized) if self.concurrent_shared is None else self.concurrent_shared.finish(pending, routed)
+            shared = (
+                prefetched_shared
+                if prefetched_shared is not None
+                else (self.shared(normalized) if self.concurrent_shared is None else self.concurrent_shared.finish(pending, routed))
+            )
             if steering is not None:
                 owner = self.shared if self.concurrent_shared is None else self.concurrent_shared
                 shared = _steer_shared_output(owner, shared, routed, steering, token_scale)
@@ -11676,6 +11702,7 @@ class PreparedLayer:
             return incoming, next_mix, records, selection, observations
         fuse_shared_residual = (
             self.concurrent_shared is None
+            and prefetched_shared is None
             and steering is None
             and not getattr(self.mlp_reduce, "fused_addend", False)
             and full_pad == tokens
@@ -11699,7 +11726,11 @@ class PreparedLayer:
                     else self.mlp_reduce(summed, **ar_live_kw)
                 )
         else:
-            shared = self.shared(normalized) if self.concurrent_shared is None else self.concurrent_shared.finish(pending, routed)
+            shared = (
+                prefetched_shared
+                if prefetched_shared is not None
+                else (self.shared(normalized) if self.concurrent_shared is None else self.concurrent_shared.finish(pending, routed))
+            )
             fuse_steered_add = (
                 steering is not None
                 and not getattr(self.mlp_reduce, "fused_addend", False)

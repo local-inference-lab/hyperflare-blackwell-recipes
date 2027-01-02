@@ -599,7 +599,10 @@ class DeepSeek41Parameters(RecipeParameters):
                     sizes = self._filter_mixed_sm103_world_sizes(context, sizes, eligible_gpus)
         bvt_tp = _bvt_tp_degree(context.checkpoint)
         if bvt_tp is not None:
-            sizes = tuple(size for size in sizes if size == int(bvt_tp))
+            if self.tiered_moe_offload.enabled or self._is_unified_offload_export(context):
+                sizes = tuple(size for size in sizes if size > 0 and int(bvt_tp) % size == 0)
+            else:
+                sizes = tuple(size for size in sizes if size == int(bvt_tp))
             if context.gpus:
                 eligible_gpus = tuple(gpu for gpu in context.gpus if gpu.capability != (10, 3))
                 if not eligible_gpus:
@@ -630,10 +633,19 @@ class DeepSeek41Parameters(RecipeParameters):
             sizes = tuple(size for size in sizes if size in allowed_row_shard)
         if self.dcp_enabled:
             req_d = self.dcp_degree
+            allow_tp1_offload = self._is_unified_offload_export(context)
             if req_d is not None:
-                sizes = tuple(size for size in sizes if size in (2, 3, 4) and size % req_d == 0)
+                sizes = tuple(
+                    size
+                    for size in sizes
+                    if (size in (2, 3, 4) and size % req_d == 0) or (allow_tp1_offload and size == 1)
+                )
             else:
-                sizes = tuple(size for size in sizes if size in (2, 3, 4))
+                sizes = tuple(
+                    size
+                    for size in sizes
+                    if size in (2, 3, 4) or (allow_tp1_offload and size == 1)
+                )
         if self.trellismx_duo_layout is not None:
             allow_tp1 = self.tiered_moe_offload.enabled or self._is_unified_offload_export(context)
             allowed_duo = (1, 2) if allow_tp1 else (2,)
@@ -694,10 +706,6 @@ class DeepSeek41Parameters(RecipeParameters):
                 raise UsageError(
                     "DeepSeek V4.1 BVT checkpoints are not supported on SM103; select SM120 or SM121 GPUs"
                 )
-            if self.tiered_moe_offload.enabled:
-                raise UsageError("--enable-offload is not supported for DeepSeek V4.1 BVT checkpoints")
-            if self.tiered_moe_offload.extents_dir is not None:
-                raise UsageError("--offload-extents-dir is not supported for DeepSeek V4.1 BVT checkpoints")
         explicit_flags = getattr(context, "explicit_flags", frozenset()) or frozenset()
         if (
             ("--no-dcp" in explicit_flags or "dcp" in explicit_flags)
@@ -708,24 +716,40 @@ class DeepSeek41Parameters(RecipeParameters):
             raise UsageError("cannot combine --no-dcp with --dcp-degree > 1")
         if ("--dcp" in explicit_flags or "dcp" in explicit_flags) and self.dcp and self.dcp_degree == 1:
             raise UsageError("cannot combine --dcp with --dcp-degree 1")
+        bvt_tp = _bvt_tp_degree(context.checkpoint)
+        if bvt_tp is not None:
+            bvt_world = self.tensor_parallel if self.tensor_parallel is not None else context.world_size
+            if bvt_world is not None:
+                if self.tiered_moe_offload.enabled or self._is_unified_offload_export(context):
+                    if bvt_world <= 0 or int(bvt_tp) % bvt_world != 0:
+                        raise UsageError(
+                            f"DeepSeek V4.1 BVT checkpoint (bvt_tp_degree={bvt_tp}) requires TP dividing "
+                            f"{bvt_tp} with --enable-offload, got TP={bvt_world}"
+                        )
+                elif bvt_world != int(bvt_tp):
+                    raise UsageError(
+                        f"DeepSeek V4.1 BVT checkpoint (bvt_tp_degree={bvt_tp}) requires TP={bvt_tp} "
+                        f"for resident execution (or --enable-offload for TP dividing {bvt_tp}), got TP={bvt_world}"
+                    )
         if self.dcp_enabled:
             dcp_world = self.tensor_parallel if self.tensor_parallel is not None else context.world_size
-            gpu_hosts = {host for gpu in context.gpus if (host := getattr(gpu, "host", None)) is not None}
-            validate_dcp_topology(
-                dcp=self.dcp_enabled,
-                dcp_degree=self.dcp_degree,
-                world_size=dcp_world,
-                is_dfly2=bool(self.speculation is not None and self.speculation.method == "dfly2"),
-                is_sm103=any(gpu.capability == (10, 3) for gpu in context.gpus),
-                is_sm121=is_sm121_topology(tuple(gpu.capability for gpu in context.gpus)),
-                is_roce=is_dcp_roce_topology(
-                    spans_hosts=bool(self.multi_host) or len(gpu_hosts) > 1,
-                    roce_ring=self.roce_ring,
-                    roce_chain=self.roce_chain,
-                ),
-                check_b12x=True,
-                error_cls=UsageError,
-            )
+            if not (dcp_world == 1 and self._is_unified_offload_export(context)):
+                gpu_hosts = {host for gpu in context.gpus if (host := getattr(gpu, "host", None)) is not None}
+                validate_dcp_topology(
+                    dcp=self.dcp_enabled,
+                    dcp_degree=self.dcp_degree,
+                    world_size=dcp_world,
+                    is_dfly2=bool(self.speculation is not None and self.speculation.method == "dfly2"),
+                    is_sm103=any(gpu.capability == (10, 3) for gpu in context.gpus),
+                    is_sm121=is_sm121_topology(tuple(gpu.capability for gpu in context.gpus)),
+                    is_roce=is_dcp_roce_topology(
+                        spans_hosts=bool(self.multi_host) or len(gpu_hosts) > 1,
+                        roce_ring=self.roce_ring,
+                        roce_chain=self.roce_chain,
+                    ),
+                    check_b12x=True,
+                    error_cls=UsageError,
+                )
         if self.speculation is not None and self.speculation.method == "dfly2":
             if self.speculation.draft_tokens < 1:
                 raise UsageError("DeepSeek V4.1 DFly2 requires positive draft depth")
@@ -907,11 +931,27 @@ class DeepSeek41Parameters(RecipeParameters):
         entries = super().unified_export_entries(
             context, kernel_cache=kernel_cache, staging_dir=staging_dir,
         )
-        if entries is None or (not self.row_shard_prefill and self.resident_max_concurrency is None):
+        if entries is None:
+            return entries
+        bvt_tp = _bvt_tp_degree(getattr(context, "checkpoint", None))
+        drop_non_matching_bvt_resident = bool(
+            bvt_tp is not None
+            and context.world_size is not None
+            and int(context.world_size) != int(bvt_tp)
+        )
+        strip_tp1_dcp = bool(self.dcp_enabled and context.world_size == 1)
+        if (
+            not self.row_shard_prefill
+            and self.resident_max_concurrency is None
+            and not drop_non_matching_bvt_resident
+            and not strip_tp1_dcp
+        ):
             return entries
         adjusted = []
         for entry in entries:
             child_params = entry.parameters
+            if drop_non_matching_bvt_resident and not child_params.tiered_moe_offload.enabled:
+                continue
             strip_flags = list(entry.strip_flags)
             extra_args = list(entry.extra_args)
             if self.resident_max_concurrency is not None:
@@ -928,6 +968,9 @@ class DeepSeek41Parameters(RecipeParameters):
                     strip_flags.extend(("--row-shard-prefill", "--row-shard-attention"))
                     if self.zero_rep_attention:
                         strip_flags.append("--zero-rep-attention")
+                if strip_tp1_dcp:
+                    child_params = replace(child_params, dcp=False, dcp_degree=None)
+                    strip_flags.extend(("--dcp", "--no-dcp", "--dcp-degree"))
             elif self.resident_max_concurrency is not None:
                 target_mc = int(self.resident_max_concurrency)
                 base_mc = int(child_params.max_concurrency)
@@ -1316,6 +1359,7 @@ def prepare(snapshot, plan, *, compile_forwards, kernel_cache, progress, retain_
             snapshot,
             expected_layers=range(int(TEXT_GEOMETRY["num_hidden_layers"])),
             world_size=plan.world_size,
+            allow_multi_atom=bool(plan.parameters.tiered_moe_offload.enabled),
         )
         if bvt_src is not None:
             bvt_tp_degree = int(bvt_src.tp_degree)
@@ -1324,10 +1368,6 @@ def prepare(snapshot, plan, *, compile_forwards, kernel_cache, progress, retain_
         if any(gpu.capability == (10, 3) for gpu in plan.gpus):
             raise UsageError(
                 "DeepSeek V4.1 BVT checkpoints are not supported on SM103; select SM120 or SM121 GPUs"
-            )
-        if plan.parameters.tiered_moe_offload.uses_shared_extents:
-            raise UsageError(
-                "DeepSeek V4.1 BVT checkpoints do not support tiered MoE offload or --offload-extents-dir"
             )
     tmx_source = (
         None
@@ -1342,7 +1382,7 @@ def prepare(snapshot, plan, *, compile_forwards, kernel_cache, progress, retain_
 
         model_tag = trellismx_predictor_model_tag(tmx_source)
         offload_params = plan.parameters.tiered_moe_offload
-        if tmx_source is not None:
+        if tmx_source is not None or bvt_tp_degree is not None:
             offload_params = replace(
                 offload_params,
                 default_predictor_model=model_tag,

@@ -221,8 +221,9 @@ defaulting to thinking enabled with `high` effort (`low`, `high`, `xhigh`,
     resident TP3/TP4 MXFP4 and SM120 resident TrellisMX / standalone BVT
     (`TP=1..4`) profiles, and disabled on SM103, SM121, RoCE, and tiered offload
     profiles. Standalone BVT checkpoints auto-detect from `config.json` +
-    `bvt_manifest.json`, pin TP world size to `tp_degree`, and currently reject
-    SM103, `--enable-offload`, and `--offload-extents-dir` fail-closed.
+    `bvt_manifest.json`, support resident execution at `tp_degree` or tiered
+    MoE offload / unified shared `LCM` cores at TP dividing `tp_degree`, and
+    reject SM103 fail-closed.
   - *Unified TrellisMX (implemented; locked-environment qualification open in [docs/TODO.txt](../TODO.txt)):*
     2.35 bpw (`--tp 1,2`) and 3.00 bpw (`--tp 1,2,3`) exports share canonical
     atoms across offloaded and resident deployments, apply the same host-staging

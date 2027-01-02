@@ -705,12 +705,16 @@ def test_bvt_admission_offload_sm103_missing_layer_remote_hf_and_cache_identity(
     with pytest.raises(UsageError, match="bvt_layer_01_r1.safetensors"):
         _inspect_trellismx_replacement(remote_manifest_only, local_replacement)
 
-    # 2. Offload, extents_dir, SM103, and lcm_shards auto-extents reject / exclude BVT.
+    # 2. Offload accepts TP dividing bvt_tp_degree (rejects non-divisors), while SM103 and
+    #    lcm_shards auto-extents reject / exclude BVT.
     gpu_sm120_0 = SimpleNamespace(
         index=0, capability=(12, 0), total_bytes=96 << 30, free_bytes=90 << 30, integrated=False
     )
     gpu_sm120_1 = SimpleNamespace(
         index=1, capability=(12, 0), total_bytes=96 << 30, free_bytes=90 << 30, integrated=False
+    )
+    gpu_sm120_2 = SimpleNamespace(
+        index=2, capability=(12, 0), total_bytes=96 << 30, free_bytes=90 << 30, integrated=False
     )
     gpu_sm103_0 = SimpleNamespace(
         index=0, capability=(10, 3), total_bytes=180 << 30, free_bytes=170 << 30, integrated=False
@@ -721,20 +725,21 @@ def test_bvt_admission_offload_sm103_missing_layer_remote_hf_and_cache_identity(
     params_offload = DeepSeek41Parameters(
         tiered_moe_offload=TieredMoeOffloadParameters(enabled=True)
     )
-    ctx_offload = ParameterContext(
-        recipe=RECIPE, checkpoint=inspected_remote, root=params_offload, gpus=(gpu_sm120_0, gpu_sm120_1), world_size=2
+    ctx_offload_tp1 = ParameterContext(
+        recipe=RECIPE, checkpoint=inspected_remote, root=params_offload, gpus=(gpu_sm120_0,), world_size=1
     )
-    with pytest.raises(UsageError, match="--enable-offload is not supported for DeepSeek V4.1 BVT"):
-        params_offload.validate(ctx_offload)
+    params_offload.validate(ctx_offload_tp1)
+    assert params_offload.filter_world_sizes((1, 2, 3, 4), ctx_offload_tp1) == (1, 2)
 
-    params_ext = DeepSeek41Parameters(
-        tiered_moe_offload=TieredMoeOffloadParameters(extents_dir="/tmp/fake_extents")
+    ctx_offload_bad_tp3 = ParameterContext(
+        recipe=RECIPE,
+        checkpoint=inspected_remote,
+        root=params_offload,
+        gpus=(gpu_sm120_0, gpu_sm120_1, gpu_sm120_2),
+        world_size=3,
     )
-    ctx_ext = ParameterContext(
-        recipe=RECIPE, checkpoint=inspected_remote, root=params_ext, gpus=(gpu_sm120_0, gpu_sm120_1), world_size=2
-    )
-    with pytest.raises(UsageError, match="--offload-extents-dir is not supported for DeepSeek V4.1 BVT"):
-        params_ext.validate(ctx_ext)
+    with pytest.raises(UsageError, match="requires TP dividing 2 with --enable-offload"):
+        params_offload.validate(ctx_offload_bad_tp3)
 
     params_plain = DeepSeek41Parameters()
     ctx_sm103_host = ParameterContext(
@@ -749,7 +754,8 @@ def test_bvt_admission_offload_sm103_missing_layer_remote_hf_and_cache_identity(
     )
     assert params_plain.adjust_headroom_bytes(8 << 30, ctx_sm103_probe) > gpu_sm103_0.free_bytes
 
-    # PreparationConfig rejects SM103 and shared extents for BVT (SM103 cannot override bvt_tp_degree).
+    # PreparationConfig rejects SM103 for BVT (SM103 cannot override bvt_tp_degree) and admits
+    # tiered offload on TP dividing bvt_tp_degree while rejecting non-divisors.
     from hyperflare_recipes.components.expert_placement import ExpertPlacement
     from hyperflare_recipes.parameters import ExpertScaleCompressionParameters
 
@@ -768,10 +774,17 @@ def test_bvt_admission_offload_sm103_missing_layer_remote_hf_and_cache_identity(
             kernel_cache=tmp_path,
             bvt_tp_degree=2,
         )
-    with pytest.raises(ValueError, match="do not support tiered MoE offload"):
+    prep_offload_tp1 = PreparationConfig(
+        parameters=params_offload,
+        devices=(0,),
+        is_sm121=False,
+        bvt_tp_degree=2,
+    )
+    assert prep_offload_tp1.bvt_tp_degree == 2
+    with pytest.raises(ValueError):
         PreparationConfig(
             parameters=params_offload,
-            devices=(0, 1),
+            devices=(0, 1, 2),
             is_sm121=False,
             bvt_tp_degree=2,
         )

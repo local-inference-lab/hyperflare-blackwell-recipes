@@ -554,8 +554,9 @@ class DeepSeekWeightLoader(BlockFP8WeightLoader):
         self._bvt_source = detect_bvt_checkpoint(
             manifest.snapshot,
             expected_layers=range(self.config.layers),
-            expected_ranks=(int(shard.rank),),
+            expected_ranks=(None if tiered_packer is not None else (int(shard.rank),)),
             world_size=shard.world_size,
+            allow_multi_atom=bool(tiered_packer is not None),
         )
         if self.config.is_exl3 or self._bvt_source is not None:
             self.trellismx_source = None
@@ -1119,10 +1120,6 @@ class DeepSeekWeightLoader(BlockFP8WeightLoader):
         ffn = prefix + ".ffn"
         interval = shard.partition(text["moe_intermediate_size"], alignment=32)
         if not draft and self.tiered_packer is not None:
-            if self._bvt_source is not None:
-                raise ValueError(
-                    "DeepSeek V4.1 standalone BVT checkpoints do not support tiered MoE offload or shared extents"
-                )
             if self.trellismx_source is not None:
                 from .trellismx import (
                     ds41_inline_csf_options,
@@ -1146,6 +1143,18 @@ class DeepSeekWeightLoader(BlockFP8WeightLoader):
                     rank=shard.rank,
                     device=self.device,
                     collect_gc=True,
+                )
+            elif self._bvt_source is not None:
+                from hyperflare_recipes.components.bvt_moe import load_bvt_atom_payload
+
+                experts = self.tiered_packer.ingest_bvt33_layer(
+                    layer,
+                    partial(load_bvt_atom_payload, self._bvt_source),
+                    global_intermediate_size=text["moe_intermediate_size"],
+                    swiglu_limit=float(text["swiglu_limit"]),
+                    device=self.device,
+                    manifest_sha256=self._bvt_source.manifest_sha256,
+                    routed_scaling_factor=1.0,
                 )
             else:
                 expert_prefixes = [f"{ffn}.experts.{i}" for i in range(text["n_routed_experts"])]
@@ -1345,6 +1354,99 @@ _TRELLISMX_REPLICATED_ATTRS = (
     "a2_gscale",
     "w2_alphas",
 )
+
+
+_BVT33_OPAQUE_ATTRS = (
+    "w1_codes",
+    "w2_codes",
+    "w1_expert_offsets",
+    "w2_expert_offsets",
+    "w1_row_scales",
+    "w2_row_scales",
+)
+_BVT33_OPAQUE_TUPLE_ATTRS = (
+    "w1_row_scales_atoms",
+    "w2_row_scales_atoms",
+    "w1_offsets_atoms",
+    "w2_offsets_atoms",
+    "w1_scales_atoms",
+    "w2_scales_atoms",
+)
+_BVT33_REPLICATED_ATTRS = (
+    "w1_expert_rates",
+    "w2_expert_rates",
+    "expert_rate_cls",
+    "rate_w1_bytes",
+    "rate_atom_bytes",
+    "lut_u16",
+    "pair8k_lut_u8",
+    "gate_up_suh",
+    "down_svh",
+    "a1_gscale",
+    "w1_alphas",
+    "a2_gscale",
+    "w2_alphas",
+)
+
+
+def _is_resident_bvt33_experts(experts) -> bool:
+    from hyperflare_recipes.components.tiered_moe.packer import _is_bvt33_layer
+
+    return _is_bvt33_layer(experts)
+
+
+def _annotate_bvt33_experts(experts) -> None:
+    """Attach LCM partition descriptors to resident or offloaded BVT33 experts.
+
+    Per-atom weights, offsets, and row scales differ across rank 0 and rank 1 and are
+    annotated ``Opaque``; rank-identical rates, LUT, and boundary vectors are ``Replicated``.
+    """
+    opaque = Opaque()
+    replicated = Replicated()
+    _annotate_tree(experts, opaque)
+
+    components: list[object] = [experts]
+    impl = getattr(experts, "_impl", None)
+    if impl is not None:
+        components.append(impl)
+    for attr in ("bvt33_runtime", "_bvt33_runtime"):
+        rt = getattr(experts, attr, None)
+        if rt is not None:
+            components.append(rt)
+    try:
+        from b12x.moe.fused_moe.trellismx_p8 import bvt33_attachment
+    except ImportError:
+        bvt33_attachment = None
+    if bvt33_attachment is not None:
+        att = bvt33_attachment(experts)
+        if att is not None and getattr(att, "runtime", None) is not None:
+            components.append(att.runtime)
+
+    seen_ids: set[int] = set()
+    idx = 0
+    while idx < len(components):
+        comp = components[idx]
+        idx += 1
+        if id(comp) in seen_ids:
+            continue
+        seen_ids.add(id(comp))
+        for atom in getattr(comp, "atoms", ()) or ():
+            if atom is not None:
+                components.append(atom)
+        for attr in _BVT33_OPAQUE_ATTRS:
+            tensor = getattr(comp, attr, None)
+            if isinstance(tensor, torch.Tensor):
+                annotate_partition(tensor, opaque)
+        for attr in _BVT33_OPAQUE_TUPLE_ATTRS:
+            items = getattr(comp, attr, None)
+            if isinstance(items, (tuple, list)):
+                for tensor in items:
+                    if isinstance(tensor, torch.Tensor):
+                        annotate_partition(tensor, opaque)
+        for attr in _BVT33_REPLICATED_ATTRS:
+            tensor = getattr(comp, attr, None)
+            if isinstance(tensor, torch.Tensor):
+                annotate_partition(tensor, replicated)
 
 
 def _is_resident_trellismx_experts(experts) -> bool:
@@ -1550,6 +1652,8 @@ def annotate_deepseek41_weights(
         if draft:
             if not _annotate_mul1_trellis(exp):
                 _annotate_tree(exp.experts, opaque)
+        elif getattr(exp.experts, "_is_bvt33", False):
+            _annotate_bvt33_experts(exp.experts)
         elif getattr(exp.experts, "_is_trellis_p8", False):
             _annotate_trellismx_experts(
                 exp.experts,
@@ -1572,7 +1676,9 @@ def annotate_deepseek41_weights(
                         tensor = getattr(impl, attr, None)
                         if isinstance(tensor, torch.Tensor):
                             annotate_partition(tensor, replicated)
-            if _is_resident_trellismx_experts(exp.experts):
+            if _is_resident_bvt33_experts(exp.experts):
+                _annotate_bvt33_experts(exp.experts)
+            elif _is_resident_trellismx_experts(exp.experts):
                 _annotate_trellismx_experts(
                     exp.experts,
                     lcm_shards=lcm_shards,

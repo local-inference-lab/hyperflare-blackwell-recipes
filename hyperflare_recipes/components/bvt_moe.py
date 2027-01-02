@@ -35,7 +35,10 @@ __all__ = [
     "BvtLayerShardEntry",
     "detect_bvt_checkpoint",
     "estimate_bvt_rank_bytes",
+    "get_bvt33_external_runtime_classes",
+    "load_bvt_atom_payload",
     "load_bvt_pair8k_layer",
+    "scan_bvt_rate_classes",
 ]
 
 _SUPPORTED_CODEC_CONTRACTS = frozenset({"bvt_pair_e4m3_v1"})
@@ -131,6 +134,25 @@ class BvtCheckpointSource:
                 "(online TP re-sharding is not enabled for standalone BVT checkpoints)"
             )
 
+    def require_supported_world_size(
+        self,
+        world_size: int,
+        *,
+        allow_multi_atom: bool = False,
+    ) -> int:
+        """Validate ``world_size`` and return ``atoms_per_expert`` (1 resident, or tp_degree//world_size offload)."""
+        ws = int(world_size)
+        if not allow_multi_atom:
+            self.require_tp_degree(ws)
+            return 1
+        if ws <= 0 or (int(self.tp_degree) % ws) != 0:
+            raise ValueError(
+                f"BVT checkpoint {self.root_dir} is pre-sharded for tp_degree={self.tp_degree}, "
+                f"which cannot be grouped into world_size={ws} multi-atom offload shards "
+                f"(world_size must divide tp_degree={self.tp_degree})"
+            )
+        return int(self.tp_degree) // ws
+
     def require_shard(self, layer: int, rank: int, *, verify_file: bool = True) -> BvtLayerShardEntry:
         """Return validated shard entry or raise ``FileNotFoundError`` (zero silent fallback)."""
         key = (int(layer), int(rank))
@@ -191,6 +213,7 @@ def detect_bvt_checkpoint(
     expected_ranks: Iterable[int] | None = None,
     world_size: int | None = None,
     verify_files: bool = True,
+    allow_multi_atom: bool = False,
 ) -> BvtCheckpointSource | None:
     """Auto-detect and fail-closed validate a standalone HF BVT checkpoint.
 
@@ -340,7 +363,7 @@ def detect_bvt_checkpoint(
         manifest_defaults=manifest_defaults,
     )
     if world_size is not None:
-        source.require_tp_degree(world_size)
+        source.require_supported_world_size(world_size, allow_multi_atom=allow_multi_atom)
 
     check_layers = (
         tuple(int(li) for li in expected_layers)
@@ -397,6 +420,112 @@ def estimate_bvt_rank_bytes(
             elif verify_files or shard_path.is_file():
                 total += shard_path.stat().st_size
     return total
+
+
+_BVT_WEIGHT_ONLY_KEYS = frozenset({
+    "w1_codes",
+    "w1_expert_offsets",
+    "w2_codes",
+    "w2_expert_offsets",
+})
+
+
+def scan_bvt_rate_classes(
+    source: BvtCheckpointSource,
+    *,
+    verify_ranks: bool = True,
+) -> tuple[tuple[int, int], ...]:
+    """Scan tiny per-expert rate tables across all layers to obtain the global sorted ``(r1, r2)`` classes."""
+    pairs: set[tuple[int, int]] = set()
+    ref_rank = int(source.ranks[0])
+    other_ranks = tuple(int(r) for r in source.ranks[1:]) if verify_ranks else ()
+    is_remote_shard = source_for(source.root_dir) is not None
+    for layer in source.layers:
+        ref_entry = source.require_shard(layer, ref_rank)
+        ref_path = source.root_dir / ref_entry.file
+        ref_loaded = {
+            raw_k: t.to(torch.uint8).contiguous()
+            for raw_k, _, t in _iter_shard_tensors(
+                source.root_dir,
+                ref_path,
+                {
+                    "w1_expert_rates": ref_entry.key_mapping["w1_expert_rates"],
+                    "w2_expert_rates": ref_entry.key_mapping["w2_expert_rates"],
+                },
+            )
+        }
+        w1_r, w2_r = ref_loaded["w1_expert_rates"], ref_loaded["w2_expert_rates"]
+        if not is_remote_shard:
+            release_page_cache((ref_path,))
+        for r1, r2 in zip(w1_r.tolist(), w2_r.tolist(), strict=True):
+            pairs.add((int(r1), int(r2)))
+        for rk in other_ranks:
+            other_entry = source.require_shard(layer, rk)
+            other_path = source.root_dir / other_entry.file
+            other_loaded = {
+                raw_k: t.to(torch.uint8).contiguous()
+                for raw_k, _, t in _iter_shard_tensors(
+                    source.root_dir,
+                    other_path,
+                    {
+                        "w1_expert_rates": other_entry.key_mapping["w1_expert_rates"],
+                        "w2_expert_rates": other_entry.key_mapping["w2_expert_rates"],
+                    },
+                )
+            }
+            ow1_r, ow2_r = other_loaded["w1_expert_rates"], other_loaded["w2_expert_rates"]
+            if not is_remote_shard:
+                release_page_cache((other_path,))
+            if not (torch.equal(w1_r, ow1_r) and torch.equal(w2_r, ow2_r)):
+                raise ValueError(
+                    f"BVT checkpoint {source.root_dir} layer {layer} rank {rk} expert rates differ from rank {ref_rank}"
+                )
+    if not pairs:
+        raise ValueError(f"BVT checkpoint {source.root_dir} contains no routed expert rate entries")
+    return tuple(sorted(pairs))
+
+
+def get_bvt33_external_runtime_classes() -> tuple[type[Any], type[Any], Any]:
+    """Return ``(Bvt33Pair8kNativeTPMoE, Bvt33Pair8kMultiAtomTPMoE, prepare_bvt33_external_experts)``."""
+    from b12x.moe._shared.p8.bvt33.runtime import Bvt33Pair8kNativeTPMoE
+    from b12x.moe.fused_moe.trellismx_p8 import (
+        Bvt33Pair8kMultiAtomTPMoE,
+        prepare_bvt33_external_experts,
+    )
+
+    return Bvt33Pair8kNativeTPMoE, Bvt33Pair8kMultiAtomTPMoE, prepare_bvt33_external_experts
+
+
+def load_bvt_atom_payload(
+    source: BvtCheckpointSource,
+    layer: int,
+    atom_rank: int,
+    load_weights: bool = True,
+) -> tuple[dict[str, torch.Tensor], dict[str, Any]]:
+    """Load one ``(layer, atom_rank)`` BVT shard on CPU for canonical ``LCM`` atom packing.
+
+    When ``load_weights=False``, skips the multi-GB ``w1_codes``/``w2_codes`` and offset banks
+    and reads only the resident scales, rates, and codebook LUT.
+    """
+    entry = source.require_shard(layer, atom_rank)
+    shard_path = source.root_dir / entry.file
+    is_remote_shard = source_for(source.root_dir) is not None
+    selected = {
+        raw_k: hf_k
+        for raw_k, hf_k in entry.key_mapping.items()
+        if load_weights or raw_k not in _BVT_WEIGHT_ONLY_KEYS
+    }
+    tensors: dict[str, torch.Tensor] = {
+        raw_k: t for raw_k, _, t in _iter_shard_tensors(source.root_dir, shard_path, selected)
+    }
+    if not is_remote_shard:
+        release_page_cache((shard_path,))
+    meta = source.resolve_shard_meta(entry)
+    meta["codec_contract"] = source.codec_contract
+    meta["format"] = source.format
+    meta["codebook"] = source.codebook
+    meta["tp_degree"] = int(source.tp_degree)
+    return tensors, meta
 
 
 def _persist_bvt_prepared_fields(
@@ -674,6 +803,7 @@ def load_bvt_pair8k_layer(
         # (checked by live object identity and persistent storage pointer, deduplicating aliases).
         persisted_rt: dict[int, torch.Tensor] = {}
         kept_transient_refs: list[torch.Tensor] = []
+        old_t: Any = None
         for attr in runtime.persistent_tensors:
             old_t = getattr(runtime, attr, None)
             if isinstance(old_t, torch.Tensor) and old_t.is_cuda:
@@ -699,6 +829,7 @@ def load_bvt_pair8k_layer(
                     if pt.numel() > 0:
                         staged_persistent_storage_ptrs.add(int(pt.untyped_storage().data_ptr()))
                 setattr(runtime, attr, pt)
+        old_t = None
 
         prepared = prepare_trellismx_bvt32_experts(
             runtime,
@@ -711,7 +842,7 @@ def load_bvt_pair8k_layer(
             staged_persistent_ids=staged_persistent_ids,
             staged_persistent_storage_ptrs=staged_persistent_storage_ptrs,
         )
-        del kept_transient_refs, persisted_rt, staged_persistent_refs, staged_tensors
+        del old_t, kept_transient_refs, persisted_rt, staged_persistent_refs, staged_tensors
         gc.collect()
 
     if not is_remote_shard:
