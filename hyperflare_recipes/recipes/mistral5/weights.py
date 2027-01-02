@@ -570,6 +570,7 @@ class Mistral5Weights:
     steering: SteeringSidecarV2 | None = None
     mapped_host_bytes: int = 0
     expert_scale_scratch: tuple[torch.Tensor, torch.Tensor] | None = None
+    draft_head: torch.Tensor | object | None = None
 
     @classmethod
     def load(
@@ -592,6 +593,7 @@ class Mistral5Weights:
         host_allocator: HostWeightAllocator | None = None,
         mtp_overlay: str | Path | None = None,
         load_mtp_indexer: bool = True,
+        load_draft_head: bool = False,
         core_storage=None,
         group: torch.distributed.ProcessGroup | None = None,
         lcm_shards: int | None = None,
@@ -639,8 +641,12 @@ class Mistral5Weights:
             else bool(k_shard_up_proj)
         )
         load_mtp = bool(include_mtp and manifest.config.mtp is not None)
-        if draft_head_quantization is not None and not load_mtp:
-            raise ValueError("draft_head_quantization requires include_mtp=True and an MTP-enabled config")
+        standalone_draft_head = bool(load_draft_head and not load_mtp and draft_head_quantization is not None)
+        if draft_head_quantization is not None and not load_mtp and not standalone_draft_head:
+            raise ValueError(
+                "draft_head_quantization requires include_mtp=True (with an MTP-enabled config) "
+                "or load_draft_head=True"
+            )
         before = allocated_tensor_bytes(device)
         loader_kwargs: dict[str, Any] = {}
         if expert_scale_compression is not None:
@@ -678,12 +684,24 @@ class Mistral5Weights:
                             norm_weight=mtp_norm,
                         )
                         del mtp_norm
+                    elif standalone_draft_head:
+                        draft_head = _quantize_draft_head(
+                            raw_lm_head,
+                            draft_head_quantization,
+                            norm_weight=None,
+                        )
                     lm_head: torch.Tensor | object = pack_bf12_csr_head(
                         raw_lm_head, group=group if shard.world_size > 1 else None
                     )
                     del raw_lm_head
                 else:
                     lm_head = loader.load_lm_head()
+                    if standalone_draft_head:
+                        draft_head = _quantize_draft_head(
+                            lm_head,
+                            draft_head_quantization,
+                            norm_weight=None,
+                        )
             if lm_head_quantization == "bf12" and torch.device(device).type == "cuda":
                 gc.collect()
                 torch.cuda.empty_cache()
@@ -770,6 +788,7 @@ class Mistral5Weights:
             steering=steering,
             mapped_host_bytes=loader.mapped_host_bytes,
             expert_scale_scratch=getattr(loader, "_expert_scale_scratch", None),
+            draft_head=draft_head if standalone_draft_head else None,
         )
         if lcm_shards is not None:
             annotate_mistral5_weights(loaded, lcm_shards=lcm_shards)
@@ -2605,6 +2624,17 @@ def annotate_mistral5_weights(
         elif block.ffn is not None:
             annotate_tree(block.ffn, opaque)
 
+    def _annotate_draft_head(draft_head) -> None:
+        # MXFP8 draft heads use row-local 32-element scales; NVFP4 draft heads derive a
+        # shard-local global_scale from the rank's vocabulary slice and stay Opaque.
+        if is_mxfp8_linear(draft_head):
+            draft_ok = unpadded_vocab and int(draft_head.weight.values.shape[0]) * world == vocab_size
+            annotate_mxfp8_dim0(
+                draft_head, lcm_shards, my_shards, unpadded=draft_ok, full_m=vocab_size, validate_scale_mma=True,
+            )
+        else:
+            annotate_tree(draft_head, opaque)
+
     if weights.mtp is not None:
         mtp = weights.mtp
         if mtp.norm_e is not None:
@@ -2630,17 +2660,12 @@ def annotate_mistral5_weights(
         else:
             _annotate_ungated_mlp(mtp.ffn, full_inter=cfg.hidden_dim)
         if mtp.draft_head is not None:
-            # MXFP8 draft heads use row-local 32-element scales; NVFP4 draft heads derive a
-            # shard-local global_scale from the rank's vocabulary slice and stay Opaque.
-            if is_mxfp8_linear(mtp.draft_head):
-                draft_ok = unpadded_vocab and int(mtp.draft_head.weight.values.shape[0]) * world == vocab_size
-                annotate_mxfp8_dim0(
-                    mtp.draft_head, lcm_shards, my_shards, unpadded=draft_ok, full_m=vocab_size, validate_scale_mma=True,
-                )
-            else:
-                annotate_tree(mtp.draft_head, opaque)
+            _annotate_draft_head(mtp.draft_head)
         if mtp.global_kv_tap is not None:
             annotate_tree(mtp.global_kv_tap, replicated)
+
+    if weights.draft_head is not None:
+        _annotate_draft_head(weights.draft_head)
 
     if weights.steering is not None:
         annotate_tree(weights.steering, replicated)

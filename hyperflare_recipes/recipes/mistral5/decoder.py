@@ -2303,6 +2303,47 @@ class PreparedMistral5Decoder:
                 gather=gather,
             )
 
+    def capture_context(
+        self,
+        metadata,
+        draft_config,
+        *,
+        compact_prefill: bool = False,
+        examples=None,
+    ) -> None:
+        """Configure target hidden-state capture for DFlash2 context injection."""
+        from hyperflare_recipes.components.dflash2 import PreparedContextCapture
+        from ignition.preparation.examples import declaration_tensor
+
+        from .draft_config import resolve_dflash2_taps
+
+        block_taps, final_tap = resolve_dflash2_taps(
+            self.config.hybrid_layer_pattern,
+            draft_config.target_layers,
+        )
+        self._dflash_block_taps = block_taps
+        self._dflash_final_tap = final_tap
+        self.context_capture = PreparedContextCapture(
+            metadata,
+            self.config.dim * len(draft_config.target_layers),
+            draft_config.attention.window,
+            compact_prefill=compact_prefill,
+        )
+        if examples is not None:
+            self.auxiliary = declaration_tensor(
+                examples,
+                "dflash.decoder.auxiliary",
+                self.context_capture.shape,
+                torch.bfloat16,
+                self.context_capture.device,
+            )
+        else:
+            self.auxiliary = torch.empty(
+                self.context_capture.shape,
+                dtype=torch.bfloat16,
+                device=self.context_capture.device,
+            )
+
     def commit_gdp_speculation(
         self,
         *,
@@ -2564,7 +2605,9 @@ class PreparedMistral5Decoder:
         metadata: Mistral5Metadata | None = None,
         gdp_records: GDPMultiLayerRecords | None = None,
         compute_logits: bool | None = None,
-    ) -> tuple[torch.Tensor | None, torch.Tensor]:
+        capture_metadata=None,
+        return_auxiliary: bool = False,
+    ):
         """Run the decoder backbone starting from continuous ``[tokens, dim]`` BF16 embeddings.
 
         When ``metadata.logit_row_indices`` is present, last-token hidden rows are always
@@ -2592,6 +2635,7 @@ class PreparedMistral5Decoder:
             **self._expand_options,
         )
 
+        capture = None
         dual_mb = getattr(self, "_dual_mb", None)
         if dual_mb is not None:
             final_hidden = self._run_dual_mb_backbone(dual_mb)
@@ -2608,8 +2652,16 @@ class PreparedMistral5Decoder:
             last_idx = len(self.blocks) - 1
             token_scale = meta.steering_scale
             is_prefill_mode = getattr(self, "mode", None) == "prefill"
+            context_capture = getattr(self, "context_capture", None)
+            capture = (
+                context_capture.begin(capture_metadata)
+                if (context_capture is not None and capture_metadata is not None)
+                else None
+            )
 
             for idx, block in enumerate(self.blocks):
+                if capture is not None and idx in self._dflash_block_taps:
+                    self.context_capture(capture, mixer_in, self._dflash_block_taps[idx] * self.config.dim)
                 spec = block.spec
                 out_1_dst = scratch.final_hidden if idx == last_idx else scratch.mixer_in
                 side_outputs: list[torch.Tensor] | None = None
@@ -2897,6 +2949,11 @@ class PreparedMistral5Decoder:
                     shortcut_in = None if next_second is None else next_second[0]
 
             final_hidden = mixer_in
+        auxiliary = None
+        if capture is not None:
+            if self._dflash_final_tap is not None:
+                self.context_capture(capture, final_hidden, self._dflash_final_tap * self.config.dim)
+            auxiliary = capture[0]
         if meta.logit_row_indices is not None:
             assert self._gather_compiled is not None
             launch_triton(
@@ -2908,6 +2965,8 @@ class PreparedMistral5Decoder:
             )
         emit_logits = (self.lm_head is not None) if compute_logits is None else bool(compute_logits)
         if not emit_logits:
+            if return_auxiliary:
+                return None, final_hidden, auxiliary
             return None, final_hidden
         if self.lm_head is None:
             raise ValueError("PreparedMistral5Decoder cannot compute logits without an lm_head projection")
@@ -2915,6 +2974,8 @@ class PreparedMistral5Decoder:
             logits = self.lm_head(scratch.selected_hidden)
         else:
             logits = self.lm_head(final_hidden)
+        if return_auxiliary:
+            return logits, final_hidden, auxiliary
         return logits, final_hidden
 
     def close(self) -> None:
@@ -2939,7 +3000,9 @@ class PreparedMistral5Decoder:
         metadata: Mistral5Metadata | None = None,
         gdp_records: GDPMultiLayerRecords | None = None,
         compute_logits: bool | None = None,
-    ) -> tuple[torch.Tensor | None, torch.Tensor]:
+        capture_metadata=None,
+        return_auxiliary: bool = False,
+    ):
         """Run embedding lookup followed by the decoder backbone and optional FP32 ``lm_head``."""
         if metadata is not None and metadata is not self.metadata:
             raise ValueError("Bound PreparedMistral5Decoder uses the Mistral5Metadata bound at preparation")
@@ -2952,6 +3015,8 @@ class PreparedMistral5Decoder:
             metadata=meta,
             gdp_records=gdp_records,
             compute_logits=compute_logits,
+            capture_metadata=capture_metadata,
+            return_auxiliary=return_auxiliary,
         )
 
 

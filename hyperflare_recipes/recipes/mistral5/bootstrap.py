@@ -324,7 +324,7 @@ def _absorb_capacities(config: PreparationConfig, slots: int) -> tuple[int, ...]
 
 def _uses_vocabulary_parallel_sampling(config: PreparationConfig, world_size: int) -> bool:
     """True when tensor-parallel speculative rounds sample directly from sharded FP32 logits."""
-    return bool(config.mtp and world_size > 1)
+    return bool(config.mtp and config.speculative_method != "dflash2" and world_size > 1)
 
 
 def _vocabulary_gather_rows(config: PreparationConfig, slots: int, *, world_size: int) -> int:
@@ -400,6 +400,11 @@ def _one_shot_all_reduce_tokens(
     """Return the token bound for the one-shot all-reduce channel."""
     sample_rows = _sample_rows(config, slots)
     max_absorb_tokens = _max_absorb_tokens(config, slots)
+    dflash_draft_rows = (
+        max((b * 16 for b, w in config.speculative_shapes if w > 1), default=0)
+        if (config.mtp and config.speculative_method == "dflash2")
+        else 0
+    )
     prefill_tokens = (
         *config.prefill_capacities,
         *(packed for _, _, packed in config.packed_prefill_shapes),
@@ -421,13 +426,14 @@ def _one_shot_all_reduce_tokens(
             decode_tokens=sample_rows,
             prefill_capacities=prefill_tokens,
             dma_threshold=DMA_PREFILL_TOKENS,
-            draft_tokens=max_absorb_tokens,
+            draft_tokens=max(max_absorb_tokens, dflash_draft_rows),
             extra_tokens=max(slots, config.mixed_max_one_shot_tokens, mixed_absorb_one_shot),
         )
     return max(
         config.prefill_chunk_size,
         sample_rows,
         max_absorb_tokens,
+        dflash_draft_rows,
         slots,
         config.packed_prefill_max_tokens,
         config.mixed_max_tokens,
@@ -480,6 +486,12 @@ def _collective_runtimes(
         if moe_cfg is not None and can_pack_fused_moe_all_reduce(int(moe_cfg.expert_latent_dim), model_cfg.dim)
         else 0
     )
+    has_dflash = bool(config.mtp and config.speculative_method == "dflash2")
+    dflash_draft_rows = (
+        max((b * 16 for b, w in config.speculative_shapes if w > 1), default=0)
+        if has_dflash
+        else 0
+    )
     if coordinator is not None and coordinator.spans_hosts:
         one_shot_tokens = max(
             _one_shot_all_reduce_tokens(config, slots, uses_prefill_dma=True),
@@ -489,6 +501,14 @@ def _collective_runtimes(
             vocab_gather_rows * (VOCABULARY // world_size) * 4,
             sample_rows * 256 * 4,
         )
+        if has_dflash:
+            draft_rows = max(slots * 16, dflash_draft_rows)
+            hidden_rows = max(sample_rows, draft_rows, min(config.prefill_chunk_size, 2048))
+            gather_bytes = max(
+                gather_bytes,
+                hidden_rows * (model_cfg.dim // world_size) * 2,
+                draft_rows * (((32 * 4 + 63) // 64) * 64) * 2,
+            )
         dsa_cfg = getattr(model_cfg, "dsa", None)
         if config.context_parallel and dsa_cfg is not None:
             exchange_rows = min(SLICE_ROWS, max_tokens)
@@ -504,7 +524,7 @@ def _collective_runtimes(
             group,
             device,
             max_tokens=one_shot_tokens,
-            pipe_tokens=max(max_tokens, vision_tokens),
+            pipe_tokens=max(max_tokens, vision_tokens, dflash_draft_rows),
             hidden_size=model_cfg.dim,
             gather_bytes=gather_bytes,
             ring=config.roce_ring,
@@ -578,6 +598,15 @@ class PreparationConfig(BasePreparationConfig):
     hosts: tuple[str, ...] | None = None
     pages: int | None = None
     minimum_pages: int | None = None
+    draft_snapshot: Path | None = None
+    draft_is_local: bool = False
+
+    @property
+    def speculative_method(self) -> str:
+        spec = self.parameters.speculation
+        if spec is None:
+            return "mtp"
+        return getattr(spec, "method", None) or "mtp"
 
     @property
     def native_dense_activations(self) -> bool:
@@ -744,7 +773,7 @@ class PreparationConfig(BasePreparationConfig):
     def page_capacity(self) -> int:
         if self.pages is not None:
             return self.pages
-        has_paged_mtp = bool(self.mtp and self.mtp_local_window is None)
+        has_paged_mtp = bool(self.mtp and self.speculative_method == "mtp" and self.mtp_local_window is None)
         return self.minimum_pages or (self.context // self.page_tokens + int(has_paged_mtp)) * self.max_active
 
     @property
@@ -808,6 +837,15 @@ class PreparationConfig(BasePreparationConfig):
             )
         if self.draft_head_quantization is not None and not self.mtp:
             raise ValueError("--draft-head-quantization requires enabled MTP speculation with positive draft depth")
+        if self.speculative_method == "dflash2":
+            if self.mtp_overlay is not None:
+                raise ValueError("--mtp-overlay cannot accompany --speculative-method dflash2")
+            if self.mtp_local_window is not None:
+                raise ValueError("--mtp-local-window cannot accompany --speculative-method dflash2")
+            if self.mixed_prefill:
+                raise ValueError("--mixed-prefill cannot accompany --speculative-method dflash2")
+            if self.packed_prefill:
+                raise ValueError("--packed-prefill cannot accompany --speculative-method dflash2")
         if self.mtp_overlay is not None:
             if not self.mtp:
                 raise ValueError("--mtp-overlay requires enabled MTP speculation with positive draft depth")
@@ -1527,18 +1565,37 @@ class _PreparedTextGeneration:
         self,
         *,
         draft_tables: torch.Tensor | None = None,
-    ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
-        """Run forward and either sample or record consumption; returns ``(final_hidden, active, start_positions, safe_slots)``."""
+        capture_context=None,
+    ):
+        """Run forward and either sample or record consumption.
+
+        Returns ``(final_hidden, active, start_positions, safe_slots)`` normally, or
+        appends ``(auxiliary, capture)`` when ``capture_context`` is supplied.
+        """
+        before = None
+        if capture_context is not None:
+            slot = self.batch.inputs.row_slot_ids[:1].long().clamp(0, self.batch.capacity - 1)
+            before = self.batch.requests.consumed_tokens[slot].clone()
         validation_input, present = self.batch.validate(draft_tables=draft_tables)
         totals = self.validation(validation_input)
         active, start_positions, safe_slots = self.batch.begin(totals, present)
+        capture = None if capture_context is None else capture_context(before)
         embed_out = self.decoder.embedding()
         if self.vision_state is not None:
             self.vision_state.inject(self.batch.metadata, embed_out)
-        logits, final_hidden = self.decoder.forward_embeddings(
-            embed_out,
-            compute_logits=self.sample,
-        )
+        if capture is not None:
+            logits, final_hidden, auxiliary = self.decoder.forward_embeddings(
+                embed_out,
+                compute_logits=self.sample,
+                capture_metadata=capture,
+                return_auxiliary=True,
+            )
+        else:
+            logits, final_hidden = self.decoder.forward_embeddings(
+                embed_out,
+                compute_logits=self.sample,
+            )
+            auxiliary = None
         # Always persist selected last-token hidden state and donor indices so cross-chunk
         # MTP absorption and mid-prefill snapshots observe exact continuation state.
         active_i32 = active.to(torch.int32)
@@ -1581,6 +1638,8 @@ class _PreparedTextGeneration:
         else:
             assert self.completion_recorder is not None
             self.completion_recorder()
+        if capture is not None:
+            return final_hidden, active, start_positions, safe_slots, auxiliary, capture
         return final_hidden, active, start_positions, safe_slots
 
     def __call__(self) -> None:
@@ -3249,6 +3308,16 @@ def _preparation_identities(
     if config.expert_scale_compression is not None:
         tuning_payload["expert_scale_compression"] = config.expert_scale_compression
         forward_namespace["expert_scale_compression"] = config.expert_scale_compression
+    if config.mtp and config.speculative_method != "mtp":
+        tuning_payload["speculative_method"] = config.speculative_method
+        forward_namespace["speculative_method"] = config.speculative_method
+        if config.draft_snapshot is not None:
+            cfg_path = Path(config.draft_snapshot) / "config.json"
+            if cfg_path.is_file():
+                forward_namespace["draft_config_sha256"] = hashlib.sha256(cfg_path.read_bytes()).hexdigest()
+        draft_model_opt = getattr(config.parameters.localspark, "draft_model", None)
+        if draft_model_opt is not None:
+            forward_namespace["draft_model"] = str(draft_model_opt)
     if config.draft_head_quantization is not None:
         forward_namespace["draft_head_quantization"] = config.draft_head_quantization
     if config.gdp_quantization is not None:
@@ -3371,7 +3440,12 @@ def _configure_tiered_moe(
 ) -> TieredMoeAttachment:
     """Configure tiered MoE offload or shared extents with MTP expert overlay isolation."""
     model_cfg: Mistral5Config = manifest.config
-    include_mtp_moe = bool(config.mtp and model_cfg.mtp is not None and model_cfg.mtp.is_moe)
+    include_mtp_moe = bool(
+        config.mtp
+        and getattr(config, "speculative_method", "mtp") == "mtp"
+        and model_cfg.mtp is not None
+        and model_cfg.mtp.is_moe
+    )
     if (config.tiered_moe_offload.enabled or config.tiered_moe_offload.extents_dir is not None) and bool(
         model_cfg.pruned_expert_hidden_dims
     ):
@@ -3452,9 +3526,13 @@ def prepare_rank(
                 f"Mistral 5 context {config.context} exceeds max_position_embeddings "
                 f"{model_cfg.max_position_embeddings}"
             )
+        has_mtp = bool(config.mtp and config.speculative_method == "mtp")
+        has_dflash = bool(config.mtp and config.speculative_method == "dflash2")
+        if has_dflash and config.draft_snapshot is None:
+            raise ValueError("Mistral 5 DFlash2 preparation requires draft_snapshot")
         validate_checkpoint_inventory(
             manifest,
-            include_mtp=config.mtp,
+            include_mtp=has_mtp,
             include_vision=not config.language_model_only,
         )
 
@@ -3481,9 +3559,9 @@ def prepare_rank(
                 manifest,
                 device,
                 shard=shard,
-                include_mtp=config.mtp,
+                include_mtp=has_mtp,
                 prepare_b12x_moe=True,
-                draft_head_quantization=config.draft_head_quantization,
+                draft_head_quantization=config.draft_head_quantization if (has_mtp or has_dflash) else None,
                 gdp_quantization=config.gdp_quantization,
                 dense_quantization=config.dense_quantization,
                 lm_head_quantization=config.lm_head_quantization,
@@ -3494,10 +3572,57 @@ def prepare_rank(
                 host_allocator=host_weight_allocator,
                 mtp_overlay=config.mtp_overlay,
                 load_mtp_indexer=(config.mtp_local_window is None),
+                load_draft_head=(has_dflash and config.draft_head_quantization is not None),
                 core_storage=core_storage,
                 group=group,
                 progress=progress,
             )
+            draft_config = draft_weights = draft_embedding = None
+            draft_allocated_bytes = 0
+            if has_dflash:
+                from hyperflare_recipes.components.dflash2_weights import DraftWeights
+                from hyperflare_recipes.components.draft_snapshot import resolve_draft_snapshot as resolve_shared_draft_snapshot
+                from ignition.preparation.memory import allocated_tensor_bytes
+
+                from .dflash import draft_embedding as rank_draft_embedding
+                from .draft_config import (
+                    DRAFT_DIRECTORY,
+                    draft_source,
+                    load as load_draft_config,
+                )
+
+                draft_model = config.parameters.localspark.draft_model
+                if shard.rank > 0:
+                    repository, revision = draft_source(draft_model)
+                    local_subdir = (
+                        Path(draft_model).expanduser().resolve()
+                        if config.draft_is_local and draft_model is not None
+                        else Path(snapshot).expanduser().resolve() / DRAFT_DIRECTORY
+                    )
+                    local_draft_snapshot = resolve_shared_draft_snapshot(
+                        config.draft_snapshot,
+                        repository=repository,
+                        revision=revision,
+                        rank=shard.rank,
+                        hosts=config.hosts,
+                        local_subdir=local_subdir,
+                        expect_local_subdir=config.draft_is_local,
+                    )
+                else:
+                    local_draft_snapshot = config.draft_snapshot
+                draft_config = load_draft_config(local_draft_snapshot)
+                draft_config.validate_context(config.context)
+                before_draft = allocated_tensor_bytes(device)
+                with transient_storage_context(core_storage):
+                    draft_weights = DraftWeights.load(
+                        local_draft_snapshot,
+                        draft_config,
+                        device,
+                        shard,
+                        progress=progress if shard.rank == 0 else None,
+                    )
+                draft_embedding = rank_draft_embedding(weights.embedding, shard)
+                draft_allocated_bytes = max(0, allocated_tensor_bytes(device) - before_draft)
             if config.language_model_only:
                 vision_weights = None
             else:
@@ -3541,6 +3666,10 @@ def prepare_rank(
             vision_weights=vision_weights,
             tiered=tiered,
             cleanup=cleanup,
+            draft_config=draft_config,
+            draft_weights=draft_weights,
+            draft_embedding=draft_embedding,
+            draft_allocated_bytes=draft_allocated_bytes,
         )
     except BaseException:
         cleanup.close()
@@ -3794,8 +3923,14 @@ def _prepare_rank_body(
     vision_weights,
     tiered: TieredMoeAttachment,
     cleanup: _RankCleanup,
+    draft_config=None,
+    draft_weights=None,
+    draft_embedding=None,
+    draft_allocated_bytes: int = 0,
 ) -> PreparedModel:
     with phase(progress, "Allocate model state and collectives"):
+        has_mtp = bool(config.mtp and config.speculative_method == "mtp")
+        has_dflash = bool(config.mtp and config.speculative_method == "dflash2")
         has_global_kv_tap = bool(weights.mtp is not None and weights.mtp.global_kv_tap is not None)
         if has_global_kv_tap:
             validate_donor_blocks(model_cfg)
@@ -3803,15 +3938,16 @@ def _prepare_rank_body(
                 raise ValueError(
                     "GlobalKVTap requires replicated KV caches; pass --no-context-parallel on TP > 1"
                 )
-        has_paged_mtp = bool(config.mtp and config.mtp_local_window is None)
+        has_paged_mtp = bool(has_mtp and config.mtp_local_window is None)
         layout = continuation_layout(
             model_cfg,
             shard,
             speculative_tokens=config.max_draft_tokens,
-            include_mtp=config.mtp,
+            include_mtp=has_mtp,
             mtp_trailing_pages=has_paged_mtp,
             include_donor_indices=has_global_kv_tap,
-            mtp_local_window=config.mtp_local_window,
+            mtp_local_window=config.mtp_local_window if has_mtp else None,
+            draft_config=draft_config,
         )
         bytes_per_page = page_bytes(model_cfg, shard, include_mtp=has_paged_mtp)
         snapshots = 1 if core_storage is not None else max(1, layout.snapshot_capacity(config.snapshot_budget_bytes))
@@ -3831,11 +3967,12 @@ def _prepare_rank_body(
             device,
             shard=shard,
             speculative_tokens=config.max_draft_tokens,
-            include_mtp=config.mtp,
+            include_mtp=has_mtp,
             mtp_trailing_pages=has_paged_mtp,
             page_tokens=config.page_tokens,
             include_donor_indices=has_global_kv_tap,
-            mtp_local_window=config.mtp_local_window,
+            mtp_local_window=config.mtp_local_window if has_mtp else None,
+            draft_config=draft_config,
             storage=core_storage,
             maximum_pages=max_cache_pages,
             maximum_rows=max_state_rows,
@@ -4003,7 +4140,135 @@ def _prepare_rank_body(
             buffers.update(vision_inputs.buffers(), **vision_prefill.buffers())
 
         spec_ctx: _SpeculativeContext | None = None
-        if config.mtp:
+        dflash_ctx = None
+        if has_dflash:
+            from hyperflare_recipes.components.draft_sampling import (
+                PreparedDraftBlockBroadcast,
+                PreparedDraftDistribution,
+            )
+            from hyperflare_recipes.components.speculation import SpeculativeAcceptance
+
+            from .dflash import SpeculativePreparation as DFlashSpeculativePreparation
+
+            max_verify_tokens = max((b * w for b, w in config.speculative_shapes), default=config.max_active)
+            min_verify_tokens = min((b * w for b, w in config.speculative_shapes), default=1)
+            max_width = max((w for _, w in config.speculative_shapes), default=1)
+            verify_w2_mx = decoder_weights_support_fused_w2_mxfp8(weights, device) and uses_quantized_dense_activation(
+                max_verify_tokens,
+                activation_mode="auto",
+                session=session,
+                device=device,
+            )
+            verify_all_fused = decoder_weights_support_fused_w2_mxfp8(weights, device) and uses_quantized_dense_activation(
+                min_verify_tokens,
+                activation_mode="auto",
+                session=session,
+                device=device,
+            )
+            verify_gdp_mx, verify_gdp_bf16 = decoder_gdp_gated_scratch_flags(
+                weights,
+                min_verify_tokens,
+                max_verify_tokens,
+                activation_mode="auto",
+                session=session,
+                device=device,
+            )
+            verify_idx_mx, verify_idx_bf16 = decoder_indexer_q_scratch_flags(
+                weights,
+                min_verify_tokens,
+                max_verify_tokens,
+                activation_mode="auto",
+                session=session,
+                device=device,
+            )
+            shared_verify_scratch = DecoderScratch.allocate(
+                max_verify_tokens,
+                weights.config,
+                device,
+                world_size=weights.shard.world_size,
+                logit_rows=max_verify_tokens,
+                compute_logits=True,
+                context_parallel=context is not None,
+                remote=False if context is None else context.remote,
+                gather_logits=not _uses_vocabulary_parallel_sampling(config, shard.world_size),
+                allocate_w2_mx=verify_w2_mx,
+                allocate_intermediate=not verify_all_fused,
+                include_mxfp8_gdp_gated=verify_gdp_mx,
+                include_bf16_gdp_gated=verify_gdp_bf16,
+                include_mxfp8_indexer_q=verify_idx_mx,
+                include_bf16_indexer_q=verify_idx_bf16,
+                allocate_mxfp8=decoder_weights_have_mxfp8_inputs(weights),
+                allocate_tiered_scratch=decoder_weights_have_tiered_moe(weights),
+                allocate_tiered_prefill_acc=decoder_needs_tiered_prefill_acc(
+                    weights, max_verify_tokens, mode="verify"
+                ),
+                dedicated_selected_positions=pool.include_donor_indices,
+            )
+            hidden_gather_collective = result_collective = shortlist_gather_collective = None
+            if coordinator is not None and coordinator.spans_hosts:
+                hidden_gather_collective = result_collective = shortlist_gather_collective = collective
+            elif group is not None:
+                draft_rows = slots * draft_config.block_size
+                hidden_rows = max(sample_rows, draft_rows, min(config.prefill_chunk_size, draft_config.attention.window))
+                result_layouts = (
+                    dict(
+                        sampled=((slots,), torch.int64),
+                        valid=((slots,), torch.bool),
+                        maximum=((slots,), torch.float32),
+                        mass=((slots, 1), torch.float32),
+                    ),
+                    SpeculativeAcceptance.broadcast_layout(slots, max_width),
+                )
+                if max_width > 1:
+                    result_layouts += (
+                        PreparedDraftDistribution.broadcast_layout(slots),
+                        PreparedDraftBlockBroadcast.broadcast_layout(slots, max_width - 1),
+                    )
+                from hyperflare_recipes.components.collectives import create_result_broadcast_runtime
+
+                hidden_gather_collective = create_all_gather_runtime(
+                    group, device, max_rows=hidden_rows, columns=model_cfg.dim, ipc=ipc
+                )
+                cleanup.collectives.append(hidden_gather_collective)
+                result_collective = create_result_broadcast_runtime(
+                    group, device, layouts=result_layouts, ipc=ipc
+                )
+                cleanup.collectives.append(result_collective)
+                shortlist_cols = ((draft_config.text["dflash_config"]["selector_top_k"] * 4 + 63) // 64) * 64
+                shortlist_gather_collective = create_all_gather_runtime(
+                    group, device, max_rows=draft_rows, columns=shortlist_cols * shard.world_size, ipc=ipc
+                )
+                cleanup.collectives.append(shortlist_gather_collective)
+            dflash_ctx = DFlashSpeculativePreparation(
+                weights=weights,
+                draft_weights=draft_weights,
+                draft_config=draft_config,
+                draft_embedding=draft_embedding,
+                pool=pool,
+                requests=requests,
+                inputs=inputs,
+                scratch=shared_verify_scratch,
+                workspace=workspaces.main,
+                moe_workspace=workspaces.moe,
+                session=session,
+                completion=completion,
+                frame=frame,
+                sequence=sequence,
+                page_tokens=config.page_tokens,
+                stream_overlap=config.stream_overlap,
+                vocabulary_parallel=_uses_vocabulary_parallel_sampling(config, shard.world_size),
+                draft_head=weights.draft_head,
+                runtime=collective,
+                vocabulary_runtime=vocabulary_collective,
+                coordinator=coordinator,
+                verification_width=min(8, max_width),
+                gather_runtime=hidden_gather_collective,
+                result_runtime=result_collective,
+                shortlist_runtime=shortlist_gather_collective,
+                context=context,
+                shortlist_top_k=draft_config.text["dflash_config"]["selector_top_k"],
+            )
+        elif has_mtp:
             mixed_spec_records = max(
                 (b * w for en, b, w, _ in config.mixed_shapes if en and w > 1),
                 default=0,
@@ -4395,6 +4660,7 @@ def _prepare_rank_body(
             )
             packed_prefill_decoders[shape] = (decoder, batch, generation)
 
+        dflash_prefill_contexts: dict[int, object] = {}
         for enabled in graph_modes:
             suffix = "-no-mtp" if config.mtp and not enabled else ""
             for cap in reversed(config.prefill_capacities):
@@ -4405,10 +4671,20 @@ def _prepare_rank_body(
                     fwd: object = generation
                     fields = list(base_prefill_fields)
                     if enabled:
-                        assert spec_ctx is not None
-                        fwd = _PreparedMTPPrefill(generation, spec_ctx.mtp, spec_ctx.draft_tables)
-                        if has_paged_mtp:
-                            fields.append("draft_page_tables")
+                        if has_dflash:
+                            assert dflash_ctx is not None
+                            dflash_context = dflash_prefill_contexts.get(cap)
+                            if dflash_context is None:
+                                dflash_context = dflash_ctx.prepare_prefill_context(
+                                    prefill_decoders[cap][0], prefill_decoders[cap][1].metadata, f"{graph_kind}{cap}"
+                                )
+                                dflash_prefill_contexts[cap] = dflash_context
+                            fwd = dflash_ctx.wrap_prefill(generation, dflash_context)
+                        else:
+                            assert spec_ctx is not None
+                            fwd = _PreparedMTPPrefill(generation, spec_ctx.mtp, spec_ctx.draft_tables)
+                            if has_paged_mtp:
+                                fields.append("draft_page_tables")
                     if vision_state is not None:
                         fields.extend(("vision_token_indices", "vision_feature_slot"))
                     add(name, fwd, graph_kind, 1, cap, fields, enabled=enabled)
@@ -4491,7 +4767,21 @@ def _prepare_rank_body(
                     )
                     add(name, generation, "decode", b_cap, 1, base_decode_fields, enabled=False)
 
-        if spec_ctx is not None:
+        if dflash_ctx is not None:
+            zero_scratch_tensors.extend(_decoder_scratch_tensors(shared_verify_scratch))
+            zero_scratch_tensors.extend(
+                (
+                    dflash_ctx.shared_gdp_records.delta_cache,
+                    dflash_ctx.shared_gdp_records.k_cache,
+                    dflash_ctx.shared_gdp_records.decay_cache,
+                )
+            )
+            for b_cap, width in sorted(config.speculative_shapes, key=lambda shape: shape[0] * shape[1], reverse=True):
+                name = f"speculative{b_cap}x{width}"
+                round_op = dflash_ctx.round(b_cap, width, name)
+                cleanup.decoders.append(round_op.decoder.decoder)
+                add(name, round_op, "speculative", b_cap, width, spec_fields, enabled=True)
+        elif spec_ctx is not None:
             zero_scratch_tensors.extend(_decoder_scratch_tensors(spec_ctx.shared_verify_scratch))
             zero_scratch_tensors.extend(
                 (
@@ -4706,6 +4996,7 @@ def _prepare_rank_body(
                         *(dec for dec, _, _ in packed_prefill_decoders.values()),
                         *decode_decoders.values(),
                         *(round_op.verify_decoder for round_op in speculative_rounds),
+                        *(dflash_ctx.decoders if dflash_ctx is not None else ()),
                         *mixed_decoders,
                     )
                 )
@@ -4797,7 +5088,7 @@ def _prepare_rank_body(
         pool,
         image_slots=config.image_concurrency,
         vocabulary=VOCABULARY,
-        draft_lag=1 if config.mtp else None,
+        draft_lag=1 if has_mtp else (0 if has_dflash else None),
         include_vision=not config.language_model_only,
         page_tokens=config.page_tokens,
         replicated=context is None,
@@ -4829,7 +5120,11 @@ def _prepare_rank_body(
         )
 
     free, total = torch.cuda.mem_get_info(device)
-    weights_bytes = weights.allocated_bytes + (0 if vision_weights is None else vision_weights.allocated_bytes)
+    weights_bytes = (
+        weights.allocated_bytes
+        + (0 if vision_weights is None else vision_weights.allocated_bytes)
+        + int(draft_allocated_bytes)
+    )
     mapped_host_bytes = weights.mapped_host_bytes + (0 if vision_weights is None else vision_weights.mapped_host_bytes)
     memory = {
         "rank": rank,
@@ -4872,6 +5167,11 @@ def _prepare_rank_body(
     }
     if weights.mtp is not None:
         weight_components["weights.mtp"] = "mtp"
+    if weights.draft_head is not None:
+        weight_components["weights.draft_head"] = "draft_head"
+    if draft_weights is not None:
+        weight_roots["draft"] = draft_weights
+        weight_components["draft"] = "draft"
     if weights.steering is not None:
         weight_components["weights.steering"] = "steering"
     if vision_weights is not None:
@@ -4900,6 +5200,9 @@ def _prepare_rank_body(
         if spec_ctx.shared_conv_state is not None:
             zero_tensors.append(spec_ctx.shared_conv_state.snapshot)
         zero_tensors.extend(spec_ctx.mtp.disposable_tensors())
+    if dflash_ctx is not None:
+        zero_tensors.append(dflash_ctx.shared_conv_snapshot)
+        dflash_ctx.release_examples()
 
     decoders = tuple(
         dict.fromkeys(
@@ -4908,6 +5211,7 @@ def _prepare_rank_body(
                 *(dec for dec, _, _ in packed_prefill_decoders.values()),
                 *decode_decoders.values(),
                 *(round_op.verify_decoder for round_op in speculative_rounds),
+                *(dflash_ctx.decoders if dflash_ctx is not None else ()),
                 *mixed_decoders,
             )
         )
@@ -4930,6 +5234,11 @@ def _prepare_rank_body(
         vocabulary_collective,
         collective,
         dcp_pg_closer,
+        *((
+            dflash_ctx.gather_runtime,
+            dflash_ctx.result_runtime,
+            dflash_ctx.shortlist_runtime,
+        ) if dflash_ctx is not None else ()),
     )
     return PreparedModel(
         rebuild_weights=rebuild_weights,
@@ -4968,6 +5277,9 @@ def _prepare_rank_body(
             sampling_collective,
             logprob_collective,
             spec_ctx,
+            dflash_ctx,
+            draft_weights,
+            draft_embedding,
             vision_state,
             vision_inputs,
             vision_prefill,
