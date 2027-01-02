@@ -231,6 +231,19 @@
   live-verified on single-GPU SM120 TP1 (`nemochonk-nano`) and verified at
   Layer-2 SM120 CUDA on both TP1 and TP2 (`vocabulary_parallel`, DCP `world=2`,
   and `stream_overlap`); TP > 1 live `flare run` serving remains unverified.
+- **Fused GDP prefill short convolution:** When `b12x.sequence.gdp_prefill`
+  exposes fused 4-tap short convolution (`Caps.fuse_short_conv` and
+  `gdp_prefill_fused_conv_out`), `PreparedGDP` fuses the prefill and mixed
+  prompt short convolution directly into `gdp_prefill` and omits
+  `GDPScratch.convolved_qkv` from `DecoderScratch.overlay_slab` and
+  dual-microbatch `split_two_halves` (`-106.1` to `-264.0 MiB` across Flash TP2
+  and Nano TP1 at `M=4096`/`8192`). FlashInfer builds without the fused API, as
+  well as `decode`, `verify`, and persistent decode (`PreparedMistral5GdpWoAr`)
+  paths, retain separate `b12x.sequence.short_conv` and `convolved_qkv`
+  automatically. On SM121 GB10, fusion reduces full `PreparedGDP` layer latency
+  by `8–17%` alongside unified-RAM savings, whereas on SM120 24-head Nano TP1
+  it intentionally trades `+1.04–1.12%` single-layer latency for `-132–264 MiB`
+  of `overlay_slab` VRAM rather than gating scratch layout per SKU.
 - **Decode Context Parallelism (DCP):** On TP2/TP4/TP8 (`--no-context-parallel` to
   disable; `--dcp-size {2,4}` to select subgroup degree, with TP8 defaulting to
   `DCP=4`), Sparse MQA and MTP shard KV and DSA index caches across `dcp_deg`

@@ -34,6 +34,7 @@ from hyperflare_recipes.recipes.mistral5.gdp import (
     PreparedGDP,
     _gdp_benchmark_call,
     _prepare_gdp_binding,
+    gdp_prefill_supports_fused_short_conv,
 )
 from hyperflare_recipes.recipes.mistral5.pool import Mistral5StatePool, PAGE_TOKENS
 from hyperflare_recipes.recipes.mistral5.weights import GDPWeights
@@ -960,6 +961,14 @@ def test_prepared_gdp_borrowed_and_fallback_benchmark_call_cuda(
                 live_slots = int(bench_args["num_seqs"].item()) + 1
                 assert arena.borrowed_nbytes == (pool.reserved_backing.nbytes if registered else 0)
                 assert arena.allocated_nbytes == (0 if registered else pool.reserved_backing.nbytes)
+                if req.name.endswith(".gdp_prefill") and bench_args.get("conv_state") is not None:
+                    bench_conv = bench_args["conv_state"]
+                    assert bench_conv.shape == gdp_state.conv_state.shape
+                    assert bench_conv.stride() == gdp_state.conv_state.stride()
+                    if registered:
+                        assert bench_conv.untyped_storage().data_ptr() == pool.reserved_backing.untyped_storage().data_ptr()
+                    else:
+                        assert bench_conv.untyped_storage().data_ptr() != pool.reserved_backing.untyped_storage().data_ptr()
 
             assert bench_tensor.shape == expected_template.shape
             assert bench_tensor.stride() == expected_template.stride()
@@ -1031,7 +1040,8 @@ def test_prepared_gdp_borrowed_and_fallback_benchmark_call_cuda(
         )
 
         report = session.tune()
-        assert len(checked_ops) == 6
+        expected_ops = 5 if gdp_prefill_supports_fused_short_conv(gdp_cfg) else 6
+        assert len(checked_ops) == expected_ops
         if registered:
             assert report["borrowed_benchmark_bytes"] == pool.reserved_backing.nbytes
             assert report["allocated_shared_benchmark_bytes"] == 0

@@ -135,7 +135,7 @@ from .decoder import (
     decoder_weights_support_fused_w2_mxfp8,
 )
 from .frontend import CONTROL_TOKEN_IDS, VOCABULARY, prepare as prepare_frontend_settings, runtime_assets
-from .gdp import GDPMultiLayerRecords, MixedGDPScratch
+from .gdp import GDPMultiLayerRecords, MixedGDPScratch, gdp_uses_fused_short_conv
 from .localspark import (
     DONOR_KV_BLOCK_IDX,
     DONOR_TOPK,
@@ -4241,6 +4241,7 @@ def _prepare_rank_body(
             remote=False if context is None else context.remote,
             allocate_w2_mx=prefill_w2_mx,
             allocate_intermediate=not prefill_all_fused,
+            include_gdp_convolved_qkv=not gdp_uses_fused_short_conv(model_cfg.gdp, "prefill"),
             include_mxfp8_gdp_gated=prefill_gdp_mx,
             include_bf16_gdp_gated=prefill_gdp_bf16,
             include_mxfp8_indexer_q=prefill_idx_mx,

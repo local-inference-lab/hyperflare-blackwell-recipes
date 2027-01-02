@@ -5,7 +5,8 @@
 
 from __future__ import annotations
 
-from dataclasses import dataclass, fields
+import inspect
+from dataclasses import dataclass, fields, is_dataclass
 
 import torch
 import triton
@@ -50,6 +51,30 @@ from .pool import GDPState, Mistral5StatePool
 from .weights import GDPWeights
 
 _QK_L2_NORM_EPS = 1e-6
+
+
+_FUSED_SHORT_CONV_CAPS_FIELDS = frozenset(
+    ("fuse_short_conv", "conv_kernel_size", "conv_round_before_silu")
+)
+
+
+def gdp_prefill_supports_fused_short_conv(config: GDPConfig) -> bool:
+    """Return True when ``b12x.sequence.gdp_prefill`` exposes fused 4-tap short convolution."""
+    if config.conv_kernel_size != 4:
+        return False
+    caps_cls = getattr(gdp_prefill, "Caps", None)
+    if caps_cls is None or not callable(getattr(gdp_prefill, "gdp_prefill_fused_conv_out", None)):
+        return False
+    if is_dataclass(caps_cls):
+        caps_params = {f.name for f in fields(caps_cls)}
+    else:
+        caps_params = set(inspect.signature(caps_cls).parameters)
+    return _FUSED_SHORT_CONV_CAPS_FIELDS <= caps_params
+
+
+def gdp_uses_fused_short_conv(config: GDPConfig, mode: str) -> bool:
+    """Return True when ``PreparedGDP`` fuses 4-tap short convolution for ``mode``."""
+    return mode in ("prefill", "mixed") and gdp_prefill_supports_fused_short_conv(config)
 
 
 @dataclass(frozen=True)
@@ -239,7 +264,7 @@ class GDPScratch:
     projected_qkv: torch.Tensor
     gate: torch.Tensor
     decay_beta: torch.Tensor
-    convolved_qkv: torch.Tensor
+    convolved_qkv: torch.Tensor | None
     recurrence: torch.Tensor
     gated: torch.Tensor | None
     output: torch.Tensor
@@ -257,6 +282,7 @@ class GDPScratch:
         world_size: int = 1,
         buffers=None,
         output: torch.Tensor | None = None,
+        include_convolved_qkv: bool = True,
         include_mxfp8_gated: bool = False,
         include_bf16_gated: bool = True,
     ) -> GDPScratch:
@@ -276,7 +302,7 @@ class GDPScratch:
 
         projected_qkv_gate = make((tokens, conv_dim + output_dim), torch.bfloat16)
         decay_beta = make((tokens, decay_beta_dim), torch.float32)
-        convolved_qkv = make((tokens, conv_dim), torch.bfloat16)
+        convolved_qkv = make((tokens, conv_dim), torch.bfloat16) if include_convolved_qkv else None
         recurrence = make((tokens, local_heads, gdp.v_head_dim), torch.bfloat16)
         if not include_bf16_gated and not include_mxfp8_gated:
             raise ValueError("GDPScratch requires at least one of include_bf16_gated or include_mxfp8_gated")
@@ -471,8 +497,9 @@ class MixedGDPPacking:
 class MixedGDPScratch:
     """Shared partition scratch reused across serialized GDP layers and MIXED graph buckets.
 
-    Prompt convolution output aliases ``GDPScratch.convolved_qkv[:prompt_tokens]`` directly
-    (which is otherwise unused in partitioned mode), keeping extra mixed scratch compact.
+    When unfused short convolution runs for the prompt partition, its output aliases
+    ``GDPScratch.convolved_qkv[:prompt_tokens]``; when fused ``gdp_prefill`` is active,
+    ``prompt_qkv`` is consumed directly without an intermediate convolved buffer.
     """
 
     prompt_qkv: torch.Tensor
@@ -629,6 +656,37 @@ def _gdp_benchmark_call(
             if args.get("checkpoint_state_indices") is not None:
                 bench_args["checkpoint_state_indices"] = torch.zeros((seq_cap,), dtype=idx_dtype, device=device)
                 bench_args["checkpoint_offsets"] = torch.zeros((seq_cap,), dtype=torch.int32, device=device)
+            if args.get("conv_state") is not None:
+                conv_template = args["conv_state"]
+                rec_row_bytes = heads * value_dim * key_dim * state_template.element_size()
+                conv_off = ((rec_row_bytes + 255) // 256) * 256
+                conv_row_bytes = (
+                    (int(conv_template.shape[1]) - 1) * int(conv_template.stride(1))
+                    + int(conv_template.shape[2])
+                ) * conv_template.element_size()
+                slot_row_bytes = int(state_template.stride(0)) * state_template.element_size()
+                if (
+                    int(conv_template.shape[0]) == state_slots
+                    and int(conv_template.stride(0)) * conv_template.element_size() == slot_row_bytes
+                    and int(conv_template.stride(2)) == 1
+                    and int(conv_template.stride(1)) >= int(conv_template.shape[2])
+                    and conv_off + conv_row_bytes <= slot_row_bytes
+                ):
+                    bench_conv_state = arena.storage.view(conv_template.dtype).as_strided(
+                        conv_template.shape,
+                        conv_template.stride(),
+                        conv_off // conv_template.element_size(),
+                    )
+                else:
+                    bench_conv_state = torch.zeros(conv_template.shape, dtype=conv_template.dtype, device=device)
+                bench_args["conv_weight"] = args["conv_weight"]
+                if args.get("conv_bias") is not None:
+                    bench_args["conv_bias"] = args["conv_bias"]
+                bench_args["conv_state"] = bench_conv_state
+                conv_idx_dtype = args["conv_state_indices"].dtype
+                conv_slots = [idx + 1 if idx < live_seqs else -1 for idx in range(seq_cap)]
+                bench_args["conv_state_indices"] = torch.tensor(conv_slots, dtype=conv_idx_dtype, device=device)
+                bench_args["conv_state_is_fresh"] = torch.zeros((seq_cap,), dtype=torch.bool, device=device)
         else:
             idx_dtype = args["state_indices"].dtype
             slots = [idx + 1 if idx < live_seqs else 0 for idx in range(seq_cap)]
@@ -650,6 +708,9 @@ def _gdp_benchmark_call(
     def _reset_state() -> None:
         # Zero only the live slot prefix; reserved virtual continuation rows beyond the backed prefix may be unmapped.
         bench_state[:live_slots].zero_()
+        bench_conv = bench_args.get("conv_state")
+        if bench_conv is not None:
+            bench_conv[:live_slots].zero_()
         bench_args["output"].zero_()
 
     return PreparedCall(
@@ -743,14 +804,16 @@ def run_gdp_multi_layer_commit(
 
 
 class PreparedGDP:
-    """Prepared Mistral 5 Gated DeltaProduct mixer supporting prefill, decode, and verify.
+    """Prepared Mistral 5 Gated DeltaProduct mixer supporting prefill, decode, verify, and mixed modes.
 
-    Fuses ``wq/wk/wv/wo_gate`` into one BF16 GEMM, runs ``b12x.sequence.short_conv``
-    (kernel size 4, SiLU without pre-activation rounding) on concatenated Q/K/V,
-    keeps ``decay`` and ``beta`` projections in FP32 for ``b12x.sequence.gdp_prefill``
-    and ``b12x.sequence.gdp_decode``, applies ``PreparedGatedRMSNorm``
-    (``group_size=64, activation="silu", norm_before_gate=False``), and projects
-    through ``wo`` with optional TP all-reduce.
+    Fuses ``wq/wk/wv/wo_gate`` into one BF16 GEMM, runs causal 4-tap depthwise
+    short convolution (SiLU without pre-activation rounding) on concatenated Q/K/V
+    either fused inside ``b12x.sequence.gdp_prefill`` (for prefill and mixed prompt
+    lanes when supported) or via ``b12x.sequence.short_conv`` (for decode, verify,
+    and unfused prefill fallback), keeps ``decay`` and ``beta`` projections in FP32
+    for ``b12x.sequence.gdp_prefill`` and ``b12x.sequence.gdp_decode``, applies
+    ``PreparedGatedRMSNorm`` (``group_size=64, activation="silu",
+    norm_before_gate=False``), and projects through ``wo`` with optional TP all-reduce.
     """
 
     def __init__(
@@ -884,14 +947,38 @@ class PreparedGDP:
             "eps": self.l2_eps,
             "decay_lower_bound": self.decay_lower_bound,
         }
+        self.conv_plan = None
         self.conv_binding = None
         self.recurrent_binding = None
+        self.prompt_conv_plan = None
         self.prompt_conv_binding = None
         self.prompt_recurrent_binding = None
         self.decode_conv_binding = None
         self.decode_recurrent_binding = None
         self._mixed_gather_compiled = None
         self._mixed_combine_compiled = None
+        self._fuse_short_conv = gdp_uses_fused_short_conv(config, mode)
+        if not self._fuse_short_conv and scratch.convolved_qkv is None:
+            raise ValueError("PreparedGDP requires scratch.convolved_qkv when fused short_conv is inactive")
+        fused_caps_kwargs = (
+            {
+                "fuse_short_conv": True,
+                "conv_kernel_size": config.conv_kernel_size,
+                "conv_round_before_silu": False,
+            }
+            if self._fuse_short_conv
+            else {}
+        )
+
+        def _fused_conv_args(meta: GDPMetadata) -> dict[str, torch.Tensor | None]:
+            if not self._fuse_short_conv:
+                return {}
+            return {
+                "conv_weight": weights.conv1d,
+                "conv_state": state.conv_state,
+                "conv_state_indices": meta.state_slot_ids,
+                "conv_state_is_fresh": meta.state_is_fresh,
+            }
 
         if mode == "mixed":
             assert mixed_partitions is not None
@@ -918,7 +1005,6 @@ class PreparedGDP:
             ):
                 raise ValueError("MixedGDPPacking sizes do not match scratch and decoder token capacities")
 
-            prompt_convolved = scratch.convolved_qkv[:prompt_tokens]
             decay_dim = int(scratch.decay_beta.shape[1])
             gather_block_c = 512
             gather_block_d = max(16, triton.next_power_of_2(decay_dim))
@@ -987,47 +1073,51 @@ class PreparedGDP:
                 **self._mixed_combine_options,
             ).compiled
 
-            # Prompt partition: prefill short_conv + gdp_prefill (commits prompt state in-place).
-            p_conv_args = {
-                "x": part_scratch.prompt_qkv,
-                "conv_weight": weights.conv1d,
-                "query_start_loc": prompt_meta.query_start_loc,
-                "state_slot_ids": prompt_meta.state_slot_ids,
-                "state_is_fresh": prompt_meta.state_is_fresh,
-                "num_accepted_tokens": prompt_meta.num_accepted_tokens,
-                "num_seqs": prompt_meta.num_seqs,
-                "num_tokens": prompt_meta.num_tokens,
-                "conv_state": state.conv_state,
-                "out": prompt_convolved,
-            }
-            p_conv_caps = short_conv.Caps(
-                device=self.device,
-                mode="prefill",
-                channels=self.conv_dim,
-                kernel_size=config.conv_kernel_size,
-                max_tokens=prompt_tokens,
-                max_seqs=prompt_seqs,
-                max_state_slots=int(state.conv_state.shape[0]),
-                max_speculative_tokens=self.speculative_tokens,
-                round_before_silu=False,
-            )
-            self.prompt_conv_plan = short_conv.plan(
-                p_conv_caps,
-                invocation=short_conv.invocation_from_tensors(**p_conv_args),
-            )
-            prepare_sequence_binding(
-                self.prompt_conv_plan,
-                p_conv_args,
-                session=session,
-                name=f"{name}.prompt.short_conv",
-                public_bind=short_conv.bind,
-                bind_plan=True,
-                workspace=workspace,
-                mode="prefill",
-                set_binding=lambda binding: setattr(self, "prompt_conv_binding", binding),
-            )
-
-            pq_view, pk_view, pv_view = self._split_qkv(prompt_convolved)
+            # Prompt partition: fused or separate short_conv + gdp_prefill (commits prompt state in-place).
+            if self._fuse_short_conv:
+                pq_view, pk_view, pv_view = self._split_qkv(part_scratch.prompt_qkv)
+            else:
+                assert scratch.convolved_qkv is not None
+                prompt_convolved = scratch.convolved_qkv[:prompt_tokens]
+                p_conv_args = {
+                    "x": part_scratch.prompt_qkv,
+                    "conv_weight": weights.conv1d,
+                    "query_start_loc": prompt_meta.query_start_loc,
+                    "state_slot_ids": prompt_meta.state_slot_ids,
+                    "state_is_fresh": prompt_meta.state_is_fresh,
+                    "num_accepted_tokens": prompt_meta.num_accepted_tokens,
+                    "num_seqs": prompt_meta.num_seqs,
+                    "num_tokens": prompt_meta.num_tokens,
+                    "conv_state": state.conv_state,
+                    "out": prompt_convolved,
+                }
+                p_conv_caps = short_conv.Caps(
+                    device=self.device,
+                    mode="prefill",
+                    channels=self.conv_dim,
+                    kernel_size=config.conv_kernel_size,
+                    max_tokens=prompt_tokens,
+                    max_seqs=prompt_seqs,
+                    max_state_slots=int(state.conv_state.shape[0]),
+                    max_speculative_tokens=self.speculative_tokens,
+                    round_before_silu=False,
+                )
+                self.prompt_conv_plan = short_conv.plan(
+                    p_conv_caps,
+                    invocation=short_conv.invocation_from_tensors(**p_conv_args),
+                )
+                prepare_sequence_binding(
+                    self.prompt_conv_plan,
+                    p_conv_args,
+                    session=session,
+                    name=f"{name}.prompt.short_conv",
+                    public_bind=short_conv.bind,
+                    bind_plan=True,
+                    workspace=workspace,
+                    mode="prefill",
+                    set_binding=lambda binding: setattr(self, "prompt_conv_binding", binding),
+                )
+                pq_view, pk_view, pv_view = self._split_qkv(prompt_convolved)
             pa_view, pb_view = self._split_decay_beta(part_scratch.prompt_decay_beta)
             p_rec_caps = gdp_prefill.Caps(
                 device=self.device,
@@ -1042,6 +1132,7 @@ class PreparedGDP:
                 fused_gate=True,
                 checkpoint_export=False,
                 null_state_index=0,
+                **fused_caps_kwargs,
             )
             p_rec_args: dict[str, torch.Tensor | None] = {
                 "q": pq_view,
@@ -1058,6 +1149,7 @@ class PreparedGDP:
                 "num_seqs": prompt_meta.num_seqs,
                 "num_tokens": prompt_meta.num_tokens,
                 "output": part_scratch.prompt_recurrence,
+                **_fused_conv_args(prompt_meta),
             }
             self.prompt_recurrent_plan = gdp_prefill.plan(
                 p_rec_caps,
@@ -1175,47 +1267,50 @@ class PreparedGDP:
                 set_binding=lambda binding: setattr(self, "decode_recurrent_binding", binding),
             )
         else:
-            conv_mode = "prefill" if mode == "prefill" else "decode"
-            conv_args = {
-                "x": scratch.projected_qkv,
-                "conv_weight": weights.conv1d,
-                "query_start_loc": metadata.query_start_loc,
-                "state_slot_ids": metadata.state_slot_ids,
-                "state_is_fresh": metadata.state_is_fresh,
-                "num_accepted_tokens": metadata.num_accepted_tokens,
-                "num_seqs": metadata.num_seqs,
-                "num_tokens": metadata.num_tokens,
-                "conv_state": state.conv_state,
-                "out": scratch.convolved_qkv,
-            }
-            conv_caps = short_conv.Caps(
-                device=self.device,
-                mode=conv_mode,
-                channels=self.conv_dim,
-                kernel_size=config.conv_kernel_size,
-                max_tokens=self.tokens,
-                max_seqs=self.sequences,
-                max_state_slots=int(state.conv_state.shape[0]),
-                max_speculative_tokens=self.speculative_tokens,
-                round_before_silu=False,
-            )
-            self.conv_plan = short_conv.plan(
-                conv_caps,
-                invocation=short_conv.invocation_from_tensors(**conv_args),
-            )
-            prepare_sequence_binding(
-                self.conv_plan,
-                conv_args,
-                session=session,
-                name=f"{name}.short_conv",
-                public_bind=short_conv.bind,
-                bind_plan=True,
-                workspace=workspace,
-                mode=conv_mode,
-                set_binding=lambda binding: setattr(self, "conv_binding", binding),
-            )
-
-            q_view, k_view, v_view = self._split_qkv(scratch.convolved_qkv)
+            if self._fuse_short_conv:
+                q_view, k_view, v_view = self._split_qkv(scratch.projected_qkv)
+            else:
+                assert scratch.convolved_qkv is not None
+                conv_mode = "prefill" if mode == "prefill" else "decode"
+                conv_args = {
+                    "x": scratch.projected_qkv,
+                    "conv_weight": weights.conv1d,
+                    "query_start_loc": metadata.query_start_loc,
+                    "state_slot_ids": metadata.state_slot_ids,
+                    "state_is_fresh": metadata.state_is_fresh,
+                    "num_accepted_tokens": metadata.num_accepted_tokens,
+                    "num_seqs": metadata.num_seqs,
+                    "num_tokens": metadata.num_tokens,
+                    "conv_state": state.conv_state,
+                    "out": scratch.convolved_qkv,
+                }
+                conv_caps = short_conv.Caps(
+                    device=self.device,
+                    mode=conv_mode,
+                    channels=self.conv_dim,
+                    kernel_size=config.conv_kernel_size,
+                    max_tokens=self.tokens,
+                    max_seqs=self.sequences,
+                    max_state_slots=int(state.conv_state.shape[0]),
+                    max_speculative_tokens=self.speculative_tokens,
+                    round_before_silu=False,
+                )
+                self.conv_plan = short_conv.plan(
+                    conv_caps,
+                    invocation=short_conv.invocation_from_tensors(**conv_args),
+                )
+                prepare_sequence_binding(
+                    self.conv_plan,
+                    conv_args,
+                    session=session,
+                    name=f"{name}.short_conv",
+                    public_bind=short_conv.bind,
+                    bind_plan=True,
+                    workspace=workspace,
+                    mode=conv_mode,
+                    set_binding=lambda binding: setattr(self, "conv_binding", binding),
+                )
+                q_view, k_view, v_view = self._split_qkv(scratch.convolved_qkv)
             a_view, b_view = self._split_decay_beta(scratch.decay_beta)
             if mode == "prefill":
                 prefill_caps = gdp_prefill.Caps(
@@ -1231,6 +1326,7 @@ class PreparedGDP:
                     fused_gate=True,
                     checkpoint_export=self.checkpoint_export,
                     null_state_index=0,
+                    **fused_caps_kwargs,
                 )
                 prefill_args: dict[str, torch.Tensor | None] = {
                     "q": q_view,
@@ -1247,6 +1343,7 @@ class PreparedGDP:
                     "num_seqs": metadata.num_seqs,
                     "num_tokens": metadata.num_tokens,
                     "output": scratch.recurrence,
+                    **_fused_conv_args(metadata),
                 }
                 if self.checkpoint_export:
                     prefill_args["checkpoint_state_indices"] = metadata.checkpoint_state_indices
@@ -1409,13 +1506,13 @@ class PreparedGDP:
         self._recurrent_scratch_layout: tuple[tuple[int, ...], tuple[int, ...], torch.dtype] | None = None
         self._commit_scratch = torch.empty((1,), dtype=torch.uint8, device=self.device)
 
-    def _split_qkv(self, convolved_qkv: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
-        tokens = int(convolved_qkv.shape[0])
-        q = convolved_qkv[:, : self.q_dim].view(tokens, self.local_heads, self.qk_head_dim)
-        k = convolved_qkv[:, self.q_dim : self.q_dim + self.k_dim].view(
+    def _split_qkv(self, qkv: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+        tokens = int(qkv.shape[0])
+        q = qkv[:, : self.q_dim].view(tokens, self.local_heads, self.qk_head_dim)
+        k = qkv[:, self.q_dim : self.q_dim + self.k_dim].view(
             tokens, self.local_heads, self.num_householder, self.qk_head_dim
         )
-        v = convolved_qkv[:, self.q_dim + self.k_dim :].view(
+        v = qkv[:, self.q_dim + self.k_dim :].view(
             tokens, self.local_heads, self.num_householder, self.v_head_dim
         )
         return q, k, v
@@ -1513,30 +1610,33 @@ class PreparedGDP:
             projected_qkv = qkv_gate[:, : self.conv_dim]
             gate = qkv_gate[:, self.conv_dim :].view(self.tokens, self.local_heads, self.v_head_dim)
 
-            convolved = torch.empty((self.tokens, self.conv_dim), dtype=torch.bfloat16, device=source.device)
-            gathered, request_ids = (
-                torch.empty_strided(shape, stride, dtype=dtype, device=source.device)
-                for shape, stride, dtype in self._conv_scratch_layouts
-            )
-            short_conv_out(
-                projected_qkv,
-                self.weights.conv1d,
-                meta.query_start_loc,
-                meta.state_slot_ids,
-                meta.state_is_fresh,
-                meta.num_accepted_tokens,
-                meta.state_is_fresh,
-                meta.num_seqs,
-                meta.num_tokens,
-                self.state.conv_state,
-                convolved,
-                gathered,
-                request_ids,
-                None,
-                self.conv_plan.handle,
-            )
-
-            q_view, k_view, v_view = self._split_qkv(convolved)
+            if self.mode == "prefill" and self._fuse_short_conv:
+                q_view, k_view, v_view = self._split_qkv(projected_qkv)
+            else:
+                convolved = torch.empty((self.tokens, self.conv_dim), dtype=torch.bfloat16, device=source.device)
+                gathered, request_ids = (
+                    torch.empty_strided(shape, stride, dtype=dtype, device=source.device)
+                    for shape, stride, dtype in self._conv_scratch_layouts
+                )
+                assert self.conv_plan is not None
+                short_conv_out(
+                    projected_qkv,
+                    self.weights.conv1d,
+                    meta.query_start_loc,
+                    meta.state_slot_ids,
+                    meta.state_is_fresh,
+                    meta.num_accepted_tokens,
+                    meta.state_is_fresh,
+                    meta.num_seqs,
+                    meta.num_tokens,
+                    self.state.conv_state,
+                    convolved,
+                    gathered,
+                    request_ids,
+                    None,
+                    self.conv_plan.handle,
+                )
+                q_view, k_view, v_view = self._split_qkv(convolved)
             a_view, b_view = self._split_decay_beta(decay_beta)
             recurrence = torch.empty(
                 (self.tokens, self.local_heads, self.v_head_dim), dtype=torch.bfloat16, device=source.device
@@ -1545,7 +1645,7 @@ class PreparedGDP:
             s_shape, s_stride, s_dtype = self._recurrent_scratch_layout
             rec_scratch = torch.empty_strided(s_shape, s_stride, dtype=s_dtype, device=source.device)
             if self.mode == "prefill":
-                gdp_prefill_out(
+                prefill_common = (
                     rec_scratch,
                     q_view,
                     k_view,
@@ -1563,6 +1663,8 @@ class PreparedGDP:
                     meta.num_seqs,
                     meta.num_tokens,
                     recurrence,
+                )
+                prefill_tail = (
                     self.recurrent_plan.handle,
                     self.scale,
                     self.l2_eps,
@@ -1570,6 +1672,18 @@ class PreparedGDP:
                     None,
                     None,
                 )
+                if self._fuse_short_conv:
+                    gdp_prefill.gdp_prefill_fused_conv_out(
+                        *prefill_common,
+                        self.weights.conv1d,
+                        None,
+                        self.state.conv_state,
+                        meta.state_slot_ids,
+                        meta.state_is_fresh,
+                        *prefill_tail,
+                    )
+                else:
+                    gdp_prefill_out(*prefill_common, *prefill_tail)
             elif self.mode == "decode":
                 gdp_decode_out(
                     rec_scratch,
@@ -1636,7 +1750,7 @@ class PreparedGDP:
             raise ValueError("Runtime metadata or records overrides require functional PreparedGDP")
         if self.mode == "mixed":
             if (
-                self.prompt_conv_binding is None
+                (not self._fuse_short_conv and self.prompt_conv_binding is None)
                 or self.prompt_recurrent_binding is None
                 or self.decode_conv_binding is None
                 or self.decode_recurrent_binding is None
@@ -1652,7 +1766,8 @@ class PreparedGDP:
                 self._mixed_gather_grid,
                 **self._mixed_gather_options,
             )
-            short_conv.run(self.prompt_conv_binding)
+            if self.prompt_conv_binding is not None:
+                short_conv.run(self.prompt_conv_binding)
             gdp_prefill.run(
                 self.prompt_recurrent_binding,
                 scale=self.scale,
@@ -1695,12 +1810,17 @@ class PreparedGDP:
         """Run bound GDP through local ``proj_out`` without running TP all-reduce."""
         if self._functional_requested or self.mode == "mixed":
             raise RuntimeError("PreparedGDP.run_local supports bound non-mixed modes only")
-        if self.conv_binding is None or self.recurrent_binding is None or self.scratch is None:
+        if (
+            (not self._fuse_short_conv and self.conv_binding is None)
+            or self.recurrent_binding is None
+            or self.scratch is None
+        ):
             raise RuntimeError("PreparedGDP requires completed session finalization before execution")
         qkv_kwargs = {} if encoded_bases is None else {"encoded_bases": encoded_bases, "prequantized": True}
         self.proj_qkv_gate(source, **qkv_kwargs)
         self.proj_decay_beta(source)
-        short_conv.run(self.conv_binding)
+        if self.conv_binding is not None:
+            short_conv.run(self.conv_binding)
         if self.mode == "prefill":
             gdp_prefill.run(
                 self.recurrent_binding,
@@ -1771,5 +1891,6 @@ __all__ = [
     "MixedGDPPartitions",
     "MixedGDPScratch",
     "PreparedGDP",
+    "gdp_prefill_supports_fused_short_conv",
     "run_gdp_multi_layer_commit",
 ]
