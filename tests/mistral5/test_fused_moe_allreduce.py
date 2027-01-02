@@ -1371,6 +1371,253 @@ def test_mtp_speculative_context_capacity_guard_cpu() -> None:
     )
 
 
+def test_should_fuse_mtp_moe_all_reduce_k_sharded_up_guard_cpu(monkeypatch) -> None:
+    """_should_fuse_mtp_moe_all_reduce short-circuits to False when MTP routed_expert_up_proj is K-sharded."""
+    latent_dim, hidden = 768, 2048
+    fit_rt = SimpleNamespace(for_stream=lambda: SimpleNamespace(max_size=32 * (latent_dim + hidden) * 2))
+    real_can_fuse = m5_bootstrap.can_fuse_moe_all_reduce
+    calls: list[int] = []
+
+    def _spy_can_fuse(*, world_size: int, tokens: int, latent_dim: int, hidden: int, runtime) -> bool:
+        calls.append(tokens)
+        return real_can_fuse(
+            world_size=world_size,
+            tokens=tokens,
+            latent_dim=latent_dim,
+            hidden=hidden,
+            runtime=runtime,
+        )
+
+    monkeypatch.setattr(m5_bootstrap, "can_fuse_moe_all_reduce", _spy_can_fuse)
+
+    assert (
+        m5_bootstrap._should_fuse_mtp_moe_all_reduce(
+            world_size=2,
+            latent_dim=latent_dim,
+            hidden=hidden,
+            decode_caps=(1, 2, 4, 8, 16, 32),
+            runtime=fit_rt,
+            k_sharded_up=True,
+        )
+        is False
+    )
+    assert calls == []
+
+    assert (
+        m5_bootstrap._should_fuse_mtp_moe_all_reduce(
+            world_size=2,
+            latent_dim=latent_dim,
+            hidden=hidden,
+            decode_caps=(1, 2, 4),
+            runtime=fit_rt,
+            k_sharded_up=False,
+        )
+        is True
+    )
+    assert calls == [1, 2, 4]
+
+
+@pytest.mark.parametrize(
+    ("weight_kind", "expected_fused"),
+    [
+        ("tensor_k_sharded", False),
+        ("tensor_replicated", True),
+        ("mxfp8_k_sharded", False),
+        ("mxfp8_replicated", True),
+        ("non_moe_mtp_namespace", True),
+        ("dense_ffn_namespace", True),
+        ("mxfp8_stub_without_weight", True),
+    ],
+)
+def test_speculative_context_mtp_collectives_k_sharded_up_wiring_cpu(
+    monkeypatch,
+    weight_kind: str,
+    expected_fused: bool,
+) -> None:
+    """_SpeculativeContext wires separate latent or fused MoE MTP collectives from routed_expert_up_proj width."""
+    from b12x.gemm.blockscaled import MXFP8LinearWeight
+    from hyperflare_recipes.recipes.mistral5.pool import Mistral5StatePool
+    from ignition.components.sampling import DeviceRequestState
+    from tests.mistral5.test_bootstrap import _tiny_mistral5_config
+    from tests.mistral5.test_moe_mtp_projection_workspace import _fake_mxfp8_weight
+
+    base_cfg = _tiny_mistral5_config()
+    assert base_cfg.moe is not None
+    # Keep dim distinct from expert_latent_dim so _MTPCollectives dispatches dim vs. latent widths
+    # separately, with 256-column latent and expert hidden widths satisfying TP2 MXFP8/shard alignments.
+    dim = 512
+    latent_dim = 256
+    cfg = replace(
+        base_cfg,
+        dim=dim,
+        moe=replace(base_cfg.moe, expert_latent_dim=latent_dim, expert_hidden_dim=256),
+    )
+    shard = TensorParallelShard(0, 2)
+    device = torch.device("cpu")
+    decode_caps = (1, 4)
+
+    if weight_kind == "tensor_k_sharded":
+        mtp_obj = SimpleNamespace(
+            draft_head=None,
+            global_kv_tap=None,
+            ffn=SimpleNamespace(
+                routed_expert_up_proj=torch.zeros((dim, latent_dim // 2), dtype=torch.bfloat16)
+            ),
+        )
+    elif weight_kind == "tensor_replicated":
+        mtp_obj = SimpleNamespace(
+            draft_head=None,
+            global_kv_tap=None,
+            ffn=SimpleNamespace(
+                routed_expert_up_proj=torch.zeros((dim, latent_dim), dtype=torch.bfloat16)
+            ),
+        )
+    elif weight_kind == "mxfp8_k_sharded":
+        mtp_obj = SimpleNamespace(
+            draft_head=None,
+            global_kv_tap=None,
+            ffn=SimpleNamespace(routed_expert_up_proj=_fake_mxfp8_weight(dim, latent_dim // 2)),
+        )
+    elif weight_kind == "mxfp8_replicated":
+        mtp_obj = SimpleNamespace(
+            draft_head=None,
+            global_kv_tap=None,
+            ffn=SimpleNamespace(routed_expert_up_proj=_fake_mxfp8_weight(dim, latent_dim)),
+        )
+    elif weight_kind == "non_moe_mtp_namespace":
+        mtp_obj = SimpleNamespace(draft_head=None, global_kv_tap=None)
+    elif weight_kind == "dense_ffn_namespace":
+        mtp_obj = SimpleNamespace(draft_head=None, global_kv_tap=None, ffn=SimpleNamespace())
+    elif weight_kind == "mxfp8_stub_without_weight":
+        mtp_obj = SimpleNamespace(
+            draft_head=None,
+            global_kv_tap=None,
+            ffn=SimpleNamespace(
+                routed_expert_up_proj=MXFP8LinearWeight(
+                    weight=None,
+                    in_features=latent_dim // 2,
+                    padded_in_features=latent_dim // 2,
+                    out_features=dim,
+                )
+            ),
+        )
+    else:
+        raise AssertionError(f"unexpected weight_kind: {weight_kind}")
+
+    recorded_ar: dict[str, tuple[int, ...]] = {}
+    mtp_init_kwargs: dict[str, Any] = {}
+
+    class _FakeAR:
+        def __init__(self, src, _dst, *, runtime, name, **_kw) -> None:
+            self.name = name
+            self.runtime = runtime
+            self.single = False
+            recorded_ar[name] = tuple(src.shape)
+
+        def functional(self, **_kw):
+            return self
+
+        def __call__(self, src: torch.Tensor, dst: torch.Tensor | None = None) -> torch.Tensor:
+            out = torch.empty_like(src) if dst is None else dst
+            out.copy_(src * 2.0)
+            return out
+
+    def _capture_mtp(*_args, **kwargs):
+        mtp_init_kwargs.update(kwargs)
+        return SimpleNamespace()
+
+    monkeypatch.setattr(m5_bootstrap, "PreparedAllReduce", _FakeAR)
+    monkeypatch.setattr(
+        m5_bootstrap,
+        "PreparedAllGather",
+        lambda *_a, **_kw: SimpleNamespace(functional=lambda **_f: None),
+    )
+    monkeypatch.setattr(m5_bootstrap, "PreparedMistral5MTP", _capture_mtp)
+    monkeypatch.setattr(m5_bootstrap, "decoder_weights_support_fused_w2_mxfp8", lambda *_a, **_kw: False)
+    monkeypatch.setattr(m5_bootstrap, "decoder_gdp_gated_scratch_flags", lambda *_a, **_kw: (False, False))
+    monkeypatch.setattr(m5_bootstrap, "decoder_indexer_q_scratch_flags", lambda *_a, **_kw: (False, False))
+    monkeypatch.setattr(m5_bootstrap, "decoder_weights_have_tiered_moe", lambda *_a, **_kw: False)
+    monkeypatch.setattr(m5_bootstrap, "decoder_weights_have_mxfp8_inputs", lambda *_a, **_kw: False)
+    monkeypatch.setattr(m5_bootstrap, "decoder_needs_tiered_prefill_acc", lambda *_a, **_kw: False)
+    monkeypatch.setattr(
+        m5_bootstrap.DecoderScratch,
+        "allocate",
+        classmethod(lambda cls, *_a, **_kw: SimpleNamespace()),
+    )
+
+    pool = Mistral5StatePool.for_model(
+        cfg,
+        slots=4,
+        pages=4,
+        device=device,
+        shard=shard,
+        speculative_tokens=3,
+        include_mtp=True,
+    )
+    requests = DeviceRequestState.allocate(device, vocab_size=cfg.vocab_size, capacity=4)
+    inputs = m5_bootstrap.BatchInputs.allocate(16, 4, device, capacity=4)
+    weights = SimpleNamespace(
+        config=cfg,
+        shard=shard,
+        blocks=tuple(SimpleNamespace(spec=spec, mixer=None) for spec in cfg.blocks),
+        mtp=mtp_obj,
+        embedding=None,
+        lm_head=None,
+    )
+    fit_rt = SimpleNamespace(
+        world_size=2,
+        for_stream=lambda: SimpleNamespace(max_size=max(decode_caps) * (latent_dim + dim) * 2),
+    )
+
+    ctx = m5_bootstrap._SpeculativeContext(
+        weights,
+        pool,
+        requests,
+        inputs,
+        workspaces=SimpleNamespace(main=None, moe=None),
+        completion=None,
+        frame=torch.zeros((1,), dtype=torch.int32, device=device),
+        sequence=torch.zeros((1,), dtype=torch.int64, device=device),
+        session=SimpleNamespace(),
+        runtime=fit_rt,
+        prefill_runtime=None,
+        vocabulary_runtime=SimpleNamespace(world_size=2),
+        coordinator=None,
+        max_prefill_tokens=16,
+        decode_batch_capacities=decode_caps,
+        absorb_capacities=(4, 16),
+        max_verify_tokens=16,
+        min_verify_tokens=1,
+        max_draft_tokens=3,
+        stream_overlap=False,
+    )
+
+    assert ctx.mtp_collectives is not None
+    assert mtp_init_kwargs["fuse_moe_all_reduce"] is expected_fused
+    assert mtp_init_kwargs["all_reduce"] == ctx.mtp_collectives.all_reduce
+
+    if expected_fused:
+        for rows in decode_caps:
+            assert recorded_ar[f"mistral5.mtp.ar_moe_{rows}"] == (rows, latent_dim + dim)
+            assert f"mistral5.mtp.ar_latent_{rows}" not in recorded_ar
+        dst = torch.zeros((4, latent_dim + dim), dtype=torch.bfloat16)
+        res = ctx.mtp_collectives.all_reduce(torch.ones((4, latent_dim + dim), dtype=torch.bfloat16), out=dst)
+        assert res is dst
+        assert torch.equal(dst, torch.full_like(dst, 2.0))
+        with pytest.raises(KeyError):
+            ctx.mtp_collectives.all_reduce(torch.zeros((4, latent_dim), dtype=torch.bfloat16))
+    else:
+        for rows in decode_caps:
+            assert recorded_ar[f"mistral5.mtp.ar_latent_{rows}"] == (rows, latent_dim)
+            assert f"mistral5.mtp.ar_moe_{rows}" not in recorded_ar
+        dst = torch.zeros((4, latent_dim), dtype=torch.bfloat16)
+        res = ctx.mtp_collectives.all_reduce(torch.ones((4, latent_dim), dtype=torch.bfloat16), out=dst)
+        assert res is dst
+        assert torch.equal(dst, torch.full_like(dst, 2.0))
+        with pytest.raises(KeyError):
+            ctx.mtp_collectives.all_reduce(torch.zeros((4, latent_dim + dim), dtype=torch.bfloat16))
+
+
 # ---------------------------------------------------------------------------
 # Layer-2 real-kernel 2-GPU TP2 CUDA parity & poisoned CUDA-graph replay tests
 # ---------------------------------------------------------------------------
