@@ -147,6 +147,100 @@ def _mixture_norm_split(
         _store_rms_stream(mixture, denominator, Norm2, Output2, row, columns, valid, HIDDEN, EPS)
 
 
+@triton.jit
+def _mixture_norm_4096_512(
+    Source0, Source1, Source2, Source3, Source4, Source5, Source6, Source7, Source8,
+    Queries, Norm0, Norm1, Norm2, Output0, Output1, Output2, Addend,
+    STRIDES: tl.constexpr, HIDDEN: tl.constexpr, SOURCES: tl.constexpr, STREAMS: tl.constexpr,
+    ADD: tl.constexpr, ADD_STRIDE: tl.constexpr, EPS: tl.constexpr, BLOCK: tl.constexpr,
+):
+    """Exact 4096+512 split for H=4608 3-stream prefill, eliminating BLOCK=8192 padding and reg=255 pressure."""
+    Sources = (Source0, Source1, Source2, Source3, Source4, Source5, Source6, Source7, Source8)
+    row = tl.program_id(0).to(tl.int64)
+    c_lo = tl.arange(0, 4096)
+    c_hi = 4096 + tl.arange(0, 512)
+
+    q0_lo = tl.load(Queries + c_lo)
+    q0_hi = tl.load(Queries + c_hi)
+    max0 = tl.full((), -float("inf"), tl.float32)
+    den0 = tl.full((), 0., tl.float32)
+    m0_lo = tl.full((4096,), 0., tl.float32)
+    m0_hi = tl.full((512,), 0., tl.float32)
+    if STREAMS >= 2:
+        q1_lo = tl.load(Queries + HIDDEN + c_lo)
+        q1_hi = tl.load(Queries + HIDDEN + c_hi)
+        max1 = tl.full((), -float("inf"), tl.float32)
+        den1 = tl.full((), 0., tl.float32)
+        m1_lo = tl.full((4096,), 0., tl.float32)
+        m1_hi = tl.full((512,), 0., tl.float32)
+    if STREAMS >= 3:
+        q2_lo = tl.load(Queries + 2 * HIDDEN + c_lo)
+        q2_hi = tl.load(Queries + 2 * HIDDEN + c_hi)
+        max2 = tl.full((), -float("inf"), tl.float32)
+        den2 = tl.full((), 0., tl.float32)
+        m2_lo = tl.full((4096,), 0., tl.float32)
+        m2_hi = tl.full((512,), 0., tl.float32)
+
+    for source in tl.static_range(SOURCES):
+        base = Sources[source] + row * STRIDES[source]
+        v_lo = tl.load(base + c_lo).to(tl.float32)
+        v_hi = tl.load(base + c_hi).to(tl.float32)
+        if ADD and source == SOURCES - 1:
+            ab = Addend + row * ADD_STRIDE
+            v_lo += tl.load(ab + c_lo).to(tl.float32)
+            v_hi += tl.load(ab + c_hi).to(tl.float32)
+        inv = tl.rsqrt((tl.sum(v_lo * v_lo, 0) + tl.sum(v_hi * v_hi, 0)) / HIDDEN + EPS)
+
+        s0 = (tl.sum(v_lo * q0_lo, 0) + tl.sum(v_hi * q0_hi, 0)) * inv
+        p0 = tl.maximum(max0, s0)
+        r0 = tl.exp(max0 - p0)
+        pr0 = tl.exp(s0 - p0)
+        den0 = den0 * r0 + pr0
+        k0 = inv * pr0
+        m0_lo = m0_lo * r0 + v_lo * k0
+        m0_hi = m0_hi * r0 + v_hi * k0
+        max0 = p0
+
+        if STREAMS >= 2:
+            s1 = (tl.sum(v_lo * q1_lo, 0) + tl.sum(v_hi * q1_hi, 0)) * inv
+            p1 = tl.maximum(max1, s1)
+            r1 = tl.exp(max1 - p1)
+            pr1 = tl.exp(s1 - p1)
+            den1 = den1 * r1 + pr1
+            k1 = inv * pr1
+            m1_lo = m1_lo * r1 + v_lo * k1
+            m1_hi = m1_hi * r1 + v_hi * k1
+            max1 = p1
+        if STREAMS >= 3:
+            s2 = (tl.sum(v_lo * q2_lo, 0) + tl.sum(v_hi * q2_hi, 0)) * inv
+            p2 = tl.maximum(max2, s2)
+            r2 = tl.exp(max2 - p2)
+            pr2 = tl.exp(s2 - p2)
+            den2 = den2 * r2 + pr2
+            k2 = inv * pr2
+            m2_lo = m2_lo * r2 + v_lo * k2
+            m2_hi = m2_hi * r2 + v_hi * k2
+            max2 = p2
+
+    x_lo = m0_lo / den0
+    x_hi = m0_hi / den0
+    oi = tl.rsqrt((tl.sum(x_lo * x_lo, 0) + tl.sum(x_hi * x_hi, 0)) / HIDDEN + EPS)
+    tl.store(Output0 + row * HIDDEN + c_lo, (x_lo * oi * tl.load(Norm0 + c_lo).to(tl.float32)).to(tl.bfloat16))
+    tl.store(Output0 + row * HIDDEN + c_hi, (x_hi * oi * tl.load(Norm0 + c_hi).to(tl.float32)).to(tl.bfloat16))
+    if STREAMS >= 2:
+        x_lo = m1_lo / den1
+        x_hi = m1_hi / den1
+        oi = tl.rsqrt((tl.sum(x_lo * x_lo, 0) + tl.sum(x_hi * x_hi, 0)) / HIDDEN + EPS)
+        tl.store(Output1 + row * HIDDEN + c_lo, (x_lo * oi * tl.load(Norm1 + c_lo).to(tl.float32)).to(tl.bfloat16))
+        tl.store(Output1 + row * HIDDEN + c_hi, (x_hi * oi * tl.load(Norm1 + c_hi).to(tl.float32)).to(tl.bfloat16))
+    if STREAMS >= 3:
+        x_lo = m2_lo / den2
+        x_hi = m2_hi / den2
+        oi = tl.rsqrt((tl.sum(x_lo * x_lo, 0) + tl.sum(x_hi * x_hi, 0)) / HIDDEN + EPS)
+        tl.store(Output2 + row * HIDDEN + c_lo, (x_lo * oi * tl.load(Norm2 + c_lo).to(tl.float32)).to(tl.bfloat16))
+        tl.store(Output2 + row * HIDDEN + c_hi, (x_hi * oi * tl.load(Norm2 + c_hi).to(tl.float32)).to(tl.bfloat16))
+
+
 def _is_aligned_bf16_row_tensor(tensor: torch.Tensor, tokens: int, hidden: int, device: torch.device) -> bool:
     return (
         tensor.is_cuda
@@ -162,6 +256,7 @@ def _is_aligned_bf16_row_tensor(tensor: torch.Tensor, tokens: int, hidden: int, 
 class PreparedResidualMix:
     _session = None
     _vec_mix = None
+    use_split_4608 = False
 
     def __init__(self, source, queries, norms, *, sources, eps, session, name, addend=False, examples=None):
         self._session = session
@@ -174,6 +269,7 @@ class PreparedResidualMix:
         self.eps, self.streams, self.addend = eps, len(norms), addend
         self.tokens, self.hidden = source.shape
         self.split_streams = self.tokens <= 64 and self.streams > 1
+        self.use_split_4608 = (not self.split_streams) and self.hidden == 4608 and self.streams == 3
         self.options = dict(
             HIDDEN=self.hidden,
             SOURCES=sources,
@@ -256,7 +352,11 @@ class PreparedResidualMix:
         norm_args = self.norms + (self.norms[0],) * (3 - self.streams)
         out_args = outputs + (outputs[0],) * (3 - self.streams)
         fused_args = (source,) * 9 + (self.queries,) + norm_args + out_args + (source,)
-        fused_kernel = _mixture_norm_split if self.split_streams else _mixture_norm
+        fused_kernel = (
+            _mixture_norm_split
+            if self.split_streams
+            else (_mixture_norm_4096_512 if self.use_split_4608 else _mixture_norm)
+        )
         fused_grid = (self.tokens, self.streams, 1) if self.split_streams else (self.tokens, 1, 1)
         self.fused_compiled = prepare_triton(fused_kernel, fused_args, fused_grid, **self.options).compiled
         self.triton_prepared = True
@@ -336,7 +436,11 @@ class PreparedResidualMix:
             + out_args
             + (sources[0] if addend is None else addend,)
         )
-        fused_kernel = _mixture_norm_split if self.split_streams else _mixture_norm
+        fused_kernel = (
+            _mixture_norm_split
+            if self.split_streams
+            else (_mixture_norm_4096_512 if self.use_split_4608 else _mixture_norm)
+        )
         fused_grid = (self.tokens, self.streams, 1) if self.split_streams else (self.tokens, 1, 1)
         if tracing:
             launch_triton(fused_kernel, None, arguments, fused_grid, **self.options)
