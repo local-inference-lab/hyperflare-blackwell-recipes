@@ -2962,12 +2962,11 @@ def _preparation_identity_payload(
     trellismx_manifest_sha256: str | None = None,
     bvt_manifest_sha256: str | None = None,
     dfly_identity: Mapping[str, object] | None = None,
-    steering_sidecar_sha256: str | None = None,
     engram_presharded_sha256: str | None = None,
     embedding_rows: int | None = None,
     zero_rep_attention: bool = False,
 ) -> dict[str, object]:
-    """Build the deterministic tuning/forward-identity payload for DeepSeek V4.1 preparation."""
+    """Build the deterministic b12x tuning-identity payload for DeepSeek V4.1 preparation."""
     payload: dict[str, object] = {
         "config": config_json,
         "headers": list(headers),
@@ -2983,8 +2982,6 @@ def _preparation_identity_payload(
     if dfly_identity is not None:
         payload["speculative_method"] = "dfly2"
         payload["dfly2"] = dfly_identity
-    if steering_sidecar_sha256 is not None:
-        payload["steering_sidecar_sha256"] = steering_sidecar_sha256
     if engram_presharded_sha256 is not None:
         payload["engram_presharded_sha256"] = engram_presharded_sha256
     if embedding_rows is not None:
@@ -2992,6 +2989,29 @@ def _preparation_identity_payload(
     if zero_rep_attention:
         payload["zero_rep_attention"] = True
     return payload
+
+
+def _preparation_identities(
+    tuning_payload: Mapping[str, object],
+    *,
+    tiered_fields: Mapping[str, object] | None = None,
+    host_vision_weights: bool = False,
+    engram_quantization: str = "fp8",
+    steering_sidecar_sha256: str | None = None,
+) -> tuple[str, str]:
+    """Derive ``(tuning_identity, core_identity)`` while keeping steering out of b12x tuning cache keys."""
+    if "steering_sidecar_sha256" in tuning_payload:
+        raise ValueError("steering_sidecar_sha256 must not be included in tuning_payload")
+    tuning_identity = hashlib.sha256(json.dumps(tuning_payload, sort_keys=True).encode()).hexdigest()
+    identity_payload: dict[str, object] = {**tuning_payload, **(tiered_fields or {})}
+    if host_vision_weights:
+        identity_payload["host_vision_weights"] = True
+    if engram_quantization != "fp8":
+        identity_payload["engram_quantization"] = engram_quantization
+    if steering_sidecar_sha256 is not None:
+        identity_payload["steering_sidecar_sha256"] = steering_sidecar_sha256
+    identity = hashlib.sha256(json.dumps(identity_payload, sort_keys=True).encode()).hexdigest()
+    return tuning_identity, identity
 
 
 def _capture_w4a8_resident_repack(
@@ -4183,6 +4203,7 @@ def _prepare_rank_impl(
             lcm_shards=lcm_shards,
             trellismx=(tmx_source is not None or is_bvt),
         )
+        steering_sha256 = None if getattr(weights, "steering", None) is None else weights.steering.sha256.hex()
         if importer is not None:
             tuning_payload = _preparation_identity_payload(
                 {"model_identity": importer.model_identity, "core_id": importer.core_id},
@@ -4191,7 +4212,6 @@ def _prepare_rank_impl(
                 expert_scale_compression=effective_scale_compression,
                 trellismx_manifest_sha256=None,
                 dfly_identity=None,
-                steering_sidecar_sha256=None if getattr(weights, "steering", None) is None else weights.steering.sha256.hex(),
                 embedding_rows=weights.embedding.shape[0] if config.parameters.shard_embed_tokens else None,
                 zero_rep_attention=config.parameters.zero_rep_attention,
             )
@@ -4204,20 +4224,19 @@ def _prepare_rank_impl(
                 trellismx_manifest_sha256=None if tmx_source is None else tmx_source.manifest_sha256,
                 bvt_manifest_sha256=bvt_manifest_sha256,
                 dfly_identity=dfly_identity,
-                steering_sidecar_sha256=None if getattr(weights, "steering", None) is None else weights.steering.sha256.hex(),
                 engram_presharded_sha256=getattr(tables, "presharded_manifest_sha256", None),
                 embedding_rows=weights.embedding.shape[0] if config.parameters.shard_embed_tokens else None,
                 zero_rep_attention=config.parameters.zero_rep_attention,
             )
         if config.dcp_degree > 1:
             tuning_payload["dcp_degree"] = config.dcp_degree
-        tuning_identity = hashlib.sha256(json.dumps(tuning_payload, sort_keys=True).encode()).hexdigest()
-        identity_payload = {**tuning_payload, **tiered.identity_fields()}
-        if getattr(weights, "vision_host_region", None) is not None:
-            identity_payload["host_vision_weights"] = True
-        if config.engram_quantization != "fp8":
-            identity_payload["engram_quantization"] = config.engram_quantization
-        identity = hashlib.sha256(json.dumps(identity_payload, sort_keys=True).encode()).hexdigest()
+        tuning_identity, identity = _preparation_identities(
+            tuning_payload,
+            tiered_fields=tiered.identity_fields(),
+            host_vision_weights=getattr(weights, "vision_host_region", None) is not None,
+            engram_quantization=config.engram_quantization,
+            steering_sidecar_sha256=steering_sha256,
+        )
         forward_ns = {
             **tiered.identity_fields(),
             **build_forward_namespace(weights, policy, engram_quantization=config.engram_quantization),
