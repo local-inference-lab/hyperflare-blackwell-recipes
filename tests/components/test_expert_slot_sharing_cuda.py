@@ -115,11 +115,13 @@ class _Harness:
         # With sharing on, the demand kernel waits on the device for its copies. Load the bind
         # kernel first: loading it behind that wait would hold the GIL the worker thread needs.
         bound = [torch.ones((n,), dtype=torch.int64, device=self.device) for n in (2 * EXPERTS, EXPERTS)]
+        self._wait_for_inputs()
         with torch.cuda.stream(self.stream):
             self._bind(0, bound)
         self.stream.synchronize()
         assert not any(t.any() for t in bound)
         self.worker.start()
+        self._wait_for_inputs()
         with torch.cuda.stream(self.stream):
             mod.tiered_moe_init_varrate(
                 *self.state[:3], layer_weights, order, self.rates, self.rate_bytes, self.vram_off, self.ram_off,
@@ -133,6 +135,10 @@ class _Harness:
         self.start = self.layer_counts()
         assert min(self.start) > 0
         self.worker.device_copies = 0
+
+    def _wait_for_inputs(self):
+        """Tensors are filled on the default stream; finish those fills before kernels use them."""
+        self.stream.wait_stream(torch.cuda.default_stream(self.device))
 
     def close(self):
         self.worker.stop()
@@ -174,6 +180,7 @@ class _Harness:
         wave_cmds = zeros(2 * WAVE, torch.uint8)
         tables = zeros(2 * EXPERTS, torch.int64), zeros(EXPERTS, torch.int64)
         s, c, views = self.state, self.canon, []
+        self._wait_for_inputs()
         with torch.cuda.stream(self.stream):
             self.mod.tiered_moe_trellis_tiled_plan(
                 *s, ids, weights, None, hit_ids, hit_weights, cold, cold_count, *wave,
@@ -208,6 +215,7 @@ class _Harness:
         tables = (torch.zeros((2 * EXPERTS,), dtype=torch.int64, device=self.device),
                   torch.zeros((EXPERTS,), dtype=torch.int64, device=self.device))
         s, c, a = self.state, self.canon, self.active
+        self._wait_for_inputs()
         with torch.cuda.stream(self.stream):
             self.mod.tiered_moe_demand_and_remap(
                 *s, ids, weights, None, out_ids, out_weights, *a[:5], layer, EXPERTS, ACTIVE, -1, 0,
