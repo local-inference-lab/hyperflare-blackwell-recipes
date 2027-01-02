@@ -1412,7 +1412,8 @@ def test_load_bvt_pair8k_layer_emits_resolved_base_mode_when_top_level_sign_xor_
     )
     manifest_path = ckpt / "bvt_manifest.json"
     manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
-    manifest["shards"][0]["metadata"]["sign_xor_mode"] = None
+    manifest["sign_xor_mode"] = None
+    manifest["shards"][0]["meta"]["sign_xor_mode"] = None
     manifest_path.write_text(json.dumps(manifest), encoding="utf-8")
 
     src = detect_bvt_checkpoint(ckpt, expected_layers=(3,), world_size=1)
