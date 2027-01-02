@@ -4,9 +4,16 @@
 // Resident-first direct-pool prefill planner, double-buffered cold-wave DMA
 // pipelining, and legacy staged-tile prefill prefetch.
 #include "abi_ring.cuh"
+#include "expert_pool.cuh"
 #include "kernels_decl.cuh"
 
 namespace tiered_moe {
+
+// Shared slots use this storage as a read-only directory. Resolve the tag
+// before the first block barrier since slot zero can itself receive an age.
+__device__ __forceinline__ uint64_t* prefill_ages(const int64_t* meta, uint64_t* storage) {
+    return expert_pool::active(meta, storage) ? nullptr : storage;
+}
 
 // Enqueue one wave of cold prefill experts into bypass_ring[buf_idx] with a single
 // batched doorbell commit. Caller executes this on thread 0 only.
@@ -19,7 +26,7 @@ __device__ __forceinline__ void issue_prefill_wave_dma(
     int32_t* inflight_slot,
     int32_t* inflight_is_bypass,
     int32_t* vram_owner,
-    uint64_t* vram_last_use,
+    uint64_t* ages,
     uint64_t* vram_pin_step,
     int32_t* vram_slot_comp,
     uint64_t* vram_slot_cookie,
@@ -151,7 +158,7 @@ __device__ __forceinline__ void issue_prefill_wave_dma(
         }
         vram_owner[dst_slot] = -1;
         vram_pin_step[dst_slot] = step_clock;
-        vram_last_use[dst_slot] = step_clock;
+        if (ages) ages[dst_slot] = step_clock;
 
         if (rslot >= 0) {
             ram_last_use[rslot] = step_clock;
@@ -260,6 +267,7 @@ __global__ void tiered_moe_prefill_plan_kernel(
     __shared__ uint32_t s_comp_slots;
 
     auto* hdr = reinterpret_cast<ControlHeader*>(control_raw);
+    auto* const ages = prefill_ages(dir_meta, vram_last_use);
     if (tid == 0) {
         s_step_clock = static_cast<uint64_t>(++dir_meta[7]);
         bool dev_c = is_dev_completions(hdr, dev_comp);
@@ -314,7 +322,7 @@ __global__ void tiered_moe_prefill_plan_kernel(
         int32_t vs = vram_slot[idx];
         if (vs >= 0) {
             vram_pin_step[vs] = step_clock;
-            vram_last_use[vs] = step_clock;
+            if (ages) ages[vs] = step_clock;
             int32_t rs_hit = ram_slot[idx];
             if (rs_hit >= 0) ram_last_use[rs_hit] = step_clock;
             slot_map[e] = vs;
@@ -345,7 +353,7 @@ __global__ void tiered_moe_prefill_plan_kernel(
             issue_prefill_wave_dma(
                 hdr, comp, is_dev, dir_meta,
                 ram_slot, inflight_slot, inflight_is_bypass,
-                vram_owner, vram_last_use, vram_pin_step, vram_slot_comp, vram_slot_cookie,
+                vram_owner, ages, vram_pin_step, vram_slot_comp, vram_slot_cookie,
                 ram_last_use, ram_slot_comp, ram_slot_cookie,
                 vram_slot_n_cmds, ram_slot_n_cmds, inflight_n_cmds, ram_slot_format, vram_slot_needs_unpack,
                 comp_slot_expected,
@@ -425,6 +433,7 @@ __global__ void tiered_moe_prefill_wave_prepare_kernel(
         s_comp = dev_c ? dev_comp : completions_ptr(hdr, dev_comp);
         s_comp_slots = hdr->completion_slots;
         const uint64_t step_clock = static_cast<uint64_t>(dir_meta[7]);
+        auto* const ages = prefill_ages(dir_meta, vram_last_use);
 
         if (double_buf) {
             const int w_next_start = (wave_idx + 1) * wave_cap;
@@ -433,7 +442,7 @@ __global__ void tiered_moe_prefill_wave_prepare_kernel(
                 issue_prefill_wave_dma(
                     hdr, s_comp, dev_c, dir_meta,
                     ram_slot, inflight_slot, inflight_is_bypass,
-                    vram_owner, vram_last_use, vram_pin_step, vram_slot_comp, vram_slot_cookie,
+                    vram_owner, ages, vram_pin_step, vram_slot_comp, vram_slot_cookie,
                     ram_last_use, ram_slot_comp, ram_slot_cookie,
                     vram_slot_n_cmds, ram_slot_n_cmds, inflight_n_cmds, ram_slot_format, vram_slot_needs_unpack,
                     comp_slot_expected,
@@ -445,7 +454,7 @@ __global__ void tiered_moe_prefill_wave_prepare_kernel(
             issue_prefill_wave_dma(
                 hdr, s_comp, dev_c, dir_meta,
                 ram_slot, inflight_slot, inflight_is_bypass,
-                vram_owner, vram_last_use, vram_pin_step, vram_slot_comp, vram_slot_cookie,
+                vram_owner, ages, vram_pin_step, vram_slot_comp, vram_slot_cookie,
                 ram_last_use, ram_slot_comp, ram_slot_cookie,
                 vram_slot_n_cmds, ram_slot_n_cmds, inflight_n_cmds, ram_slot_format, vram_slot_needs_unpack,
                 comp_slot_expected,
@@ -569,6 +578,7 @@ __global__ void tiered_moe_prefill_prefetch_tile_kernel(
     __syncthreads();
 
     if (tid != 0) return;
+    auto* const ages = prefill_ages(dir_meta, vram_last_use);
 
     auto* hdr = reinterpret_cast<ControlHeader*>(control_raw);
     const bool is_dev = is_dev_completions(hdr, dev_comp);
@@ -659,7 +669,7 @@ __global__ void tiered_moe_prefill_prefetch_tile_kernel(
         }
         vram_owner[dst_vram] = idx;
         vram_pin_step[dst_vram] = next_step;
-        vram_last_use[dst_vram] = next_step;
+        if (ages) ages[dst_vram] = next_step;
 
         if (rslot >= 0) {
             ram_last_use[rslot] = next_step;
@@ -890,12 +900,15 @@ __device__ __forceinline__ void issue_trellis_wave_dma(
     CanonicalAtomConfig atom_cfg
 ) {
     if (w_cnt <= 0) return;
+    const bool pooled = expert_pool::active(dir_meta, vram_last_use);
     const int64_t bypass_base = dir_meta[5];
     const int64_t bypass_cap = dir_meta[6];
     const int64_t slab_bytes = dir_meta[2];
     const uint64_t epoch = static_cast<uint64_t>(dir_meta[10]);
     const uint64_t ring_cap = static_cast<uint64_t>(hdr->ring_capacity);
     const uint32_t comp_slots = hdr->completion_slots;
+    // A pooled wave must never wrap around and reuse a live bypass slot.
+    if (pooled && (w_cnt > bypass_cap || !comp_slot_expected || uint32_t(w_cnt) > comp_slots / 2)) __trap();
     const int base_off = buf_idx * wave_cap;
     const int64_t slot_off = (bypass_cap >= static_cast<int64_t>(2 * wave_cap))
         ? static_cast<int64_t>(base_off)
@@ -906,14 +919,17 @@ __device__ __forceinline__ void issue_trellis_wave_dma(
     uint64_t cached_head = ld_acquire_sys_u64(&hdr->cmd_head);
 
     for (int i = 0; i < w_cnt; ++i) {
-        const int e = cold_experts[w_start + i];
+        const int entry = cold_experts[w_start + i];
+        const int e = entry % SMEM_CAP;
+        const int reserved = expert_pool::reserved(entry, SMEM_CAP);
+        if (entry < 0 || e >= E || (reserved >= 0 && (!pooled || reserved >= bypass_base))) __trap();
         const int idx = layer * E + e;
 
         // Rare multi-atom TP=1 case: expert is already in persistent VRAM but needs in-place unpack.
         const int32_t existing_vs = vram_slot[idx];
         if (existing_vs >= 0) {
             vram_pin_step[existing_vs] = step_clock;
-            vram_last_use[existing_vs] = step_clock;
+            if (!pooled) vram_last_use[existing_vs] = step_clock;
             wave_slots[base_off + i] = existing_vs;
             wave_comp[base_off + i] = -1;
             wave_cookies[base_off + i] = 0;
@@ -931,7 +947,11 @@ __device__ __forceinline__ void issue_trellis_wave_dma(
             continue;
         }
 
-        const int32_t dst_slot = static_cast<int32_t>(bypass_base + slot_off + (i % bypass_cap));
+        const int32_t dst_slot = reserved >= 0 ? reserved
+            : static_cast<int32_t>(bypass_base + slot_off + (i % bypass_cap));
+        if (pooled && (vram_owner[dst_slot] != -1 || vram_slot_comp[dst_slot] >= 0 ||
+                       ram_slot[idx] < 0 || ram_slot[idx] >= dir_meta[4] ||
+                       ram_slot_comp[ram_slot[idx]] >= 0)) __trap();
         int32_t prev_cs = vram_slot_comp[dst_slot];
         if (prev_cs >= 0) {
             if (tail > start_tail) {
@@ -973,6 +993,7 @@ __device__ __forceinline__ void issue_trellis_wave_dma(
                 vram_slot_byte_off, ram_slot_byte_off, expert_rate_all, rate_bytes);
         }
         if (!submitted) {
+            if (pooled) __trap();
             wave_slots[base_off + i] = -1;
             wave_comp[base_off + i] = -1;
             wave_cookies[base_off + i] = 0;
@@ -989,7 +1010,7 @@ __device__ __forceinline__ void issue_trellis_wave_dma(
         }
         vram_owner[dst_slot] = -1;
         vram_pin_step[dst_slot] = step_clock;
-        vram_last_use[dst_slot] = step_clock;
+        if (!pooled) vram_last_use[dst_slot] = step_clock;
 
         if (rslot >= 0) {
             ram_last_use[rslot] = step_clock;
@@ -1103,6 +1124,8 @@ __global__ void tiered_moe_trellis_tiled_plan_kernel(
     __shared__ uint32_t s_comp_slots;
 
     const bool full_res = (dir_meta[12] != 0);
+    const bool pooled = expert_pool::active(dir_meta, vram_last_use);
+    const bool retain = pooled && T_cap <= expert_pool::max_decode_rows;
     const int64_t slab_bytes = dir_meta[2];
 
     for (int e = tid; e < E; e += 256) {
@@ -1161,10 +1184,19 @@ __global__ void tiered_moe_trellis_tiled_plan_kernel(
     const bool is_dev = (s_is_dev != 0);
     uint64_t* comp = s_comp;
     const uint32_t comp_slots = s_comp_slots;
+    if (pooled) expert_pool::begin_step(step_clock, dir_meta, admit_score);
 
     for (int e = tid; e < E; e += 256) {
         if (s_active[e] == 0) continue;
         const int idx = layer * E + e;
+        if (pooled) {
+            const int host = ram_slot[idx], slot = vram_slot[idx];
+            if (inflight_slot[idx] >= 0 || ram_inflight_slot[idx] >= 0 ||
+                host < 0 || host >= dir_meta[4] || ram_owner[host] != e ||
+                (slot >= 0 && (slot >= dir_meta[5] || vram_owner[slot] != idx ||
+                               vram_slot_comp[slot] >= 0 ||
+                               (vram_slot_needs_unpack && vram_slot_needs_unpack[slot])))) __trap();
+        }
         int32_t r_inf = ram_inflight_slot[idx];
         if (r_inf >= 0 && slot_group_done(
                 comp, comp_slots, ram_inflight_comp[idx],
@@ -1213,13 +1245,18 @@ __global__ void tiered_moe_trellis_tiled_plan_kernel(
                 if (inflight_n_cmds != nullptr) inflight_n_cmds[idx] = 0;
             }
         }
-        if (admit_score[idx] < ADMIT_MAX_FREQ) admit_score[idx] += 1;
+        if (retain) {
+            admit_score[idx] = expert_pool::touch(
+                admit_score[idx], expert_pool::round_at(step_clock, dir_meta));
+        } else if (!pooled && admit_score[idx] < ADMIT_MAX_FREQ) {
+            admit_score[idx] += 1;
+        }
         const int32_t vs = vram_slot[idx];
         const bool ready_hit = (vs >= 0)
             && (vram_slot_needs_unpack == nullptr || vram_slot_needs_unpack[vs] == 0);
         if (ready_hit) {
             vram_pin_step[vs] = step_clock;
-            vram_last_use[vs] = step_clock;
+            if (!pooled) vram_last_use[vs] = step_clock;
             int32_t rs_hit = ram_slot[idx];
             if (rs_hit >= 0) ram_last_use[rs_hit] = step_clock;
             const int64_t byte_off = static_cast<int64_t>(slot_byte_off(vs, slab_bytes, vram_slot_byte_off));
@@ -1247,7 +1284,20 @@ __global__ void tiered_moe_trellis_tiled_plan_kernel(
         }
         dir_meta[13] += n_hits;
         *cold_count = n_cold;
-        const int w0_cnt = min(n_cold, wave_cap);
+    }
+    __syncthreads();
+
+    // The pin set is complete. Preserve the order and length of the cold
+    // list while annotating admissions with their global physical slot.
+    if (retain && *cold_count) {
+        expert_pool::reserve(cold_experts, *cold_count, layer * E, dir_meta, step_clock,
+                             vram_last_use, vram_owner, vram_slot, vram_pin_step,
+                             vram_slot_comp, admit_score, expert_rate_all, rate_bytes,
+                             vram_slot_byte_off);
+        __syncthreads();
+    }
+    if (tid == 0) {
+        const int w0_cnt = min(*cold_count, wave_cap);
         if (w0_cnt > 0) {
             issue_trellis_wave_dma(
                 hdr, comp, is_dev, dir_meta, vram_slot, ram_slot,
@@ -1281,7 +1331,7 @@ __global__ void tiered_moe_trellis_tiled_wave_prepare_kernel(
     uint8_t* control_raw,
     uint64_t* dev_comp,
     int64_t* dir_meta,
-    const int32_t* vram_slot,
+    int32_t* vram_slot,
     const int32_t* ram_slot,
     int32_t* inflight_slot,
     int32_t* inflight_is_bypass,
@@ -1386,19 +1436,38 @@ __global__ void tiered_moe_trellis_tiled_wave_prepare_kernel(
     const int64_t slab_bytes = dir_meta[2];
     const int buf_idx = (s_double_buf != 0) ? (wave_idx & 1) : 0;
     const int base_off = buf_idx * wave_cap;
+    const bool pooled = expert_pool::active(dir_meta, vram_last_use);
 
     for (int u = tid; u < w_cnt; u += 256) {
-        const int e = cold_experts[w_start + u];
+        const int entry = cold_experts[w_start + u];
+        const int e = entry % SMEM_CAP;
+        const int reserved = expert_pool::reserved(entry, SMEM_CAP);
+        if (entry < 0 || e >= E || (reserved >= 0 && (!pooled || reserved >= dir_meta[5]))) __trap();
         const int idx = layer * E + e;
         const int32_t s = wave_slots[base_off + u];
         const int32_t cs = wave_comp[base_off + u];
         const uint64_t ck = wave_cookies[base_off + u];
         const int32_t rs = wave_rslots[base_off + u];
+        if (pooled) {
+            const int64_t expected = reserved >= 0 ? reserved : dir_meta[5] + base_off + u;
+            if (s < 0 || s >= dir_meta[3] || rs < 0 || rs >= dir_meta[4] ||
+                vram_owner[s] != -1 || vram_slot[idx] >= 0 ||
+                !expert_pool::matches(s, expected, dir_meta[3], rs, dir_meta[4], ram_slot[idx],
+                    cs, comp_slots, ck, vram_slot_comp[s], vram_slot_cookie[s],
+                    ram_slot_comp[rs], ram_slot_cookie[rs])) __trap();
+        }
         bool ok = (s >= 0);
         if (ok && cs >= 0) {
             ok = wait_cookie_group(
                 hdr, comp, comp_slots, static_cast<uint32_t>(cs),
                 read_n_cmds(wave_n_cmds, base_off + u), ck, is_dev);
+            // Publish a retained binding only after every command has
+            // completed. A failed read cannot turn into an omitted expert.
+            if (pooled && !ok) __trap();
+            if (reserved >= 0) {
+                vram_owner[s] = idx;
+                vram_slot[idx] = s;
+            }
             if (ok) {
                 vram_slot_comp[s] = -1;
                 if (vram_slot_n_cmds != nullptr) vram_slot_n_cmds[s] = 0;

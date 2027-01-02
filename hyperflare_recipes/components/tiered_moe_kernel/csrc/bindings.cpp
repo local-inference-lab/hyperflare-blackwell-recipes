@@ -62,7 +62,8 @@ PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
         py::arg("device_pool") = c10::nullopt,
         py::arg("unpack_scratch") = c10::nullopt,
         py::arg("atoms_per_expert") = 0, py::arg("hidden_size") = 0, py::arg("canonicalize_ram") = 0,
-        py::arg("comp_slot_expected") = c10::nullopt);
+        py::arg("comp_slot_expected") = c10::nullopt,
+        py::arg("share_expert_slots") = 0);
 
     m.def(
         "tiered_moe_demand_and_remap", &tiered_moe::tiered_moe_demand_and_remap,
