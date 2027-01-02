@@ -1814,9 +1814,10 @@ def _should_fuse_mtp_moe_all_reduce(
     decode_caps: tuple[int, ...],
     runtime,
     prefill_runtime=None,
+    k_sharded_up: bool = False,
 ) -> bool:
     """Return True when MTP routed and shared MoE all-reduces can fuse across all decode capacities."""
-    if not decode_caps:
+    if k_sharded_up or not decode_caps:
         return False
     return all(
         can_fuse_moe_all_reduce(
@@ -1923,6 +1924,14 @@ class _SpeculativeContext:
             else max_prefill_tokens
         )
         logits_dtype = torch.float32 if weights.config.unemb_logits_in_fp32 else torch.bfloat16
+        assert weights.mtp is not None
+        mtp_up_w = weights.mtp.ffn.routed_expert_up_proj
+        mtp_up_cols = (
+            int(mtp_up_w.shape[1])
+            if isinstance(mtp_up_w, torch.Tensor)
+            else int(mtp_up_w.weight.values.shape[1])
+        )
+        mtp_k_sharded_up = mtp_up_cols < weights.config.moe.expert_latent_dim
         fuse_mtp_moe_ar = _should_fuse_mtp_moe_all_reduce(
             world_size=weights.shard.world_size,
             latent_dim=weights.config.moe.expert_latent_dim,
@@ -1930,6 +1939,7 @@ class _SpeculativeContext:
             decode_caps=decode_caps,
             runtime=runtime,
             prefill_runtime=prefill_runtime,
+            k_sharded_up=mtp_k_sharded_up,
         )
         self.mtp_collectives = (
             _MTPCollectives(
