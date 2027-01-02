@@ -130,6 +130,9 @@ class _RectangularOffloadSpeculation(SpeculationParameters):
 
 @dataclass(frozen=True)
 class _QwenOffloadParameters(TieredMoeOffloadParameters):
+    def minimum_staging_limit(self, context: ParameterContext) -> int:
+        return max(2, _geometry_for_context(context).num_experts_per_tok)
+
     def adjust_resolved(self, root, context):
         resolved = super().adjust_resolved(root, context)
         spec = resolved.speculation

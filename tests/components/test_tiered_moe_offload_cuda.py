@@ -4534,7 +4534,7 @@ def test_tiered_moe_cuda_startup_canonicalize_ram_trellismx(kernel_mod, atoms_pe
 
 @pytest.mark.parametrize("atoms_per_expert", [1, 2])
 @pytest.mark.parametrize("double_buffered", [False, True])
-def test_tiered_moe_cuda_trellis_resident_first_tiled_waves(kernel_mod, atoms_per_expert: int, double_buffered: bool):
+def test_tiered_moe_cuda_trellis_resident_first_tiled_waves(kernel_mod, tmp_path, atoms_per_expert: int, double_buffered: bool):
     """Verify resident-first Pass-0 + overlapped Cold Waves + conditional BF16 accumulate for TrellisMX P8."""
     device = torch.device("cuda:0")
     mod = kernel_mod
@@ -4569,8 +4569,14 @@ def test_tiered_moe_cuda_trellis_resident_first_tiled_waves(kernel_mod, atoms_pe
 
     total_model_bytes = sum(rate_list[r] for r in expert_rates)
     max_slab = max(rate_list)
-    wave_cap = 2
-    bypass_slots = (2 * wave_cap) if double_buffered else wave_cap
+    if double_buffered:
+        from hyperflare_recipes.components.tiered_moe.packer import TieredMoeConfig
+
+        config = TieredMoeConfig(L, E, H, 64, 3, tmp_path, staging_limit=4)
+        wave_cap, bypass_slots = config.prefill_wave_cap, config.min_bypass
+        assert (wave_cap, bypass_slots) == (2, 4)
+    else:
+        wave_cap = bypass_slots = 2
     # Persistent VRAM holds 2 experts (e=0 rate 0, e=4 rate 1) + bypass_slots.
     dev_pool_bytes = bypass_slots * max_slab + rate_list[0] + rate_list[1]
     priority_list = [0, 4, 1, 5, 2, 6, 3, 7]
@@ -4618,6 +4624,7 @@ def test_tiered_moe_cuda_trellis_resident_first_tiled_waves(kernel_mod, atoms_pe
         disk_extents=disk_extents,
         host_pool_bytes=total_model_bytes,
     )
+    compute_stream.wait_stream(torch.cuda.current_stream())
     worker.start()
     try:
         with torch.cuda.stream(compute_stream):
@@ -4634,6 +4641,7 @@ def test_tiered_moe_cuda_trellis_resident_first_tiled_waves(kernel_mod, atoms_pe
             )
         compute_stream.synchronize()
         assert status_out.item() == 0
+        assert int(state[2][6].item()) == bypass_slots
 
         # Route 4 tokens across both resident (0, 4) and 5 cold experts (1, 2, 5, 6, 7) -> 3 waves of wave_cap=2 + 1 empty wave!
         r_ids = torch.tensor([[0, 1, 2], [4, 5, 6], [0, 7, 1], [4, 2, 7]], dtype=torch.int32, device=device)
@@ -4646,6 +4654,7 @@ def test_tiered_moe_cuda_trellis_resident_first_tiled_waves(kernel_mod, atoms_pe
         pass0_wts = torch.zeros_like(r_wts)
         wave_ids = torch.full_like(r_ids, -1)
         wave_wts = torch.zeros_like(r_wts)
+        compute_stream.wait_stream(torch.cuda.current_stream())
 
         with torch.cuda.stream(compute_stream):
             mod.tiered_moe_trellis_tiled_plan(

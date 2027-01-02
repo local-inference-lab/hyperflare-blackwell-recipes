@@ -298,6 +298,7 @@ class Glm54Parameters(RecipeParameters):
     draft_quantization: DraftQuantizationParameters = _Glm54DraftQuantizationParameters()
     tiered_moe_offload: TieredMoeOffloadParameters = TieredMoeOffloadParameters(
         offloaded_expert_bytes=_OFFLOADED_EXPERT_BYTES,
+        min_staging_limit=8,
     )
     stream_overlap: StreamOverlapParameters = StreamOverlapParameters()
     compress_expert_scales: bool = param(

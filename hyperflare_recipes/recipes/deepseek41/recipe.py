@@ -175,6 +175,7 @@ class DeepSeek41Parameters(RecipeParameters):
     )
     tiered_moe_offload: TieredMoeOffloadParameters = _DeepSeek41OffloadParameters(
         offloaded_expert_bytes=288_777_830_400,
+        min_staging_limit=6,
         default_predictor_model="deepseek41",
     )
     draft_quantization: DraftQuantizationParameters = DraftQuantizationParameters(

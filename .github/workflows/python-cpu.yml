@@ -249,6 +249,7 @@ jobs:
             tests/components/test_image_sliding_attention.py \
             tests/components/test_tether.py \
             tests/components/test_tether_weights.py \
+            tests/components/test_offload_staging.py \
             tests/components/test_wrap_triton_optional_aliasing.py \
             tests/components/test_wide_paged_decode.py \
             tests/recipes/test_deepseek41_mxfp4_indexer_wiring.py \

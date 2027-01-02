@@ -202,6 +202,29 @@ alongside universal `ignition` flags (`--max-concurrency`,
   with shared per-rank expansion scratch (`deepseek41`, `kimi3`, `kimi31`
   default to `csf`; `qwen38`, `qwen4_35b`, `step5`, `minimax_m3`, `inkling2`,
   `inkling2_mini`, `mistral5` opt in).
+- **`--offload-staging-limit N`** caps decode and prefill staging separately
+  on each rank of the `--enable-offload` deployment. Use an integer from
+  `max(2, top_k)` through 256, where `top_k` is the number of routed experts
+  per token. Each capacity is the smaller of the limit and the recipe
+  default. Omitting the flag keeps both defaults.
+
+  The temporary slots hold one decode pass or two consecutive prefill
+  waves. A smaller limit can leave more of the device pool for persistent
+  experts. It can also add passes and change floating-point reduction order.
+  With 128 slots and six routes per token on a TrellisMX P8 checkpoint
+  (where demand-only decode widens `max_decode_tokens` up to
+  `s_active_decode // top_k`), `--offload-staging-limit 96` still fits
+  16 rows in one demand-only decode pass; standard MXFP4 checkpoints keep
+  `max_decode_tokens = 8` and tile at 9+ rows. A limit of 16 sends that batch
+  through tiled execution. Other constraints such as predictor width can
+  select tiled execution even when all routes fit. The limit preserves
+  checkpoint precision and request concurrency.
+
+  Keep the limit at 64 or higher when a predictor is active. Tiled passes
+  skip the lookahead predictor, and a batch is tiled when its row count times
+  `top_k` exceeds the limit. Fewer than 64 temporary slots also turn off
+  lookahead copies into those slots, which offload can use when host memory
+  does not hold every expert.
 - **`--online-mxfp8` / `--online-mxfp8-scope`:** Converts eligible BF16
   projections to MXFP8 at load time (scope choices are recipe-specific).
 - **`--draft-head-quantization` / `--draft-body-quantization` /

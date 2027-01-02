@@ -454,7 +454,7 @@ class TieredMoeRuntime:
             + config.ring_capacity * async_transfer.COMMAND_BYTES
             + config.completion_slots * 8
         )
-        self.prefill_wave_cap = max(1, min(E, config.s_active_max) // 2)
+        self.prefill_wave_cap = config.prefill_wave_cap
 
         # 1. Runtime-sized DEVICE_POOL (back only prep capacity during capture so oversized models export on 1 GPU).
         # Cap the virtual reservation to at most 192 GiB (and 1/4 of the rank's core VMM window)
@@ -1084,7 +1084,7 @@ class TieredMoeRuntime:
     ) -> tuple[dict[str, TuningGraph], dict[str, tuple[TunedBinding, ...]]]:
         """Capture tiered_moe_init into a startup TuningGraph executed after Helios maps pools."""
         L, E = self.config.num_layers, self.config.num_experts
-        min_bypass = max(self.config.s_active_max, self.config.top_k * 8)
+        min_bypass = self.config.min_bypass
         atoms_per_expert = self.atoms_per_expert
         atom_bytes = self.atom_bytes
         sfb_bytes = self.sfb_bytes
@@ -1733,6 +1733,13 @@ class TieredMoeAttachment:
         )
         if not needs_extents:
             return cls(params)
+        if params.enabled and params.staging_limit is not None:
+            minimum_staging = max(2, top_k)
+            if type(params.staging_limit) is not int or not minimum_staging <= params.staging_limit <= 256:
+                from ignition.errors import UsageError
+                raise UsageError(
+                    f"--offload-staging-limit must be an integer from {minimum_staging} to 256"
+                )
         if not external_experts and cls._manifest_has_preencoded_mxfp4_csf(manifest):
             if params.enabled:
                 raise ValueError("tiered MoE offload does not support pre-encoded MXFP4 CSF checkpoints")
@@ -1819,6 +1826,7 @@ class TieredMoeAttachment:
             predictor_weights_path=weights_path,
             s_active_decode=s_active_decode,
             s_active_prefill=s_active_prefill,
+            staging_limit=getattr(params, "staging_limit", None),
             max_decode_tokens=max_decode_tokens,
             is_sigmoid_router=is_sigmoid_router,
             router_score_mode=router_score_mode,
@@ -1868,6 +1876,8 @@ class TieredMoeAttachment:
         }
         if lcm_shards is not None and lcm_shards > 1:
             fields["tiered_moe_lcm_shards"] = str(int(lcm_shards))
+        if getattr(params, "staging_limit", None) is not None:
+            fields["tiered_moe_staging_limit"] = str(params.staging_limit)
         return fields
 
     def identity_fields(self) -> dict[str, str]:

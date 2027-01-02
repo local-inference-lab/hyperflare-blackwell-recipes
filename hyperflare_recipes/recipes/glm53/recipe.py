@@ -114,6 +114,7 @@ class Glm53Parameters(RecipeParameters):
     )
     tiered_moe_offload: TieredMoeOffloadParameters = TieredMoeOffloadParameters(
         offloaded_expert_bytes=171_231_969_280,
+        min_staging_limit=8,
         default_predictor_model="glm53",
     )
     online_mxfp8: OnlineMXFP8Parameters = OnlineMXFP8Parameters()

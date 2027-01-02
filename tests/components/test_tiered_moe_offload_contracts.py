@@ -2855,11 +2855,11 @@ def test_trellismx_rate_grouped_resident_strided_init_zero_duplication_roundtrip
     packer_empty_sha.close()
 
 
+@pytest.mark.parametrize("limit,slots,wave", [(None, 128, 64), (96, 96, 48), (17, 17, 8), (16, 16, 8)])
 def test_prepared_tiered_routed_experts_trellis_prefill_uses_prefill_wave_cap_for_double_buffering(
-    tmp_path, monkeypatch
+    tmp_path, monkeypatch, limit, slots, wave,
 ):
-    """TrellisMX P8 prefill must size waves from rt.prefill_wave_cap (64) rather than s_active (128)
-    so min_bypass (128) >= 2 * wave_cap enables Cold Wave w / w+1 double-buffering."""
+    """Two consecutive cold waves must fit in disjoint bypass slots."""
     import hyperflare_recipes.components.tiered_moe.experts as experts_mod
     from hyperflare_recipes.components.tiered_moe.packer import OffloadedTrellisLayer
 
@@ -2876,11 +2876,12 @@ def test_prepared_tiered_routed_experts_trellis_prefill_uses_prefill_wave_cap_fo
         predictor_mode="none",
         s_active_decode=96,
         s_active_prefill=128,
+        staging_limit=limit,
     )
-    expected_wave_cap = max(1, min(E, cfg.s_active_max) // 2)
-    assert expected_wave_cap == 64
-    min_bypass = max(cfg.s_active_max, cfg.top_k * 8)
-    assert min_bypass >= 2 * expected_wave_cap
+    expected_wave_cap = cfg.prefill_wave_cap
+    assert expected_wave_cap == wave
+    assert cfg.min_bypass == slots
+    assert cfg.min_bypass >= 2 * expected_wave_cap
 
     p8_rt = SimpleNamespace(
         w13_expert_base_upload=torch.zeros((2 * E,), dtype=torch.int64),
@@ -2972,7 +2973,7 @@ def test_prepared_tiered_routed_experts_trellis_prefill_uses_prefill_wave_cap_fo
     out = torch.zeros((tokens, 64), dtype=torch.bfloat16)
     prepared = PreparedTieredRoutedExperts(src, rt, 0, ids, wts, out, session=None, name="l0.experts")
     assert prepared.is_tiled_prefill is True
-    assert prepared.s_active == 128
+    assert prepared.s_active == slots
 
     prepared(src, ids, wts)
 
@@ -4166,7 +4167,7 @@ def test_trellis_p8_demand_only_single_pass_decode_tokens_and_capped_unpack_scra
     )
     lay.bind_p8_runtime(p8_rt, {})
 
-    def _build(predictor_mode: str, tokens: int) -> PreparedTieredRoutedExperts:
+    def _build(predictor_mode: str, tokens: int, limit: int | None = None) -> PreparedTieredRoutedExperts:
         cfg = TieredMoeConfig(
             num_layers=1,
             num_experts=E,
@@ -4178,6 +4179,7 @@ def test_trellis_p8_demand_only_single_pass_decode_tokens_and_capped_unpack_scra
             predictor_weights_path=tmp_path / "pred.safetensors" if predictor_mode == "learned" else None,
             s_active_decode=128,
             s_active_prefill=128,
+            staging_limit=limit,
             max_decode_tokens=8,
         )
         rt = SimpleNamespace(
@@ -4209,6 +4211,14 @@ def test_trellis_p8_demand_only_single_pass_decode_tokens_and_capped_unpack_scra
     # Learned predictor preserves max_decode_tokens=8 bound because predictor scratch is MAX_T=8.
     assert _build("learned", 8).is_tiled_prefill is False
     assert _build("learned", 9).is_tiled_prefill is True
+
+    # A staging limit moves the single-pass bound to limit // top_k. From 48 slots up, the
+    # predictor's eight-row batches stay single-pass.
+    for limit, rows in ((16, 2), (48, 8), (64, 10), (72, 12), (96, 16), (128, 21), (256, 21)):
+        assert _build("none", rows, limit).is_tiled_prefill is False
+        assert _build("none", rows + 1, limit).is_tiled_prefill is True
+        assert _build("learned", min(rows, 8), limit).is_tiled_prefill is False
+        assert _build("learned", min(rows, 8) + 1, limit).is_tiled_prefill is True
 
 
 def test_qwen38_identity_handles_devices_none_with_offload_enabled(tmp_path):
