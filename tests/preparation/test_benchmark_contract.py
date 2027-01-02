@@ -114,6 +114,66 @@ def test_glm54_fixed_plans_have_only_one_candidate():
         assert [candidate.backend for _, candidate in plan.contract.iterate(space)] == ["triton"]
 
 
+def test_mistral5_fixed_plans_have_only_one_candidate():
+    """Verify Mistral 5 fixed allowlisted plans expose a single backend candidate."""
+    from b12x.comm.pcie import _owner_preparation
+
+    from hyperflare_recipes.recipes.mistral5.persistent_finish import (
+        M5_FINISH_TUNING,
+        Mistral5FinishQuery,
+    )
+    from hyperflare_recipes.recipes.mistral5.persistent_gdp import (
+        M5_GDP_WO_AR_TUNING,
+        Mistral5GdpWoArQuery,
+    )
+    from hyperflare_recipes.recipes.mistral5.persistent_routed import (
+        M5_COMPACT_PREFILL_TUNING,
+        M5_ROUTED_LOCAL_TUNING,
+        Mistral5CompactPrefillQuery,
+        Mistral5RoutedLocalQuery,
+    )
+
+    for contract, query in (
+        (
+            M5_FINISH_TUNING,
+            Mistral5FinishQuery(
+                hidden_size=4096, latent_dim=1024, shared_inter=4096, world_size=1,
+                compile_max_tokens=1, latent_transport="bypass", mlp_transport="bypass",
+                fuse_shared=False, absorb_mwr=False, epilogue_mode=0, store_streams=False,
+                has_read2=False, emit_next_mxfp8=False, active_mode=0, num_banks=1,
+            ),
+        ),
+        (
+            M5_GDP_WO_AR_TUNING,
+            Mistral5GdpWoArQuery(
+                hidden_size=4096, output_dim=4096, world_size=1, compile_max_tokens=1,
+                transport="bypass", input_is_mxfp8=False, epilogue_mode=0,
+                store_streams=False, has_read2=False, emit_next_mxfp8=False, num_banks=1,
+            ),
+        ),
+        (
+            M5_ROUTED_LOCAL_TUNING,
+            Mistral5RoutedLocalQuery(
+                hidden_size=4096, latent_dim=1024, inter_local=1024, experts=128, top_k=4,
+                compile_max_tokens=1, weight_pack="mxfp4", csf_inline=False, has_bias=False,
+                bias_is_bf16=False, bias_in_logit_space=False, ascending_tie_break=False,
+                active_mode=0,
+            ),
+        ),
+        (
+            M5_COMPACT_PREFILL_TUNING,
+            Mistral5CompactPrefillQuery(
+                latent_dim=1024, inter_local=1024, experts=128, top_k=4, max_tokens=16,
+                w2_format="e4m1", weight_pack="mxfp4",
+            ),
+        ),
+    ):
+        space = contract.configure(query, device=None)
+        assert len(tuple(contract.iterate(space))) == 1
+
+    assert [knob.values for knob in _owner_preparation.TUNING.knobs] == [("native",)]
+
+
 # Fixed or pinned declarations and collectives with plan-owned benchmarks.
 # Scope entries to exact per-owner/plan counts, not a file: adding a
 # benchmark to one declaration makes its allowlist entry stale and fails the
@@ -226,8 +286,14 @@ _REVIEWED: dict[str, dict[str, int]] = {
     },
     "recipes.kimi31.local_slots": {"PreparedLocalSlots:plan": 1},
     "recipes.mistral5.attention": {"PreparedSparseMQA:fp8_kv_plan": 1},  # Fixed Triton FP8 block-128 KV writer.
+    "recipes.mistral5.dcp": {"PreparedMistral5DCPRecon": 1},  # Fixed pcie.owner_plan collective verified above.
+    "recipes.mistral5.persistent_finish": {"PreparedMistral5Finish": 1},  # Fixed single-candidate plan verified above.
+    "recipes.mistral5.persistent_gdp": {"PreparedMistral5GdpWoAr": 1},  # Fixed single-candidate plan verified above.
+    "recipes.mistral5.persistent_routed": {
+        "PreparedMistral5RoutedLocal": 1,  # Fixed single-candidate plan verified above.
+        "PreparedMistral5CompactPrefillExperts": 1,  # Fixed single-candidate plan verified above.
+    },
     "recipes.qwen38.attention": {"PreparedAttention:self.writer": 1},
-    "recipes.qwen38.ple": {"PreparedPLE:plan": 1},
     "recipes.qwen38.qsa_sharded": {"PreparedShardedQSA:self.select_plan": 1},
     "recipes.qwen38.tether": {"PreparedTetherPLELookup": 1},  # Fixed Triton lookup verified above.
 }

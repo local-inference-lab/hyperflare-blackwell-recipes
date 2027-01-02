@@ -44,8 +44,9 @@ selects MXFP8 and validates its buffers without importing vLLM.
 DeepGEMM (optional SM103 MegaMoE preparation dependency)
 --------------------------------------------------------
 The SM103 MegaMoE preparation components in
-hyperflare_recipes/components/megamoe*.py and
-hyperflare_recipes/components/delivered_fp8_projection.py invoke an externally
+hyperflare_recipes/components/megamoe*.py,
+hyperflare_recipes/components/delivered_fp8_projection.py, and
+hyperflare_recipes/components/sm103_mhc_overlap.py invoke an externally
 installed DeepGEMM fork (https://github.com/local-inference-lab/DeepGEMM, MIT
 license with tiered MegaMoE extensions) during preparation. Exported CUDA graphs
 retain the compiled kernels; the native serving runtime has no Python or

@@ -21,7 +21,11 @@ import itertools
 
 import torch
 
-from hyperflare_recipes.components._cuda_device import cuda_device_context
+from hyperflare_recipes.components._cuda_device import (
+    cuda_device_context,
+    is_fake_or_meta_tensor,
+    unwrap_functional_tensor,
+)
 
 _STREAMS = {}  # (device index, purpose, low_priority, high_priority) -> torch.cuda.ExternalStream
 _TASKS = {}    # handle -> Task
@@ -171,15 +175,15 @@ def register(run, purpose, device, *, low_priority: bool = False, high_priority:
 
 
 def _tensor_byte_span(tensor: torch.Tensor) -> tuple[object, object, object] | None:
-    """Return ``(space_key, byte_lo, byte_hi)`` for a non-empty tensor, safe under FakeTensorMode."""
-    from torch._subclasses.fake_tensor import FakeTensor
+    """Return ``(space_key, byte_lo, byte_hi)`` for a non-empty tensor, safe under FakeTensor/FunctionalTensor."""
     from torch.fx.experimental.symbolic_shapes import statically_known_true
 
     shape = tensor.shape
     if any(statically_known_true(dim == 0) for dim in shape):
         return None
-    storage = tensor.untyped_storage()
-    is_symbolic_storage = isinstance(tensor, FakeTensor) or tensor.is_meta
+    inner = unwrap_functional_tensor(tensor)
+    storage = inner.untyped_storage()
+    is_symbolic_storage = is_fake_or_meta_tensor(inner)
     base_ptr = 0 if is_symbolic_storage else int(storage.data_ptr())
     if base_ptr != 0:
         space_key: object = ("addr", tensor.device)

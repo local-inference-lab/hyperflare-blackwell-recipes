@@ -349,7 +349,8 @@ def test_packed_attention_rejects_incompatible_index_page_table(invalid):
 def test_msa_indexer_attention_compiled_graph(mode, width, cache_dtype, private_fixtures):
     device = torch.device("cuda", 0)
     torch.manual_seed(412)
-    batch, heads, pages = (1 if width == 4096 else 2), 16, max(20, (width + 255) // 128)
+    max_length = max(2305, width + 129)
+    batch, heads, pages = (1 if width == 4096 else 2), 16, max(20, (max_length + 127) // 128)
     padding = 3 if width > 1 else 0
     rows = batch * width + padding
     query = (torch.randn(rows, heads, 128, device=device) * 0.2).bfloat16()
@@ -367,8 +368,9 @@ def test_msa_indexer_attention_compiled_graph(mode, width, cache_dtype, private_
         batch, pages
     )
     lengths = torch.tensor(
-        [max(2305, width + 129), 2049][:batch], device=device, dtype=torch.int32
+        [max_length, 2049][:batch], device=device, dtype=torch.int32
     )
+    assert pages * 128 >= int(lengths.max())
     cu = torch.arange(batch + 1, device=device, dtype=torch.int32) * width
     positions = torch.cat(
         tuple(

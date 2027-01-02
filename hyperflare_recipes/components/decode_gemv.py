@@ -27,11 +27,16 @@ The route is bounded to single-row (``rows == 1``), short-inner
 (``256 <= K <= 512``, multiple of 128), wide-output (``16384 <= N <= 1048576``),
 contiguous 16-byte-aligned BF16 projections with a contiguous 16-byte-aligned
 BF16 bias on compute capabilities ``(12, 0)`` (SM120) and ``(12, 1)`` (SM121).
-When autotuning is disabled (``--autotune-effort off``), SM120 keeps the fixed
-``(BN=64, BK=128, num_warps=4, num_stages=3)`` ``_decode_gemv`` configuration
-and SM121 stays on ``b12x.gemm.bf16_gemv``. Every unbiased projection,
-multi-row projection, large-K head, and SM103 or other architecture keeps
-``b12x``'s plan unchanged.
+``DecodeGemvQuery.autotune_effort`` governs candidate enumeration: under
+``effort="default"`` on SM121 for measured geometries (``K in {256, 512}``,
+``N <= 201024``), the contract prunes to a four-tactic Pareto frontier (three
+Triton kernels plus ``"torch"``), while ``effort="audit"``, explicit overrides,
+SM120, SM103, ``device=None``, ``K=384``, and ``N > 201024`` retain the full
+legal tactic set. When autotuning is disabled (``--autotune-effort off``),
+SM120 keeps the fixed ``(BN=64, BK=128, num_warps=4, num_stages=3)``
+``_decode_gemv`` configuration and SM121 stays on ``b12x.gemm.bf16_gemv``.
+Every unbiased projection, multi-row projection, large-K head, and SM103 or
+other architecture keeps ``b12x``'s plan unchanged.
 
 All backends accumulate in FP32 and add the bias in FP32 before BF16 output
 rounding, matching ``b12x``'s order. Because the reduction order differs from
@@ -42,17 +47,19 @@ difference against both a float64 reference and ``b12x.gemm.bf16_gemv.mm``.
 
 from __future__ import annotations
 
-from dataclasses import dataclass, fields
+from dataclasses import dataclass, field, fields
 
 import torch
 import triton
 import triton.language as tl
 
 from b12x.preparation import (
+    AutotuneEffort,
     CompileJob,
     FrozenMapping,
     Knob,
     MemoryRequirements,
+    ParameterSpace,
     Plan,
     TuningContract,
     attach_programs,
@@ -64,7 +71,7 @@ from b12x.preparation import (
 )
 from b12x.preparation.types import DeviceIdentity
 
-from .native_operator import NativeConfig, _tactic
+from .native_operator import NativeConfig, _tactic, load_b12x_symbol
 
 # Bounded to the single-row, short-inner, biased proposal vocabulary correction
 # geometry on SM120 and SM121.
@@ -102,6 +109,31 @@ DECODE_GEMV_TACTICS = (
     ("triton_vec", 8, 128, 8),
     TORCH_TACTIC,
 )
+_VALID_AUTOTUNE_EFFORTS = frozenset(effort.value for effort in AutotuneEffort)
+_SM121_DEFAULT_MAX_OUT_FEATURES = 201024
+# GB10 (SM121) effort="default" Pareto frontier for measured shapes
+# K in {256, 512}, N in [16384, 201024]: 3 Triton compiles + zero-compile
+# torch fallback (0.00% Cold delta vs full 11-13 tactic audit space across
+# K in {256, 512}, N in {16384, 131072, 201024}). Unmeasured K=384 and
+# N > 201024 retain the full legal space at effort="default".
+_SM121_DEFAULT_TACTICS_BY_K = {
+    256: frozenset(
+        {
+            DEFAULT_TRITON_TACTIC,
+            ("triton_vec", 8, 128, 8),
+            ("triton_vec", 8, 256, 8),
+            TORCH_TACTIC,
+        }
+    ),
+    512: frozenset(
+        {
+            DEFAULT_TRITON_TACTIC,
+            ("triton_vec", 4, 512, 8),
+            ("triton_vec", 1, 256, 2),
+            TORCH_TACTIC,
+        }
+    ),
+}
 
 
 def _wide_inner_supported(inner: int, columns: int) -> bool:
@@ -351,12 +383,33 @@ def decode_gemv_kernel_and_schedule(query: DecodeGemvQuery, tactic: tuple):
     raise ValueError(f"unsupported flare.decode_gemv backend {backend!r}")
 
 
+def _default_autotune_effort() -> str:
+    capture = load_b12x_symbol("b12x.preparation", "capture_autotune_effort")
+    if capture is None:
+        capture = load_b12x_symbol("b12x.preparation._efficiency", "capture_autotune_effort")
+    if capture is None:
+        return AutotuneEffort.DEFAULT.value
+    effort = capture()
+    return getattr(effort, "value", str(effort))
+
+
+def _device_identity(device) -> DeviceIdentity | None:
+    if device is None:
+        return None
+    return getattr(device, "identity", device)
+
+
 @dataclass(frozen=True)
 class DecodeGemvQuery:
     rows: int
     in_features: int
     out_features: int
     has_bias: bool
+    autotune_effort: str = field(default_factory=_default_autotune_effort)
+
+    def __post_init__(self) -> None:
+        if isinstance(self.autotune_effort, AutotuneEffort):
+            object.__setattr__(self, "autotune_effort", self.autotune_effort.value)
 
 
 def _legal_tactics(query: DecodeGemvQuery, device: DeviceIdentity | None = None) -> tuple:
@@ -385,6 +438,11 @@ def _validate_decode_gemv_query(query, device) -> None:
             f"flare.decode_gemv geometry ({query.in_features}, {query.out_features}) "
             f"outside supported bounds"
         )
+    if type(query.autotune_effort) is not str or query.autotune_effort not in _VALID_AUTOTUNE_EFFORTS:
+        raise ValueError(
+            f"flare.decode_gemv autotune_effort must be one of "
+            f"{tuple(sorted(_VALID_AUTOTUNE_EFFORTS))}, got {query.autotune_effort!r}"
+        )
 
 
 def _validate_decode_gemv_tactic(query: DecodeGemvQuery, tactic) -> None:
@@ -399,12 +457,53 @@ def _validate_decode_gemv_config(query, config, device) -> None:
     _validate_decode_gemv_tactic(query, config.tactic)
 
 
+_DECODE_GEMV_KNOBS = (Knob(name="tactic", values=None),)
+
+
+def _decode_gemv_parameter_space(
+    query: DecodeGemvQuery,
+    device: DeviceIdentity | None = None,
+) -> ParameterSpace:
+    legal = _legal_tactics(query, device)
+    identity = _device_identity(device)
+    is_sm121 = identity is not None and identity.compute_capability == (12, 1)
+    sm121_default = (
+        _SM121_DEFAULT_TACTICS_BY_K.get(query.in_features)
+        if is_sm121 and query.out_features <= _SM121_DEFAULT_MAX_OUT_FEATURES
+        else None
+    )
+
+    def _is_default_efficient(assignment) -> bool:
+        if sm121_default is None:
+            return True
+        return assignment["tactic"] in sm121_default
+
+    return ParameterSpace.create(
+        _DECODE_GEMV_KNOBS,
+        values={"tactic": legal},
+        efficiency_predicates=(_is_default_efficient,),
+        autotune_effort=query.autotune_effort,
+    )
+
+
+def _compile_query_payload(query: DecodeGemvQuery) -> FrozenMapping:
+    return FrozenMapping(
+        {
+            "rows": query.rows,
+            "in_features": query.in_features,
+            "out_features": query.out_features,
+            "has_bias": query.has_bias,
+        }
+    )
+
+
 _DECODE_GEMV_QUERY_FIELDS = frozenset(field.name for field in fields(DecodeGemvQuery))
 
 DECODE_GEMV_CONTRACT = TuningContract(
     component_id="flare.decode_gemv",
-    query_schema_version=1,
+    query_schema_version=2,
     config_schema_version=1,
+    candidate_contract_version=2,
     query_fields=_DECODE_GEMV_QUERY_FIELDS,
     config_fields=frozenset({"tactic"}),
     encode_query=lambda query: {name: getattr(query, name) for name in _DECODE_GEMV_QUERY_FIELDS},
@@ -413,15 +512,17 @@ DECODE_GEMV_CONTRACT = TuningContract(
     validate_query=_validate_decode_gemv_query,
     validate_config=_validate_decode_gemv_config,
     default_config=lambda query, device: NativeConfig(DEFAULT_TRITON_TACTIC),
-    knobs=(Knob(name="tactic", values=None),),
-    parameters=lambda query, device: {"tactic": _legal_tactics(query, device)},
+    knobs=_DECODE_GEMV_KNOBS,
+    parameters=_decode_gemv_parameter_space,
     semantic_version=1,
 )
 
 
 @program_cache(scope="preparation")
 def compile_decode_gemv(payload, tactic, ordinal):
-    query = DecodeGemvQuery(**dict(payload))
+    raw = dict(payload)
+    raw["autotune_effort"] = AutotuneEffort.DEFAULT.value
+    query = DecodeGemvQuery(**raw)
     resolved = _tactic(tactic)
     _validate_decode_gemv_query(query, None)
     _validate_decode_gemv_tactic(query, resolved)
@@ -478,7 +579,7 @@ def decode_gemv_plan(query: DecodeGemvQuery, device) -> Plan:
     """Declare a preparation-managed decode GEMV plan for ``query`` on ``device``."""
     _validate_decode_gemv_query(query, None)
     device = torch.device(device)
-    payload = FrozenMapping(DECODE_GEMV_CONTRACT.encode_query(query))
+    payload = _compile_query_payload(query)
 
     def compile_jobs(tactic, detected):
         resolved = _tactic(tactic)
@@ -489,7 +590,7 @@ def decode_gemv_plan(query: DecodeGemvQuery, device) -> Plan:
                 "hyperflare_recipes.components.decode_gemv:compile_decode_gemv",
                 payload,
                 resolved,
-                detected.ordinal,
+                CompileJob.DEVICE_ORDINAL,
             ),
         )
 

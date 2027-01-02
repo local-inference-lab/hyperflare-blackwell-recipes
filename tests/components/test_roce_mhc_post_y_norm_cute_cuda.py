@@ -14,7 +14,9 @@ from types import SimpleNamespace
 import pytest
 import torch
 
-from b12x.comm.roce.roce_oneshot import DEFAULT_BLOCKS, RoceOneshotAllReduce
+from b12x.comm.roce._cute_intrinsics import CTRL16_ACTIVE_RAILS, ROCE_MAX_RAILS
+from b12x.comm.roce.roce_oneshot import DEFAULT_BLOCKS
+from ignition.components import roce
 from ignition.components.roce._proxy import Layout
 
 from hyperflare_recipes.components._roce_mhc_post_y_norm_cute import (
@@ -47,7 +49,7 @@ def _host_to_device_ptr(host_ptr: int) -> int:
 
 
 class _SimulatedRoceRegion:
-    """Pinned host ABI-15 RoCE region + device counters for single-GPU kernel tests."""
+    """Pinned host ABI-16 RoCE region + device counters for single-GPU kernel tests."""
 
     def __init__(
         self,
@@ -88,6 +90,7 @@ class _SimulatedRoceRegion:
         ctrl_off = self.layout.ctrl_off
         self.ctrl_u64 = self.region[ctrl_off : ctrl_off + 16].view(torch.uint64).numpy()
         self.ctrl_u32 = self.region[ctrl_off : ctrl_off + 64].view(torch.uint32).numpy()
+        self.ctrl_u32[CTRL16_ACTIVE_RAILS // 4] = self.hca_count
 
     def counter_addresses(self, grid_blocks: int) -> tuple[int, int]:
         cls = int(grid_blocks).bit_length() - 1
@@ -110,7 +113,7 @@ class _SimulatedRoceRegion:
     def write_peer_flag(self, peer: int, slot: int, hca: int, seq: int) -> None:
         off = (
             self.layout.flag_off
-            + ((peer * self.layout.slots + slot) * self.hca_count + hca)
+            + ((peer * self.layout.slots + slot) * ROCE_MAX_RAILS + hca)
             * self.layout.flag_stride
         )
         self.region[off : off + 8].view(torch.uint64).numpy()[0] = seq
@@ -242,8 +245,8 @@ def _build_mock_roce_runtime(
     max_size: int = 256 * 1024,
     pipe_bytes: int = 0,
     pipe_threshold: int = 256 * 1024,
-) -> RoceOneshotAllReduce:
-    rt = object.__new__(RoceOneshotAllReduce)
+) -> roce.AllReduce:
+    rt = object.__new__(roce.AllReduce)
     rt.ring = False
     rt.ring_open = False
     rt.ring_rs_ag = False
@@ -303,7 +306,7 @@ def test_fused_mhc_post_y_norm_parity_against_unfused_b12x(
 
     # Cover single-block (tokens=1), multi-block exact (2, 4, 8), non-power-of-two
     # padded grids (3 -> 4, 5 -> 8, 7 -> 8), and multi-row-per-CTA (16) while
-    # alternating ABI-15 slots 1 and 0.
+    # alternating ABI-16 slots 1 and 0.
     token_seq = (1, 2, 3, 4, 5, 7, 8, 16)
     max_nbytes = max(token_seq) * hidden * 2
     slot_bytes = ((max_nbytes + 4095) // 4096) * 4096
@@ -323,7 +326,6 @@ def test_fused_mhc_post_y_norm_parity_against_unfused_b12x(
         norm_dtype,
         region.layout.slots,
         region.layout.flag_stride,
-        hca_count,
         0,
         has_addend=has_addend,
         emit_mxfp8=emit_mxfp8,
@@ -572,7 +574,6 @@ def test_fused_mhc_unaligned_norm_weight_and_aliasing_safety(norm_dtype: torch.d
         norm_dtype,
         region.layout.slots,
         region.layout.flag_stride,
-        hca_count,
         0,
         has_addend=True,
         emit_mxfp8=True,
@@ -770,7 +771,6 @@ def test_fused_mhc_cross_rank_bit_identical():
             torch.bfloat16,
             region.layout.slots,
             region.layout.flag_stride,
-            hca_count,
             0,
             has_addend=True,
             emit_mxfp8=True,
@@ -865,7 +865,6 @@ def test_fused_mhc_timeout_and_poison_propagation(
         torch.bfloat16,
         region.layout.slots,
         region.layout.flag_stride,
-        hca_count,
         0,
         has_addend=False,
         emit_mxfp8=True,
@@ -1222,7 +1221,6 @@ def test_fused_mhc_partial_pass_tail_and_zero_row_mxfp8():
         torch.bfloat16,
         region.layout.slots,
         region.layout.flag_stride,
-        hca_count,
         0,
         has_addend=False,
         emit_mxfp8=True,
@@ -1374,7 +1372,6 @@ def test_fused_mhc_compile_planning_and_capture_guards():
         torch.bfloat16,
         2,
         128,
-        hca_count,
         0,
         has_addend=False,
         emit_mxfp8=False,
@@ -1391,7 +1388,6 @@ def test_fused_mhc_compile_planning_and_capture_guards():
         "bfloat16",
         2,
         128,
-        hca_count,
         CompileJob.DEVICE_ORDINAL,
         has_addend=False,
         emit_mxfp8=False,
@@ -1410,7 +1406,6 @@ def test_fused_mhc_compile_planning_and_capture_guards():
         torch.bfloat16,
         2,
         128,
-        hca_count,
         0,
         has_addend=False,
         emit_mxfp8=False,
@@ -1443,7 +1438,6 @@ def test_fused_mhc_compile_planning_and_capture_guards():
         torch.bfloat16,
         2,
         128,
-        hca_count,
         0,
         has_addend=False,
         emit_mxfp8=False,
@@ -1502,7 +1496,6 @@ def test_fused_mhc_compile_planning_and_capture_guards():
         torch.bfloat16,
         2,
         128,
-        hca_count,
         0,
         has_addend=False,
         emit_mxfp8=False,
@@ -1523,7 +1516,6 @@ def test_fused_mhc_compile_planning_and_capture_guards():
         torch.bfloat16,
         2,
         128,
-        hca_count,
         0,
         has_addend=False,
         emit_mxfp8=False,
@@ -2314,10 +2306,10 @@ def test_roce_fused_mhc_wait_sinkhorn_flag_launcher_validation_and_sm_guard(monk
     device = torch.device("cuda", 0)
     torch.cuda.set_device(device)
     launcher_wait = get_launcher(
-        4, 0, 5120, 1e-6, torch.bfloat16, 2, 128, 2, 0, wait_sinkhorn_flag=True
+        4, 0, 5120, 1e-6, torch.bfloat16, 2, 128, 0, wait_sinkhorn_flag=True
     )
     launcher_nowait = get_launcher(
-        4, 0, 5120, 1e-6, torch.bfloat16, 2, 128, 2, 0, wait_sinkhorn_flag=False
+        4, 0, 5120, 1e-6, torch.bfloat16, 2, 128, 0, wait_sinkhorn_flag=False
     )
 
     dummy_args = (
@@ -2527,7 +2519,7 @@ def test_roce_fused_mhc_l2_prefetch_timeout_no_deadlock_cuda(tokens: int):
         world_size=4, hca_count=2, slot_bytes=slot_bytes, max_blocks=DEFAULT_BLOCKS, device=device
     )
     launcher = get_launcher(
-        4, 0, hidden, 1e-6, torch.bfloat16, region.layout.slots, region.layout.flag_stride, 2, 0,
+        4, 0, hidden, 1e-6, torch.bfloat16, region.layout.slots, region.layout.flag_stride, 0,
         has_addend=False, emit_mxfp8=False, release_dependents=False, has_l2_prefetch=True,
     )
     x = torch.zeros((tokens, hidden), dtype=torch.bfloat16, device=device)
@@ -2613,3 +2605,136 @@ def test_standalone_l2_prefetch_side_stream_cuda_graph_and_compile():
             assert torch.equal(g_out, anchor + 1.0)
         finally:
             graph.reset()
+
+
+def test_fused_mhc_abi16_single_compiled_kernel_reuses_cubin_across_2_and_1_rails(monkeypatch):
+    """One compiled ABI-16 fused mHC launcher runs bit-identically on 2-rail and 1-rail regions."""
+    if torch.cuda.get_device_capability(0)[0] < 12:
+        pytest.skip("fused mHC all-reduce requires SM120 or newer")
+
+    from b12x._lib import compiler as b12x_compiler
+
+    device = torch.device("cuda", 0)
+    torch.cuda.set_device(device)
+    world_size = 4
+    rank = 1
+    hidden = 5120
+    tokens = 1
+    norm_eps = 1e-6
+    nbytes = tokens * hidden * 2
+    grid_blocks = _mhc_grid_blocks(tokens, DEFAULT_BLOCKS)
+    assert grid_blocks == 1
+
+    region_2rail = _SimulatedRoceRegion(
+        world_size=world_size, hca_count=2, device=device
+    )
+    region_1rail = _SimulatedRoceRegion(
+        world_size=world_size, hca_count=1, device=device
+    )
+
+    launcher = get_launcher(
+        world_size,
+        rank,
+        hidden,
+        norm_eps,
+        torch.bfloat16,
+        region_2rail.layout.slots,
+        region_2rail.layout.flag_stride,
+        0,
+        has_addend=False,
+        emit_mxfp8=False,
+        release_dependents=False,
+        use_pdl=True,
+    )
+
+    gen = torch.Generator(device="cpu").manual_seed(1616)
+    raw_inputs = [
+        torch.randn((tokens, hidden), generator=gen).to(torch.bfloat16)
+        for _ in range(world_size)
+    ]
+    res = torch.randn((tokens, 4, hidden), generator=gen).to(torch.bfloat16).to(device)
+    prev_post = torch.randn((tokens, 4), generator=gen, dtype=torch.float32).to(device)
+    prev_comb = torch.randn((tokens, 4, 4), generator=gen, dtype=torch.float32).to(device)
+    pre_mix = torch.randn((tokens, 4), generator=gen, dtype=torch.float32).to(device)
+    norm_w = (0.75 + 0.25 * torch.randn((hidden,), generator=gen)).to(
+        dtype=torch.bfloat16, device=device
+    )
+    x_gpu = raw_inputs[rank].to(device)
+
+    # 1. Run on 2-rail region (both hca=0 and hca=1 flags set).
+    for peer in range(world_size):
+        if peer == rank:
+            continue
+        region_2rail.write_peer_payload(peer, 1, raw_inputs[peer])
+        region_2rail.write_peer_flag(peer, 1, 0, 1)
+        region_2rail.write_peer_flag(peer, 1, 1, 1)
+    out_2rail = torch.empty_like(res)
+    y_2rail = torch.empty((tokens, hidden), dtype=torch.bfloat16, device=device)
+    s2, t2 = region_2rail.counter_addresses(grid_blocks)
+    launcher(
+        x_gpu.data_ptr(), res.data_ptr(), prev_post.data_ptr(), prev_comb.data_ptr(),
+        pre_mix.data_ptr(), norm_w.data_ptr(), out_2rail.data_ptr(), y_2rail.data_ptr(),
+        tokens, nbytes,
+        region_2rail.recv_base, region_2rail.flag_base, region_2rail.send_base,
+        region_2rail.ctrl_base, region_2rail.slot_bytes,
+        region_2rail.epoch_address, s2, t2, region_2rail.ready_address,
+        region_2rail.poison_address, 100_000, grid_blocks,
+    )
+    torch.cuda.synchronize(device)
+    assert int(region_2rail.ctrl_u64[1]) == 0
+    assert int(region_2rail.counters_u64[0].item()) == 1
+
+    # 2. Forbid compilation and replay the exact same launcher on a 1-rail region
+    #    (CTRL16_ACTIVE_RAILS == 1, writing only hca=0 flags while leaving hca=1 at 0).
+    def _forbid_compile(*args, **kwargs):
+        raise AssertionError("ABI-16 launcher must not recompile when switching 2-rail -> 1-rail")
+
+    monkeypatch.setattr(b12x_compiler, "compile", _forbid_compile)
+    for peer in range(world_size):
+        if peer == rank:
+            continue
+        region_1rail.write_peer_payload(peer, 1, raw_inputs[peer])
+        region_1rail.write_peer_flag(peer, 1, 0, 1)
+    out_1rail = torch.empty_like(res)
+    y_1rail = torch.empty((tokens, hidden), dtype=torch.bfloat16, device=device)
+    s1, t1 = region_1rail.counter_addresses(grid_blocks)
+    launcher(
+        x_gpu.data_ptr(), res.data_ptr(), prev_post.data_ptr(), prev_comb.data_ptr(),
+        pre_mix.data_ptr(), norm_w.data_ptr(), out_1rail.data_ptr(), y_1rail.data_ptr(),
+        tokens, nbytes,
+        region_1rail.recv_base, region_1rail.flag_base, region_1rail.send_base,
+        region_1rail.ctrl_base, region_1rail.slot_bytes,
+        region_1rail.epoch_address, s1, t1, region_1rail.ready_address,
+        region_1rail.poison_address, 100_000, grid_blocks,
+    )
+    torch.cuda.synchronize(device)
+    assert int(region_1rail.ctrl_u64[1]) == 0
+    assert int(region_1rail.counters_u64[0].item()) == 1
+    assert torch.equal(out_1rail.cpu().view(torch.uint8), out_2rail.cpu().view(torch.uint8))
+    assert torch.equal(y_1rail.cpu().view(torch.uint8), y_2rail.cpu().view(torch.uint8))
+
+    # 3. Verify a 2-rail region with only hca=0 flags still times out waiting on rail 1.
+    region_2rail_miss = _SimulatedRoceRegion(
+        world_size=world_size, hca_count=2, device=device
+    )
+    for peer in range(world_size):
+        if peer == rank:
+            continue
+        region_2rail_miss.write_peer_payload(peer, 1, raw_inputs[peer])
+        region_2rail_miss.write_peer_flag(peer, 1, 0, 1)
+    out_miss = torch.full_like(res, 5.0)
+    y_miss = torch.full((tokens, hidden), 5.0, dtype=torch.bfloat16, device=device)
+    sm, tm = region_2rail_miss.counter_addresses(grid_blocks)
+    launcher(
+        x_gpu.data_ptr(), res.data_ptr(), prev_post.data_ptr(), prev_comb.data_ptr(),
+        pre_mix.data_ptr(), norm_w.data_ptr(), out_miss.data_ptr(), y_miss.data_ptr(),
+        tokens, nbytes,
+        region_2rail_miss.recv_base, region_2rail_miss.flag_base, region_2rail_miss.send_base,
+        region_2rail_miss.ctrl_base, region_2rail_miss.slot_bytes,
+        region_2rail_miss.epoch_address, sm, tm, region_2rail_miss.ready_address,
+        region_2rail_miss.poison_address, 64, grid_blocks,
+    )
+    torch.cuda.synchronize(device)
+    assert int(region_2rail_miss.ctrl_u64[1]) == 1
+    assert int(region_2rail_miss.ctrl_u32[13]) == 1
+    assert int(region_2rail_miss.counters_u64[0].item()) == 0

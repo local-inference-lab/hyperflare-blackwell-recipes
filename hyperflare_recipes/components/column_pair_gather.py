@@ -414,7 +414,8 @@ class PreparedColumnPairGather:
     """
 
     def __init__(self, first, second, output_first, output_second, *, runtime,
-                 session, coordinator, name, buffers, allocator=None, concurrent=False):
+                 session, coordinator, name, buffers, allocator=None, concurrent=False,
+                 transport: str | None = None):
         if runtime is None:
             raise ValueError("paired column gathering requires a collective runtime")
         world = getattr(runtime, "world_size", None)
@@ -582,7 +583,7 @@ class PreparedColumnPairGather:
                             world * (end - begin), columns
                         ),
                         runtime=runtime, session=session, coordinator=coordinator, name=f"{name}.{index}",
-                        concurrent=concurrent,
+                        concurrent=concurrent, transport=transport,
                     )
                     for index, (begin, end) in enumerate(self.bounds)
                 )

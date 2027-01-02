@@ -403,13 +403,17 @@ def test_down_dsmem16_pdl_kernel_ast_orders_pdl_wait_before_gmem_and_launch():
 
 def test_decode_pdl_contract_defaults_and_search_space_invariants():
     """Every reachable geometry/device has a valid default_config inside default and audit spaces."""
-    from b12x.preparation import DeviceIdentity, FrozenMapping
+    from b12x.preparation import DetectedDevice, DeviceIdentity, FrozenMapping
 
     contract = pdl.DECODE_COMBINE_MIX_PDL_CONTRACT
+    assert contract.candidate_contract_version == 2
+    sm121_48 = DeviceIdentity("nvidia", (12, 1), 48, "gb10")
     devices = (
         None,
+        DetectedDevice(ordinal=None, identity=None),
+        DetectedDevice(ordinal=0, identity=sm121_48),
         DeviceIdentity("nvidia", (12, 0), 170, "rtx5090"),
-        DeviceIdentity("nvidia", (12, 1), 48, "gb10"),
+        sm121_48,
         DeviceIdentity("nvidia", (12, 1), 44, "rtx_spark"),
         DeviceIdentity("nvidia", (12, 1), 40, "n1x"),
         DeviceIdentity("nvidia", (12, 1), 2, "green_2sm"),
@@ -460,8 +464,9 @@ def test_decode_pdl_contract_defaults_and_search_space_invariants():
             aud_choices = [cfg for _, cfg in contract.choices(q_aud, dev)]
             assert default_cfg in def_choices
             assert set(def_choices) <= set(aud_choices)
-            if dev is not None:
-                assert all(cfg.down_split_k <= dev.sm_count for cfg in aud_choices)
+            ident = dev.identity if isinstance(dev, DetectedDevice) else dev
+            if ident is not None:
+                assert all(cfg.down_split_k <= ident.sm_count for cfg in aud_choices)
 
             # Verify exact origin/main default schedule when sm_count >= 4 (or device=None).
             assert default_cfg.cn_warps == 8
@@ -474,45 +479,85 @@ def test_decode_pdl_contract_defaults_and_search_space_invariants():
                 expected_variant = "dsmem16" if tokens > 32 else "dsmem8"
                 assert default_cfg.down_variant == expected_variant
                 assert default_cfg.down_warps == 8
-                if dev is None or dev.sm_count >= 4:
+                if ident is None or ident.sm_count >= 4:
                     assert default_cfg.down_split_k == 4
-                elif dev.sm_count >= 2:
+                elif ident.sm_count >= 2:
                     assert default_cfg.down_split_k == 2
                 else:
                     assert default_cfg.down_split_k == 1
 
 
 def test_decode_pdl_contract_reachability_and_rejection():
-    """Contract opens dsmem16 at M<=32, M=33..64 on SM120, one-pass cn_warps, and rejects illegal configs."""
-    from b12x.preparation import DeviceIdentity
+    """Contract prunes SM121 measured geometries cleanly while keeping SM120, audit, and overrides intact."""
+    from b12x.preparation import DetectedDevice, DeviceIdentity
 
     contract = pdl.DECODE_COMBINE_MIX_PDL_CONTRACT
     sm120 = DeviceIdentity("nvidia", (12, 0), 170, "rtx5090")
+    sm121_48 = DeviceIdentity("nvidia", (12, 1), 48, "gb10")
     sm121_40 = DeviceIdentity("nvidia", (12, 1), 40, "n1x")
     sm121_2 = DeviceIdentity("nvidia", (12, 1), 2, "green_2sm")
     sm103 = DeviceIdentity("nvidia", (10, 3), 132, "b200")
 
-    # SM120 can plan M=33..64 via the contract; SM103 is rejected.
+    # SM120 can plan M=33..64 via the contract; SM103 (bare or wrapped in DetectedDevice) is rejected.
     q_m40 = pdl.DecodeCombineMixPdlQuery(tokens=40, hidden_size=2560, lowrank=320, autotune_effort="default")
     contract.validate_query(q_m40, sm120)
     with pytest.raises(ValueError, match="SM120\\+"):
         contract.validate_query(q_m40, sm103)
+    with pytest.raises(ValueError, match="SM120\\+"):
+        contract.validate_query(q_m40, DetectedDevice(ordinal=0, identity=sm103))
 
-    # At M=16, default search races dsmem8 baseline and dsmem16 (split_k in {default_sk, 1}) plus cn_warps=10 and gate_warps=8.
+    # At M=16 on SM120 and device=None, default search keeps all 12 candidates unchanged.
     q_m16 = pdl.DecodeCombineMixPdlQuery(tokens=16, hidden_size=2560, lowrank=320, autotune_effort="default")
-    def_choices = [cfg for _, cfg in contract.choices(q_m16, sm121_40)]
-    assert any(c.down_variant == "dsmem8" and c.down_split_k == 4 and c.down_warps == 8 for c in def_choices)
-    assert any(c.down_variant == "dsmem16" and c.down_split_k == 4 and c.down_warps == 8 for c in def_choices)
-    assert any(c.down_variant == "dsmem16" and c.down_split_k == 1 and c.down_warps == 8 for c in def_choices)
-    assert all(c.down_warps == 8 for c in def_choices)
-    assert any(c.cn_warps == 10 for c in def_choices)
-    assert any(c.gate_warps == 8 for c in def_choices)
+    for unpruned_dev in (sm120, None, DetectedDevice(ordinal=None, identity=None)):
+        sm120_choices = [cfg for _, cfg in contract.choices(q_m16, unpruned_dev)]
+        assert len(sm120_choices) == 12
+        assert any(c.down_variant == "dsmem8" and c.down_split_k == 4 and c.down_warps == 8 for c in sm120_choices)
+        assert any(c.down_variant == "dsmem16" and c.down_split_k == 4 and c.down_warps == 8 for c in sm120_choices)
+        assert any(c.down_variant == "dsmem16" and c.down_split_k == 1 and c.down_warps == 8 for c in sm120_choices)
+        assert all(c.down_warps == 8 for c in sm120_choices)
+        assert any(c.cn_warps == 10 for c in sm120_choices)
+        assert any(c.gate_warps == 8 for c in sm120_choices)
 
-    # Audit-only pins (cn_warps=4, gate_warps=2) pass validate_config even on a default-effort query.
-    audit_pin = pdl.DecodeCombineMixPdlConfig(
-        cn_warps=4, down_variant="dsmem16", down_split_k=2, down_warps=4, gate_warps=2
-    )
-    contract.validate_config(q_m16, audit_pin, sm121_40)
+    # On SM121 measured geometries ((2048, 256) and (2560, 320)), default search pins
+    # gate_warps=4 and down_split_k=default_sk while keeping cn_warps>=8 and dsmem8/dsmem16.
+    for sm121_dev in (sm121_40, sm121_48, DetectedDevice(ordinal=0, identity=sm121_48)):
+        def_choices = [cfg for _, cfg in contract.choices(q_m16, sm121_dev)]
+        assert len(def_choices) == 4
+        assert any(c.down_variant == "dsmem8" and c.down_split_k == 4 and c.down_warps == 8 for c in def_choices)
+        assert any(c.down_variant == "dsmem16" and c.down_split_k == 4 and c.down_warps == 8 for c in def_choices)
+        assert any(c.cn_warps == 10 for c in def_choices)
+        assert all(c.down_warps == 8 and c.down_split_k == 4 and c.gate_warps == 4 for c in def_choices)
+
+    # Exact SM121 default candidate counts across measured geometries; audit retains pruned configs.
+    assert len(list(contract.choices(pdl.DecodeCombineMixPdlQuery(tokens=1, hidden_size=2560, lowrank=320), sm121_48))) == 4
+    assert len(list(contract.choices(pdl.DecodeCombineMixPdlQuery(tokens=40, hidden_size=2560, lowrank=320), sm121_48))) == 2
+    assert len(list(contract.choices(pdl.DecodeCombineMixPdlQuery(tokens=1, hidden_size=2048, lowrank=256), sm121_48))) == 2
+    assert len(list(contract.choices(pdl.DecodeCombineMixPdlQuery(tokens=16, hidden_size=2048, lowrank=256), sm121_48))) == 2
+    assert len(list(contract.choices(pdl.DecodeCombineMixPdlQuery(tokens=40, hidden_size=2048, lowrank=256), sm121_48))) == 1
+
+    q_m16_audit = replace(q_m16, autotune_effort="audit")
+    aud_choices = [cfg for _, cfg in contract.choices(q_m16_audit, sm121_48)]
+    assert len(aud_choices) == 108
+    assert any(c.down_variant == "dsmem16" and c.down_split_k == 1 and c.down_warps == 8 for c in aud_choices)
+    assert any(c.gate_warps == 8 for c in aud_choices)
+
+    # Unmeasured SM121 geometries keep the full unpruned default search space unchanged.
+    q_m16_3072 = pdl.DecodeCombineMixPdlQuery(tokens=16, hidden_size=3072, lowrank=384, autotune_effort="default")
+    sm121_3072_choices = [cfg for _, cfg in contract.choices(q_m16_3072, sm121_48)]
+    assert any(c.gate_warps == 8 for c in sm121_3072_choices)
+    assert any(c.down_variant == "dsmem16" and c.down_split_k == 1 for c in sm121_3072_choices)
+
+    # Audit-only pins (cn_warps=4, gate_warps=2, gate_warps=8, dsmem16 sk=1) pass validate_config on default queries.
+    for audit_pin in (
+        pdl.DecodeCombineMixPdlConfig(
+            cn_warps=4, down_variant="dsmem16", down_split_k=2, down_warps=4, gate_warps=2
+        ),
+        pdl.DecodeCombineMixPdlConfig(
+            cn_warps=8, down_variant="dsmem16", down_split_k=1, down_warps=8, gate_warps=8
+        ),
+    ):
+        contract.validate_config(q_m16, audit_pin, sm121_40)
+        contract.validate_config(q_m16, audit_pin, DetectedDevice(ordinal=0, identity=sm121_48))
 
     # Illegal configs fail closed.
     bad_cluster = pdl.DecodeCombineMixPdlConfig(
@@ -592,6 +637,7 @@ def test_decode_pdl_cache_keys_and_compile_job_deduplication():
     assert pdl._gt_cache_key(0, 2560, 320, 16, 4, True) != pdl._gt_cache_key(0, 2560, 320, 16, 8, True)
 
     sm121_48 = DeviceIdentity("nvidia", (12, 1), 48, "gb10")
+    sm120_170 = DeviceIdentity("nvidia", (12, 0), 170, "rtx5090")
     q_m16 = pdl.DecodeCombineMixPdlQuery(tokens=16, hidden_size=2560, lowrank=320, autotune_effort="default")
     plan = pdl.plan_decode_combine_mix_pdl(q_m16, device=torch.device("cuda:0"))
     choices = [cfg for _, cfg in pdl.DECODE_COMBINE_MIX_PDL_CONTRACT.choices(q_m16, sm121_48)]
@@ -604,9 +650,19 @@ def test_decode_pdl_cache_keys_and_compile_job_deduplication():
             assert mod_name == "hyperflare_recipes.components.hyperconnection_decode_pdl"
             assert callable(getattr(pdl, fn_name))
             unique_jobs.add(job)
-    # 12 default candidates share 2 cn + 3 down + 2 gate = 7 unique CompileJobs.
-    assert len(choices) == 12
-    assert len(unique_jobs) == 7
+    # SM121 measured (2560, 320): 4 default candidates share 2 cn + 2 down + 1 gate = 5 unique CompileJobs.
+    assert len(choices) == 4
+    assert len(unique_jobs) == 5
+
+    # SM120 keeps all 12 default candidates sharing 2 cn + 3 down + 2 gate = 7 unique CompileJobs.
+    sm120_choices = [cfg for _, cfg in pdl.DECODE_COMBINE_MIX_PDL_CONTRACT.choices(q_m16, sm120_170)]
+    sm120_jobs = {
+        job
+        for cfg in sm120_choices
+        for job in plan_compile_jobs(plan, cfg, SimpleNamespace(ordinal=0))
+    }
+    assert len(sm120_choices) == 12
+    assert len(sm120_jobs) == 7
 
 
 def test_decode_pdl_active_sm_scaling_and_cpu_guards(monkeypatch):

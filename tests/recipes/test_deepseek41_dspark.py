@@ -1458,3 +1458,59 @@ def test_index_side_chain_skips_gates_task_when_dual_proj_replaces_project_gates
     assert chain.gates_task is None
     assert chain.query_task == "task:_run_query"
     assert registered == [("_run_query", IndexSideChain.PURPOSE)]
+
+
+def test_prepared_table_requests_disables_mid_graph_split_publish(monkeypatch):
+    from types import SimpleNamespace
+
+    from hyperflare_recipes.recipes.deepseek41 import engram as ds_engram
+
+    class DummyPreparedEngramRequests:
+        def __init__(self, *args, **kwargs):
+            pass
+
+        def functional(self):
+            return self
+
+    monkeypatch.setattr(ds_engram, "PreparedEngramRequests", DummyPreparedEngramRequests)
+
+    tokens, rows = 8, 2
+    token_map = torch.arange(32, dtype=torch.int64)
+    geometry = SimpleNamespace(layer_ids=(1, 14))
+    inputs = {
+        layer: SimpleNamespace(hashes=torch.zeros((tokens, 24), dtype=torch.int64))
+        for layer in (1, 14)
+    }
+    mailboxes = {
+        layer: SimpleNamespace(device_view=torch.zeros(tokens * 24 + 1, dtype=torch.int64))
+        for layer in (1, 14)
+    }
+    tables = SimpleNamespace(
+        device_token_map=token_map,
+        token_map=token_map,
+        sequence=torch.zeros(1, dtype=torch.int64),
+        staged_heads=24,
+        inputs=inputs,
+        mailboxes=mailboxes,
+        prefetch_mailboxes={},
+        row_mapping={},
+        geometry=geometry,
+        shard=SimpleNamespace(rank=0),
+    )
+    metadata = SimpleNamespace(
+        token_ids=torch.zeros(tokens, dtype=torch.int64),
+        query_start_loc=torch.tensor([0, 4, 8], dtype=torch.int32),
+        starts=torch.zeros(rows, dtype=torch.int64),
+        live_counts=torch.tensor([tokens, rows], dtype=torch.int32),
+    )
+    pool = SimpleNamespace(region=lambda name: torch.zeros((rows, 3), dtype=torch.int64))
+
+    tr = ds_engram.PreparedTableRequests(
+        tables,
+        metadata,
+        pool,
+        session=SimpleNamespace(),
+        name="test_no_split_publish",
+    )
+    assert len(tr.operations) == 2
+    assert tr.supports_split_publish is False

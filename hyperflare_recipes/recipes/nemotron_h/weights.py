@@ -12,6 +12,8 @@ from pathlib import Path
 from types import MappingProxyType
 
 import torch
+import triton
+import triton.language as tl
 
 from hyperflare_recipes.components.weights import (
     DirectWeightLoader,
@@ -44,6 +46,130 @@ _FP4_E2M1_TABLE = (
     0.0, 0.5, 1.0, 1.5, 2.0, 3.0, 4.0, 6.0,
     -0.0, -0.5, -1.0, -1.5, -2.0, -3.0, -4.0, -6.0,
 )
+_EMBED_DEQUANT_BLOCK_ROWS = 4
+_EMBED_DEQUANT_BLOCK_GROUPS = 32
+
+
+@triton.jit
+def _fp4_nibble_to_f32(q):
+    """Decode 4-bit FP4 E2M1 nibble (including -0.0) into IEEE-754 FP32 bits."""
+    q_u32 = q.to(tl.uint32)
+    mag = q_u32 & 7
+    sign = (q_u32 & 8) << 28
+    normal = ((126 + (mag >> 1)) << 23) | ((mag & 1) << 22)
+    bits = tl.where(mag == 0, 0, tl.where(mag == 1, 0x3F000000, normal)) | sign
+    return bits.to(tl.float32, bitcast=True)
+
+
+@triton.jit(do_not_specialize=["rows", "gain"])
+def _dequant_nvfp4_g16_bf16_kernel(
+    W,
+    S,
+    OutU32,
+    rows,
+    gain,
+    w_stride,
+    s_stride,
+    out_stride,
+    HALF_HIDDEN: tl.constexpr,
+    BLOCK_ROWS: tl.constexpr,
+    BLOCK_GROUPS: tl.constexpr,
+):
+    """Single-pass streaming W4A16_NVFP4 G16 -> BF16 dequantizer (two BF16 outputs per packed byte)."""
+    pid_r = tl.program_id(0)
+    pid_g = tl.program_id(1)
+    r_offs = pid_r * BLOCK_ROWS + tl.arange(0, BLOCK_ROWS)
+    r_mask = r_offs < rows
+    r_i64 = r_offs.to(tl.int64)
+
+    g_offs = pid_g * BLOCK_GROUPS + tl.arange(0, BLOCK_GROUPS)
+    n_groups: tl.constexpr = HALF_HIDDEN // 8
+    g_mask = g_offs < n_groups
+
+    s_ptrs = S + r_i64[:, None] * s_stride + g_offs[None, :].to(tl.int64)
+    s_f32 = tl.load(
+        s_ptrs, mask=r_mask[:, None] & g_mask[None, :], other=0.0, eviction_policy="evict_first"
+    ).to(tl.float32)
+    eff_scale = s_f32 * gain.to(tl.float32)
+
+    BLOCK_BYTES: tl.constexpr = BLOCK_GROUPS * 8
+    c_offs = pid_g * BLOCK_BYTES + tl.arange(0, BLOCK_BYTES)
+    c_mask = c_offs < HALF_HIDDEN
+    full_mask = r_mask[:, None] & c_mask[None, :]
+
+    w_ptrs = W + r_i64[:, None] * w_stride + c_offs[None, :].to(tl.int64)
+    w_u8 = tl.load(w_ptrs, mask=full_mask, other=0, eviction_policy="evict_first")
+
+    scale_bc = tl.broadcast_to(eff_scale[:, :, None], (BLOCK_ROWS, BLOCK_GROUPS, 8)).reshape(
+        BLOCK_ROWS, BLOCK_BYTES
+    )
+    lo_f32 = _fp4_nibble_to_f32(w_u8 & 0x0F) * scale_bc
+    hi_f32 = _fp4_nibble_to_f32((w_u8 >> 4) & 0x0F) * scale_bc
+
+    lo_u16 = lo_f32.to(tl.bfloat16).to(tl.uint16, bitcast=True).to(tl.uint32)
+    hi_u16 = hi_f32.to(tl.bfloat16).to(tl.uint16, bitcast=True).to(tl.uint32)
+    packed_u32 = lo_u16 | (hi_u16 << 16)
+
+    out_ptrs = OutU32 + r_i64[:, None] * out_stride + c_offs[None, :].to(tl.int64)
+    tl.store(out_ptrs, packed_u32, mask=full_mask, eviction_policy="evict_first")
+
+
+def _dequantize_nvfp4_g16_to_bf16(
+    w: torch.Tensor,
+    s: torch.Tensor,
+    gain: float,
+    out: torch.Tensor,
+    *,
+    lut: torch.Tensor | None = None,
+) -> None:
+    """Dequantize contiguous W4A16_NVFP4 G16 rows into contiguous BF16 output storage."""
+    if w.ndim != 2 or s.ndim != 2 or out.ndim != 2:
+        raise ValueError("NVFP4 G16 embedding dequantization requires 2D weight, scale, and output tensors")
+    rows, hidden = out.shape
+    if (
+        hidden <= 0
+        or hidden % 16 != 0
+        or w.dtype != torch.uint8
+        or s.dtype != torch.float8_e4m3fn
+        or out.dtype != torch.bfloat16
+        or w.shape != (rows, hidden // 2)
+        or s.shape != (rows, hidden // 16)
+        or w.device != out.device
+        or s.device != out.device
+        or not w.is_contiguous()
+        or not s.is_contiguous()
+        or not out.is_contiguous()
+    ):
+        raise ValueError("invalid contiguous W4A16_NVFP4 G16 dequantization operands")
+    if rows == 0:
+        return
+    if out.device.type == "cuda" and out.data_ptr() % 4 == 0:
+        out_u32 = out.view(torch.uint32)
+        grid = (
+            triton.cdiv(rows, _EMBED_DEQUANT_BLOCK_ROWS),
+            triton.cdiv(hidden // 16, _EMBED_DEQUANT_BLOCK_GROUPS),
+        )
+        with torch.cuda.device(out.device):
+            _dequant_nvfp4_g16_bf16_kernel[grid](
+                w,
+                s,
+                out_u32,
+                rows,
+                float(gain),
+                w.stride(0),
+                s.stride(0),
+                out_u32.stride(0),
+                HALF_HIDDEN=hidden // 2,
+                BLOCK_ROWS=_EMBED_DEQUANT_BLOCK_ROWS,
+                BLOCK_GROUPS=_EMBED_DEQUANT_BLOCK_GROUPS,
+                num_warps=4,
+            )
+        return
+    table = torch.tensor(_FP4_E2M1_TABLE, dtype=torch.float32, device=out.device) if lut is None else lut
+    lo = table[(w & 0x0F).to(torch.int64)]
+    hi = table[((w >> 4) & 0x0F).to(torch.int64)]
+    deq = torch.stack((lo, hi), dim=-1).view(rows, hidden // 16, 16)
+    out.copy_((deq * (s.float() * gain).unsqueeze(-1)).reshape(rows, hidden).to(torch.bfloat16))
 
 
 def inspect_nemotron_checkpoint(snapshot: str | Path) -> IndexedCheckpoint:
@@ -226,15 +352,17 @@ class NemotronWeightLoader(DirectWeightLoader):
         source = self._sources[f"{prefix}.weight"]
         scale = self._sources[f"{prefix}.weight_scale"]
         scale2 = self._sources[f"{prefix}.weight_scale_2"]
-        if (source.dtype != torch.uint8 or source.shape != (vocab, hidden // 2)
+        if (hidden % 16 != 0 or source.dtype != torch.uint8 or source.shape != (vocab, hidden // 2)
                 or scale.dtype != torch.float8_e4m3fn or scale.shape != (vocab, hidden // 16)
                 or scale2.dtype != torch.float32 or scale2.numel() != 1
                 or not bool((torch.isfinite(scale2) & (scale2 > 0)).all())):
             raise ValueError(f"{prefix}: invalid W4A16_NVFP4 embedding storage")
         gain = float(scale2.item())
         out = persistent_empty((vocab, hidden), dtype=torch.bfloat16, device=self.device)
-        lut = torch.tensor(_FP4_E2M1_TABLE, dtype=torch.float32, device=self.device)
-        chunk_rows = 4096
+        lut = None if self.device.type == "cuda" else torch.tensor(
+            _FP4_E2M1_TABLE, dtype=torch.float32, device=self.device
+        )
+        chunk_rows = max(1, min(4096, vocab))
         w_buf = torch.empty((chunk_rows, hidden // 2), dtype=torch.uint8, device=self.device)
         s_buf = torch.empty((chunk_rows, hidden // 16), dtype=torch.float8_e4m3fn, device=self.device)
         for start in range(0, vocab, chunk_rows):
@@ -244,12 +372,7 @@ class NemotronWeightLoader(DirectWeightLoader):
             self._copy(w, source[start:start + rows], numeric=False)
             self._copy(s, scale[start:start + rows], numeric=False)
             self._session.flush()
-            lo = lut[(w & 0x0F).to(torch.int64)]
-            hi = lut[((w >> 4) & 0x0F).to(torch.int64)]
-            deq = torch.stack((lo, hi), dim=-1).view(rows, hidden // 16, 16)
-            out[start:start + rows].copy_(
-                (deq * (s.float() * gain).unsqueeze(-1)).reshape(rows, hidden).to(torch.bfloat16)
-            )
+            _dequantize_nvfp4_g16_to_bf16(w, s, gain, out[start:start + rows], lut=lut)
         record_numeric_tensor(out)
         return out
 

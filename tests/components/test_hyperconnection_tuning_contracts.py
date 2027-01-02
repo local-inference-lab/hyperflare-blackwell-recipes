@@ -13,7 +13,12 @@ from types import SimpleNamespace
 
 import pytest
 import torch
-from b12x.preparation import CandidateResourceIneligibleError, FrozenMapping
+from b12x.preparation import (
+    AutotuneEffort,
+    CandidateResourceIneligibleError,
+    DetectedDevice,
+    FrozenMapping,
+)
 from b12x.preparation.types import DeviceIdentity
 
 from hyperflare_recipes.components import hyperconnection_combine as hc_comb
@@ -81,24 +86,46 @@ def test_hyperconnection_gate_contract_defaults_choices_and_roundtrip():
         (4096, 320, 2560, None, ("b12x", "default")),
     )
     for rows, rank, hidden, device, expected_default in cases:
-        query = hc_gate.HyperconnectionGateQuery(rows=rows, rank=rank, hidden=hidden, streams=4)
-        default = contract.default_config(query, device)
-        assert default == NativeConfig(expected_default)
-        contract.validate_query(query, device)
-        contract.validate_config(query, default, device)
-        choices = [cfg for _compile_key, cfg in contract.choices(query, device)]
-        assert default in choices
-        assert choices[0] == default
-        # Candidate count stays compact (<= 6) for fast cold preparation.
-        expected_count = 4 if rows < 128 else 6
-        assert len(choices) == expected_count
-        # Both Triton and b12x backends are reachable regardless of rank or SM121 vs SM120.
-        assert any(c.tactic[0] == "triton" for c in choices)
-        assert any(c.tactic[0] == "b12x" for c in choices)
-        # JSON round-trip restores nested tuple tactics cleanly.
-        encoded = contract.encode_config(default)
-        json_like = FrozenMapping({"tactic": list(encoded["tactic"])})
-        assert contract.decode_config(json_like) == default
+        for wrapped in (device, DetectedDevice(0, device) if device is not None else DetectedDevice(None, None)):
+            default_query = hc_gate.HyperconnectionGateQuery(
+                rows=rows, rank=rank, hidden=hidden, streams=4, autotune_effort="default"
+            )
+            off_query = hc_gate.HyperconnectionGateQuery(
+                rows=rows, rank=rank, hidden=hidden, streams=4, autotune_effort="off"
+            )
+            audit_query = hc_gate.HyperconnectionGateQuery(
+                rows=rows, rank=rank, hidden=hidden, streams=4, autotune_effort="audit"
+            )
+            default = contract.default_config(default_query, wrapped)
+            assert default == NativeConfig(expected_default)
+            contract.validate_query(default_query, wrapped)
+            contract.validate_config(default_query, default, wrapped)
+
+            off_choices = [cfg for _k, cfg in contract.choices(off_query, wrapped)]
+            default_choices = [cfg for _k, cfg in contract.choices(default_query, wrapped)]
+            audit_choices = [cfg for _k, cfg in contract.choices(audit_query, wrapped)]
+            assert off_choices == [default]
+            assert default in default_choices
+            assert default_choices[0] == default
+            assert set(off_choices) <= set(default_choices) <= set(audit_choices)
+            # Audit retains the full legal domain (4 for rows < 128, 6 for rows >= 128).
+            assert len(audit_choices) == (4 if rows < 128 else 6)
+            # Default effort prunes dominated tactics on SM121 only; SM120, SM103, and
+            # device=None preserve the full legal candidate set unchanged.
+            cap = None if device is None else device.compute_capability
+            if cap == (12, 1):
+                assert len(default_choices) == (2 if rows < 128 else 3)
+            else:
+                assert default_choices == audit_choices
+            # Both Triton and b12x backends stay reachable at default and audit efforts.
+            assert any(c.tactic[0] == "triton" for c in default_choices)
+            assert any(c.tactic[0] == "b12x" for c in default_choices)
+            # JSON round-trip restores nested tuple tactics cleanly.
+            encoded = contract.encode_config(default)
+            json_like = FrozenMapping({"tactic": list(encoded["tactic"])})
+            assert contract.decode_config(json_like) == default
+            # Explicit overrides of audit-only tactics validate under default effort.
+            contract.validate_config(default_query, NativeConfig(("b12x", "torch")), wrapped)
 
     # Reject invalid queries and tactics.
     with pytest.raises(ValueError, match="rows >= 64"):
@@ -107,12 +134,97 @@ def test_hyperconnection_gate_contract_defaults_choices_and_roundtrip():
         contract.validate_query(hc_gate.HyperconnectionGateQuery(rows=64, rank=240, hidden=2048), sm121_48)
     with pytest.raises(ValueError, match="streams == 4"):
         contract.validate_query(hc_gate.HyperconnectionGateQuery(rows=64, rank=256, hidden=2048, streams=2), sm121_48)
+    for bad_effort in ("fast", "DEFAULT", AutotuneEffort.DEFAULT):
+        with pytest.raises(ValueError, match="autotune_effort"):
+            contract.validate_query(
+                hc_gate.HyperconnectionGateQuery(rows=64, rank=256, hidden=2048, autotune_effort=bad_effort),
+                sm121_48,
+            )
     with pytest.raises(ValueError, match="not a legal"):
         contract.validate_config(
             hc_gate.HyperconnectionGateQuery(rows=64, rank=256, hidden=2048),
             NativeConfig(("triton", 128, False)),
             sm121_48,
         )
+
+
+def test_hyperconnection_gate_compile_job_dedup_and_query_canonicalization(monkeypatch):
+    # Environment variables must never override query defaults (Charter Principle 10).
+    monkeypatch.setenv("B12X_AUTOTUNE_EFFORT", "off")
+    assert hc_gate.HyperconnectionGateQuery(rows=128, rank=256, hidden=2048).autotune_effort == "default"
+
+    detected = DetectedDevice(0, _dev((12, 1), 48))
+    aligned_rows = (128, 256, 512, 1024, 2048, 4096, 8192)
+    triton_64_jobs = set()
+    triton_128_jobs = set()
+    b12x_torch_jobs = set()
+    b12x_default_jobs_by_cfg: dict = {}
+    b12x_default_rows_by_cfg: dict = {}
+    for rows in aligned_rows:
+        per_row_b12x_default_jobs = set()
+        for effort in ("off", "default", "audit"):
+            q = hc_gate.HyperconnectionGateQuery(
+                rows=rows, rank=320, hidden=2560, streams=4, autotune_effort=effort
+            )
+            plan = hc_gate.plan_hyperconnection_gate(q, device=torch.device("cuda:0"))
+            triton_64_jobs.add(plan._compile_jobs(NativeConfig(("triton", 64, True)), detected))
+            triton_128_jobs.add(plan._compile_jobs(NativeConfig(("triton", 128, True)), detected))
+            b12x_default_job = plan._compile_jobs(NativeConfig(("b12x", "default")), detected)
+            per_row_b12x_default_jobs.add(b12x_default_job)
+            b12x_torch_jobs.add(plan._compile_jobs(NativeConfig(("b12x", "torch")), detected))
+            _, _, b12x_cfg = hc_gate._b12x_gate_query_and_config(q, "default", detected.identity)
+            b12x_default_jobs_by_cfg.setdefault(b12x_cfg, set()).add(b12x_default_job)
+            b12x_default_rows_by_cfg.setdefault(b12x_cfg, set()).add(rows)
+            # Canonicalized compile payloads round-trip cleanly through query validation.
+            for bm in (64, 128):
+                canon = hc_gate.HyperconnectionGateQuery(**dict(hc_gate._triton_compile_payload(q, bm)))
+                hc_gate.HYPERCONNECTION_GATE_CONTRACT.validate_query(canon, detected)
+                assert canon.autotune_effort == AutotuneEffort.DEFAULT.value
+                assert (canon.rows % bm == 0) == (q.rows % bm == 0)
+        # All 3 efforts at the same row count share 1 identical b12x default CompileJob.
+        assert len(per_row_b12x_default_jobs) == 1
+
+    # All 7 128-aligned prefill buckets across all 3 efforts share 1 CompileJob per tactic.
+    assert len(triton_64_jobs) == 1
+    assert len(triton_128_jobs) == 1
+    assert len(b12x_torch_jobs) == 1
+    # Row-invariant b12x default implementations collapse to 1 CompileJob per config across rows.
+    invariant_multi_row_cfgs = 0
+    for b12x_cfg, jobs_for_cfg in b12x_default_jobs_by_cfg.items():
+        if b12x_cfg.implementation in ("fused", "simt", "mma", "torch"):
+            assert len(jobs_for_cfg) == 1
+            if len(b12x_default_rows_by_cfg[b12x_cfg]) > 1:
+                invariant_multi_row_cfgs += 1
+    assert invariant_multi_row_cfgs >= 1
+
+    # Unaligned rows=192 shares bm=64 (CHECK_M=False) with 128..8192, but separates bm=128 (CHECK_M=True).
+    q192 = hc_gate.HyperconnectionGateQuery(rows=192, rank=320, hidden=2560, streams=4)
+    p192 = hc_gate.plan_hyperconnection_gate(q192, device=torch.device("cuda:0"))
+    assert p192._compile_jobs(NativeConfig(("triton", 64, True)), detected) in triton_64_jobs
+    assert p192._compile_jobs(NativeConfig(("triton", 128, True)), detected) not in triton_128_jobs
+    canon_192_128 = hc_gate.HyperconnectionGateQuery(**dict(hc_gate._triton_compile_payload(q192, 128)))
+    hc_gate.HYPERCONNECTION_GATE_CONTRACT.validate_query(canon_192_128, detected)
+    assert canon_192_128.rows % 128 != 0
+
+    # Session effort fails closed on None / autotune=False (even when _autotune_effort is DEFAULT).
+    assert hc_gate._session_autotune_effort(None) == "off"
+    assert hc_gate._session_autotune_effort(object()) == "off"
+    assert hc_gate._session_autotune_effort(SimpleNamespace(autotune=True)) == "default"
+    assert hc_gate._session_autotune_effort(SimpleNamespace(autotune=False)) == "off"
+    assert (
+        hc_gate._session_autotune_effort(
+            SimpleNamespace(autotune=False, _autotune_effort=AutotuneEffort.DEFAULT)
+        )
+        == "off"
+    )
+    assert hc_gate._session_autotune_effort(SimpleNamespace(autotune=False, autotune_effort="default")) == "off"
+    assert (
+        hc_gate._session_autotune_effort(
+            SimpleNamespace(autotune=True, _autotune_effort=AutotuneEffort.OFF)
+        )
+        == "off"
+    )
+    assert hc_gate._session_autotune_effort(SimpleNamespace(autotune_effort="audit")) == "audit"
 
 
 def test_combine_norm_contract_defaults_and_reachability():

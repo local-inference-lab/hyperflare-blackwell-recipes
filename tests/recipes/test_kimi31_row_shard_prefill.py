@@ -684,3 +684,632 @@ def test_aux_residual_mix_compiled_graph_matches_residual_stream_bit_exact(sourc
         assert torch.equal(blocks_cand, blocks_ref2)
     finally:
         graph.reset()
+
+
+def test_non_terminal_prefill_skips_final_layer_mlp_and_concurrent_shared_expert(monkeypatch):
+    """Non-sampling prefill without scoring or aux capture skips the dead final-layer MLP.
+
+    When sample=False on the last layer, the MLP output is unread, so Inductor DCE can prune
+    the shared-expert join while keeping the auxiliary-stream fork alive and causing
+    cudaErrorStreamCaptureUnjoined during graph capture.
+    """
+    tokens, hidden = 8, 64
+    block_size = 4
+    eps = 1e-6
+
+    def _cpu_mix(self, update, mode, **kwargs):
+        out = kwargs.get("output")
+        return update if out is None else out.copy_(update)
+
+    monkeypatch.setattr(kimi_residual.ResidualStream, "mix", _cpu_mix)
+
+    dec = object.__new__(PreparedDecoder)
+    dec.weights = SimpleNamespace(
+        config=SimpleNamespace(
+            text={"attn_res_block_size": block_size, "rms_norm_eps": eps},
+            layers=("kda", "mla"),
+        ),
+        shard=SimpleNamespace(rank=0, world_size=1),
+        output_res_score=torch.zeros(hidden, dtype=torch.float32),
+        norm=torch.ones(hidden, dtype=torch.bfloat16),
+    )
+    dec.mode = "prefill"
+    dec.sample = False
+    dec.vision_state = None
+    dec.tokens = tokens
+    dec.hidden = hidden
+    dec.sequences = 1
+    dec.verification_columns = 1
+    dec.shared_index_type = None
+    dec.index_shards = None
+    dec.replay = None
+    dec.scoring = None
+    dec.compact_head = False
+    dec.row_mixes = None
+    dec.residual_blocks = 1
+    dec.auxiliary_layers = ()
+    dec.auxiliary_stream = None
+    dec.steering_state = None
+    dec.embedding = SimpleNamespace(
+        lookup=lambda ids, num_rows: torch.randn((tokens, hidden), dtype=torch.bfloat16),
+        gather=lambda local: local,
+    )
+    dec.head = lambda x: x
+    dec.pipeline_chunk = None
+    dec.reduce_step = None
+    dec.subchunks = 0
+    dec.row_shard_prefill = False
+    dec.split_kda = False
+    dec.shard_rows = None
+    dec.final_gather = None
+
+    attn_calls = []
+    mlp_calls = []
+    reduce_calls = []
+
+    def make_layer(layer_idx: int):
+        w = {
+            "attention_res_score": torch.zeros(hidden, dtype=torch.float32),
+            "input_layernorm": torch.ones(hidden, dtype=torch.bfloat16),
+            "mlp_res_score": torch.zeros(hidden, dtype=torch.float32),
+            "post_attention_layernorm": torch.ones(hidden, dtype=torch.bfloat16),
+        }
+
+        def _attn(x, _meta, **kwargs):
+            attn_calls.append(layer_idx)
+            return x * 0.5
+
+        def _mlp(x, **kwargs):
+            mlp_calls.append(layer_idx)
+            return x * 0.25
+
+        def _reduce(x):
+            reduce_calls.append(layer_idx)
+            return x
+
+        return (w, _attn, _mlp, _reduce, None, None)
+
+    dec.layers = [make_layer(0), make_layer(1)]
+    meta = SimpleNamespace(
+        token_ids=torch.zeros(tokens, dtype=torch.int32),
+        live_counts=torch.tensor([tokens, 1], dtype=torch.int32),
+        starts=torch.zeros(1, dtype=torch.int32),
+        lengths=torch.tensor([tokens], dtype=torch.int32),
+        query_start_loc=torch.tensor([0, tokens], dtype=torch.int32),
+        state_rows=torch.zeros(1, dtype=torch.int32),
+        sample_indices=torch.tensor([tokens - 1], dtype=torch.int64),
+    )
+    sampled, logits, aux, scoring_out = dec(meta)
+    assert sampled is None and logits is None and aux is None
+    assert scoring_out is None or (isinstance(scoring_out, tuple) and scoring_out[0] is None)
+    # Both layers run attention (writing KV/KDA caches), but only layer 0 runs reduce + MLP.
+    assert attn_calls == [0, 1]
+    assert mlp_calls == [0]
+    assert reduce_calls == [0, 0]
+
+
+@torch.library.custom_op("flare::test_split_dsa_attend", mutates_args=("out",))
+def _test_split_dsa_attend(
+    absorbed: torch.Tensor, selected: torch.Tensor, history: torch.Tensor, out: torch.Tensor
+) -> None:
+    pass
+
+
+@_test_split_dsa_attend.register_fake
+def _fake_test_split_dsa_attend(absorbed, selected, history, out):
+    pass
+
+
+@torch.library.custom_op("flare::test_split_dsa_finish", mutates_args=("out",))
+def _test_split_dsa_finish(core: torch.Tensor, gate: torch.Tensor, out: torch.Tensor) -> None:
+    pass
+
+
+@_test_split_dsa_finish.register_fake
+def _fake_test_split_dsa_finish(core, gate, out):
+    pass
+
+
+def test_split_dsa_p_att_rs_0_anchors_consumed_dsa_state_with_zero_snapshot(monkeypatch):
+    """Split-DSA p_att_rs_0 anchors (absorbed, selected_all, history) so attend_chunk(h, 2h) stays ordered."""
+    from collections import deque
+    from torch.fx.experimental.proxy_tensor import make_fx
+    from hyperflare_recipes.components import collectives
+    from hyperflare_recipes.recipes.kimi3.attention import MLAProjectionOutput
+    from ignition.preparation.compilation import _lower_storage
+
+    def _storage_root(node):
+        seen = set()
+        cur = node
+        while isinstance(cur, torch.fx.Node) and cur not in seen:
+            seen.add(cur)
+            if cur.op == "call_function" and isinstance(cur.target, torch._ops.OpOverload):
+                schema = cur.target._schema
+                if len(schema.returns) == 1 and schema.returns[0].alias_info is not None:
+                    aliases = schema.returns[0].alias_info.before_set
+                    nxt = None
+                    for idx, arg_spec in enumerate(schema.arguments):
+                        if arg_spec.alias_info is not None and aliases & arg_spec.alias_info.before_set:
+                            val = cur.args[idx] if idx < len(cur.args) else cur.kwargs.get(arg_spec.name)
+                            if isinstance(val, torch.fx.Node):
+                                nxt = val
+                                break
+                    if nxt is not None:
+                        cur = nxt
+                        continue
+            break
+        return cur
+
+    def _trace_dag(fn):
+        mod = make_fx(fn, tracing_mode="fake", _allow_non_fake_inputs=True, _disable_torch_fn_metadata_mode=True)()
+        calls = _lower_storage(mod)
+        lowered_ops = [
+            n.target._schema.name
+            for n in mod.graph.nodes
+            if n.op == "call_function" and isinstance(n.target, torch._ops.OpOverload)
+        ]
+        call_names = [
+            inv.target._schema.name if isinstance(inv.target, torch._ops.OpOverload) else str(inv.target)
+            for inv in calls
+        ]
+        storage_nodes = []
+        transitive = {}
+        for n in mod.graph.nodes:
+            if n.op == "call_function" and n.target is torch.ops.flare.storage_call.default:
+                reads = set()
+                for x in n.args[0]:
+                    if isinstance(x, torch.fx.Node):
+                        reads.add(_storage_root(x))
+                        reads.update(transitive.get(x, ()))
+                writes = {_storage_root(x) for x in n.args[1] if isinstance(x, torch.fx.Node)}
+                storage_nodes.append((int(n.args[2]), reads, writes))
+            else:
+                root = _storage_root(n)
+                acc = {root} if root is not n else set()
+                for arg in n.all_input_nodes:
+                    acc.add(_storage_root(arg))
+                    acc.update(transitive.get(arg, ()))
+                if acc:
+                    transitive[n] = acc
+        adj = {i: set() for i in range(len(calls))}
+        last_writer = {}
+        readers_since = {}
+        for h, reads, writes in storage_nodes:
+            for r in reads:
+                if r in last_writer and last_writer[r] != h:
+                    adj[last_writer[r]].add(h)
+                readers_since.setdefault(r, set()).add(h)
+            for w in writes:
+                if w in last_writer and last_writer[w] != h:
+                    adj[last_writer[w]].add(h)
+                for rd in readers_since.get(w, ()):
+                    if rd != h:
+                        adj[rd].add(h)
+                last_writer[w] = h
+                readers_since[w] = set()
+        return lowered_ops, call_names, adj
+
+    def _has_path(adj, src, dst):
+        q = deque([src])
+        seen = {src}
+        while q:
+            u = q.popleft()
+            if u == dst:
+                return True
+            for v in adj.get(u, ()):
+                if v not in seen:
+                    seen.add(v)
+                    q.append(v)
+        return False
+
+    monkeypatch.setattr(kimi_residual.ResidualStream, "mix", lambda self, delta, mode, **kw: (self.output if kw.get("output") is None else kw["output"]))
+    tokens, h, hidden, world = 8, 4, 16, 2
+    sub_st = h // world
+    absorbed_buf = torch.zeros((tokens, 2, 8), dtype=torch.bfloat16)
+    gate_buf = torch.zeros((tokens, hidden), dtype=torch.bfloat16)
+    selected_buf = torch.zeros((tokens, 4), dtype=torch.int32)
+    history_buf = torch.zeros((8, 8), dtype=torch.float8_e4m3fn)
+    recorded_anchors = []
+
+    class _FakeSplitDSA:
+        def supports_split_core(self, half_rows: int) -> bool:
+            return half_rows == h
+
+        def project_input_chunk(self, x):
+            return x
+
+        def prepare_core(self, hidden_full, projected, meta):
+            proj = MLAProjectionOutput(
+                absorbed=absorbed_buf, rope=None, latent=hidden_full, query_norm=hidden_full, gate=gate_buf
+            )
+            return proj, selected_buf, history_buf
+
+        def attend_chunk(self, start, end, dsa_state, meta):
+            out = torch.empty((end - start, hidden), dtype=torch.bfloat16)
+            _test_split_dsa_attend(dsa_state[0].absorbed[start:end], dsa_state[1][start:end], dsa_state[2], out)
+            return out
+
+        def finish_chunk(self, core, gate):
+            out = torch.empty_like(core)
+            _test_split_dsa_finish(core, gate, out)
+            return out
+
+    def _make_rs(handle):
+        rs = object.__new__(collectives.ConcurrentReduceScatter)
+        rs.reduce = SimpleNamespace(
+            output=None,
+            output_layout=((sub_st, hidden), (hidden, 1), torch.bfloat16),
+            concurrent_input=None,
+            handle=handle,
+        )
+        rs.stream_handle = 700 + handle
+
+        orig_start = collectives.ConcurrentReduceScatter.start
+
+        def _tracking_start(self_rs, source, output=None, *, dependencies=(), clone=True, anchors=()):
+            if handle == 101:
+                recorded_anchors.append(anchors)
+            return orig_start(self_rs, source, output=output, dependencies=dependencies, clone=clone, anchors=anchors)
+
+        rs.start = _tracking_start.__get__(rs, collectives.ConcurrentReduceScatter)
+        return rs
+
+    def _make_ag(handle):
+        ag = object.__new__(collectives.ConcurrentGatherShards)
+        ag.gather = SimpleNamespace(
+            output=None,
+            output_layout=((h, hidden), (hidden, 1), torch.bfloat16),
+            concurrent_input=None,
+            handle=handle,
+        )
+        ag.stream_handle = 800 + handle
+        return ag
+
+    class _FakeSyncRS:
+        def __call__(self, x, *, dependencies=()):
+            return x[:sub_st]
+
+    class _FakeSyncAG:
+        def __call__(self, x, *, dependencies=()):
+            return x.repeat(world, 1)
+
+    class _FakeDenseMLP(PreparedMLP):
+        def __init__(self):
+            pass
+
+        def __call__(self, x):
+            return x
+
+    dec = object.__new__(PreparedDecoder)
+    dec.weights = SimpleNamespace(
+        config=SimpleNamespace(text={"attn_res_block_size": 4, "rms_norm_eps": 1e-6}, layers=("dsa",)),
+        shard=SimpleNamespace(rank=0, world_size=world),
+        output_res_score=torch.zeros(hidden, dtype=torch.float32),
+        norm=torch.ones(hidden, dtype=torch.bfloat16),
+    )
+    dec.mode = "prefill"
+    dec.sample = True
+    dec.vision_state = None
+    dec.tokens = tokens
+    dec.hidden = hidden
+    dec.sequences = 1
+    dec.verification_columns = 1
+    dec.shared_index_type = None
+    dec.index_shards = None
+    dec.replay = None
+    dec.scoring = None
+    dec.compact_head = False
+    dec.row_mixes = None
+    dec.residual_blocks = 1
+    dec.auxiliary_layers = ()
+    dec.auxiliary_stream = None
+    dec.steering_state = None
+    dec.embedding = SimpleNamespace(
+        lookup=lambda ids, num_rows: torch.zeros((tokens, hidden), dtype=torch.bfloat16),
+        gather=lambda local: local,
+    )
+    dec.head = lambda x: x
+    dec.pipeline_chunk = h
+    dec.reduce_step = h
+    dec.subchunks = 1
+    dec.row_shard_prefill = True
+    dec.split_kda = False
+    dec.shard_rows = (torch.arange(0, sub_st), torch.arange(h, h + sub_st))
+    dec.final_gather = lambda sub, dependencies=(): sub.repeat(world, 1)
+
+    w = {
+        "attention_res_score": torch.zeros(hidden, dtype=torch.float32),
+        "input_layernorm": torch.ones(hidden, dtype=torch.bfloat16),
+        "mlp_res_score": torch.zeros(hidden, dtype=torch.float32),
+        "post_attention_layernorm": torch.ones(hidden, dtype=torch.bfloat16),
+    }
+    crs = (_make_rs(101), _make_rs(102))
+    cag = (_make_ag(201), _make_ag(202))
+    rs_parts = (_FakeSyncRS(), _FakeSyncRS())
+    ag_parts = (_FakeSyncAG(), _FakeSyncAG())
+    dec.layers = [(w, _FakeSplitDSA(), _FakeDenseMLP(), None, None, (rs_parts, ag_parts, crs, cag, crs, cag))]
+
+    meta = SimpleNamespace(
+        token_ids=torch.zeros(tokens, dtype=torch.int32),
+        live_counts=torch.tensor([tokens, 1], dtype=torch.int32),
+        starts=torch.zeros(1, dtype=torch.int32),
+        lengths=torch.tensor([tokens], dtype=torch.int32),
+        query_start_loc=torch.tensor([0, tokens], dtype=torch.int32),
+        state_rows=torch.zeros(1, dtype=torch.int32),
+        sample_indices=torch.tensor([tokens - 1], dtype=torch.int64),
+    )
+
+    def _run_decoder():
+        sampled, logits, _, _ = dec(meta)
+        return sampled.sum() + logits.sum()
+
+    lowered_ops, names, adj = _trace_dag(_run_decoder)
+    assert "flare::snapshot" not in lowered_ops
+    assert len(recorded_anchors) >= 1
+    assert recorded_anchors[0] == (absorbed_buf, selected_buf, history_buf)
+    attends = [i for i, n in enumerate(names) if n == "flare::test_split_dsa_attend"]
+    starts = [i for i, n in enumerate(names) if n == "flare::start_reduce_scatter"]
+    joins = [i for i, n in enumerate(names) if n == "flare::join_reduce_scatter"]
+    assert len(attends) == 2 and len(starts) >= 1 and len(joins) >= 1
+    assert _has_path(adj, attends[0], starts[0])
+    assert _has_path(adj, starts[0], attends[1])
+    assert _has_path(adj, attends[1], joins[0])
+
+    # Negative control: anchoring the dead core_0 tensor fails to order start_reduce_scatter before attend_chunk(1).
+    def _dead_anchor_forward():
+        core_0 = torch.empty((h, hidden), dtype=torch.bfloat16)
+        _test_split_dsa_attend(absorbed_buf[:h], selected_buf[:h], history_buf, core_0)
+        att_out_0 = torch.empty((h, hidden), dtype=torch.bfloat16)
+        _test_split_dsa_finish(core_0, gate_buf[:h], att_out_0)
+        p = _make_rs(103).start(att_out_0, clone=False, anchors=(core_0,))
+        core_1 = torch.empty((h, hidden), dtype=torch.bfloat16)
+        _test_split_dsa_attend(absorbed_buf[h:], selected_buf[h:], history_buf, core_1)
+        att_out_1 = torch.empty((h, hidden), dtype=torch.bfloat16)
+        _test_split_dsa_finish(core_1, gate_buf[h:], att_out_1)
+        out_0 = _make_rs(103).finish(p, att_out_1)
+        return out_0.sum() + att_out_1.sum()
+
+    _, neg_names, neg_adj = _trace_dag(_dead_anchor_forward)
+    neg_attends = [i for i, n in enumerate(neg_names) if n == "flare::test_split_dsa_attend"]
+    neg_start = neg_names.index("flare::start_reduce_scatter")
+    assert not _has_path(neg_adj, neg_start, neg_attends[1])
+
+
+@pytest.mark.parametrize("tokens,channel_rows,expect_alias_crs_sm", [
+    (1024, 1024, True),   # reduce_step=512 -> use_ws_rs=True: crs_sm aliases crs, no .cag. plans
+    (512, 256, False),    # not row-sharded (tokens < 1024) -> skip; tested below via patched half
+])
+def test_island_row_shard_drops_unused_cag_and_aliases_ws_ro_crs_sm(
+    monkeypatch, tokens, channel_rows, expect_alias_crs_sm
+):
+    """Island row-sharded layers omit unused .cag. plans and alias crs_sm=crs at reduce_step>=512."""
+    from hyperflare_recipes.components import collectives
+
+    world = 16
+    hidden = 7168
+    latent = 3584
+    if tokens == 512:
+        # Exercise reduce_step=256 (<512) with 1024 tokens and channel_rows=256.
+        tokens = 1024
+
+    rs_calls = []
+    ag_calls = []
+
+    class _StubOp:
+        def __init__(self, *args, **kwargs):
+            self.name = kwargs.get("name", "")
+            self.transport = kwargs.get("transport")
+            self.concurrent = kwargs.get("concurrent", False)
+            self.plan = object()
+            self.runtime = kwargs.get("runtime")
+
+        def functional(self, *args, **kwargs):
+            return self
+
+        def input_plans(self):
+            return ()
+
+        def output_plans(self):
+            return ()
+
+    class _StubMLP(_StubOp):
+        all_plans = ()
+
+    class _StubRS(_StubOp):
+        fits = staticmethod(lambda *a: True)
+
+        def __init__(self, *args, **kwargs):
+            super().__init__(*args, **kwargs)
+            rs_calls.append((self.name, self.concurrent, self.transport))
+
+    class _StubAG(_StubOp):
+        fits = staticmethod(lambda *a: True)
+
+        def __init__(self, *args, **kwargs):
+            super().__init__(*args, **kwargs)
+            ag_calls.append((self.name, self.concurrent, self.transport))
+
+    class _StubConcurrentRS:
+        def __init__(self, op, **kwargs):
+            self.reduce = op
+
+        def functional(self, **kwargs):
+            return self
+
+    class _StubConcurrentAG:
+        def __init__(self, op, **kwargs):
+            self.gather = op
+
+        def functional(self, **kwargs):
+            return self
+
+    class _StubRuntime:
+        world_size = world
+        island_rs = SimpleNamespace(blocks=16)
+
+        def should_allreduce(self, tensor):
+            return tensor.shape[0] <= channel_rows
+
+    monkeypatch.setattr(kimi_decoder, "PreparedShardedEmbedding", _StubOp)
+    monkeypatch.setattr(kimi_decoder, "PreparedVocabularyProjection", _StubOp)
+    monkeypatch.setattr(kimi_decoder, "PreparedReduceScatter", _StubRS)
+    monkeypatch.setattr(kimi_decoder, "PreparedGatherShards", _StubAG)
+    monkeypatch.setattr(kimi_decoder, "ConcurrentReduceScatter", _StubConcurrentRS)
+    monkeypatch.setattr(kimi_decoder, "ConcurrentGatherShards", _StubConcurrentAG)
+    monkeypatch.setattr(kimi_decoder, "PreparedRowToColAllToAll", type("_A2A", (_StubOp,), {"fits": staticmethod(lambda *a: True)}))
+    monkeypatch.setattr(kimi_decoder, "PreparedKDA", _StubOp)
+    monkeypatch.setattr(kimi_decoder, "PreparedMLP", _StubMLP)
+    monkeypatch.setattr(kimi_decoder, "row_shard_surfaces", lambda rt: True)
+    monkeypatch.setattr(kimi_decoder, "_route_max_rows", lambda rt, cfg, w: channel_rows)
+    monkeypatch.setattr(kimi_decoder, "persistent_copy", lambda t: t)
+    monkeypatch.setattr(collectives, "_island_row_shard", lambda rt: getattr(rt, "island_rs", None) is not None)
+
+    rt = _StubRuntime()
+    source = torch.empty((tokens, hidden), dtype=torch.bfloat16)
+    scratch = SimpleNamespace(
+        activations=source,
+        hidden=torch.empty((1, hidden), dtype=torch.bfloat16),
+        local_logits=torch.empty((1, 16), dtype=torch.bfloat16),
+        logits=torch.empty((1, 256), dtype=torch.bfloat16),
+    )
+    layer_w = {
+        "attention": {},
+        "mlp": {},
+        "attention_res_score": torch.zeros(hidden, dtype=torch.float32),
+        "mlp_res_score": torch.zeros(hidden, dtype=torch.float32),
+        "input_layernorm": torch.ones(hidden, dtype=torch.bfloat16),
+        "post_attention_layernorm": torch.ones(hidden, dtype=torch.bfloat16),
+    }
+    weights = SimpleNamespace(
+        config=SimpleNamespace(
+            text={
+                "attn_res_block_size": 8,
+                "rms_norm_eps": 1e-6,
+                "routed_expert_hidden_size": latent,
+                "vocab_size": 256,
+            },
+            layers=("kda",),
+            draft=None,
+            mla_norm_eps=1e-6,
+        ),
+        embedding=torch.empty((256, hidden // world), dtype=torch.bfloat16),
+        head=torch.empty((256 // world, hidden), dtype=torch.bfloat16),
+        layers=(layer_w,),
+        draft=None,
+        shard=SimpleNamespace(rank=0, world_size=world),
+    )
+    metadata = SimpleNamespace(
+        starts=torch.zeros(1, dtype=torch.int32),
+        token_ids=torch.zeros(tokens, dtype=torch.int32),
+        live_counts=torch.tensor([tokens, 1], dtype=torch.int32),
+        sample_indices=torch.tensor([tokens - 1], dtype=torch.int64),
+    )
+    pool = SimpleNamespace(kda_layer=lambda idx: None, recurrent=lambda idx: None)
+    buffers = SimpleNamespace(row_tuning=None)
+    workspace = SimpleNamespace(overlap=True, register_parallel=lambda *a, **kw: None)
+
+    dec = PreparedDecoder(
+        weights,
+        scratch,
+        metadata,
+        pool=pool,
+        mode="prefill",
+        runtime=rt,
+        vocabulary_runtime=None,
+        embedding_runtime=None,
+        router_runtime=None,
+        vision_state=None,
+        coordinator=None,
+        session=None,
+        name="prefill_island",
+        workspace=workspace,
+        buffers=buffers,
+        prefill_route_runtime=rt,
+        row_shard_prefill=True,
+    )
+    _, _, _, _, _, row_shard_ops = dec.layers[0]
+    _, _, crs, cag, crs_sm, cag_sm = row_shard_ops
+    assert not any(".cag." in name for name, _, _ in ag_calls)
+    assert cag is cag_sm
+    if expect_alias_crs_sm:
+        assert crs_sm is crs
+        assert not any(".crs_sm." in name for name, _, _ in rs_calls)
+        assert all(tr == "ws_ro" for name, conc, tr in ag_calls if conc)
+    else:
+        assert crs_sm is not crs
+        assert any(".crs_sm." in name and tr == "sm_local" for name, _, tr in rs_calls)
+        assert all(tr == "sm_local" for name, conc, tr in ag_calls if conc)
+
+
+def test_kimi3_model_weights_load_threads_group_and_fails_closed_for_bf12_tp(monkeypatch):
+    """ModelWeights.load threads group for BF12+CSR TP alignment and fails closed when group is missing."""
+    from hyperflare_recipes.components import bf12_csr
+    from hyperflare_recipes.components.parallel import TensorParallelShard
+    from hyperflare_recipes.recipes.kimi3 import weights as kimi_weights
+
+    pack_calls = []
+
+    class _FakeLoader:
+        def __init__(self, manifest, device, *, shard, **kwargs):
+            self.device = device
+            self.shard = shard
+            self.scale_scratch = None
+            self.config = SimpleNamespace(hidden=128, vocabulary=256, layers=(), text={}, dsa=None)
+            self._sources = {
+                "language_model.lm_head.weight": SimpleNamespace(dtype=torch.bfloat16, ndim=2, shape=(256, 128))
+            }
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *exc):
+            return False
+
+        def linear(self, prefix, **kwargs):
+            return torch.empty((16, 64), dtype=torch.bfloat16)
+
+        def load_tensor(self, name, **kwargs):
+            return torch.empty((128, 128), dtype=torch.bfloat16)
+
+        def score(self, *args):
+            return torch.empty((128,), dtype=torch.float32)
+
+    monkeypatch.setattr(kimi_weights, "KimiWeightLoader", _FakeLoader)
+    monkeypatch.setattr(kimi_weights, "allocated_tensor_bytes", lambda dev: 0)
+    monkeypatch.setattr(kimi_weights, "release_unused", lambda: None)
+    monkeypatch.setattr(torch.cuda, "empty_cache", lambda: None)
+    monkeypatch.setattr(bf12_csr, "bf12_csr_supported", lambda dev, **kw: True)
+    monkeypatch.setattr(
+        bf12_csr,
+        "pack_bf12_csr_head",
+        lambda raw, *, group=None, unify_exp_lut=False: (
+            pack_calls.append((group, unify_exp_lut)) or SimpleNamespace(packed=True)
+        ),
+    )
+
+    shard_tp2 = TensorParallelShard(0, 2)
+    fake_group = object()
+
+    # With peers=None and explicit group=fake_group, TP alignment receives fake_group.
+    loaded = kimi_weights.ModelWeights.load(
+        SimpleNamespace(),
+        torch.device("cuda:0"),
+        shard=shard_tp2,
+        peers=None,
+        group=fake_group,
+        vision=False,
+    )
+    assert loaded.head.packed is True
+    assert pack_calls == [(fake_group, True)]
+
+    # With peers=None and group=None on world_size > 1, ModelWeights.load fails closed.
+    with pytest.raises(ValueError, match="explicit process group"):
+        kimi_weights.ModelWeights.load(
+            SimpleNamespace(),
+            torch.device("cuda:0"),
+            shard=shard_tp2,
+            peers=None,
+            group=None,
+            vision=False,
+        )
+

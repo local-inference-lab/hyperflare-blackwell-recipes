@@ -12,6 +12,8 @@ import torch
 import triton
 import triton.language as tl
 
+from hyperflare_recipes.components._cuda_device import cuda_device_context, same_operand_device
+
 @triton.jit(do_not_specialize=["num_tokens"])
 def _prepare_megamoe_inputs_kernel(
     hidden_states,
@@ -239,8 +241,14 @@ def prepare_megamoe_inputs(
         if shared_x_sf.dtype != torch.int32:
             raise ValueError("MegaMoE shared activation scales must use packed int32 storage")
         tensors.append(shared_x_sf)
-    if not hidden_states.is_cuda or any(t.device != hidden_states.device for t in tensors):
-        raise ValueError("MegaMoE staging tensors must share one CUDA device")
+    try:
+        target_device, first_tensor = same_operand_device(
+            *tensors,
+            op_name="prepare_megamoe_inputs",
+            require_cuda=True,
+        )
+    except ValueError as exc:
+        raise ValueError("MegaMoE staging tensors must share one CUDA device") from exc
     if (shared_x_sf is None) != (shared_block_m is None):
         raise ValueError(
             "MegaMoE shared input staging requires both "
@@ -272,41 +280,42 @@ def prepare_megamoe_inputs(
     grid = (triton.cdiv(num_tokens, block_m), triton.cdiv(hidden_size, block_k))
     block_topk = triton.next_power_of_2(top_k)
     padding_stride_m = is_padding.stride(0) if is_padding is not None else 0
-    _prepare_megamoe_inputs_kernel[grid](
-        hidden_states,
-        x_fp8,
-        x_sf,
-        shared_x_sf,
-        topk_ids,
-        topk_weights,
-        is_padding,
-        topk_idx_out,
-        topk_weights_out,
-        hidden_states.stride(0),
-        hidden_states.stride(1),
-        x_fp8.stride(0),
-        x_fp8.stride(1),
-        x_sf.stride(0),
-        x_sf.stride(1),
-        shared_x_sf.stride(0) if shared_x_sf is not None else 0,
-        shared_x_sf.stride(1) if shared_x_sf is not None else 0,
-        topk_ids.stride(0),
-        topk_ids.stride(1),
-        topk_weights.stride(0),
-        topk_weights.stride(1),
-        padding_stride_m,
-        topk_idx_out.stride(0),
-        topk_idx_out.stride(1),
-        topk_weights_out.stride(0),
-        topk_weights_out.stride(1),
-        num_tokens,
-        hidden_size,
-        top_k,
-        BLOCK_M=block_m,
-        BLOCK_K=block_k,
-        GROUP_K=group_k,
-        BLOCK_TOPK=block_topk,
-        SHARED_BLOCK_M=shared_block_m or 1,
-        USE_UE8M0=use_ue8m0,
-        num_warps=4,
-    )
+    with cuda_device_context(target_device, tensor=first_tensor):
+        _prepare_megamoe_inputs_kernel[grid](
+            hidden_states,
+            x_fp8,
+            x_sf,
+            shared_x_sf,
+            topk_ids,
+            topk_weights,
+            is_padding,
+            topk_idx_out,
+            topk_weights_out,
+            hidden_states.stride(0),
+            hidden_states.stride(1),
+            x_fp8.stride(0),
+            x_fp8.stride(1),
+            x_sf.stride(0),
+            x_sf.stride(1),
+            shared_x_sf.stride(0) if shared_x_sf is not None else 0,
+            shared_x_sf.stride(1) if shared_x_sf is not None else 0,
+            topk_ids.stride(0),
+            topk_ids.stride(1),
+            topk_weights.stride(0),
+            topk_weights.stride(1),
+            padding_stride_m,
+            topk_idx_out.stride(0),
+            topk_idx_out.stride(1),
+            topk_weights_out.stride(0),
+            topk_weights_out.stride(1),
+            num_tokens,
+            hidden_size,
+            top_k,
+            BLOCK_M=block_m,
+            BLOCK_K=block_k,
+            GROUP_K=group_k,
+            BLOCK_TOPK=block_topk,
+            SHARED_BLOCK_M=shared_block_m or 1,
+            USE_UE8M0=use_ue8m0,
+            num_warps=4,
+        )

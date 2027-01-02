@@ -392,19 +392,21 @@ def test_packed_prefill_dcp_batch_metadata_cpu(rank: int) -> None:
     expected_slots: list[int] = []
     expected_cache_lens: list[int] = []
     expected_local_pos: list[int] = []
+    group_tokens = 16
     for idx, gpos in enumerate(expected_global):
         if gpos < 0:
             expected_slots.append(-1)
             expected_cache_lens.append(0)
             expected_local_pos.append(-1)
             continue
-        local_len = (gpos + 1) // world + (1 if ((gpos + 1) % world) > rank else 0)
+        local_len = sum(1 for p in range(gpos + 1) if (p // group_tokens) % world == rank)
         expected_cache_lens.append(local_len)
         expected_local_pos.append(local_len - 1)
-        if gpos % world != rank:
+        grp = gpos // group_tokens
+        if grp % world != rank:
             expected_slots.append(-1)
         else:
-            local_p = gpos // world
+            local_p = (grp // world) * group_tokens + (gpos % group_tokens)
             page_col = local_p // PAGE_TOKENS
             phys_page = 4 if (idx < 6 and page_col == 0) else (9 if idx < 6 else 6)
             expected_slots.append(phys_page * PAGE_TOKENS + (local_p % PAGE_TOKENS))
@@ -1868,14 +1870,19 @@ def test_packed_prefill_generation_and_absorb_packed_cudagraph_cuda() -> None:
         )
         torch.cuda.synchronize()
         expected_dcp_slots = [-1] * packed_tokens
+        group_tokens = 16
         for local_i in range(1, 6):
             draft_pos = local_i - 1
-            if draft_pos % 2 == rank:
-                expected_dcp_slots[local_i] = 6 * MTP_PAGE_SIZE + (draft_pos // 2)
+            grp = draft_pos // group_tokens
+            if grp % 2 == rank:
+                local_p = (grp // 2) * group_tokens + (draft_pos % group_tokens)
+                expected_dcp_slots[local_i] = 6 * MTP_PAGE_SIZE + local_p
         for local_i in range(5):
             draft_pos = 12 + local_i - 1
-            if draft_pos % 2 == rank:
-                expected_dcp_slots[6 + local_i] = 7 * MTP_PAGE_SIZE + (draft_pos // 2)
+            grp = draft_pos // group_tokens
+            if grp % 2 == rank:
+                local_p = (grp // 2) * group_tokens + (draft_pos % group_tokens)
+                expected_dcp_slots[6 + local_i] = 7 * MTP_PAGE_SIZE + local_p
         assert absorb_lane.slot_mapping.tolist() == expected_dcp_slots
 
     # Contiguity guard rejects strided 1D inputs cleanly.

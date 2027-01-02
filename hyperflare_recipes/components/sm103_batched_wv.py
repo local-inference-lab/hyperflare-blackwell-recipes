@@ -569,7 +569,7 @@ def low_latency_batched_wv_plan(query: LowLatencyFP8BatchedWvQuery, device, *, k
             CompileJob.create(
                 "hyperflare_recipes.components.sm103_batched_wv:compile_batched_wv_programs",
                 dict(query=LOW_LATENCY_BATCHED_WV_CONTRACT.encode_query(query)),
-                detected.ordinal,
+                CompileJob.DEVICE_ORDINAL,
             ),
         )
 

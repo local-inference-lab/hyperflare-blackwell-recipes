@@ -50,7 +50,8 @@ class ReferenceExperts(nn.Module):
 
     @classmethod
     def prepare(cls, weights, rows, *, weight, bias, image_bias, scaling,
-                scoring_func, clamp, session, name, compute_sm_count=0):
+                scoring_func, clamp, session, name, compute_sm_count=0,
+                tiled_weights=False):
         """Declare row variants over one layer's residency-owned weight planes."""
         from hyperflare_recipes.components.megamoe import PreparedMegaMoe
 
@@ -72,7 +73,8 @@ class ReferenceExperts(nn.Module):
             weights.routed, weights.shared, workspace=weights.workspace, host_tier=weights.host_tier,
             host_shared_first=True, clamp=clamp, session=session, name=f"{name}.{row}",
             compute_sm_count=compute_sm_count,
-            csf_scales=csf_scales, csf_desc=csf_desc, csf_control=csf_control) for row in rows}
+            csf_scales=csf_scales, csf_desc=csf_desc, csf_control=csf_control,
+            tiled_weights=tiled_weights) for row in rows}
         return cls(operations, weight=weight, bias=bias, image_bias=image_bias,
                    placement=weights.expert_map.reshape(-1, 1), scaling=scaling, scoring_func=scoring_func)
 
@@ -124,10 +126,45 @@ class ReferenceExperts(nn.Module):
         self._sm103_router_handles = {}
         self._sm103_router_part_buf = None
         self._sm103_aux_stream = 0
+        self._sm103_shadow_lookahead = None
 
     def bind_sm103_aux_stream(self, aux_stream_handle: int) -> None:
         """Bind an auxiliary CUDA stream handle to offload predictor scoring behind MegaMoE."""
         self._sm103_aux_stream = int(aux_stream_handle)
+
+    def bind_sm103_shadow_lookahead(
+        self,
+        *,
+        config,
+        weight: torch.Tensor,
+        logit_bias: torch.Tensor | None,
+        correction_bias: torch.Tensor | None,
+        target_live_slot_map: torch.Tensor,
+        queue_header: torch.Tensor,
+        out_logits: torch.Tensor,
+        workspace_buffer: torch.Tensor,
+        kernel_cache,
+        max_rows: int,
+    ) -> None:
+        """Bind a picklable cross-layer shadow lookahead publisher targeting a downstream dynamic layer."""
+        if type(max_rows) is not int or max_rows < 1 or max_rows > int(out_logits.shape[0]):
+            raise ValueError("shadow lookahead max_rows must be in [1, out_logits.shape[0]]")
+        if weight.ndim != 2 or weight.dtype != torch.bfloat16 or not weight.is_contiguous():
+            raise ValueError("shadow lookahead weight must be a contiguous 2D BF16 tensor [E, H]")
+        if int(weight.shape[0]) > int(out_logits.shape[1]):
+            raise ValueError("shadow lookahead out_logits columns must cover weight expert count")
+        self._sm103_shadow_lookahead = (
+            config,
+            weight,
+            logit_bias,
+            correction_bias,
+            target_live_slot_map,
+            queue_header,
+            out_logits,
+            workspace_buffer,
+            str(kernel_cache),
+            max_rows,
+        )
 
     def bind_sm103_router(self, rows, *, workspace, kernel_cache, session, name):
         """Bind the high-occupancy SM103 BF16 router for supported decode row counts."""
@@ -188,6 +225,12 @@ class ReferenceExperts(nn.Module):
         image_mask = getattr(input_metadata, "images_seq_mask", None)
         if image_mask is not None and self.image_bias is None:
             raise ValueError("image routing requires the checkpoint image bias")
+        shadow = self._sm103_shadow_lookahead
+        run_shadow = (
+            shadow is not None
+            and expert_stage is None
+            and hidden_states_bf16.shape[0] <= shadow[9]
+        )
         decouple = (
             expert_stage is None
             and op.host_tier is not None
@@ -209,9 +252,61 @@ class ReferenceExperts(nn.Module):
             pb = getattr(op.host_tier, "predictor_binding", None)
             if pb is not None:
                 _predict_only_op(ids, op.live_slot_map, pb.queue_header, op.plan.handle, self._sm103_aux_stream)
+            if run_shadow:
+                from hyperflare_recipes.components.sm103_shadow_lookahead import (
+                    join_sm103_shadow_lookahead,
+                    run_sm103_shadow_lookahead,
+                )
+
+                s_cfg, s_w, s_lb, s_cb, s_map, s_qhdr, s_out, s_ws, s_kcache, _ = shadow
+                run_sm103_shadow_lookahead(
+                    hidden_states_bf16,
+                    weight=s_w,
+                    logit_bias=s_lb,
+                    correction_bias=s_cb,
+                    target_live_slot_map=s_map,
+                    queue_header=s_qhdr,
+                    valid_mask=input_metadata.valid_token_mask,
+                    out_logits=s_out,
+                    workspace_buffer=s_ws,
+                    config=s_cfg,
+                    aux_stream=self._sm103_aux_stream,
+                    kernel_cache=s_kcache,
+                )
+                out = op.encoded(hidden_states_bf16, hidden_states, staged=expert_stage, layer_entered=True)
+                join_sm103_shadow_lookahead(
+                    out, hidden_states_bf16, input_metadata.valid_token_mask, self._sm103_aux_stream
+                )
+                return out
             return op.encoded(hidden_states_bf16, hidden_states, staged=expert_stage, layer_entered=True)
         self._run_gate(hidden_states_bf16, input_metadata.valid_token_mask,
                        image_mask, ids, probabilities)
+        if run_shadow:
+            from hyperflare_recipes.components.sm103_shadow_lookahead import (
+                join_sm103_shadow_lookahead,
+                run_sm103_shadow_lookahead,
+            )
+
+            s_cfg, s_w, s_lb, s_cb, s_map, s_qhdr, s_out, s_ws, s_kcache, _ = shadow
+            run_sm103_shadow_lookahead(
+                hidden_states_bf16,
+                weight=s_w,
+                logit_bias=s_lb,
+                correction_bias=s_cb,
+                target_live_slot_map=s_map,
+                queue_header=s_qhdr,
+                valid_mask=input_metadata.valid_token_mask,
+                out_logits=s_out,
+                workspace_buffer=s_ws,
+                config=s_cfg,
+                aux_stream=self._sm103_aux_stream,
+                kernel_cache=s_kcache,
+            )
+            out = op.encoded(hidden_states_bf16, hidden_states, staged=expert_stage)
+            join_sm103_shadow_lookahead(
+                out, hidden_states_bf16, input_metadata.valid_token_mask, self._sm103_aux_stream
+            )
+            return out
         return op.encoded(hidden_states_bf16, hidden_states, staged=expert_stage)
 
 

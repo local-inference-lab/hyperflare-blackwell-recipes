@@ -20,6 +20,7 @@ import triton
 import triton.language as tl
 from b12x.attention import dense_mla
 
+from hyperflare_recipes.components._cuda_device import cuda_device_context, same_operand_device
 from hyperflare_recipes.components.collectives import PreparedAllGather, PreparedChunkedAllGather
 from hyperflare_recipes.components.head_exchange import PreparedLseReduceScatter
 from hyperflare_recipes.components.dense_mla import PreparedDenseMLA
@@ -65,21 +66,35 @@ def _quantize_absorbed_with_rope_kernel(
 
 def quantize_absorbed_with_rope(absorbed, rope):
     """Fused tail merge + E4M3 quantization for MLA decode/verify absorbed queries."""
+    if (
+        absorbed.ndim != 3
+        or rope.ndim != 3
+        or absorbed.shape[:2] != rope.shape[:2]
+        or absorbed.shape[2] < 512
+        or rope.shape[2] != 64
+        or absorbed.stride(2) != 1
+        or rope.stride(2) != 1
+    ):
+        raise ValueError(
+            "quantize_absorbed_with_rope requires 3D absorbed [T, H, >=512] and rope [T, H, 64] with contiguous last dim"
+        )
+    target_device, first_tensor = same_operand_device(absorbed, rope, op_name="quantize_absorbed_with_rope")
     tokens, heads, _ = absorbed.shape
     out = torch.empty((tokens, heads, RECORD_BYTES), dtype=FP8, device=absorbed.device)
-    torch.library.wrap_triton(_quantize_absorbed_with_rope_kernel)[(tokens * heads,)](
-        absorbed,
-        rope,
-        out,
-        absorbed.stride(0),
-        absorbed.stride(1),
-        rope.stride(0),
-        rope.stride(1),
-        out.stride(0),
-        out.stride(1),
-        HEADS=heads,
-        num_warps=4,
-    )
+    with cuda_device_context(target_device, tensor=first_tensor):
+        torch.library.wrap_triton(_quantize_absorbed_with_rope_kernel)[(tokens * heads,)](
+            absorbed,
+            rope,
+            out,
+            absorbed.stride(0),
+            absorbed.stride(1),
+            rope.stride(0),
+            rope.stride(1),
+            out.stride(0),
+            out.stride(1),
+            HEADS=heads,
+            num_warps=4,
+        )
     return out
 
 

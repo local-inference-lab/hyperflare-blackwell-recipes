@@ -27,6 +27,7 @@ from ignition.preparation.scratch import bind_scratch
 from ignition.preparation.triton import PreparedTriton, launch_triton, warmup_triton
 
 from hyperflare_recipes.components.collectives import PreparedAllGather
+from ._cuda_device import cuda_device_context, same_operand_device
 from .shortlist_topk import (
     _MAX_STAGE2_CANDS,
     _U32_PAD_MAX,
@@ -91,7 +92,8 @@ _STAGE1_LARGE_SM_FLOOR = 160
 
 def _resolve_stage1_active_sms(device: torch.device, session=None) -> int | None:
     if device.type == "cuda":
-        return int(get_active_sm_count(device))
+        with cuda_device_context(device):
+            return int(get_active_sm_count(device))
     identity = getattr(session, "device_identity", None)
     sm_count = getattr(identity, "sm_count", None)
     if sm_count is not None and not isinstance(sm_count, bool) and int(sm_count) > 0:
@@ -1001,11 +1003,72 @@ class PreparedVocabularyTopKDistributions:
             ids, probabilities, valid, in_data.stride(0), candidates.stride(0),
         )
 
+    def _operand_tensors(
+        self,
+        logits,
+        candidates,
+        slots,
+        generations,
+        live_rows,
+        limits,
+        ids,
+        probabilities,
+        valid,
+        row_offsets=None,
+        sample_indices=None,
+    ):
+        state = self.state
+        gd = self.grammar_delivery
+        bound_scratch = () if self._functional else (self._stage1_keys, self._packet, self._gathered)
+        gd_tensors = (gd.row_mask_index, gd.masks) if gd is not None else ()
+        return (
+            logits,
+            candidates,
+            slots,
+            generations,
+            live_rows,
+            limits,
+            ids,
+            probabilities,
+            valid,
+            row_offsets,
+            sample_indices,
+            self.vocabulary_offset,
+            state.histogram,
+            state.parameters,
+            state.grammar_mask,
+            state.grammar_enabled,
+            state.generation,
+            state.status,
+            state.top_k,
+            self.grammar_masks,
+            self.grammar_mask_count,
+            *gd_tensors,
+            *bound_scratch,
+        )
+
     def prepare(self):
         if self.operations:
             return
         if self.logits.device.type != "cuda":
             raise ValueError("vocabulary top-k distributions require CUDA")
+        target_device, first_tensor = same_operand_device(
+            *self._operand_tensors(
+                self.logits,
+                self.candidates,
+                self.slots,
+                self.generations,
+                self.live_rows,
+                self.token_limits,
+                self.ids,
+                self.probabilities,
+                self.valid,
+                self.row_offsets,
+                self.sample_indices,
+            ),
+            op_name="PreparedVocabularyTopKDistributions",
+            require_cuda=True,
+        )
         rows = self.batch * self.width
         s1_opts, pack_opts, finish_opts = self._kernel_specs()
 
@@ -1014,29 +1077,28 @@ class PreparedVocabularyTopKDistributions:
             self.row_offsets, self.sample_indices,
         )
         s1_grid = (rows, self._num_chunks, 1)
-        op_s1 = PreparedTriton(
-            _topk_target_stage1, warmup_triton(_topk_target_stage1, s1_args, s1_grid, **s1_opts), (), s1_grid, s1_opts,
-        )
-
         f_grid = (rows, 1, 1)
         in_data = self._gathered if self.world > 1 else self._stage1_keys
         f_args = self._finish_args(
             in_data, self.candidates, self.slots, self.generations, self.live_rows,
             self.token_limits, self.ids, self.probabilities, self.valid,
         )
-        op_f = PreparedTriton(
-            _topk_target_finish, warmup_triton(_topk_target_finish, f_args, f_grid, **finish_opts), (), f_grid, finish_opts,
-        )
-
-        if self.world == 1:
-            self.operations = (op_s1, op_f)
-        else:
-            op_p = PreparedTriton(
-                _topk_target_stage2_pack,
-                warmup_triton(_topk_target_stage2_pack, (self._stage1_keys, self._packet), f_grid, **pack_opts),
-                (), f_grid, pack_opts,
+        with cuda_device_context(target_device, tensor=first_tensor):
+            op_s1 = PreparedTriton(
+                _topk_target_stage1, warmup_triton(_topk_target_stage1, s1_args, s1_grid, **s1_opts), (), s1_grid, s1_opts,
             )
-            self.operations = (op_s1, op_p, op_f)
+            op_f = PreparedTriton(
+                _topk_target_finish, warmup_triton(_topk_target_finish, f_args, f_grid, **finish_opts), (), f_grid, finish_opts,
+            )
+            if self.world == 1:
+                self.operations = (op_s1, op_f)
+            else:
+                op_p = PreparedTriton(
+                    _topk_target_stage2_pack,
+                    warmup_triton(_topk_target_stage2_pack, (self._stage1_keys, self._packet), f_grid, **pack_opts),
+                    (), f_grid, pack_opts,
+                )
+                self.operations = (op_s1, op_p, op_f)
 
     def functional(self, *, session=None, dynamic_inputs=False):
         if self._functional:
@@ -1059,34 +1121,52 @@ class PreparedVocabularyTopKDistributions:
         self, logits, candidates, slots, generations, live_rows, limits, ids, probabilities, valid,
         row_offsets=None, sample_indices=None,
     ):
-        if self._grammar_wait is not None:
-            self._grammar_wait(logits)
+        target_device, first_tensor = same_operand_device(
+            *self._operand_tensors(
+                logits,
+                candidates,
+                slots,
+                generations,
+                live_rows,
+                limits,
+                ids,
+                probabilities,
+                valid,
+                row_offsets,
+                sample_indices,
+            ),
+            op_name="PreparedVocabularyTopKDistributions",
+            require_cuda=True,
+        )
         device, rows = logits.device, self.batch * self.width
-        stage1_keys = (
-            torch.empty((rows, self._total_cands), dtype=torch.int64, device=device)
-            if self._functional
-            else self._stage1_keys
-        )
-        _launch_op(
-            self.operations[0],
-            self._s1_args(logits, candidates, slots, limits, stage1_keys, row_offsets, sample_indices),
-        )
-        if self.world == 1:
-            in_data, op_f = stage1_keys, self.operations[1]
-        else:
-            op_p, op_f = self.operations[1], self.operations[2]
-            packet = (
-                torch.empty((rows, self.words_per_rank), dtype=torch.int32, device=device)
+        with cuda_device_context(target_device, tensor=first_tensor):
+            if self._grammar_wait is not None:
+                self._grammar_wait(logits)
+            stage1_keys = (
+                torch.empty((rows, self._total_cands), dtype=torch.int64, device=device)
                 if self._functional
-                else self._packet
+                else self._stage1_keys
             )
-            _launch_op(op_p, (stage1_keys, packet))
-            in_data = self.gather(packet.view(torch.bfloat16)).view(torch.int32)
+            _launch_op(
+                self.operations[0],
+                self._s1_args(logits, candidates, slots, limits, stage1_keys, row_offsets, sample_indices),
+            )
+            if self.world == 1:
+                in_data, op_f = stage1_keys, self.operations[1]
+            else:
+                op_p, op_f = self.operations[1], self.operations[2]
+                packet = (
+                    torch.empty((rows, self.words_per_rank), dtype=torch.int32, device=device)
+                    if self._functional
+                    else self._packet
+                )
+                _launch_op(op_p, (stage1_keys, packet))
+                in_data = self.gather(packet.view(torch.bfloat16)).view(torch.int32)
 
-        _launch_op(
-            op_f,
-            self._finish_args(in_data, candidates, slots, generations, live_rows, limits, ids, probabilities, valid),
-        )
+            _launch_op(
+                op_f,
+                self._finish_args(in_data, candidates, slots, generations, live_rows, limits, ids, probabilities, valid),
+            )
         return ids, probabilities, valid
 
     def run(
@@ -1259,11 +1339,72 @@ class PreparedSparseChainVerification:
             out.valid, out.rng_increment, surv_arg,
         )
 
+    def _operand_tensors(
+        self,
+        draft_support_ids,
+        draft_support_probs,
+        drafts,
+        target_ids,
+        target_probs,
+        draft_valid,
+        target_valid,
+        limits,
+        slots,
+        generations,
+        live_rows,
+        out,
+    ):
+        state = self.state
+        return (
+            draft_support_ids,
+            draft_support_probs,
+            drafts,
+            target_ids,
+            target_probs,
+            draft_valid,
+            target_valid,
+            limits,
+            slots,
+            generations,
+            live_rows,
+            state.generation,
+            state.status,
+            state.seed,
+            self.rng.generation,
+            self.rng.target_offset,
+            out.token_ids,
+            out.proposed_count,
+            out.accepted_drafts,
+            out.offered_drafts,
+            out.valid,
+            out.rng_increment,
+            out.survival,
+            None if self._functional else self._surv_dummy,
+        )
+
     def prepare(self):
         if self.kernel is not None:
             return
         if self.target_ids.device.type != "cuda":
             raise ValueError("sparse chain verification requires CUDA")
+        target_device, first_tensor = same_operand_device(
+            *self._operand_tensors(
+                self.draft_support_ids,
+                self.draft_support_probs,
+                self.drafts,
+                self.target_ids,
+                self.target_probs,
+                self.draft_valid,
+                self.target_valid,
+                self.token_limits,
+                self.slots,
+                self.generations,
+                self.live_rows,
+                self.output,
+            ),
+            op_name="PreparedSparseChainVerification",
+            require_cuda=True,
+        )
         b, w = self.batch, self.width
         surv_width = max(1, w - 1)
         opts = dict(
@@ -1282,7 +1423,8 @@ class PreparedSparseChainVerification:
             self.draft_valid, self.target_valid, self.token_limits, self.slots, self.generations, self.live_rows,
             self.output,
         )
-        compiled = warmup_triton(_sparse_chain_verify_kernel, args, grid, **opts)
+        with cuda_device_context(target_device, tensor=first_tensor):
+            compiled = warmup_triton(_sparse_chain_verify_kernel, args, grid, **opts)
         self.kernel = PreparedTriton(_sparse_chain_verify_kernel, compiled, (), grid, opts)
 
     def functional(self, *, session=None, dynamic_inputs=False):
@@ -1300,6 +1442,47 @@ class PreparedSparseChainVerification:
                 self.token_limits = None
         self._functional = True
         return self
+
+    def _execute(
+        self,
+        draft_support_ids,
+        draft_support_probs,
+        drafts,
+        target_ids,
+        target_probs,
+        draft_valid,
+        target_valid,
+        limits,
+        slots,
+        generations,
+        live_rows,
+        out,
+    ) -> SpeculativeAcceptance:
+        target_device, first_tensor = same_operand_device(
+            *self._operand_tensors(
+                draft_support_ids,
+                draft_support_probs,
+                drafts,
+                target_ids,
+                target_probs,
+                draft_valid,
+                target_valid,
+                limits,
+                slots,
+                generations,
+                live_rows,
+                out,
+            ),
+            op_name="PreparedSparseChainVerification",
+            require_cuda=True,
+        )
+        args = self._build_args(
+            draft_support_ids, draft_support_probs, drafts, target_ids, target_probs,
+            draft_valid, target_valid, limits, slots, generations, live_rows, out,
+        )
+        with cuda_device_context(target_device, tensor=first_tensor):
+            _launch_op(self.kernel, args)
+        return out
 
     def run(
         self,
@@ -1333,22 +1516,18 @@ class PreparedSparseChainVerification:
         if self._has_drafts and draft_valid is None:
             draft_valid = torch.ones((self.batch, self.width - 1), dtype=torch.bool, device=device)
         slots, generations, live_rows = _resolve_rows(self, slots, generations, live_rows, "sparse verification")
-        args = self._build_args(
+        return self._execute(
             draft_support_ids, draft_support_probs, drafts, target_ids, target_probs,
             draft_valid, target_valid, limits, slots, generations, live_rows, out,
         )
-        _launch_op(self.kernel, args)
-        return out
 
     def __call__(self) -> SpeculativeAcceptance:
         if self.kernel is None:
             raise RuntimeError("sparse chain verification requires prepare() before execution")
         if self._functional:
             raise RuntimeError("functional sparse chain verification requires run(...)")
-        args = self._build_args(
+        return self._execute(
             self.draft_support_ids, self.draft_support_probs, self.drafts, self.target_ids, self.target_probs,
             self.draft_valid, self.target_valid, self.token_limits, self.slots, self.generations, self.live_rows,
             self.output,
         )
-        _launch_op(self.kernel, args)
-        return self.output

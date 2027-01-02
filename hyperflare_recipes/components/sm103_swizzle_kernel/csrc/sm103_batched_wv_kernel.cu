@@ -14,6 +14,7 @@
 #include <cuda_bf16.h>
 #include <cuda_fp8.h>
 #include <cuda_runtime.h>
+#include <atomic>
 #include <cstdint>
 #include <cstdio>
 #include <mutex>
@@ -656,6 +657,30 @@ CUtensorMap build_x_tmap(const void* x_ptr, int M) {
     return tmap;
 }
 
+constexpr int kMaxCachedDevices = 64;
+
+template <int SPLIT_K, typename KernelFn>
+void configure_batched_wv_attrs_for_device(
+    std::atomic<bool> (&configured)[kMaxCachedDevices],
+    KernelFn fn,
+    size_t smem_bytes,
+    int dev
+) {
+    if (dev >= 0 && dev < kMaxCachedDevices && configured[dev].load(std::memory_order_acquire)) {
+        return;
+    }
+    cudaError_t err = cudaFuncSetAttribute(
+        fn, cudaFuncAttributeMaxDynamicSharedMemorySize, static_cast<int>(smem_bytes));
+    TORCH_CHECK(err == cudaSuccess, "batched_wv smem opt-in failed: ", cudaGetErrorString(err));
+    if constexpr (SPLIT_K > 1) {
+        err = cudaFuncSetAttribute(fn, cudaFuncAttributeNonPortableClusterSizeAllowed, 1);
+        TORCH_CHECK(err == cudaSuccess, "batched_wv cluster opt-in failed: ", cudaGetErrorString(err));
+    }
+    if (dev >= 0 && dev < kMaxCachedDevices) {
+        configured[dev].store(true, std::memory_order_release);
+    }
+}
+
 template <int M_TILE, int SPLIT_K, int NUM_STAGES, bool QUANTIZE_OUT>
 void launch_impl(
     const torch::Tensor& x_fp8,
@@ -665,6 +690,7 @@ void launch_impl(
     torch::Tensor& out,
     const c10::optional<torch::Tensor>& out_sf,
     int M,
+    int dev,
     cudaStream_t stream
 ) {
     const CUtensorMap tma_w = get_or_build_w_tmap(wv_weight.data_ptr());
@@ -672,14 +698,8 @@ void launch_impl(
     constexpr size_t kSmemBytes = sizeof(SmemStorageV2<M_TILE, SPLIT_K, NUM_STAGES>);
     static_assert(kSmemBytes <= 98304, "SMEM must stay <= 96 KiB for aux_stream co-residency");
     auto* fn = sm103_batched_wv_v2_kernel<M_TILE, SPLIT_K, NUM_STAGES, QUANTIZE_OUT>;
-    static const bool attrs_initialized = [&]() {
-        cudaFuncSetAttribute(fn, cudaFuncAttributeMaxDynamicSharedMemorySize, static_cast<int>(kSmemBytes));
-        if constexpr (SPLIT_K > 1) {
-            cudaFuncSetAttribute(fn, cudaFuncAttributeNonPortableClusterSizeAllowed, 1);
-        }
-        return true;
-    }();
-    (void)attrs_initialized;
+    static std::atomic<bool> attrs_configured[kMaxCachedDevices]{};
+    configure_batched_wv_attrs_for_device<SPLIT_K>(attrs_configured, fn, kSmemBytes, dev);
 
     cudaLaunchConfig_t cfg{};
     cfg.gridDim = dim3(64 * SPLIT_K, 1, 1);
@@ -725,8 +745,21 @@ void run_batched_wv(
     int64_t split_k,
     bool quantize_output
 ) {
-    c10::cuda::CUDAGuard guard(x_fp8.device());
-    cudaStream_t stream = c10::cuda::getCurrentCUDAStream().stream();
+    TORCH_CHECK(
+        x_fp8.is_cuda() && x_sf.is_cuda() && wv_weight.is_cuda() && wv_sf_f8.is_cuda() && out.is_cuda(),
+        "batched_wv operands must be CUDA tensors");
+    const auto dev = x_fp8.device();
+    TORCH_CHECK(
+        x_sf.device() == dev && wv_weight.device() == dev && wv_sf_f8.device() == dev && out.device() == dev,
+        "batched_wv operands must reside on the same CUDA device ", dev);
+    if (out_sf.has_value()) {
+        TORCH_CHECK(
+            out_sf->is_cuda() && out_sf->device() == dev,
+            "batched_wv out_sf must be a CUDA tensor on ", dev);
+    }
+    c10::cuda::CUDAGuard guard(dev);
+    const int dev_index = static_cast<int>(dev.index());
+    cudaStream_t stream = c10::cuda::getCurrentCUDAStream(dev.index()).stream();
     const int M = static_cast<int>(x_fp8.size(0));
     TORCH_CHECK(M >= 1 && M <= 32, "M must be in [1, 32], got ", M);
     TORCH_CHECK(split_k == 1 || split_k == 2 || split_k == 4, "split_k must be 1, 2, or 4, got ", split_k);
@@ -734,31 +767,31 @@ void run_batched_wv(
     if (quantize_output) {
         TORCH_CHECK(out_sf.has_value(), "quantize_output=true requires out_sf");
         if (M <= 8) {
-            if (split_k == 1)      launch_impl<8, 1, 5, true>(x_fp8, x_sf, wv_weight, wv_sf_f8, out, out_sf, M, stream);
-            else if (split_k == 2) launch_impl<8, 2, 5, true>(x_fp8, x_sf, wv_weight, wv_sf_f8, out, out_sf, M, stream);
-            else                   launch_impl<8, 4, 4, true>(x_fp8, x_sf, wv_weight, wv_sf_f8, out, out_sf, M, stream);
+            if (split_k == 1)      launch_impl<8, 1, 5, true>(x_fp8, x_sf, wv_weight, wv_sf_f8, out, out_sf, M, dev_index, stream);
+            else if (split_k == 2) launch_impl<8, 2, 5, true>(x_fp8, x_sf, wv_weight, wv_sf_f8, out, out_sf, M, dev_index, stream);
+            else                   launch_impl<8, 4, 4, true>(x_fp8, x_sf, wv_weight, wv_sf_f8, out, out_sf, M, dev_index, stream);
         } else if (M <= 16) {
-            if (split_k == 1)      launch_impl<16, 1, 4, true>(x_fp8, x_sf, wv_weight, wv_sf_f8, out, out_sf, M, stream);
-            else if (split_k == 2) launch_impl<16, 2, 4, true>(x_fp8, x_sf, wv_weight, wv_sf_f8, out, out_sf, M, stream);
-            else                   launch_impl<16, 4, 4, true>(x_fp8, x_sf, wv_weight, wv_sf_f8, out, out_sf, M, stream);
+            if (split_k == 1)      launch_impl<16, 1, 4, true>(x_fp8, x_sf, wv_weight, wv_sf_f8, out, out_sf, M, dev_index, stream);
+            else if (split_k == 2) launch_impl<16, 2, 4, true>(x_fp8, x_sf, wv_weight, wv_sf_f8, out, out_sf, M, dev_index, stream);
+            else                   launch_impl<16, 4, 4, true>(x_fp8, x_sf, wv_weight, wv_sf_f8, out, out_sf, M, dev_index, stream);
         } else {
-            if (split_k == 1)      launch_impl<32, 1, 4, true>(x_fp8, x_sf, wv_weight, wv_sf_f8, out, out_sf, M, stream);
-            else if (split_k == 2) launch_impl<32, 2, 4, true>(x_fp8, x_sf, wv_weight, wv_sf_f8, out, out_sf, M, stream);
-            else                   launch_impl<32, 4, 4, true>(x_fp8, x_sf, wv_weight, wv_sf_f8, out, out_sf, M, stream);
+            if (split_k == 1)      launch_impl<32, 1, 4, true>(x_fp8, x_sf, wv_weight, wv_sf_f8, out, out_sf, M, dev_index, stream);
+            else if (split_k == 2) launch_impl<32, 2, 4, true>(x_fp8, x_sf, wv_weight, wv_sf_f8, out, out_sf, M, dev_index, stream);
+            else                   launch_impl<32, 4, 4, true>(x_fp8, x_sf, wv_weight, wv_sf_f8, out, out_sf, M, dev_index, stream);
         }
     } else {
         if (M <= 8) {
-            if (split_k == 1)      launch_impl<8, 1, 5, false>(x_fp8, x_sf, wv_weight, wv_sf_f8, out, out_sf, M, stream);
-            else if (split_k == 2) launch_impl<8, 2, 5, false>(x_fp8, x_sf, wv_weight, wv_sf_f8, out, out_sf, M, stream);
-            else                   launch_impl<8, 4, 4, false>(x_fp8, x_sf, wv_weight, wv_sf_f8, out, out_sf, M, stream);
+            if (split_k == 1)      launch_impl<8, 1, 5, false>(x_fp8, x_sf, wv_weight, wv_sf_f8, out, out_sf, M, dev_index, stream);
+            else if (split_k == 2) launch_impl<8, 2, 5, false>(x_fp8, x_sf, wv_weight, wv_sf_f8, out, out_sf, M, dev_index, stream);
+            else                   launch_impl<8, 4, 4, false>(x_fp8, x_sf, wv_weight, wv_sf_f8, out, out_sf, M, dev_index, stream);
         } else if (M <= 16) {
-            if (split_k == 1)      launch_impl<16, 1, 4, false>(x_fp8, x_sf, wv_weight, wv_sf_f8, out, out_sf, M, stream);
-            else if (split_k == 2) launch_impl<16, 2, 4, false>(x_fp8, x_sf, wv_weight, wv_sf_f8, out, out_sf, M, stream);
-            else                   launch_impl<16, 4, 4, false>(x_fp8, x_sf, wv_weight, wv_sf_f8, out, out_sf, M, stream);
+            if (split_k == 1)      launch_impl<16, 1, 4, false>(x_fp8, x_sf, wv_weight, wv_sf_f8, out, out_sf, M, dev_index, stream);
+            else if (split_k == 2) launch_impl<16, 2, 4, false>(x_fp8, x_sf, wv_weight, wv_sf_f8, out, out_sf, M, dev_index, stream);
+            else                   launch_impl<16, 4, 4, false>(x_fp8, x_sf, wv_weight, wv_sf_f8, out, out_sf, M, dev_index, stream);
         } else {
-            if (split_k == 1)      launch_impl<32, 1, 4, false>(x_fp8, x_sf, wv_weight, wv_sf_f8, out, out_sf, M, stream);
-            else if (split_k == 2) launch_impl<32, 2, 4, false>(x_fp8, x_sf, wv_weight, wv_sf_f8, out, out_sf, M, stream);
-            else                   launch_impl<32, 4, 4, false>(x_fp8, x_sf, wv_weight, wv_sf_f8, out, out_sf, M, stream);
+            if (split_k == 1)      launch_impl<32, 1, 4, false>(x_fp8, x_sf, wv_weight, wv_sf_f8, out, out_sf, M, dev_index, stream);
+            else if (split_k == 2) launch_impl<32, 2, 4, false>(x_fp8, x_sf, wv_weight, wv_sf_f8, out, out_sf, M, dev_index, stream);
+            else                   launch_impl<32, 4, 4, false>(x_fp8, x_sf, wv_weight, wv_sf_f8, out, out_sf, M, dev_index, stream);
         }
     }
 }

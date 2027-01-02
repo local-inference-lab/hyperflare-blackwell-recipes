@@ -515,11 +515,23 @@ def test_draft_head_quantization_parameters_and_wiring_cpu(tmp_path, monkeypatch
     with pytest.raises(UsageError, match="positive learned draft depth"):
         params_no_spec.validate(ParameterContext(recipe=RECIPE, checkpoint=r3_cp, world_size=2, root=params_no_spec))
 
-    # Verify adjust_weights_bytes accounts for the exact per-rank NVFP4 and MXFP8 draft head footprint.
+    # Verify adjust_weights_bytes accounts for the exact per-rank NVFP4 and MXFP8 draft head footprint
+    # and composes cleanly with --draft-body-quantization nvfp4.
+    params_both = replace(
+        params_nvfp4,
+        draft_quantization=replace(params_nvfp4.draft_quantization, draft_body_quantization="nvfp4"),
+    )
+    params_body_only = replace(
+        RECIPE.parameters,
+        draft_quantization=replace(RECIPE.parameters.draft_quantization, draft_body_quantization="nvfp4"),
+    )
     for world in (1, 2):
         base_bytes = RECIPE.weights_bytes(r3_cp, world, RECIPE.parameters)
         nvfp4_bytes = RECIPE.weights_bytes(r3_cp, world, params_nvfp4)
         assert nvfp4_bytes == base_bytes + _draft_head_bytes("nvfp4", world)
+        body_bytes = RECIPE.weights_bytes(r3_cp, world, params_body_only)
+        both_bytes = RECIPE.weights_bytes(r3_cp, world, params_both)
+        assert both_bytes == body_bytes + _draft_head_bytes("nvfp4", world)
         r2_base_bytes = RECIPE.weights_bytes(r2_cp, world, RECIPE.parameters)
         mxfp8_bytes = RECIPE.weights_bytes(r2_cp, world, params_mxfp8)
         assert mxfp8_bytes == r2_base_bytes + _draft_head_bytes("mxfp8", world)

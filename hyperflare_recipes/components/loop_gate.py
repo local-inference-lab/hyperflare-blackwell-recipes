@@ -155,6 +155,130 @@ def _loop_damp_residual_kernel(
     )
 
 
+@triton.jit(
+    do_not_specialize=("stride_out_row", "eps"),
+    do_not_specialize_on_alignment=("bias_ptr", "out_beta_ptr"),
+)
+def _loop_gate_beta_aligned_kernel(
+    cycle_input_ptr,
+    weight_ptr,
+    bias_ptr,
+    out_beta_ptr,
+    stride_in_row,
+    stride_out_row,
+    hidden_size,
+    eps,
+    BLOCK_D: tl.constexpr,
+):
+    """16-byte aligned vectorized fast path for loop gate beta."""
+    row = tl.program_id(0).to(tl.int64)
+    row_base = cycle_input_ptr + row * stride_in_row
+    cols = tl.arange(0, BLOCK_D)
+
+    acc_sq = tl.zeros((BLOCK_D,), dtype=tl.float32)
+    acc_xw = tl.zeros((BLOCK_D,), dtype=tl.float32)
+    for d in range(0, hidden_size, BLOCK_D):
+        offs = d + cols
+        mask = offs < hidden_size
+        x = tl.load(
+            row_base + offs,
+            mask=mask,
+            other=0.0,
+            eviction_policy="evict_first",
+        ).to(tl.float32)
+        w = tl.load(weight_ptr + offs, mask=mask, other=0.0).to(tl.float32)
+        acc_sq += x * x
+        acc_xw += x * w
+
+    sum_sq = tl.sum(acc_sq, axis=0)
+    sum_xw = tl.sum(acc_xw, axis=0)
+    rstd = tl.rsqrt(sum_sq / hidden_size + eps)
+    dot = sum_xw * rstd
+    safe_dot = tl.where(dot == dot, dot, 0.0)
+    bias = tl.load(bias_ptr).to(tl.float32)
+    beta = tl.sigmoid(safe_dot + bias)
+    tl.store(
+        out_beta_ptr + row * stride_out_row,
+        beta.to(out_beta_ptr.dtype.element_ty),
+    )
+
+
+@triton.jit(
+    do_not_specialize=("stride_beta_row",),
+    do_not_specialize_on_alignment=("beta_ptr",),
+)
+def _loop_damp_residual_aligned_kernel(
+    cycle_input_ptr,
+    cycle_output_ptr,
+    beta_ptr,
+    out_ptr,
+    stride_in_row,
+    stride_out_in_row,
+    stride_beta_row,
+    stride_dst_row,
+    hidden_size,
+    BLOCK_D: tl.constexpr,
+):
+    """16-byte aligned vectorized fast path for loop damp residual blend."""
+    row = tl.program_id(0).to(tl.int64)
+    tile = tl.program_id(1).to(tl.int64)
+    cols = tile * BLOCK_D + tl.arange(0, BLOCK_D)
+    mask = cols < hidden_size
+
+    x_in = tl.load(
+        cycle_input_ptr + row * stride_in_row + cols,
+        mask=mask,
+        other=0.0,
+        eviction_policy="evict_first",
+    ).to(tl.float32)
+    x_out = tl.load(
+        cycle_output_ptr + row * stride_out_in_row + cols,
+        mask=mask,
+        other=0.0,
+        eviction_policy="evict_first",
+    ).to(tl.float32)
+    beta = tl.load(beta_ptr + row * stride_beta_row).to(tl.float32)
+
+    blended = x_in + beta * (x_out - x_in)
+    blended = tl.where(beta == 0.0, x_in, tl.where(beta == 1.0, x_out, blended))
+    tl.store(
+        out_ptr + row * stride_dst_row + cols,
+        blended.to(tl.bfloat16),
+        mask=mask,
+    )
+
+
+def _is_aligned_bf16_tensor(tensor: torch.Tensor) -> bool:
+    """Return True when a concrete BF16 tensor satisfies 16-byte pointer and 16-element row-stride alignment."""
+    if tensor.data_ptr() % 16 != 0:
+        return False
+    if tensor.ndim == 2 and tensor.stride(0) % 16 != 0:
+        return False
+    return True
+
+
+def _use_aligned_beta(cycle_input: torch.Tensor, weight: torch.Tensor, hidden_size: int) -> bool:
+    return (
+        hidden_size % 16 == 0
+        and _is_aligned_bf16_tensor(cycle_input)
+        and _is_aligned_bf16_tensor(weight)
+    )
+
+
+def _use_aligned_residual(
+    cycle_input: torch.Tensor,
+    cycle_output: torch.Tensor,
+    out: torch.Tensor,
+    hidden_size: int,
+) -> bool:
+    return (
+        hidden_size % 16 == 0
+        and _is_aligned_bf16_tensor(cycle_input)
+        and _is_aligned_bf16_tensor(cycle_output)
+        and _is_aligned_bf16_tensor(out)
+    )
+
+
 def _cuda_is_available() -> bool:
     return bool(torch.cuda.is_available())
 
@@ -833,8 +957,13 @@ def _launch_gate_beta(
     )
     if tokens == 0:
         return
+    kernel = (
+        _loop_gate_beta_aligned_kernel
+        if _use_aligned_beta(cycle_input, weight, hidden_size)
+        else _loop_gate_beta_kernel
+    )
     with _launch_device_context(cycle_input.device):
-        _loop_gate_beta_kernel[(tokens,)](
+        kernel[(tokens,)](
             cycle_input,
             weight,
             bias,
@@ -860,8 +989,13 @@ def _launch_damp_residual(
     if tokens == 0:
         return
     grid = (tokens, triton.cdiv(hidden_size, _BLOCK_D))
+    kernel = (
+        _loop_damp_residual_aligned_kernel
+        if _use_aligned_residual(cycle_input, cycle_output, out, hidden_size)
+        else _loop_damp_residual_kernel
+    )
     with _launch_device_context(cycle_input.device):
-        _loop_damp_residual_kernel[grid](
+        kernel[grid](
             cycle_input,
             cycle_output,
             beta,
@@ -1393,6 +1527,39 @@ class PreparedLoopDampGate:
                 (1, triton.cdiv(self.hidden_size, _BLOCK_D)),
                 **_LAUNCH_OPTIONS,
             )
+            if _use_aligned_beta(sample_in, self.weight, self.hidden_size):
+                warmup_triton(
+                    _loop_gate_beta_aligned_kernel,
+                    (
+                        sample_in,
+                        self.weight,
+                        self.bias,
+                        sample_beta,
+                        sample_in.stride(0),
+                        sample_beta.stride(0),
+                        self.hidden_size,
+                        self.eps,
+                    ),
+                    (1,),
+                    **_LAUNCH_OPTIONS,
+                )
+            if _use_aligned_residual(sample_in, sample_out, sample_out, self.hidden_size):
+                warmup_triton(
+                    _loop_damp_residual_aligned_kernel,
+                    (
+                        sample_in,
+                        sample_out,
+                        sample_beta,
+                        sample_out,
+                        sample_in.stride(0),
+                        sample_out.stride(0),
+                        sample_beta.stride(0),
+                        sample_out.stride(0),
+                        self.hidden_size,
+                    ),
+                    (1, triton.cdiv(self.hidden_size, _BLOCK_D)),
+                    **_LAUNCH_OPTIONS,
+                )
 
     def functional(self) -> PreparedLoopDampGate:
         """Release caller-owned output buffers so calls allocate invocation-local tensors."""

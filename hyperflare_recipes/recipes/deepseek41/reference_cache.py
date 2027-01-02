@@ -45,8 +45,8 @@ def _snapshot_ring_slots(
     for col in range(0, r_words, BLOCK):
         idx = col + offs
         mask = idx < r_words
-        val = tl.load(Backing + src_base + idx, mask=mask, other=0)
-        tl.store(Output + dst_base + idx, val, mask=mask)
+        val = tl.load(Backing + src_base + idx, mask=mask, other=0, eviction_policy="evict_first")
+        tl.store(Output + dst_base + idx, val, mask=mask, eviction_policy="evict_first")
 
 
 @triton.jit
@@ -79,7 +79,7 @@ def _restore_ring_slots(
     for col in range(0, r_words, BLOCK):
         idx = col + offs
         mask = idx < r_words
-        val = tl.load(Snapshot + src_base + idx, mask=mask, other=0)
+        val = tl.load(Snapshot + src_base + idx, mask=mask, other=0, eviction_policy="evict_first")
         tl.store(Backing + dst_base + idx, val, mask=mask)
 
 
@@ -97,22 +97,42 @@ def _gather_pages_4(
     for col in range(0, W0, BLOCK):
         c = col + offs
         m = c < W0
-        tl.store(O0 + t * W0 + c, tl.load(V0 + r0 * W0 + c, mask=m, other=0), mask=m)
+        tl.store(
+            O0 + t * W0 + c,
+            tl.load(V0 + r0 * W0 + c, mask=m, other=0, eviction_policy="evict_first"),
+            mask=m,
+            eviction_policy="evict_first",
+        )
     r1 = tl.load(R1 + t).to(tl.int64)
     for col in range(0, W1, BLOCK):
         c = col + offs
         m = c < W1
-        tl.store(O1 + t * W1 + c, tl.load(V1 + r1 * W1 + c, mask=m, other=0), mask=m)
+        tl.store(
+            O1 + t * W1 + c,
+            tl.load(V1 + r1 * W1 + c, mask=m, other=0, eviction_policy="evict_first"),
+            mask=m,
+            eviction_policy="evict_first",
+        )
     r2 = tl.load(R2 + t).to(tl.int64)
     for col in range(0, W2, BLOCK):
         c = col + offs
         m = c < W2
-        tl.store(O2 + t * W2 + c, tl.load(V2 + r2 * W2 + c, mask=m, other=0), mask=m)
+        tl.store(
+            O2 + t * W2 + c,
+            tl.load(V2 + r2 * W2 + c, mask=m, other=0, eviction_policy="evict_first"),
+            mask=m,
+            eviction_policy="evict_first",
+        )
     r3 = tl.load(R3 + t).to(tl.int64)
     for col in range(0, W3, BLOCK):
         c = col + offs
         m = c < W3
-        tl.store(O3 + t * W3 + c, tl.load(V3 + r3 * W3 + c, mask=m, other=0), mask=m)
+        tl.store(
+            O3 + t * W3 + c,
+            tl.load(V3 + r3 * W3 + c, mask=m, other=0, eviction_policy="evict_first"),
+            mask=m,
+            eviction_policy="evict_first",
+        )
 
 
 @triton.jit
@@ -130,25 +150,41 @@ def _scatter_pages_4(
         for col in range(0, W0, BLOCK):
             c = col + offs
             m = c < W0
-            tl.store(V0 + r0 * W0 + c, tl.load(S0 + t * W0 + c, mask=m, other=0), mask=m)
+            tl.store(
+                V0 + r0 * W0 + c,
+                tl.load(S0 + t * W0 + c, mask=m, other=0, eviction_policy="evict_first"),
+                mask=m,
+            )
     r1 = tl.load(R1 + t).to(tl.int64)
     if (tl.load(A1 + t) != 0) & (r1 >= 0) & (r1 < N1):
         for col in range(0, W1, BLOCK):
             c = col + offs
             m = c < W1
-            tl.store(V1 + r1 * W1 + c, tl.load(S1 + t * W1 + c, mask=m, other=0), mask=m)
+            tl.store(
+                V1 + r1 * W1 + c,
+                tl.load(S1 + t * W1 + c, mask=m, other=0, eviction_policy="evict_first"),
+                mask=m,
+            )
     r2 = tl.load(R2 + t).to(tl.int64)
     if (tl.load(A2 + t) != 0) & (r2 >= 0) & (r2 < N2):
         for col in range(0, W2, BLOCK):
             c = col + offs
             m = c < W2
-            tl.store(V2 + r2 * W2 + c, tl.load(S2 + t * W2 + c, mask=m, other=0), mask=m)
+            tl.store(
+                V2 + r2 * W2 + c,
+                tl.load(S2 + t * W2 + c, mask=m, other=0, eviction_policy="evict_first"),
+                mask=m,
+            )
     r3 = tl.load(R3 + t).to(tl.int64)
     if (tl.load(A3 + t) != 0) & (r3 >= 0) & (r3 < N3):
         for col in range(0, W3, BLOCK):
             c = col + offs
             m = c < W3
-            tl.store(V3 + r3 * W3 + c, tl.load(S3 + t * W3 + c, mask=m, other=0), mask=m)
+            tl.store(
+                V3 + r3 * W3 + c,
+                tl.load(S3 + t * W3 + c, mask=m, other=0, eviction_policy="evict_first"),
+                mask=m,
+            )
 
 
 @dataclass(frozen=True)

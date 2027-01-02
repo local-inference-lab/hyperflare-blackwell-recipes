@@ -148,7 +148,7 @@ def test_concurrent_attention_aux_indexed_tune_and_cudagraph_replay():
         )
         index_weight = UnquantizedProjection(
             source, iw_weight, torch.empty((rows, iq_heads), dtype=torch.bfloat16, device=device),
-            session=session, name="index_weight",
+            session=session, name="index_weight", alpha=iw_scale,
         )
         main = UnquantizedProjection(
             source, main_weight, torch.empty((rows, 128), dtype=torch.bfloat16, device=device),
@@ -219,7 +219,6 @@ def test_concurrent_attention_aux_indexed_tune_and_cudagraph_replay():
                     aux.iq_scale_kind, ref_iq, ref_ws, aux.iq_handle, index_angles, iq_head_dim, rope_dim, stream,
                 )
                 bf16_out(source, aux.iw_weight, ref_iw, aux.iw_handle)
-                ref_iw.mul_(iw_scale)
                 ref_sel = selector(ref_iq.view(rows, iq_heads, iq_head_dim), ref_iw, page_table, lengths, active_width)
                 _run_mxfp8_with_rope(
                     query_low, aux.q_weights[0], aux.q_weights[1], aux.q_gain, aux.q_act_scale,
@@ -244,7 +243,73 @@ def test_concurrent_attention_aux_indexed_tune_and_cudagraph_replay():
                 assert torch.equal(out_q.view(torch.uint16), ref_q.view(torch.uint16))
                 assert torch.equal(out_iq.view(torch.uint16), ref_iq.view(torch.uint16))
                 assert torch.equal(out_iw.view(torch.uint16), ref_iw.view(torch.uint16))
+                expected_iw = (source.float() @ iw_weight.float().T) * iw_scale
+                torch.testing.assert_close(out_iw.float(), expected_iw, rtol=2e-2, atol=1e-3)
                 assert torch.equal(out_sel, ref_sel)
                 assert torch.equal(out_main.view(torch.uint16), ref_main.view(torch.uint16))
         finally:
             graph.reset()
+
+
+@torch.no_grad()
+def test_bf16_out_splitk_persistent_flags_applies_alpha_once():
+    """Forced split-K tc bf16_out with persistent flags applies alpha=1/64 exactly once."""
+    from b12x.gemm import bf16_gemv
+    from b12x.gemm.bf16_gemv._tuning import GemvConfig
+    from b12x.preparation import PreparedCall
+    from b12x.preparation.types import require_prepared
+
+    from hyperflare_recipes.components.sm103_projection import bf16_out
+    from ignition.preparation.tuning import declare
+
+    device = torch.device("cuda:0")
+    if torch.cuda.get_device_capability(device)[0] != 12:
+        pytest.skip("b12x tc split-K persistent flags requires SM12x")
+
+    gen = torch.Generator(device="cpu").manual_seed(202682)
+    rows, hidden, out_features = 8, 5120, 32
+    iw_scale = float(128 ** -0.5 * 32 ** -0.5)
+    source = ((torch.rand((rows, hidden), generator=gen) + 0.5) * 0.2).to(device=device, dtype=torch.bfloat16)
+    weight = ((torch.rand((out_features, hidden), generator=gen) + 0.5) * 0.05).to(device=device, dtype=torch.bfloat16)
+    out = torch.empty((rows, out_features), dtype=torch.bfloat16, device=device)
+
+    query = bf16_gemv.query_from_call(
+        source,
+        weight,
+        out=out,
+        alpha=iw_scale,
+    )
+    override = GemvConfig(backend="tc", split_k=4, tc_gemv_dsmem=False)
+    plan = bf16_gemv.plan(query, override=override)
+    with RecordedPreparationSession(
+        device=device,
+        checkpoint="bf16-splitk-flags-alpha",
+        workload_schema="bf16-splitk-flags-alpha",
+        numerical_policy="default",
+        autotune_effort="default",
+    ) as session:
+        declare(
+            session,
+            (
+                plan.request(
+                    name="iw_splitk_flags",
+                    prepare_call=lambda state: PreparedCall(
+                        run=lambda: state.run(source, weight, out=out)
+                    ),
+                ),
+            ),
+        )
+        session.tune(show_progress=False)
+
+        state = require_prepared(plan, "gemm.bf16_gemv", device)
+        assert state.tc_split_k == 4
+        flags = state.allocate_persistent_flags()
+        assert flags is not None
+        workspace = torch.empty((max(state.required_workspace, 1),), dtype=torch.uint8, device=device)
+
+        expected = (source.float() @ weight.float().T) * iw_scale
+        for call_ws in (workspace, None):
+            out.fill_(float("nan"))
+            bf16_out(source, weight, out, plan.handle, flags=flags, workspace=call_ws)
+            torch.cuda.synchronize(device)
+            torch.testing.assert_close(out.float(), expected, rtol=2e-2, atol=1e-3)

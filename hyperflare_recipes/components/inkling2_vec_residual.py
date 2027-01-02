@@ -260,7 +260,7 @@ class PreparedVecResidualMix:
                     "hyperflare_recipes.components.inkling2_vec_residual:compile_vec_residual_mix",
                     payload,
                     tactic,
-                    detected.ordinal,
+                    CompileJob.DEVICE_ORDINAL,
                 ),
             ),
         )

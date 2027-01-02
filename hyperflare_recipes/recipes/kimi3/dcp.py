@@ -17,6 +17,8 @@ import torch
 import triton
 import triton.language as tl
 
+from hyperflare_recipes.components._cuda_device import cuda_device_context, same_operand_device
+
 from .config import PAGE_TOKENS
 
 # One E4M3 latent record: 512 normalized latent values and 64 unrotated key values.
@@ -119,10 +121,12 @@ _PULL_TOKENS = 16
 def pull_context(addresses, table, window, slab, shards):
     """Copy every rank's records of the positions in `window`, a [begin, end) int64 pair no wider than the slab,
     into the slab [rows, 144] int32 words from its first row."""
+    target_device, first_tensor = same_operand_device(addresses, table, window, slab, op_name="pull_context")
     rows = slab.shape[0]
-    _launch(_pull_context, (triton.cdiv(rows, _PULL_TOKENS),), (addresses, table, window, slab, table.shape[0]),
-            WORLD=shards.world, PAGE=PAGE_TOKENS, TOKENS=_PULL_TOKENS, WORDS=RECORD_BYTES // 4, WORD_BLOCK=256,
-            num_warps=4)
+    with cuda_device_context(target_device, tensor=first_tensor):
+        _launch(_pull_context, (triton.cdiv(rows, _PULL_TOKENS),), (addresses, table, window, slab, table.shape[0]),
+                WORLD=shards.world, PAGE=PAGE_TOKENS, TOKENS=_PULL_TOKENS, WORDS=RECORD_BYTES // 4, WORD_BLOCK=256,
+                num_warps=4)
 
 
 def write_records(latent, indices, table):
@@ -134,8 +138,10 @@ def write_records(latent, indices, table):
     pages = table if table.ndim == 3 else table[:, None]
     if pages.shape[2] != RECORD_BYTES or pages.stride(2) != 1 or pages.shape[1] > 1 and pages.stride(1) != RECORD_BYTES:
         raise ValueError("record tables hold contiguous 576-element records")
-    _launch(_write_records, (latent.shape[0],), (latent, indices, pages, latent.stride(0), pages.stride(0)),
-            WIDTH=RECORD_BYTES, RECORDS=pages.shape[1], BLOCK=triton.next_power_of_2(RECORD_BYTES), num_warps=4)
+    target_device, first_tensor = same_operand_device(latent, indices, pages, op_name="write_records")
+    with cuda_device_context(target_device, tensor=first_tensor):
+        _launch(_write_records, (latent.shape[0],), (latent, indices, pages, latent.stride(0), pages.stride(0)),
+                WIDTH=RECORD_BYTES, RECORDS=pages.shape[1], BLOCK=triton.next_power_of_2(RECORD_BYTES), num_warps=4)
 
 
 @dataclass(frozen=True)

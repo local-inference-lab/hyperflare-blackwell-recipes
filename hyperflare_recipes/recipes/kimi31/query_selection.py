@@ -6,6 +6,7 @@ import torch
 import triton
 import triton.language as tl
 
+from hyperflare_recipes.components._cuda_device import cuda_device_context, same_operand_device
 from hyperflare_recipes.components.collectives import PreparedAllGather
 from hyperflare_recipes.components.fp8_indexer import PreparedFP8Indexer
 from hyperflare_recipes.components.planar_index_history import PreparedPlanarIndexHistory, global_index_pages
@@ -105,9 +106,20 @@ class PreparedQuerySelection:
         self.lengths = self.local_selected = self.gathered = self.selected = self.pages = self.send = None
         self.indexers = {count: (value[0], None, None) for count, value in self.indexers.items()}
 
-    def __call__(self, query, weights, metadata):
+    def stage_history(self, metadata):
         end = (metadata.starts + metadata.lengths) * (metadata.lengths > 0)
-        history = self.history(metadata.page_table[0], end)
+        return self.history(metadata.page_table[0], end)
+
+    def run_local(self, query, weights, metadata, history):
+        target_device, first_tensor = same_operand_device(
+            query,
+            weights,
+            metadata.positions,
+            metadata.page_table,
+            self.columns,
+            self.shards.index,
+            op_name="PreparedQuerySelection.run_local",
+        )
         pages = torch.empty((1, self.page_columns), dtype=torch.int32, device=query.device)
         global_index_pages(metadata.page_table[0], self.columns, pages,
                            world=self.shards.world, cache_pages=self.cache_pages)
@@ -115,16 +127,25 @@ class PreparedQuerySelection:
         local_weights = torch.empty((self.local_rows, 32), dtype=weights.dtype, device=query.device)
         lengths = torch.empty((self.local_rows,), dtype=torch.int32, device=query.device)
         local_selected = torch.empty((self.local_rows, TOPK), dtype=torch.int32, device=query.device)
-        torch.library.wrap_triton(_owned_queries)[(self.local_rows,)](
-            query, weights, metadata.positions, self.shards.index,
-            local_query, local_weights, lengths, query.stride(0), weights.stride(0),
-            ROWS=self.rows, WORLD=self.shards.world, num_warps=8)
+        with cuda_device_context(target_device, tensor=first_tensor):
+            torch.library.wrap_triton(_owned_queries)[(self.local_rows,)](
+                query, weights, metadata.positions, self.shards.index,
+                local_query, local_weights, lengths, query.stride(0), weights.stride(0),
+                ROWS=self.rows, WORLD=self.shards.world, num_warps=8)
         for begin in range(0, self.local_rows, PREFILL_ROWS):
             end = min(begin + PREFILL_ROWS, self.local_rows)
             indexer = self.indexers[end - begin][0]
             selected = indexer(local_query[begin:end], local_weights[begin:end],
                 pages.expand(end - begin, -1), lengths[begin:end], cache=history)
             local_selected[begin:end].copy_(selected)
+        return local_selected
+
+    def gather_selected(self, local_selected, history, *, dependencies=()):
         gathered = self.gather(local_selected.view(torch.bfloat16).view(self.local_rows, TOPK * 2),
-                              dependencies=(history, self.history.completed))
+                              dependencies=(history, self.history.completed, *dependencies))
         return gathered.view(torch.int32).view(self.local_rows * self.shards.world, TOPK)[:self.rows]
+
+    def __call__(self, query, weights, metadata):
+        history = self.stage_history(metadata)
+        local_selected = self.run_local(query, weights, metadata, history)
+        return self.gather_selected(local_selected, history)

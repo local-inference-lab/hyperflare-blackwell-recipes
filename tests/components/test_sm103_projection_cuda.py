@@ -66,3 +66,56 @@ def test_dense_and_gemv_worker_compilation_preserves_outputs(tmp_path):
         finally:
             for graph in graphs.values():
                 graph.reset()
+
+
+def test_mxfp8_cutedsl_tuning_seeds_persistent_unit_alpha():
+    """Tuning CuTe-DSL MXFP8 inside CoreStorage.transient() must not pin a 4-byte transient alpha."""
+    if torch.cuda.get_device_capability() != (10, 3):
+        pytest.skip("requires SM103")
+    from flashinfer.gemm import gemm_mm_fp4_cute_dsl
+    from hyperflare_recipes.components.sm103_projection import ensure_cutedsl_unit_alpha_persistent
+    from hyperflare_recipes.components.vocabulary import PreparedVocabularyProjection, mxfp8_draft_head
+    from ignition.preparation.core_storage import CoreStorage
+    from ignition.preparation.scratch import ScratchArena
+
+    device = torch.device("cuda:0")
+    cache = getattr(gemm_mm_fp4_cute_dsl, "_CUTE_DSL_ALPHA_ONE_CACHE", None)
+    if cache is not None:
+        cache.pop(device, None)
+
+    with CoreStorage(world=1) as storage:
+        arena = ScratchArena(device, overlap=True)
+        with RecordedPreparationSession(
+            compile_workers=1,
+            autotune_effort="default",
+            device=device,
+            checkpoint="synthetic-mxfp8-alpha",
+            workload_schema="mxfp8-alpha-persistent",
+            numerical_policy="exact-contract",
+            headroom_bytes=1 << 28,
+            benchmark_storage=storage,
+        ) as session:
+            session.register_scratch(arena)
+            weight = torch.randn((512, 512), dtype=torch.bfloat16, device=device) * 0.02
+            head = mxfp8_draft_head(weight)
+            del weight
+            src = torch.empty((16, 512), dtype=torch.bfloat16, device=device)
+            out = torch.empty((16, 512), dtype=torch.bfloat16, device=device)
+            proj = PreparedVocabularyProjection(
+                src, head, out, out,
+                runtime=None, session=session, coordinator=None,
+                name="mxfp8_alpha_test", workspace=arena, gather=False,
+            ).functional(session=session)
+            with storage.transient():
+                session.tune(show_progress=False)
+            del proj
+            if cache is not None:
+                cached = cache.get(device)
+                assert cached is not None
+                assert float(cached.item()) == 1.0
+                addr = cached.data_ptr()
+                assert any(r.address <= addr < r.address + r.nbytes for r in storage.persistent_regions)
+
+    assert ensure_cutedsl_unit_alpha_persistent(device) is None
+    if cache is not None:
+        assert device not in cache

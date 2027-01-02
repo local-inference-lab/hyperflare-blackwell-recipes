@@ -9,7 +9,11 @@ import pytest
 import torch
 
 from hyperflare_recipes.components.delivered_fp8_projection import DeliveredFP8Projection
-from hyperflare_recipes.components.expert_placement import ExpertPlacement, PrefillExpertStaging
+from hyperflare_recipes.components.expert_placement import (
+    ExpertPlacement,
+    PrefillExpertStaging,
+    plan_knapsack_layer_placements,
+)
 from hyperflare_recipes.components.megamoe import (
     CONTRACT as MEGAMOE_CONTRACT,
     MegaMoeGeometry,
@@ -31,6 +35,7 @@ from hyperflare_recipes.components.megamoe_weights import (
     MegaMoeWeights,
     allocate_mxfp4_weights,
     mxfp4_weight_layouts,
+    tile_mxfp4_weights,
 )
 
 
@@ -410,3 +415,54 @@ def test_megamoe_sparse_decode_block_m_boundary_and_prefill_bounds():
             y_out=empty,
             block_m=32,
         )
+
+def test_tile_mxfp4_weights_and_query_encoding():
+    raw = torch.arange(2 * 256 * 128, dtype=torch.int32).remainder(127).to(torch.int8).reshape(2, 256, 128)
+    tiled = tile_mxfp4_weights(raw)
+    assert tiled.shape == raw.shape
+    assert tiled.dtype == raw.dtype
+    assert tiled.is_contiguous()
+    # Each contiguous 8 KiB (128x64) tile matches the corresponding (n_tile, k_tile) slice of raw.
+    tiles = tiled.view(2, 2, 2, 128, 64)
+    for e in range(2):
+        for nt in range(2):
+            for kt in range(2):
+                expected = raw[e, nt * 128:(nt + 1) * 128, kt * 64:(kt + 1) * 64]
+                assert torch.equal(tiles[e, nt, kt], expected)
+
+    for bad in (
+        torch.zeros((256, 128), dtype=torch.int8),
+        torch.zeros((2, 192, 128), dtype=torch.int8),
+        torch.zeros((2, 256, 96), dtype=torch.int8),
+    ):
+        with pytest.raises(ValueError, match="tiled MXFP4 weights"):
+            tile_mxfp4_weights(bad)
+
+    q = MegaMoeQuery(
+        rows=8, experts=8, capacity=256, top_k=2, hidden=256, intermediate=128,
+        shared_experts=0, x_sf_stride=(1, 256), shared_sf_stride=(0, 0),
+        shared_block_m=1, clamp=7.0, tiled_weights=True,
+    )
+    assert MegaMoeQuery(**dict(MEGAMOE_CONTRACT.encode_query(q))) == q
+
+
+def test_knapsack_placement_respects_min_slots_by_layer():
+    counts = {
+        "layers.0.ffn": [100, 90, 80, 70, 60, 50, 40, 30],
+        "layers.1.ffn": [100, 10, 10, 10, 10, 10, 10, 10],
+    }
+    placements = dict(plan_knapsack_layer_placements(
+        counts,
+        total_hbm_slots=12,
+        min_slots_per_layer=2,
+        min_slots_by_layer={"layers.1.ffn": 5},
+        spare_slots=1,
+        all_movable=True,
+    ))
+    assert len(placements["layers.1.ffn"].hbm) >= 5
+    assert len(placements["layers.0.ffn"].hbm) + 1 + len(placements["layers.1.ffn"].hbm) + 1 == 12
+
+    with pytest.raises(ValueError, match="unknown layers"):
+        plan_knapsack_layer_placements(counts, total_hbm_slots=12, min_slots_by_layer={"layers.99.ffn": 3})
+    with pytest.raises(ValueError, match="positive integers"):
+        plan_knapsack_layer_placements(counts, total_hbm_slots=12, min_slots_by_layer={"layers.0.ffn": 0})

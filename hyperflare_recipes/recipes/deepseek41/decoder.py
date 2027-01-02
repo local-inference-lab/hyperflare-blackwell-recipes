@@ -13665,7 +13665,8 @@ class PreparedDecoder:
         table_layers = getattr(self.table_requests, "layer_ids", ())
         self._first_engram_layer = table_layers[0] if table_layers else None
         defer_l15_after_first = bool(
-            mode in ("decode", "verify")
+            getattr(self.table_requests, "supports_split_publish", False)
+            and mode in ("decode", "verify")
             and not self.encoder_only
             and lookahead_inputs is None
             and len(getattr(self.table_requests, "operations", ())) > 1

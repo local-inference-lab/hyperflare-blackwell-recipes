@@ -27,6 +27,7 @@ from ignition.preparation.persistent import persistent_empty
 from ignition.preparation.scratch import planned_scratch, prime_owners
 from ignition.preparation.tuning import benchmark_resource, declare, register_finalizer
 
+from ._cuda_device import cuda_device_context
 from .native_operator import native_contract, native_plan
 
 
@@ -193,12 +194,13 @@ def _run(query, key, value, pages, requests, positions, selected, output, output
     k_descale = None if key_scales is not None else descale
     v_descale = None if value_scales is not None else descale
     lse_kwargs = {"output_lse": output_lse} if output_lse is not None else {}
-    launch_sparse_paged_gqa(query=query, key_cache=key, value_cache=value, block_table=pages,
-        request_ids=requests, query_positions=positions, selected_positions=selected, output=output,
-        partial_output=partial, partial_lse=lse, softmax_scale=dim ** -.5, block_n=16,
-        splits=splits, direct_kv_warps=warps, selected_forward_fp8=selected_forward_fp8,
-        direct=is_direct, output_gate=output_gate, k_descale=k_descale, v_descale=v_descale,
-        key_scales=key_scales, value_scales=value_scales, _prepared=state.programs, **lse_kwargs)
+    with cuda_device_context(query.device, tensor=query):
+        launch_sparse_paged_gqa(query=query, key_cache=key, value_cache=value, block_table=pages,
+            request_ids=requests, query_positions=positions, selected_positions=selected, output=output,
+            partial_output=partial, partial_lse=lse, softmax_scale=dim ** -.5, block_n=16,
+            splits=splits, direct_kv_warps=warps, selected_forward_fp8=selected_forward_fp8,
+            direct=is_direct, output_gate=output_gate, k_descale=k_descale, v_descale=v_descale,
+            key_scales=key_scales, value_scales=value_scales, _prepared=state.programs, **lse_kwargs)
 
 
 @torch.library.custom_op("flare::selected_gqa", mutates_args=("output", "output_lse", "scratch"))
@@ -266,14 +268,15 @@ class PreparedSelectedAttention:
             programs = compile_attention(
                 q.operands, q.output_gate, tactic[1], device.index, tactic[2], *extra_args
             )
-            load_programs(programs)
+            with cuda_device_context(device):
+                load_programs(programs)
             return attach_programs(State(q, tactic, programs), *programs.values())
 
         self.plan = native_plan(contract=CONTRACT, query=q, device=query.device,
             scratch_bytes=lambda t: 0 if t[0] == 1 else q.rows * t[0] * heads * (dim + 1) * 4,
             materialize=materialize, compile_jobs=lambda t, d: (CompileJob.create(
                 "hyperflare_recipes.components.selected_attention:compile_attention",
-                q.operands, q.output_gate, t[1], d.ordinal, t[2], *extra_args),))
+                q.operands, q.output_gate, t[1], CompileJob.DEVICE_ORDINAL, t[2], *extra_args),))
 
         declaration, declaration_gate = self.arguments, self.output_gate
         declaration_scales = (self.key_scales, self.value_scales)

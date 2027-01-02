@@ -296,6 +296,33 @@ class ModelConfig:
             from .exl3 import validate_exl3_quantization
 
             validate_exl3_quantization(quant)
+        elif method == "bvt":
+            from hyperflare_recipes.components.bvt_moe import _is_pair8k_manifest
+
+            raw_contract = quant.get("codec_contract")
+            if raw_contract is not None:
+                if str(raw_contract).strip() != "bvt_pair_e4m3_v1":
+                    raise ValueError(
+                        f"Unsupported DeepSeek V4.1 BVT codec_contract: {raw_contract!r}"
+                    )
+            else:
+                fmt = str(quant.get("format") or "")
+                codebook = str(quant.get("codebook") or "")
+                if not _is_pair8k_manifest("", fmt, codebook):
+                    raise ValueError(
+                        f"Unsupported DeepSeek V4.1 BVT codec_contract: {raw_contract!r} "
+                        f"(format={fmt!r}, codebook={codebook!r})"
+                    )
+            if "weight_block_size" in quant and quant["weight_block_size"] != [32, 32]:
+                raise ValueError(
+                    "DeepSeek V4.1 BVT checkpoints require weight_block_size=[32, 32] "
+                    f"for dense FP8 projections, got {quant['weight_block_size']!r}"
+                )
+            if "scale_fmt" in quant and quant["scale_fmt"] != "ue8m0":
+                raise ValueError(
+                    "DeepSeek V4.1 BVT checkpoints require scale_fmt='ue8m0' "
+                    f"for dense FP8 projections, got {quant['scale_fmt']!r}"
+                )
         else:
             if method == "mxfp4_csf" and (type(quant.get("format_version")) is not int
                     or quant["format_version"] != 1 or quant.get("weight_scale_encoding") != "csf"):

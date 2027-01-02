@@ -26,6 +26,7 @@ Implements two opt-in mechanisms for the 1-layer Mistral 5 MTP drafter:
 
 from __future__ import annotations
 
+from contextlib import nullcontext
 from dataclasses import dataclass
 
 import torch
@@ -35,6 +36,7 @@ import triton
 import triton.language as tl
 from b12x.preparation import PreparationSession, get_active_sm_count
 
+from hyperflare_recipes.components._cuda_device import cuda_device_context
 from hyperflare_recipes.components.linear import UnquantizedProjection
 from ignition.preparation.rebuild_manifest import weight_container
 from ignition.preparation.triton import launch_triton, prepare_triton
@@ -425,8 +427,16 @@ def _gkv_fp8_splitk_attn_kernel(
         tl.store(partial_m_ptr + out_ml_base + h, neg_inf)
         tl.store(partial_l_ptr + out_ml_base + h, zeros_16)
         zeros_o = tl.zeros((16, 128), dtype=tl.float32)
-        tl.store(partial_o_ptr + out_o_base + h[:, None] * 256 + d[None, :], zeros_o)
-        tl.store(partial_o_ptr + out_o_base + h[:, None] * 256 + (128 + d[None, :]), zeros_o)
+        tl.store(
+            partial_o_ptr + out_o_base + h[:, None] * 256 + d[None, :],
+            zeros_o,
+            eviction_policy="evict_first",
+        )
+        tl.store(
+            partial_o_ptr + out_o_base + h[:, None] * 256 + (128 + d[None, :]),
+            zeros_o,
+            eviction_policy="evict_first",
+        )
         return
 
     split_end = tl.minimum(split_start + CHUNK_K, k_limit)
@@ -537,7 +547,12 @@ def _gkv_sink_reduce_kernel(
     inv_l = tl.where(l_total > 0.0, 1.0 / l_total, 0.0)
 
     o_base = (b * SPLITS + s_idx[:, None]) * (16 * HEAD_DIM) + h * HEAD_DIM + d[None, :]
-    o_partials = tl.load(partial_o_ptr + o_base, mask=valid_s[:, None], other=0.0)
+    o_partials = tl.load(
+        partial_o_ptr + o_base,
+        mask=valid_s[:, None],
+        other=0.0,
+        eviction_policy="evict_first",
+    )
     o_sum = tl.sum(o_partials * ws[:, None], axis=0)
     tl.store(out_ptr + (b * 16 + h) * HEAD_DIM + d, (o_sum * inv_l).to(tl.bfloat16))
 
@@ -654,7 +669,11 @@ def _pack_absorb_local_batch_kernel(
     tl.store(dst_hidden_ptr + flat * DIM + cols, tl.where(active, h, 0.0).to(tl.bfloat16), mask=d_mask)
 
 
-@triton.jit(do_not_specialize=["lk_row_stride", "lk_slot_stride"])
+# ``LocalMTPPool`` enforces 16-element-aligned ``lk_row_stride`` and
+# ``lk_slot_stride`` plus 16-byte-aligned K/V base pointers, allowing Triton
+# divisibility specialization to emit zero-SMEM coalesced vector stores instead
+# of scalar ``st.global.b16`` through a 512 B SMEM bounce buffer.
+@triton.jit
 def _write_local_ring_kv_kernel(
     qkv_ptr,
     state_rows_ptr,
@@ -679,8 +698,8 @@ def _write_local_ring_kv_kernel(
     d = tl.arange(0, BLOCK_D)
     mask = d < HEAD_DIM
     dst_off = state_row * lk_row_stride + slot * lk_slot_stride + d
-    k = tl.load(qkv_ptr + row * qkv_stride + Q_SIZE + d, mask=mask, other=0.0)
-    v = tl.load(qkv_ptr + row * qkv_stride + Q_SIZE + HEAD_DIM + d, mask=mask, other=0.0)
+    k = tl.load(qkv_ptr + row * qkv_stride + Q_SIZE + d, mask=mask, other=0.0, eviction_policy="evict_first")
+    v = tl.load(qkv_ptr + row * qkv_stride + Q_SIZE + HEAD_DIM + d, mask=mask, other=0.0, eviction_policy="evict_first")
     tl.store(local_k_ptr + dst_off, k, mask=mask)
     tl.store(local_v_ptr + dst_off, v, mask=mask)
 
@@ -1035,13 +1054,6 @@ class PreparedMistral5GlobalKVTap:
         # Precompile all Triton kernels.
         dim_block = triton.next_power_of_2(self.dim)
         self._in_norm_opts = dict(DIM=self.dim, EPS=self.norm_eps, BLOCK=dim_block, num_warps=8)
-        self._in_norm_prog = prepare_triton(
-            _rms_norm_f32w_kernel,
-            (self.delta, weights.in_norm, self.x_norm, self.delta.stride(0), self.x_norm.stride(0)),
-            (self.rows, 1, 1),
-            **self._in_norm_opts,
-        ).compiled
-
         block_m = 16
         block_n = 64
         self._q_norm_up_grid = (triton.cdiv(self.num_heads * self.head_dim, block_n), triton.cdiv(self.rows, block_m), 1)
@@ -1055,12 +1067,6 @@ class PreparedMistral5GlobalKVTap:
             num_warps=4,
             num_stages=2,
         )
-        self._q_norm_up_prog = prepare_triton(
-            _gkv_q_norm_up_kernel,
-            (self.q_low_raw, weights.q_norm, weights.q_up, self.q.view(self.rows, -1)),
-            self._q_norm_up_grid,
-            **self._q_norm_up_opts,
-        ).compiled
 
         dummy_sel = torch.full((self.rows, DONOR_TOPK), -1, dtype=torch.int32, device=device)
         dummy_pt = torch.full((self.rows, self.max_pages), -1, dtype=torch.int32, device=device)
@@ -1074,22 +1080,6 @@ class PreparedMistral5GlobalKVTap:
             BLOCK_K=256,
             num_warps=4,
         )
-        self._map_prog = prepare_triton(
-            _map_donor_phys_slots_kernel,
-            (
-                dummy_sel,
-                dummy_pt,
-                dummy_lens,
-                self.phys_slots,
-                self.k_limit,
-                dummy_sel.stride(0),
-                dummy_pt.stride(0),
-                int(donor_kv.key_cache.shape[0]),
-            ),
-            (self.rows, 1, 1),
-            **self._map_opts,
-        ).compiled
-
         total_slots = int(donor_kv.key_cache.shape[0] * PAGE_TOKENS)
         self._attn_opts = dict(
             SOFTMAX_SCALE=self.softmax_scale,
@@ -1100,60 +1090,92 @@ class PreparedMistral5GlobalKVTap:
             num_warps=4,
             num_stages=2,
         )
-        self._attn_prog = prepare_triton(
-            _gkv_fp8_splitk_attn_kernel,
-            (
-                self.q,
-                donor_kv.key_cache.view(-1, self.head_dim),
-                donor_kv.value_cache.view(-1, self.head_dim),
-                donor_kv.key_scales.view(-1, 2),
-                donor_kv.value_scales.view(-1, 2),
-                self.phys_slots,
-                self.k_limit,
-                dummy_pos,
-                self.partial_o,
-                self.partial_m,
-                self.partial_l,
-                total_slots,
-            ),
-            (self.rows, self.splits, 1),
-            **self._attn_opts,
-        ).compiled
-
         self._reduce_opts = dict(SPLITS=self.splits, HEAD_DIM=self.head_dim, num_warps=4)
-        self._reduce_prog = prepare_triton(
-            _gkv_sink_reduce_kernel,
-            (
-                self.partial_o,
-                self.partial_m,
-                self.partial_l,
-                weights.attn_sink,
-                dummy_pos,
-                self.attn_out,
-            ),
-            (self.rows, self.num_heads, 1),
-            **self._reduce_opts,
-        ).compiled
-
         self._dual_norm_opts = dict(DIM=self.dim, EPS=self.norm_eps, BLOCK=dim_block, num_warps=8)
-        self._dual_norm_prog = prepare_triton(
-            _masked_add_dual_rms_norm_kernel,
-            (
-                self.delta,
-                self.delta,
-                dummy_pos,
-                self.x_norm[0],
-                self.x_norm[0],
-                self.x_norm,
-                self.x_norm,
-                self.delta.stride(0),
-                self.delta.stride(0),
-                self.x_norm.stride(0),
-                self.x_norm.stride(0),
-            ),
-            (self.rows, 1, 1),
-            **self._dual_norm_opts,
-        ).compiled
+
+        with cuda_device_context(device, tensor=self.delta):
+            self._in_norm_prog = prepare_triton(
+                _rms_norm_f32w_kernel,
+                (self.delta, weights.in_norm, self.x_norm, self.delta.stride(0), self.x_norm.stride(0)),
+                (self.rows, 1, 1),
+                **self._in_norm_opts,
+            ).compiled
+
+            self._q_norm_up_prog = prepare_triton(
+                _gkv_q_norm_up_kernel,
+                (self.q_low_raw, weights.q_norm, weights.q_up, self.q.view(self.rows, -1)),
+                self._q_norm_up_grid,
+                **self._q_norm_up_opts,
+            ).compiled
+
+            self._map_prog = prepare_triton(
+                _map_donor_phys_slots_kernel,
+                (
+                    dummy_sel,
+                    dummy_pt,
+                    dummy_lens,
+                    self.phys_slots,
+                    self.k_limit,
+                    dummy_sel.stride(0),
+                    dummy_pt.stride(0),
+                    int(donor_kv.key_cache.shape[0]),
+                ),
+                (self.rows, 1, 1),
+                **self._map_opts,
+            ).compiled
+
+            self._attn_prog = prepare_triton(
+                _gkv_fp8_splitk_attn_kernel,
+                (
+                    self.q,
+                    donor_kv.key_cache.view(-1, self.head_dim),
+                    donor_kv.value_cache.view(-1, self.head_dim),
+                    donor_kv.key_scales.view(-1, 2),
+                    donor_kv.value_scales.view(-1, 2),
+                    self.phys_slots,
+                    self.k_limit,
+                    dummy_pos,
+                    self.partial_o,
+                    self.partial_m,
+                    self.partial_l,
+                    total_slots,
+                ),
+                (self.rows, self.splits, 1),
+                **self._attn_opts,
+            ).compiled
+
+            self._reduce_prog = prepare_triton(
+                _gkv_sink_reduce_kernel,
+                (
+                    self.partial_o,
+                    self.partial_m,
+                    self.partial_l,
+                    weights.attn_sink,
+                    dummy_pos,
+                    self.attn_out,
+                ),
+                (self.rows, self.num_heads, 1),
+                **self._reduce_opts,
+            ).compiled
+
+            self._dual_norm_prog = prepare_triton(
+                _masked_add_dual_rms_norm_kernel,
+                (
+                    self.delta,
+                    self.delta,
+                    dummy_pos,
+                    self.x_norm[0],
+                    self.x_norm[0],
+                    self.x_norm,
+                    self.x_norm,
+                    self.delta.stride(0),
+                    self.delta.stride(0),
+                    self.x_norm.stride(0),
+                    self.x_norm.stride(0),
+                ),
+                (self.rows, 1, 1),
+                **self._dual_norm_opts,
+            ).compiled
 
     def rebind_donor_kv(self, donor_kv: SparseMQACacheView) -> None:
         """Bind a replacement Block 22 FP8 donor KV view on the same CUDA device."""
@@ -1240,22 +1262,28 @@ class PreparedMistral5GlobalKVTap:
             k_sel=self.k_sel,
         )
         num_pages = int(self.donor_kv.key_cache.shape[0])
-        launch_triton(
-            _map_donor_phys_slots_kernel,
-            self._map_prog,
-            (
-                donor_selected_positions,
-                target_page_tables,
-                committed_lens,
-                self.phys_slots,
-                self.k_limit,
-                donor_selected_positions.stride(0),
-                target_page_tables.stride(0),
-                num_pages,
-            ),
-            (self.rows, 1, 1),
-            **self._map_opts,
+        launch_ctx = (
+            nullcontext()
+            if (torch.compiler.is_compiling() or get_proxy_mode() is not None)
+            else cuda_device_context(donor_selected_positions.device, tensor=donor_selected_positions)
         )
+        with launch_ctx:
+            launch_triton(
+                _map_donor_phys_slots_kernel,
+                self._map_prog,
+                (
+                    donor_selected_positions,
+                    target_page_tables,
+                    committed_lens,
+                    self.phys_slots,
+                    self.k_limit,
+                    donor_selected_positions.stride(0),
+                    target_page_tables.stride(0),
+                    num_pages,
+                ),
+                (self.rows, 1, 1),
+                **self._map_opts,
+            )
 
     def run_and_dual_norm(
         self,
@@ -1267,79 +1295,85 @@ class PreparedMistral5GlobalKVTap:
         shortcut_out: torch.Tensor,
     ) -> None:
         """Execute GlobalKVTap and fuse ``residual += active * delta``, ``attention_norm``, and ``shortcut_norm``."""
-        launch_triton(
-            _rms_norm_f32w_kernel,
-            self._in_norm_prog,
-            (residual, self.weights.in_norm, self.x_norm, residual.stride(0), self.x_norm.stride(0)),
-            (self.rows, 1, 1),
-            **self._in_norm_opts,
+        launch_ctx = (
+            nullcontext()
+            if (torch.compiler.is_compiling() or get_proxy_mode() is not None)
+            else cuda_device_context(residual.device, tensor=residual)
         )
-        self.q_down_proj(self.x_norm)
-        launch_triton(
-            _gkv_q_norm_up_kernel,
-            self._q_norm_up_prog,
-            (self.q_low_raw, self.weights.q_norm, self.weights.q_up, self.q.view(self.rows, -1)),
-            self._q_norm_up_grid,
-            **self._q_norm_up_opts,
-        )
+        with launch_ctx:
+            launch_triton(
+                _rms_norm_f32w_kernel,
+                self._in_norm_prog,
+                (residual, self.weights.in_norm, self.x_norm, residual.stride(0), self.x_norm.stride(0)),
+                (self.rows, 1, 1),
+                **self._in_norm_opts,
+            )
+            self.q_down_proj(self.x_norm)
+            launch_triton(
+                _gkv_q_norm_up_kernel,
+                self._q_norm_up_prog,
+                (self.q_low_raw, self.weights.q_norm, self.weights.q_up, self.q.view(self.rows, -1)),
+                self._q_norm_up_grid,
+                **self._q_norm_up_opts,
+            )
 
-        total_slots = int(self.donor_kv.key_cache.shape[0] * PAGE_TOKENS)
-        assert self.donor_kv.key_scales is not None and self.donor_kv.value_scales is not None
-        launch_triton(
-            _gkv_fp8_splitk_attn_kernel,
-            self._attn_prog,
-            (
-                self.q,
-                self.donor_kv.key_cache.view(-1, self.head_dim),
-                self.donor_kv.value_cache.view(-1, self.head_dim),
-                self.donor_kv.key_scales.view(-1, 2),
-                self.donor_kv.value_scales.view(-1, 2),
-                self.phys_slots,
-                self.k_limit,
-                positions,
-                self.partial_o,
-                self.partial_m,
-                self.partial_l,
-                total_slots,
-            ),
-            (self.rows, self.splits, 1),
-            **self._attn_opts,
-        )
-        launch_triton(
-            _gkv_sink_reduce_kernel,
-            self._reduce_prog,
-            (
-                self.partial_o,
-                self.partial_m,
-                self.partial_l,
-                self.weights.attn_sink,
-                positions,
-                self.attn_out,
-            ),
-            (self.rows, self.num_heads, 1),
-            **self._reduce_opts,
-        )
-        self.o_down_proj(self.attn_out.view(self.rows, self.num_heads * self.head_dim))
-        self.o_up_proj(self.o_low)
-        launch_triton(
-            _masked_add_dual_rms_norm_kernel,
-            self._dual_norm_prog,
-            (
-                residual,
-                self.delta,
-                positions,
-                attention_norm_w,
-                shortcut_norm_w,
-                normed_out,
-                shortcut_out,
-                residual.stride(0),
-                self.delta.stride(0),
-                normed_out.stride(0),
-                shortcut_out.stride(0),
-            ),
-            (self.rows, 1, 1),
-            **self._dual_norm_opts,
-        )
+            total_slots = int(self.donor_kv.key_cache.shape[0] * PAGE_TOKENS)
+            assert self.donor_kv.key_scales is not None and self.donor_kv.value_scales is not None
+            launch_triton(
+                _gkv_fp8_splitk_attn_kernel,
+                self._attn_prog,
+                (
+                    self.q,
+                    self.donor_kv.key_cache.view(-1, self.head_dim),
+                    self.donor_kv.value_cache.view(-1, self.head_dim),
+                    self.donor_kv.key_scales.view(-1, 2),
+                    self.donor_kv.value_scales.view(-1, 2),
+                    self.phys_slots,
+                    self.k_limit,
+                    positions,
+                    self.partial_o,
+                    self.partial_m,
+                    self.partial_l,
+                    total_slots,
+                ),
+                (self.rows, self.splits, 1),
+                **self._attn_opts,
+            )
+            launch_triton(
+                _gkv_sink_reduce_kernel,
+                self._reduce_prog,
+                (
+                    self.partial_o,
+                    self.partial_m,
+                    self.partial_l,
+                    self.weights.attn_sink,
+                    positions,
+                    self.attn_out,
+                ),
+                (self.rows, self.num_heads, 1),
+                **self._reduce_opts,
+            )
+            self.o_down_proj(self.attn_out.view(self.rows, self.num_heads * self.head_dim))
+            self.o_up_proj(self.o_low)
+            launch_triton(
+                _masked_add_dual_rms_norm_kernel,
+                self._dual_norm_prog,
+                (
+                    residual,
+                    self.delta,
+                    positions,
+                    attention_norm_w,
+                    shortcut_norm_w,
+                    normed_out,
+                    shortcut_out,
+                    residual.stride(0),
+                    self.delta.stride(0),
+                    normed_out.stride(0),
+                    shortcut_out.stride(0),
+                ),
+                (self.rows, 1, 1),
+                **self._dual_norm_opts,
+            )
 
 
 __all__ = [

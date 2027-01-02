@@ -2147,4 +2147,224 @@ def test_canonical_resident_csf_offload_coexistence_preserves_rank_dir_and_cache
     p_off2.close()
 
 
+def test_tiered_moe_unpack_repack_cuda_guard_and_device_parity_host_harness(tmp_path):
+    """Compile all four tiered_moe unpack/repack C++ entrypoints and verify CUDAGuard and operand device parity."""
+    import re
+    import shutil
+    import subprocess
+
+    cxx = shutil.which("c++") or shutil.which("g++") or shutil.which("clang++")
+    if cxx is None:
+        pytest.skip("C++ compiler unavailable for tiered_moe unpack/repack host harness")
+
+    repo_root = Path(__file__).resolve().parents[2]
+    trellis_src = (
+        repo_root / "hyperflare_recipes/components/tiered_moe_kernel/csrc/unpack_trellismx.cu"
+    ).read_text(encoding="utf-8")
+    w4a8_src = (
+        repo_root / "hyperflare_recipes/components/tiered_moe_kernel/csrc/unpack_w4a8.cu"
+    ).read_text(encoding="utf-8")
+
+    t_start = trellis_src.index("void tiered_moe_unpack_trellismx_from_atoms(")
+    t_end = trellis_src.index("}  // namespace tiered_moe", t_start)
+    t_snippet = re.sub(r"(\w+)<<<([^>]+)>>>\(", r"\1_launch(\2, ", trellis_src[t_start:t_end])
+
+    w_start = w4a8_src.index("void tiered_moe_unpack_w4a8_from_atoms(")
+    w_end = w4a8_src.index("}  // namespace tiered_moe", w_start)
+    w_snippet = re.sub(r"(\w+)<<<([^>]+)>>>\(", r"\1_launch(\2, ", w4a8_src[w_start:w_end])
+
+    harness = f"""
+#include <algorithm>
+#include <cassert>
+#include <cstdint>
+#include <optional>
+#include <sstream>
+#include <stdexcept>
+#include <string>
+#include <tuple>
+#include <vector>
+
+static int g_active_dev = 0;
+static std::vector<std::tuple<std::string, int, uintptr_t>> g_launches;
+
+namespace c10 {{
+template <typename T>
+using optional = std::optional<T>;
+struct Device {{
+    bool cuda;
+    int idx;
+    bool operator==(const Device& o) const {{ return cuda == o.cuda && idx == o.idx; }}
+    int index() const {{ return idx; }}
+}};
+static std::ostream& operator<<(std::ostream& os, const Device& d) {{
+    return os << (d.cuda ? "cuda:" : "cpu:") << d.idx;
+}}
+namespace cuda {{
+struct CUDAGuard {{
+    int prev;
+    explicit CUDAGuard(Device d) : prev(g_active_dev) {{
+        if (!d.cuda) throw std::logic_error("CUDAGuard requires CUDA device");
+        g_active_dev = d.idx;
+    }}
+    ~CUDAGuard() {{ g_active_dev = prev; }}
+}};
+struct CUDAStream {{
+    int dev;
+    uintptr_t handle() const {{ return static_cast<uintptr_t>(0x3000 + dev * 0x100); }}
+}};
+static CUDAStream getCurrentCUDAStream(int dev = -1) {{
+    return CUDAStream{{dev >= 0 ? dev : g_active_dev}};
+}}
+}}  // namespace cuda
+}}  // namespace c10
+
+namespace torch {{
+enum ScalarType {{ kUInt8 = 1, kInt32 = 2 }};
+struct Tensor {{
+    c10::Device dev;
+    ScalarType st;
+    int64_t dims;
+    int64_t s0;
+    int64_t n;
+    int64_t elem_sz;
+    bool is_cuda() const {{ return dev.cuda; }}
+    c10::Device device() const {{ return dev; }}
+    ScalarType scalar_type() const {{ return st; }}
+    bool is_contiguous() const {{ return true; }}
+    int64_t dim() const {{ return dims; }}
+    int64_t size(int) const {{ return s0; }}
+    int64_t numel() const {{ return n; }}
+    int64_t element_size() const {{ return elem_sz; }}
+    void* data_ptr() const {{ return reinterpret_cast<void*>(0x9000); }}
+    template <typename T>
+    T* data_ptr() const {{ return reinterpret_cast<T*>(0x9000); }}
+}};
+}}  // namespace torch
+
+template <typename... Args>
+static std::string _fmt_msg(Args&&... args) {{
+    std::ostringstream oss;
+    (oss << ... << args);
+    return oss.str();
+}}
+#define TORCH_CHECK(cond, ...) do {{ if (!(cond)) throw std::runtime_error(_fmt_msg(__VA_ARGS__)); }} while (0)
+
+namespace tiered_moe {{
+static void validate_canonical_unpack_geometry(
+    int, int64_t, int, int, int, int, int64_t, int64_t, const char*) {{}}
+static void validate_w4a8_matrix_geometry(int, int, int, int, int64_t, const char*) {{}}
+
+template <typename... Args>
+static void unpack_trellismx_from_atoms_kernel_launch(int, int, int, c10::cuda::CUDAStream s, Args&&...) {{
+    g_launches.push_back({{"trellismx", g_active_dev, s.handle()}});
+}}
+template <typename... Args>
+static void unpack_w4a8_from_atoms_kernel_launch(int, int, int, c10::cuda::CUDAStream s, Args&&...) {{
+    g_launches.push_back({{"unpack_w4a8", g_active_dev, s.handle()}});
+}}
+template <typename... Args>
+static void repack_w4a8_chunk_to_scratch_kernel_launch(int, int, int, c10::cuda::CUDAStream s, Args&&...) {{
+    g_launches.push_back({{"repack_w4a8", g_active_dev, s.handle()}});
+}}
+template <typename... Args>
+static void copy_w4a8_chunk_back_kernel_launch(int, int, int, c10::cuda::CUDAStream s, Args&&...) {{
+    g_launches.push_back({{"copy_w4a8", g_active_dev, s.handle()}});
+}}
+template <typename... Args>
+static void finish_w4a8_repack_kernel_launch(int, int, int, c10::cuda::CUDAStream s, Args&&...) {{
+    g_launches.push_back({{"finish_w4a8", g_active_dev, s.handle()}});
+}}
+
+{t_snippet}
+{w_snippet}
+}}  // namespace tiered_moe
+
+template <typename F>
+static void expect_throws(F&& f) {{
+    bool threw = false;
+    try {{
+        f();
+    }} catch (const std::runtime_error&) {{
+        threw = true;
+    }}
+    assert(threw);
+}}
+
+int main() {{
+    const c10::Device d0{{true, 0}};
+    const c10::Device d1{{true, 1}};
+    const c10::Device cpu{{false, 0}};
+    auto u8 = [](c10::Device d, int64_t rows, int64_t bytes) {{
+        return torch::Tensor{{d, torch::kUInt8, 2, rows, bytes, 1}};
+    }};
+    auto i32 = [](c10::Device d) {{
+        return torch::Tensor{{d, torch::kInt32, 1, 1, 1, 4}};
+    }};
+
+    g_active_dev = 0;
+
+    // 1. tiered_moe_unpack_trellismx_from_atoms
+    tiered_moe::tiered_moe_unpack_trellismx_from_atoms(u8(d1, 2, 2 * 3 * 2 * 4 * 4), u8(d1, 2, 2 * 3 * 2 * 4 * 4), 2, 64);
+    assert(g_active_dev == 0 && g_launches.size() == 1);
+    assert(std::get<0>(g_launches.back()) == "trellismx" && std::get<1>(g_launches.back()) == 1 && std::get<2>(g_launches.back()) == 0x3100);
+    expect_throws([&]() {{
+        tiered_moe::tiered_moe_unpack_trellismx_from_atoms(u8(d1, 2, 192), u8(d0, 2, 192), 2, 64);
+    }});
+
+    // 2. tiered_moe_unpack_w4a8_from_atoms
+    tiered_moe::tiered_moe_unpack_w4a8_from_atoms(u8(d1, 2, 512), u8(d1, 2, 256), u8(d1, 2, 256), 256, 2, 128, 64, 32, 0, 0);
+    assert(g_active_dev == 0 && g_launches.size() == 2);
+    assert(std::get<0>(g_launches.back()) == "unpack_w4a8" && std::get<1>(g_launches.back()) == 1 && std::get<2>(g_launches.back()) == 0x3100);
+    expect_throws([&]() {{
+        tiered_moe::tiered_moe_unpack_w4a8_from_atoms(u8(d1, 2, 512), u8(d0, 2, 256), u8(d1, 2, 256), 256, 2, 128, 64, 32, 0, 0);
+    }});
+    expect_throws([&]() {{
+        tiered_moe::tiered_moe_unpack_w4a8_from_atoms(u8(d1, 2, 512), u8(d1, 2, 256), u8(d0, 2, 256), 256, 2, 128, 64, 32, 0, 0);
+    }});
+
+    // 3. tiered_moe_repack_w4a8_resident (including optional repack_needed)
+    tiered_moe::tiered_moe_repack_w4a8_resident(u8(d1, 2, 256), u8(d1, 2, 256), u8(d1, 2, 256), u8(d1, 2, 256), 64, 32, 0, i32(d1), 0);
+    assert(g_active_dev == 0 && g_launches.size() == 6);
+    for (size_t i = 2; i < 6; ++i) {{
+        assert(std::get<1>(g_launches[i]) == 1 && std::get<2>(g_launches[i]) == 0x3100);
+    }}
+    expect_throws([&]() {{
+        tiered_moe::tiered_moe_repack_w4a8_resident(u8(d1, 2, 256), u8(d0, 2, 256), u8(d1, 2, 256), u8(d1, 2, 256), 64, 32, 0, std::nullopt, 0);
+    }});
+    expect_throws([&]() {{
+        tiered_moe::tiered_moe_repack_w4a8_resident(u8(d1, 2, 256), u8(d1, 2, 256), u8(d0, 2, 256), u8(d1, 2, 256), 64, 32, 0, std::nullopt, 0);
+    }});
+    expect_throws([&]() {{
+        tiered_moe::tiered_moe_repack_w4a8_resident(u8(d1, 2, 256), u8(d1, 2, 256), u8(d1, 2, 256), u8(d0, 2, 256), 64, 32, 0, std::nullopt, 0);
+    }});
+    expect_throws([&]() {{
+        tiered_moe::tiered_moe_repack_w4a8_resident(u8(d1, 2, 256), u8(d1, 2, 256), u8(d1, 2, 256), u8(d1, 2, 256), 64, 32, 0, i32(d0), 0);
+    }});
+    expect_throws([&]() {{
+        tiered_moe::tiered_moe_repack_w4a8_resident(u8(d1, 2, 256), u8(d1, 2, 256), u8(d1, 2, 256), u8(d1, 2, 256), 64, 32, 0, i32(cpu), 0);
+    }});
+
+    // 4. tiered_moe_finish_w4a8_repack
+    tiered_moe::tiered_moe_finish_w4a8_repack(i32(d1), i32(d1), i32(d1));
+    assert(g_active_dev == 0 && g_launches.size() == 7);
+    assert(std::get<0>(g_launches.back()) == "finish_w4a8" && std::get<1>(g_launches.back()) == 1 && std::get<2>(g_launches.back()) == 0x3100);
+    expect_throws([&]() {{ tiered_moe::tiered_moe_finish_w4a8_repack(i32(d1), i32(d0), i32(d1)); }});
+    expect_throws([&]() {{ tiered_moe::tiered_moe_finish_w4a8_repack(i32(d1), i32(d1), i32(d0)); }});
+    expect_throws([&]() {{ tiered_moe::tiered_moe_finish_w4a8_repack(i32(cpu), i32(d1), i32(d1)); }});
+
+    assert(g_launches.size() == 7);
+    assert(g_active_dev == 0);
+    return 0;
+}}
+"""
+    cpp_path = tmp_path / "tiered_moe_unpack_host_harness.cpp"
+    bin_path = tmp_path / "tiered_moe_unpack_host_harness"
+    cpp_path.write_text(harness, encoding="utf-8")
+    subprocess.run(
+        [cxx, "-std=c++20", "-Wall", "-Wextra", "-Werror", str(cpp_path), "-o", str(bin_path)],
+        check=True,
+    )
+    subprocess.run([str(bin_path)], check=True)
+
+
 

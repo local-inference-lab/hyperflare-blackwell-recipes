@@ -6,6 +6,7 @@
 #include "kernels_decl.cuh"
 #include "unpack_w4a8.cuh"
 
+#include <c10/cuda/CUDAGuard.h>
 #include <c10/cuda/CUDAStream.h>
 
 namespace tiered_moe {
@@ -142,6 +143,10 @@ void tiered_moe_unpack_w4a8_from_atoms(
     int canonical_presplit
 ) {
     TORCH_CHECK(raw_slabs.is_cuda() && dst_w1.is_cuda() && dst_w2.is_cuda(), "tensors must be on CUDA");
+    const auto dev = raw_slabs.device();
+    TORCH_CHECK(
+        dst_w1.device() == dev && dst_w2.device() == dev,
+        "W4A8 unpack tensors must reside on the same CUDA device ", dev);
     TORCH_CHECK(raw_slabs.is_contiguous() && dst_w1.is_contiguous() && dst_w2.is_contiguous(), "tensors must be contiguous");
     const int32_t count = static_cast<int32_t>(raw_slabs.size(0));
     TORCH_CHECK(count > 0, "raw_slabs must contain at least one expert");
@@ -159,7 +164,8 @@ void tiered_moe_unpack_w4a8_from_atoms(
     TORCH_CHECK(
         raw_slabs.numel() * raw_slabs.element_size() >= static_cast<int64_t>(count) * slab_bytes,
         "raw_slabs buffer smaller than count * slab_bytes");
-    auto stream = c10::cuda::getCurrentCUDAStream();
+    c10::cuda::CUDAGuard guard(dev);
+    auto stream = c10::cuda::getCurrentCUDAStream(dev.index());
     unpack_w4a8_from_atoms_kernel<<<752, 256, 0, stream>>>(
         reinterpret_cast<const uint8_t*>(raw_slabs.data_ptr()),
         reinterpret_cast<uint8_t*>(dst_w1.data_ptr()),
@@ -183,6 +189,10 @@ void tiered_moe_repack_w4a8_resident(
     TORCH_CHECK(
         w13_rp.is_cuda() && w2_rp.is_cuda() && scratch_w13.is_cuda() && scratch_w2.is_cuda(),
         "resident repack tensors must be on CUDA");
+    const auto dev = w13_rp.device();
+    TORCH_CHECK(
+        w2_rp.device() == dev && scratch_w13.device() == dev && scratch_w2.device() == dev,
+        "resident repack tensors must reside on the same CUDA device ", dev);
     TORCH_CHECK(
         w13_rp.is_contiguous() && w2_rp.is_contiguous() && scratch_w13.is_contiguous() && scratch_w2.is_contiguous(),
         "resident repack tensors must be contiguous");
@@ -190,10 +200,11 @@ void tiered_moe_repack_w4a8_resident(
     if (repack_needed.has_value()) {
         TORCH_CHECK(
             repack_needed->is_cuda()
+                && repack_needed->device() == dev
                 && repack_needed->scalar_type() == torch::kInt32
                 && repack_needed->is_contiguous()
                 && repack_needed->numel() >= 1,
-            "repack_needed must be a contiguous CUDA int32 tensor with at least 1 element");
+            "repack_needed must be a contiguous CUDA int32 tensor on ", dev, " with at least 1 element");
         flag_ptr = repack_needed->data_ptr<int32_t>();
     }
     const int32_t E = static_cast<int32_t>(w13_rp.size(0));
@@ -215,7 +226,8 @@ void tiered_moe_repack_w4a8_resident(
         (scratch_w2.numel() * scratch_w2.element_size()) / std::max<int64_t>(1, b_w2));
     TORCH_CHECK(chunk1 >= 1 && chunk2 >= 1, "resident repack scratch must hold at least one expert");
 
-    auto stream = c10::cuda::getCurrentCUDAStream();
+    c10::cuda::CUDAGuard guard(dev);
+    auto stream = c10::cuda::getCurrentCUDAStream(dev.index());
     uint8_t* w1_base = reinterpret_cast<uint8_t*>(w13_rp.data_ptr());
     uint8_t* w2_base = reinterpret_cast<uint8_t*>(w2_rp.data_ptr());
     uint8_t* s1_base = reinterpret_cast<uint8_t*>(scratch_w13.data_ptr());
@@ -251,6 +263,10 @@ void tiered_moe_finish_w4a8_repack(
     TORCH_CHECK(
         repack_needed.is_cuda() && repack_ready.is_cuda() && repack_status.is_cuda(),
         "repack status tensors must be on CUDA");
+    const auto dev = repack_needed.device();
+    TORCH_CHECK(
+        repack_ready.device() == dev && repack_status.device() == dev,
+        "repack status tensors must reside on the same CUDA device ", dev);
     TORCH_CHECK(
         repack_needed.scalar_type() == torch::kInt32
             && repack_ready.scalar_type() == torch::kInt32
@@ -259,7 +275,8 @@ void tiered_moe_finish_w4a8_repack(
             && repack_ready.numel() >= 1
             && repack_status.numel() >= 1,
         "repack status tensors must be non-empty int32 CUDA tensors");
-    auto stream = c10::cuda::getCurrentCUDAStream();
+    c10::cuda::CUDAGuard guard(dev);
+    auto stream = c10::cuda::getCurrentCUDAStream(dev.index());
     finish_w4a8_repack_kernel<<<1, 1, 0, stream>>>(
         repack_needed.data_ptr<int32_t>(),
         repack_ready.data_ptr<int32_t>(),

@@ -50,8 +50,7 @@ class PreparedKDA:
         qkv, self.forget_source, gate, beta, _ = self.input.split(
             (3 * width, 128, width, heads, columns - 4 * width - 128 - heads), dim=-1)
         self.direct_forget = (
-            tokens <= 32
-            and not isinstance(weights["forget"], torch.Tensor)
+            tokens <= (64 if isinstance(weights["forget"], torch.Tensor) else 32)
             and self.forget_source.ndim == 2
             and self.forget_source.stride(1) == 1
             and self.forget_source.stride(0) % 8 == 0

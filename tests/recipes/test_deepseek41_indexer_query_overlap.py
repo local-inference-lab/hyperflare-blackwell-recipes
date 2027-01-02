@@ -179,12 +179,22 @@ def test_concurrent_attention_aux_runs_indexer_before_qb_and_splits_joins(monkey
     from b12x.attention import dsa_indexer as dsa
     from b12x.preparation import types as b12x_types
 
-    monkeypatch.setattr(
-        sm103_projection,
-        "bf16_out",
-        lambda src, w, out, plan: (out.fill_(2.0), events.append(f"bf16_out:plan={plan}")),
-    )
-    monkeypatch.setattr(b12x_types, "plan_from_handle", lambda handle: f"sel-{handle}")
+    iw_scale = float(128 ** -0.5 * 32 ** -0.5)
+    iw_plan_obj = SimpleNamespace(query=SimpleNamespace(alpha=iw_scale))
+
+    def _fake_plan_from_handle(plan_handle):
+        if plan_handle == 303:
+            return iw_plan_obj
+        return f"sel-{plan_handle}"
+
+    def _fake_bf16_out(src, w, out, plan_handle, **kwargs):
+        # Mirror b12x bf16_gemv semantics: `bf16_out` applies `plan.query.alpha` directly.
+        plan = b12x_types.plan_from_handle(plan_handle)
+        out.fill_(2.0 * plan.query.alpha)
+        events.append(f"bf16_out:plan={plan_handle}")
+
+    monkeypatch.setattr(sm103_projection, "bf16_out", _fake_bf16_out)
+    monkeypatch.setattr(b12x_types, "plan_from_handle", _fake_plan_from_handle)
 
     iw_seen_at_quantize: list[float] = []
 
@@ -217,7 +227,6 @@ def test_concurrent_attention_aux_runs_indexer_before_qb_and_splits_joins(monkey
         workspace = torch.zeros(64, dtype=torch.uint8)
         q_vb = torch.zeros((rows, 128), dtype=torch.float8_e4m3fn) if preencoded else None
         q_mb = torch.zeros((rows, 4), dtype=torch.uint8) if preencoded else None
-        iw_scale = float(128 ** -0.5 * 32 ** -0.5)
 
         projection_overlap._start_attn_aux_indexed(
             query_low, source, layer_angles, index_angles,
@@ -226,7 +235,7 @@ def test_concurrent_attention_aux_runs_indexer_before_qb_and_splits_joins(monkey
             w, 303,
             q_out, iq_out, iw_out, packed_list, scales_list,
             [404], [0], [rows], workspace,
-            512, 128, 64, iw_scale, 777, handle,
+            512, 128, 64, 777, handle,
         )
         expected_q = "encoded_rope:plan=101" if preencoded else "mxfp8_rope:plan=101"
         assert events == [
@@ -239,7 +248,9 @@ def test_concurrent_attention_aux_runs_indexer_before_qb_and_splits_joins(monkey
             expected_q,
             "exit:aux",
         ]
+        # Verify `iw_out` is scaled once by `1/64` (`128**-0.5 * 32**-0.5`), not double-scaled (`1/4096`).
         assert iw_seen_at_quantize == [pytest.approx(2.0 * iw_scale)]
+        assert iw_seen_at_quantize[0] != pytest.approx(2.0 * iw_scale * iw_scale)
 
         events.clear()
         dep = torch.zeros(1)
@@ -266,7 +277,7 @@ def test_concurrent_attention_aux_runs_indexer_before_qb_and_splits_joins(monkey
             w, 303,
             q_out, iq_out, iw_out, packed_list, scales_list,
             [404], [0], [rows], workspace,
-            512, 128, 64, iw_scale, 777, handle,
+            512, 128, 64, 777, handle,
         )
         assert handle not in projection_overlap._PENDING_INDEX_EVENTS
         events.clear()
@@ -286,7 +297,7 @@ def test_concurrent_attention_aux_runs_indexer_before_qb_and_splits_joins(monkey
             w, 303,
             q_out, iq_out, iw_out, packed_list, scales_list,
             [404], [0], [rows], workspace,
-            512, 128, 64, iw_scale, 777, handle,
+            512, 128, 64, 777, handle,
         )
         assert handle in projection_overlap._PENDING_INDEX_EVENTS
         events.clear()
@@ -315,7 +326,7 @@ def test_concurrent_attention_aux_runs_indexer_before_qb_and_splits_joins(monkey
                 w, 303,
                 q_out, iq_out, iw_out, packed_list, scales_list,
                 [404], [0], [rows], workspace,
-                512, 128, 64, iw_scale, 777, handle,
+                512, 128, 64, 777, handle,
             )
         assert handle not in projection_overlap._PENDING_INDEX_EVENTS
     finally:
@@ -449,3 +460,116 @@ def test_concurrent_attention_aux_refresh_respects_frozen_arena(monkeypatch, fun
         assert len(session_finalizers) == 1
     else:
         assert aux.workspace is not None and aux.q_workspace is not None
+
+
+@pytest.mark.parametrize("with_flags", [False, True])
+def test_concurrent_attention_aux_start_scales_index_weight_once(monkeypatch, with_flags):
+    """ConcurrentAttentionAux.start applies index_weight alpha once (1/64), never twice (1/4096)."""
+    from b12x.attention import dsa_indexer as dsa
+    from b12x.gemm import bf16_gemv
+    from b12x.preparation import types as b12x_types
+    from hyperflare_recipes.components import sm103_projection
+
+    class _FakeStream:
+        def wait_stream(self, other):
+            pass
+
+        def wait_event(self, event):
+            pass
+
+    @contextmanager
+    def _stream_ctx(s):
+        yield
+
+    fake_stream = _FakeStream()
+    monkeypatch.setattr(torch.cuda, "ExternalStream", lambda handle, device=None: fake_stream)
+    monkeypatch.setattr(torch.cuda, "current_stream", lambda device=None: fake_stream)
+    monkeypatch.setattr(torch.cuda, "stream", _stream_ctx)
+    monkeypatch.setattr(projection_overlap, "_run_mxfp8_with_rope", lambda *args, **kwargs: None)
+    monkeypatch.setattr(projection_overlap, "order_barrier", lambda *args, **kwargs: None)
+    monkeypatch.setattr(dsa, "quantize_q_mxfp4", lambda *args, **kwargs: None)
+
+    rows, hidden, heads = 4, 128, 32
+    iw_scale = float(128 ** -0.5 * 32 ** -0.5)  # 1 / 64
+    source = torch.ones((rows, hidden), dtype=torch.bfloat16)
+    iw_weight = torch.full((heads, hidden), 0.5, dtype=torch.bfloat16)
+    iw_out_template = torch.empty((rows, heads), dtype=torch.bfloat16)
+    # Build a real b12x GemvQuery matching DeepSeek-V4.1's UnquantizedProjection(alpha=1/64).
+    iw_query = bf16_gemv.query_from_call(source, iw_weight, out=iw_out_template, alpha=iw_scale)
+    assert iw_query.alpha == pytest.approx(1.0 / 64.0)
+    iw_plan = SimpleNamespace(query=iw_query)
+
+    monkeypatch.setattr(
+        b12x_types,
+        "plan_from_handle",
+        lambda h: iw_plan if h == 303 else SimpleNamespace(handle=h),
+    )
+
+    bf16_kwargs: list[dict] = []
+
+    def _fake_bf16_out(src, w, out, plan_handle, **kwargs):
+        bf16_kwargs.append(dict(kwargs))
+        plan = b12x_types.plan_from_handle(plan_handle)
+        out.copy_((src.float() @ w.float().T * plan.query.alpha).to(out.dtype))
+
+    monkeypatch.setattr(sm103_projection, "bf16_out", _fake_bf16_out)
+
+    flag_buf = torch.zeros(4, dtype=torch.uint32)
+    aux = object.__new__(projection_overlap.ConcurrentAttentionAux)
+    aux.has_indexer = True
+    aux.q_preencoded = False
+    aux.q_layout = ((rows, 512), (512, 1), torch.bfloat16)
+    aux.iq_layout = ((rows, heads * 128), (heads * 128, 1), torch.bfloat16)
+    aux.iw_layout = ((rows, heads), (heads, 1), torch.bfloat16)
+    aux.quant_layouts = (
+        (((rows, heads, 64), (heads * 64, 64, 1), torch.uint8),
+         ((rows, heads, 4), (heads * 4, 4, 1), torch.uint8)),
+    )
+    aux.workspace_nbytes = 64
+    aux.q_weights = (torch.zeros((512, hidden), dtype=torch.uint8), torch.zeros((512, 4), dtype=torch.uint8))
+    aux.q_gain = None
+    aux.q_act_scale = None
+    aux.q_scale_kind = 0
+    aux.q_handle = 101
+    aux.iq_weights = (torch.zeros((heads * 128, hidden), dtype=torch.uint8), torch.zeros((heads * 128, 4), dtype=torch.uint8))
+    aux.iq_gain = None
+    aux.iq_act_scale = None
+    aux.iq_scale_kind = 0
+    aux.iq_handle = 202
+    aux.iw_weight = iw_weight
+    aux.iw_handle = 303
+    aux.selector_handles = [404]
+    aux.selector_starts = [0]
+    aux.selector_ends = [rows]
+    aux.q_head_dim = 512
+    aux.iq_head_dim = 128
+    aux.rope_dim = 64
+    aux.stream_handle = 777
+    aux.handle = 999_002
+    aux.flag_tensors = [flag_buf] if with_flags else []
+    aux.flag_indices = [-1, -1, 0] if with_flags else []
+
+    query_low = torch.zeros((rows, hidden), dtype=torch.bfloat16)
+    layer_angles = torch.zeros((rows, 64), dtype=torch.float32)
+    index_angles = torch.zeros((rows, 64), dtype=torch.float32)
+
+    try:
+        pending = aux.start(query_low, source, layer_angles, index_angles=index_angles)
+        dep = torch.zeros(1)
+        _, iw_out, _ = aux.finish_indexer(pending, dep)
+        aux.finish(pending, dep)
+    finally:
+        projection_overlap._PENDING_INDEX_EVENTS.pop(aux.handle, None)
+
+    assert len(bf16_kwargs) == 1
+    if with_flags:
+        assert bf16_kwargs[0]["flags"] is flag_buf
+        assert "workspace" in bf16_kwargs[0]
+    else:
+        assert bf16_kwargs[0] == {}
+
+    # Raw dot product per element is hidden * 1.0 * 0.5 = 64.0; scaled once by 1/64 gives 1.0 (not 1/64).
+    expected_once = torch.full((rows, heads), 64.0 * iw_scale, dtype=torch.bfloat16)
+    wrong_twice = torch.full((rows, heads), 64.0 * iw_scale * iw_scale, dtype=torch.bfloat16)
+    torch.testing.assert_close(iw_out, expected_once, rtol=0, atol=0)
+    assert not torch.allclose(iw_out, wrong_twice)

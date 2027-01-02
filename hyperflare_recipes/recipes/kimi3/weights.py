@@ -38,14 +38,20 @@ class ModelWeights:
     vision: object = None
     draft: object = None
     bpe_shadow_guard: object = None
+    steering: object = None
+
+    def verify_steering(self, expected_steering_sha256: str | None) -> None:
+        actual = None if self.steering is None else self.steering.sha256.hex()
+        if actual != expected_steering_sha256:
+            raise ValueError("loaded steering sidecar SHA-256 does not match the preparation manifest")
 
     @classmethod
     def load(cls, manifest, device, *, shard, progress=None, draft_checkpoint=None, online_mxfp8=False,
-             online_mxfp8_scope="all", peers=None, vision=True, draft_head_quantization=None,
+             online_mxfp8_scope="all", peers=None, group=None, vision=True, draft_head_quantization=None,
              draft_body_quantization=None, markov_head_quantization=None, speculative_method=None,
              draft_kv_dtype=None,
              expert_scale_compression="csf", offload_packer=None, share_expert_slabs=False,
-             replicate_routers=False, bpe_shadow_guard=None):
+             replicate_routers=False, bpe_shadow_guard=None, steering_sidecar=None):
         """``peers``, a host's Gloo group and peer storage, reads column-sharded projections once per host.
 
         ``draft_checkpoint`` loads the declared DSpark or DFlash2 checkpoint.
@@ -58,12 +64,36 @@ class ModelWeights:
                               offload_packer=offload_packer, share_expert_slabs=share_expert_slabs,
                               replicate_routers=replicate_routers) as loader:
             config = loader.config
+            steering = None
+            if steering_sidecar is not None:
+                from hyperflare_recipes.recipes.kimi31.steering import Kimi31SteeringSidecar
+
+                steering = Kimi31SteeringSidecar.load(steering_sidecar, device, hidden_size=config.hidden,
+                                                       layer_count=len(config.layers))
             embedding = loader.linear(f"{PREFIX}.embed_tokens", columns=shard.partition(config.hidden, alignment=64))
             norm = loader.load_tensor(f"{PREFIX}.norm.weight")
             output_res_score = loader.score(f"{PREFIX}.output_attn_res_norm.weight",
                                             f"{PREFIX}.output_attn_res_proj.weight")
-            head = loader.load_tensor("language_model.lm_head.weight",
-                extent=slice(*shard.partition(config.vocabulary, alignment=64)))
+            from hyperflare_recipes.components.bf12_csr import bf12_csr_supported, pack_bf12_csr_head
+            head_rows = shard.partition(config.vocabulary, alignment=64)
+            head_source = getattr(loader, "_sources", {}).get("language_model.lm_head.weight")
+            pack_bf12_head = (
+                head_source is not None
+                and head_source.dtype == torch.bfloat16
+                and head_source.ndim == 2
+                and torch.device(device).type == "cuda"
+                and bf12_csr_supported(
+                    device,
+                    out_features=head_rows[1] - head_rows[0],
+                    in_features=int(head_source.shape[1]),
+                )
+            )
+            head_kwargs = {"temporary": True} if pack_bf12_head else {}
+            head = loader.load_tensor(
+                "language_model.lm_head.weight",
+                extent=slice(*head_rows),
+                **head_kwargs,
+            )
             layers = []
             for index in range(len(config.layers)):
                 layers.append(loader.load_layer(index))
@@ -135,9 +165,23 @@ class ModelWeights:
                 gap_min=bpe_shadow_guard.gap_min,
                 max_tail_r=bpe_shadow_guard.max_tail_r,
             )
+        if pack_bf12_head:
+            csr_group = group if group is not None else (peers[0] if peers is not None else None)
+            if shard.world_size > 1 and csr_group is None:
+                raise ValueError(
+                    "BF12 + CSR lm_head packing with world_size > 1 requires an explicit process group"
+                )
+            raw_head = head
+            head = pack_bf12_csr_head(
+                raw_head,
+                group=csr_group if shard.world_size > 1 else None,
+                unify_exp_lut=True,
+            )
+            del raw_head
+            torch.cuda.empty_cache()
         return cls(config, shard, embedding, norm, head, output_res_score, tuple(layers),
                    loader.scale_scratch, allocated_tensor_bytes(device) - before, vision=vision, draft=draft,
-                   bpe_shadow_guard=shadow_guard)
+                   bpe_shadow_guard=shadow_guard, steering=steering)
 
 
 class KimiWeightLoader(DirectWeightLoader):
@@ -288,7 +332,28 @@ class KimiWeightLoader(DirectWeightLoader):
                 source = self._sources[name + ".weight"]
                 if tuple(source.shape) != shape or source.dtype != torch.bfloat16:
                     raise ValueError(f"{name}: expected BF16 indexer projection {shape}")
-                attention["indexer." + key] = self.linear(name)
+            attention["indexer.wq_b"] = self.linear(a + ".indexer.wq_b")
+            wk_tmp = self.linear(a + ".indexer.wk", temporary=True)
+            wp_tmp = self.linear(a + ".indexer.weights_proj", temporary=True)
+            wk_weights = persistent_cat((wk_tmp, wp_tmp))
+            from ignition.preparation import provenance
+            wk_prov = provenance.lookup(wk_tmp)
+            wp_prov = provenance.lookup(wp_tmp)
+            if wk_prov is not None and wp_prov is not None:
+                provenance.record_sources(
+                    wk_weights,
+                    [*wk_prov["sources"], *wp_prov["sources"]],
+                    packing="bfloat16",
+                    concatenation_axis=0,
+                )
+            del wk_tmp, wp_tmp
+            attention["indexer.wk_weights"] = wk_weights
+            attention["indexer.wk"] = wk_weights[:d.head_dim]
+            attention["indexer.weights_proj"] = wk_weights[d.head_dim:]
+            if wk_prov is not None:
+                provenance.record_sources(attention["indexer.wk"], wk_prov["sources"], packing="bfloat16")
+            if wp_prov is not None:
+                provenance.record_sources(attention["indexer.weights_proj"], wp_prov["sources"], packing="bfloat16")
             for key in ("weight", "bias"):
                 name = a + ".indexer.k_norm." + key
                 source = self._sources[name]

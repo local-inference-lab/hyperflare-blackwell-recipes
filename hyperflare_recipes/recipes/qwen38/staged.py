@@ -200,8 +200,23 @@ def _moe_structural_tag(moe, tiered_moe) -> tuple:
     schedule = getattr(moe, "shared_expert_schedule", None)
     if not is_tiered:
         binding_impl = getattr(getattr(exp, "binding", None), "implementation", None)
-        return ("resident", has_concurrent, conc_defer, reduces_into, packed_router_gate, binding_impl, schedule)
+        precision = getattr(exp, "precision", None)
+        a4_prefill = precision.get("a4_prefill") if hasattr(precision, "get") else None
+        return (
+            "resident",
+            has_concurrent,
+            conc_defer,
+            reduces_into,
+            packed_router_gate,
+            binding_impl,
+            schedule,
+            getattr(exp, "workspace_nbytes", None),
+            getattr(exp, "scale_layouts", None),
+            getattr(exp, "output_layout", None),
+            a4_prefill,
+        )
     pred_shapes = tuple(None if t is None else tuple(t.shape) for t in exp._pred_weights_list)
+    staged = getattr(exp, "staged", None)
     return (
         "tiered",
         has_concurrent,
@@ -221,6 +236,9 @@ def _moe_structural_tag(moe, tiered_moe) -> tuple:
         exp.runtime.config.predictor_mode,
         pred_shapes,
         schedule,
+        getattr(exp, "workspace_nbytes", None),
+        getattr(staged, "workspace_nbytes", None),
+        getattr(staged, "scale_layouts", None),
     )
 
 

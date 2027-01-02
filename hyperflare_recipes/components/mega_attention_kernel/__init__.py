@@ -7,18 +7,23 @@ from functools import cache
 import hashlib
 from pathlib import Path
 
+from hyperflare_recipes.components._cuda_device import (
+    cuda_device_context,
+    guard_sm103_extension_load,
+)
 
-def initialize(kernel_cache: Path):
+
+def initialize(kernel_cache: Path, device=None):
     """Build the source with Ignition's Torch ABI before compiling or capturing forwards.
 
     The caller retains this module until captured work drains. Exported cores
     retain its CUDA kernels and do not load this Python extension when serving.
     """
-    import torch
-    if torch.cuda.get_device_capability() != (10, 3):
-        raise ValueError("the reference fused attention build requires an SM103 device")
-    if torch.cuda.is_current_stream_capturing():
-        raise RuntimeError("fused attention must be prepared before CUDA graph capture")
+    guard_sm103_extension_load(
+        device,
+        capability_error="the reference fused attention build requires an SM103 device",
+        capture_error="fused attention must be prepared before CUDA graph capture",
+    )
     return _build(Path(kernel_cache).resolve())
 
 
@@ -46,12 +51,13 @@ def _build(kernel_cache: Path):
     )
 
 
-def prepare(kernel_cache: Path, num_sms: int = 0):
-    """Configure shared-memory limits and optional SM cap on the current device before capture."""
+def prepare(kernel_cache: Path, num_sms: int = 0, device=None):
+    """Configure shared-memory limits and optional SM cap on the target device before capture."""
     if type(num_sms) is not int or num_sms < 0:
         raise ValueError("fused attention num_sms must be a non-negative integer")
-    module = initialize(kernel_cache)
-    if num_sms > 0:
-        module.set_num_sms(num_sms)
-    module.w1_attn_prepare()
+    module = initialize(kernel_cache, device=device)
+    with cuda_device_context(device):
+        if num_sms > 0:
+            module.set_num_sms(num_sms)
+        module.w1_attn_prepare()
     return module

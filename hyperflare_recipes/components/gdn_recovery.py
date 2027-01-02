@@ -34,6 +34,8 @@ from b12x.sequence.short_conv import (
 )
 from ignition.preparation.triton import launch_triton, warmup_triton
 
+from hyperflare_recipes.components._cuda_device import cuda_device_context, same_operand_device
+
 _speculative_decode_short_conv_kernel = (
     _speculative_decode_short_conv_kernel_export
     if isinstance(_speculative_decode_short_conv_kernel_export, triton.runtime.JITFunction)
@@ -291,24 +293,25 @@ def _commit(State, LayerOffsets, Delta, KeyRecords, Decay, Slots, Counts, NumSeq
 
 def _commit_wave_ctas(compiled, device: torch.device, num_warps: int) -> int:
     """Estimate single-wave resident CTA capacity for ``compiled`` on ``device``."""
-    props = torch.cuda.get_device_properties(device)
-    init_handles = getattr(compiled, "_init_handles", None)
-    if callable(init_handles):
-        init_handles()
-    limit = max(1, (props.max_threads_per_multi_processor // 32) // num_warps)
-    regs = getattr(compiled, "n_regs", None)
-    if regs and regs > 0:
-        limit = min(limit, props.regs_per_multiprocessor // (((regs + 7) // 8) * 8 * num_warps * 32))
-    smem = getattr(getattr(compiled, "metadata", None), "shared", 0) or 0
-    if smem > 0:
-        limit = min(limit, props.shared_memory_per_multiprocessor // smem)
-    dev = torch.device(device)
-    active_sms = (
-        int(get_active_sm_count(dev))
-        if dev.type == "cuda"
-        else int(props.multi_processor_count)
-    )
-    return active_sms * max(1, limit)
+    with cuda_device_context(device):
+        props = torch.cuda.get_device_properties(device)
+        init_handles = getattr(compiled, "_init_handles", None)
+        if callable(init_handles):
+            init_handles()
+        limit = max(1, (props.max_threads_per_multi_processor // 32) // num_warps)
+        regs = getattr(compiled, "n_regs", None)
+        if regs and regs > 0:
+            limit = min(limit, props.regs_per_multiprocessor // (((regs + 7) // 8) * 8 * num_warps * 32))
+        smem = getattr(getattr(compiled, "metadata", None), "shared", 0) or 0
+        if smem > 0:
+            limit = min(limit, props.shared_memory_per_multiprocessor // smem)
+        dev = torch.device(device)
+        active_sms = (
+            int(get_active_sm_count(dev))
+            if dev.type == "cuda"
+            else int(props.multi_processor_count)
+        )
+        return active_sms * max(1, limit)
 
 
 def _commit_wave_schedule(batch: int, req_lh: int, tiles: int, wave_ctas: int) -> tuple[tuple[int, int], ...]:
@@ -372,6 +375,9 @@ torch.utils._pytree.register_pytree_node(GDNLayerRecords,
         for name, tensor in (("delta", records.delta), ("keys", records.keys), ("decay", records.decay))], records.layers))
 
 
+_PREPARE_BASE_ARITY = 16
+
+
 class PreparedRecoveredRecurrence:
     """One layer's verification over packed requests, recording instead of checkpointing.
 
@@ -405,6 +411,39 @@ class PreparedRecoveredRecurrence:
         precomputed = records is not None and width > 1
         if convolution is not None and not precomputed:
             raise ValueError("fused GDN convolution requires multi-token verification records")
+        conv_tensors = (
+            tuple(
+                convolution[name]
+                for name in (
+                    "x",
+                    "conv_weight",
+                    "conv_state",
+                    "state_slot_ids",
+                    "state_is_fresh",
+                    "num_accepted_tokens",
+                    "num_tokens",
+                )
+            )
+            if convolution is not None
+            else ()
+        )
+        target_device, first_tensor = same_operand_device(
+            mixed_qkv,
+            a,
+            b,
+            A_log,
+            dt_bias,
+            state,
+            metadata.query_start_loc,
+            metadata.state_indices,
+            metadata.num_seqs,
+            output,
+            delta,
+            keys,
+            decay,
+            *conv_tensors,
+            op_name="PreparedRecoveredRecurrence",
+        )
         from ignition.preparation.scratch import bind_scratch
 
         prepared = bind_scratch(dict(queries=((sequences, key_heads, width, 128), torch.float32),
@@ -446,9 +485,15 @@ class PreparedRecoveredRecurrence:
                     STATE_COLUMNS=history.shape[2], MAX_SEQS=sequences, MAX_TOKENS=projected.shape[0],
                     BLOCK_T=triton.next_power_of_2(width))
                 self.prepare_grid = (sequences + 1, 2 * key_heads + value_heads, 1)
-            self.prepare_compiled = warmup_triton(prepare_kernel.fn, self.prepare_args, self.prepare_grid,
-                                                num_warps=prepare_config.num_warps, num_stages=prepare_config.num_stages,
-                                                **self.prepare_options)
+            with cuda_device_context(target_device, tensor=first_tensor):
+                self.prepare_compiled = warmup_triton(
+                    prepare_kernel.fn,
+                    self.prepare_args,
+                    self.prepare_grid,
+                    num_warps=prepare_config.num_warps,
+                    num_stages=prepare_config.num_stages,
+                    **self.prepare_options,
+                )
         self.args = (mixed_qkv, a, b, A_log, dt_bias, state, metadata.query_start_loc, slots, metadata.num_seqs,
                      output, delta, keys, decay, queries, beta, mixed_qkv.stride(0), a.stride(0),
                      b.stride(0), state.stride(0), metadata.state_indices.stride(0))
@@ -463,9 +508,15 @@ class PreparedRecoveredRecurrence:
                         "WINDOW": width, "RECORD_WIDTH": record_width, "ROWS": verify_rows,
                         "IN_PLACE": records is None, "PRECOMPUTED": precomputed, "EVICT_STATE": evict_state}
         self.grid = (128 // verify_rows, sequences * value_heads, 1)
-        self.compiled = warmup_triton(_verify.fn, self.args, self.grid,
-                                      num_warps=_CONFIG.num_warps, num_stages=_CONFIG.num_stages,
-                                      **self.options)
+        with cuda_device_context(target_device, tensor=first_tensor):
+            self.compiled = warmup_triton(
+                _verify.fn,
+                self.args,
+                self.grid,
+                num_warps=_CONFIG.num_warps,
+                num_stages=_CONFIG.num_stages,
+                **self.options,
+            )
 
     def functional(self, *, dynamic_metadata=False):
         """Receive correction records from the enclosing round instead of retaining them."""
@@ -480,7 +531,9 @@ class PreparedRecoveredRecurrence:
         self.output_shape = tuple(output.shape)
         self.recovery_shapes = (tuple(queries.shape), tuple(beta.shape)) if self.prepare_args is not None else None
         self.state_strides = (state_stride, slot_stride)
-        self.convolution_operands = self.prepare_args[17:] if self.fused_convolution else None
+        self.convolution_operands = (
+            self.prepare_args[_PREPARE_BASE_ARITY + 1:] if self.fused_convolution else None
+        )
         if dynamic_metadata and self.convolution_operands is not None:
             self.convolution_operands = (*self.convolution_operands[:2], None, None, None, None)
         self.args = None
@@ -531,14 +584,20 @@ class PreparedRecoveredRecurrence:
                     b.stride(0), *self.state_strides)
         elif records is not None:
             raise ValueError("runtime GDN correction records require functional recovery")
-        if prepare_args is not None:
-            if self.fused_convolution:
-                launch_triton(_prepare_convolved_inputs, self.prepare_compiled, prepare_args,
-                              self.prepare_grid, **self.prepare_options)
-            else:
-                launch_triton(_prepare_inputs, self.prepare_compiled, prepare_args,
-                              self.prepare_grid, **self.prepare_options)
-        launch_triton(_verify, self.compiled, args, self.grid, **self.options)
+        target_device, first_tensor = same_operand_device(
+            *args[:15],
+            *(prepare_args[_PREPARE_BASE_ARITY:] if prepare_args is not None else ()),
+            op_name="PreparedRecoveredRecurrence",
+        )
+        with cuda_device_context(target_device, tensor=first_tensor):
+            if prepare_args is not None:
+                if self.fused_convolution:
+                    launch_triton(_prepare_convolved_inputs, self.prepare_compiled, prepare_args,
+                                  self.prepare_grid, **self.prepare_options)
+                else:
+                    launch_triton(_prepare_inputs, self.prepare_compiled, prepare_args,
+                                  self.prepare_grid, **self.prepare_options)
+            launch_triton(_verify, self.compiled, args, self.grid, **self.options)
         return output
 
 
@@ -554,6 +613,18 @@ class PreparedGDNCommit:
             raise ValueError("GDN commit requires records for every committed layer")
         if key_heads <= 0 or value_heads < key_heads or value_heads % key_heads:
             raise ValueError("GDN commit requires positive key_heads dividing value_heads")
+        target_device, first_tensor = same_operand_device(
+            backing,
+            *states.values(),
+            records.delta,
+            records.keys,
+            records.decay,
+            metadata.query_start_loc,
+            metadata.state_indices,
+            metadata.num_seqs,
+            counts,
+            op_name="PreparedGDNCommit",
+        )
         floats = backing.view(torch.float32)
         rows = floats.shape[0]
         for layer in records.layers:
@@ -585,16 +656,22 @@ class PreparedGDNCommit:
                         "ROWS": _COMMIT_ROWS, "STATE_ALIGNMENT": state_alignment,
                         "NUM_LAYERS": len(records.layers) if use_waves else 0}
         warmup_grid = (tiles, req_lh, 1 if use_waves else counts.numel())
-        self.compiled = warmup_triton(_commit.fn, (*self.args, 0), warmup_grid,
-                                      num_warps=_COMMIT_CONFIG.num_warps, num_stages=_COMMIT_CONFIG.num_stages,
-                                      **self.options)
-        if use_waves:
-            wave_ctas = _commit_wave_ctas(self.compiled, backing.device, _COMMIT_CONFIG.num_warps)
-            self.launches = _commit_wave_schedule(counts.numel(), req_lh, tiles, wave_ctas)
-            self.grid = (tiles, self.launches[0][1], 1)
-        else:
-            self.launches = None
-            self.grid = warmup_grid
+        with cuda_device_context(target_device, tensor=first_tensor):
+            self.compiled = warmup_triton(
+                _commit.fn,
+                (*self.args, 0),
+                warmup_grid,
+                num_warps=_COMMIT_CONFIG.num_warps,
+                num_stages=_COMMIT_CONFIG.num_stages,
+                **self.options,
+            )
+            if use_waves:
+                wave_ctas = _commit_wave_ctas(self.compiled, backing.device, _COMMIT_CONFIG.num_warps)
+                self.launches = _commit_wave_schedule(counts.numel(), req_lh, tiles, wave_ctas)
+                self.grid = (tiles, self.launches[0][1], 1)
+            else:
+                self.launches = None
+                self.grid = warmup_grid
 
     def functional(self, *, session=None, dynamic_metadata=False):
         """Keep state and layer indexing while consuming round-local records and counts."""
@@ -631,10 +708,15 @@ class PreparedGDNCommit:
             args = (state, offsets, delta, keys, decay, slots, counts, num_seqs, state_stride, slot_stride)
         elif counts is not None or records is not None:
             raise ValueError("runtime GDN commit operands require functional execution")
+        target_device, first_tensor = same_operand_device(
+            *args[:8],
+            op_name="PreparedGDNCommit",
+        )
         compiled = None if torch.compiler.is_compiling() else self.compiled
-        if self.launches is None:
-            launch_triton(_commit, compiled, (*args, 0), self.grid, **self.options)
-        else:
-            tiles = self.grid[0]
-            for lh_start, lh_count in self.launches:
-                launch_triton(_commit, compiled, (*args, lh_start), (tiles, lh_count, 1), **self.options)
+        with cuda_device_context(target_device, tensor=first_tensor):
+            if self.launches is None:
+                launch_triton(_commit, compiled, (*args, 0), self.grid, **self.options)
+            else:
+                tiles = self.grid[0]
+                for lh_start, lh_count in self.launches:
+                    launch_triton(_commit, compiled, (*args, lh_start), (tiles, lh_count, 1), **self.options)

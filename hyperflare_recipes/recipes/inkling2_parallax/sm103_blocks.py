@@ -1648,7 +1648,7 @@ class Sm103DraftAttention:
             self.out_buf = torch.empty((self.tokens, self.heads * self.dim), dtype=torch.bfloat16, device=device)
             self.lse_buf = None if self.local else torch.empty((self.tokens, self.heads), dtype=torch.float32, device=device)
         self.dspark_ext = (
-            sm103_dspark_kernel.prepare(Path(kernel_cache))
+            sm103_dspark_kernel.prepare(Path(kernel_cache), device=device)
             if (kernel_cache is not None and not self.local and self.block == 8 and self.dim == 128 and device.type == "cuda")
             else None
         )
@@ -2119,7 +2119,7 @@ class PreparedSm103RecurrentProposalHead:
             **proj_kw,
         ).functional(session=session)
         self.dspark_ext = (
-            sm103_dspark_kernel.prepare(Path(kernel_cache))
+            sm103_dspark_kernel.prepare(Path(kernel_cache), device=device)
             if (kernel_cache is not None and device.type == "cuda")
             else None
         )

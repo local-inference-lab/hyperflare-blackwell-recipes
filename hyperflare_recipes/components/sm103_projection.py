@@ -30,6 +30,7 @@ from __future__ import annotations
 from contextlib import contextmanager
 from dataclasses import dataclass, fields
 from functools import lru_cache
+import weakref
 
 import torch
 from torch import nn
@@ -49,7 +50,7 @@ from b12x.preparation import (
 from b12x.preparation.tuning import BackendConfig, Knob, TuningContract
 from b12x.preparation.types import plan_from_handle, require_prepared
 
-from ignition.preparation.persistent import persistent_copy
+from ignition.preparation.persistent import active_core_storage, persistent_copy, persistent_empty
 from ignition.preparation.tensor_metadata import record_numeric_tensor
 from ignition.preparation.tuning import declare
 
@@ -73,6 +74,65 @@ _EXPAND_BLOCK = 1024
 _VALID_SOURCE_ACTIVATIONS = ("identity", "swiglu_bf16")
 _MXFP8_SMS_KERNEL_CACHES: dict[int, dict] = {}
 _FP4_SMS_KERNEL_CACHES: dict[int, dict] = {}
+_CUTE_DSL_UNIT_ALPHA_OWNERS: dict[torch.device, tuple[weakref.ref, torch.Tensor]] = {}
+
+
+def ensure_cutedsl_unit_alpha_persistent(device) -> torch.Tensor | None:
+    """Seed FlashInfer's CuTe-DSL unit-alpha caches from active CoreStorage persistent memory.
+
+    FlashInfer's CuTe-DSL block-scaled GEMM runners cache a 4-byte ``[1.0]``
+    float32 tensor per device on first launch. If that first launch runs inside
+    ``CoreStorage.transient()``, the cached tensor pins the transient pool and
+    its constant payload is omitted from core-owned persistent mappings.
+    """
+    resolved = torch.device(device)
+    if resolved.type != "cuda":
+        return None
+    if resolved.index is None:
+        resolved = torch.device("cuda", torch.cuda.current_device())
+
+    caches = []
+    for mod_name, attr in (
+        ("flashinfer.gemm.gemm_mm_fp4_cute_dsl", "_CUTE_DSL_ALPHA_ONE_CACHE"),
+        ("flashinfer.gemm.gemm_bf16_fp4_cute_dsl", "_BF16_FP4_ALPHA_ONE_CACHE"),
+    ):
+        try:
+            mod = __import__(mod_name, fromlist=(attr,))
+        except ImportError:
+            continue
+        cache = getattr(mod, attr, None)
+        if isinstance(cache, dict):
+            caches.append(cache)
+    if not caches:
+        return None
+
+    storage = active_core_storage()
+    if storage is not None and getattr(storage, "_persistent_closed", False):
+        storage = None
+
+    owner = _CUTE_DSL_UNIT_ALPHA_OWNERS.get(resolved)
+    if storage is None:
+        if owner is not None:
+            stale_tensor = owner[1]
+            for cache in caches:
+                if cache.get(resolved) is stale_tensor:
+                    cache.pop(resolved, None)
+            _CUTE_DSL_UNIT_ALPHA_OWNERS.pop(resolved, None)
+        return None
+
+    if owner is not None and owner[0]() is storage:
+        unit = owner[1]
+        for cache in caches:
+            cache[resolved] = unit
+        return unit
+
+    unit = persistent_empty((1,), torch.float32, resolved)
+    unit.fill_(1.0)
+    record_numeric_tensor(unit)
+    for cache in caches:
+        cache[resolved] = unit
+    _CUTE_DSL_UNIT_ALPHA_OWNERS[resolved] = (weakref.ref(storage), unit)
+    return unit
 
 
 def is_sm103(device) -> bool:
@@ -163,6 +223,7 @@ def _mxfp8_runner(backend, device):
         return gemm_base.get_cutlass_mxfp8_gemm_module(major).cutlass_mxfp8_gemm_runner()
     if backend == _LOW_LATENCY_BACKEND:
         return gemm_base._cutedsl_low_latency_blockscaled_gemm_runner(major * 10 + minor, True)
+    ensure_cutedsl_unit_alpha_persistent(device)
     return gemm_base._cute_dsl_gemm_mxfp8_runner(major, minor, True, torch.bfloat16)
 
 
@@ -645,6 +706,8 @@ def plan(query: PackedProjectionQuery, *, weight=None) -> Plan:
         if query.mode == "quantized":
             backend, tactic = _decode_tactic(selection.config.backend)
             runner = _mxfp8_runner(backend, resolved)
+        elif query.mode == "fp4":
+            ensure_cutedsl_unit_alpha_persistent(resolved)
         expanded = values = None
         if query.resident:
             from b12x.gemm.blockscaled import scale_storage

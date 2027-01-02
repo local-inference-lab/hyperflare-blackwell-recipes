@@ -4,6 +4,7 @@
 // High-occupancy SM103 BF16 MoE router using Split-K tensor-core GEMM and
 // parallel warp top-k selection connected via programmatic dependent launch.
 #include <torch/extension.h>
+#include <c10/cuda/CUDAGuard.h>
 #include <c10/cuda/CUDAStream.h>
 #include <cuda_bf16.h>
 #include <cuda_runtime.h>
@@ -509,6 +510,32 @@ void sm103_router_run(
     TORCH_CHECK(M >= 1 && M <= 64 && (K == 5120 || K == 8192),
                 "sm103 router requires 1..64 rows and K in {5120, 8192}");
     const int64_t k_splits = K / 512;
+    TORCH_CHECK(
+        x.is_cuda() && w.is_cuda() && bias.is_cuda() && valid.is_cuda()
+            && placement.is_cuda() && part_buf.is_cuda() && ids.is_cuda() && probs.is_cuda(),
+        "sm103 router operands must be CUDA tensors");
+    const auto dev = x.device();
+    TORCH_CHECK(
+        w.device() == dev && bias.device() == dev && valid.device() == dev
+            && placement.device() == dev && part_buf.device() == dev
+            && ids.device() == dev && probs.device() == dev,
+        "sm103 router operands must reside on the same CUDA device ", dev);
+    if (image_bias.has_value()) {
+        TORCH_CHECK(image_bias->is_cuda() && image_bias->device() == dev,
+                    "sm103 router image_bias must be a CUDA tensor on ", dev);
+    }
+    if (image_mask.has_value()) {
+        TORCH_CHECK(image_mask->is_cuda() && image_mask->device() == dev,
+                    "sm103 router image_mask must be a CUDA tensor on ", dev);
+    }
+    if (routes.has_value()) {
+        TORCH_CHECK(routes->is_cuda() && routes->device() == dev,
+                    "sm103 router routes must be a CUDA tensor on ", dev);
+    }
+    if (done_cnt.has_value()) {
+        TORCH_CHECK(done_cnt->is_cuda() && done_cnt->device() == dev,
+                    "sm103 router done_cnt must be a CUDA tensor on ", dev);
+    }
     TORCH_CHECK(x.scalar_type() == torch::kBFloat16 && x.is_contiguous());
     TORCH_CHECK(w.scalar_type() == torch::kBFloat16 && w.is_contiguous() && w.size(1) == K);
     TORCH_CHECK(bias.scalar_type() == torch::kFloat32 && bias.is_contiguous() && bias.numel() == E);
@@ -519,7 +546,8 @@ void sm103_router_run(
     TORCH_CHECK(ids.scalar_type() == torch::kInt64 && ids.is_contiguous() && ids.size(0) == M);
     TORCH_CHECK(probs.scalar_type() == torch::kFloat32 && probs.is_contiguous() && probs.size(0) == M && probs.size(1) == TOPK);
 
-    auto stream = c10::cuda::getCurrentCUDAStream().stream();
+    c10::cuda::CUDAGuard guard(dev);
+    auto stream = c10::cuda::getCurrentCUDAStream(dev.index()).stream();
     const auto* xp = reinterpret_cast<const __nv_bfloat16*>(x.data_ptr());
     const auto* wp = reinterpret_cast<const __nv_bfloat16*>(w.data_ptr());
     const float* bp = bias.data_ptr<float>();

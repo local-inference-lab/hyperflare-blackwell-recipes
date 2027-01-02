@@ -8,6 +8,7 @@ from types import SimpleNamespace
 import torch
 from b12x.preparation import PreparedCall
 
+from hyperflare_recipes.components._cuda_device import cuda_device_context
 from hyperflare_recipes.components.pdl_compile import pdl_compile_options
 from hyperflare_recipes.components.shared_pages import SharedPages
 from ignition.preparation.capture import capture_forwards, reset_captured_graphs
@@ -171,8 +172,10 @@ class ContextGatherTuning:
                 torch.cuda.synchronize(device)
                 coordinator.barrier("context trial inputs", coordinator.ranks)
                 signatures = {kind: GraphSignature("prefill", 1, positions) for kind in fixture.forwards}
+                with cuda_device_context(device):
+                    pool = torch.cuda.graph_pool_handle()
                 graphs, compiled = capture_forwards(fixture.forwards, signatures, session=trials,
-                    device=device, stream=torch.cuda.Stream(device=device), pool=torch.cuda.graph_pool_handle(),
+                    device=device, stream=torch.cuda.Stream(device=device), pool=pool,
                     coordinator=coordinator, report_catalog=False, cache_root=self.cache_root, retain_forwards=True,
                     compile_options=pdl_compile_options(device))
                 chosen = self._race(fixture, compiled, trials)

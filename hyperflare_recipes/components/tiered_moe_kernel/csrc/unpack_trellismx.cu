@@ -6,6 +6,7 @@
 #include "kernels_decl.cuh"
 #include "unpack_trellismx.cuh"
 
+#include <c10/cuda/CUDAGuard.h>
 #include <c10/cuda/CUDAStream.h>
 #include <algorithm>
 
@@ -45,6 +46,8 @@ void tiered_moe_unpack_trellismx_from_atoms(
     int hidden_size
 ) {
     TORCH_CHECK(raw_slabs.is_cuda() && dst_slabs.is_cuda(), "TrellisMX unpack tensors must be on CUDA");
+    const auto dev = raw_slabs.device();
+    TORCH_CHECK(dst_slabs.device() == dev, "TrellisMX unpack tensors must reside on the same CUDA device ", dev);
     TORCH_CHECK(
         raw_slabs.is_contiguous() && dst_slabs.is_contiguous(),
         "TrellisMX unpack tensors must be contiguous");
@@ -64,7 +67,8 @@ void tiered_moe_unpack_trellismx_from_atoms(
     const int grid_blocks = std::min(
         192,
         std::max(1, static_cast<int>((raw_total + 4095LL) / 4096LL)));
-    auto stream = c10::cuda::getCurrentCUDAStream();
+    c10::cuda::CUDAGuard guard(dev);
+    auto stream = c10::cuda::getCurrentCUDAStream(dev.index());
     unpack_trellismx_from_atoms_kernel<<<grid_blocks, 256, 0, stream>>>(
         reinterpret_cast<const uint8_t*>(raw_slabs.data_ptr()),
         reinterpret_cast<uint8_t*>(dst_slabs.data_ptr()),

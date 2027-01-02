@@ -28,6 +28,8 @@ import triton.language as tl
 
 from ignition.preparation.triton import launch_triton, warmup_triton
 
+from ._cuda_device import cuda_device_context
+
 BLOCK_N = 32
 # One warp per row and KV head. The launch configuration rides on the kernel so
 # whole-forward compilation, which drops launch keywords, keeps it.
@@ -218,12 +220,14 @@ class PreparedSparseAttention:
             self.merge_args = (partial, partial_lse, output, output.stride(0))
             self.merge_options = {"HEAD_DIM": dim, "Q_HEADS": q_heads, "ROWS": rows, "SPLITS": self.splits}
             self.merge_grid = (rows, q_heads, 1)
-            self.merge = warmup_triton(_merge_splits.fn, self.merge_args, self.merge_grid,
-                                       num_warps=_MERGE_CONFIG.num_warps,
-                                       num_stages=_MERGE_CONFIG.num_stages, **self.merge_options)
-        self.compiled = warmup_triton(self._kernel().fn, self._args(key_cache, value_cache), self.grid,
-                                      num_warps=_CONFIG.num_warps, num_stages=_CONFIG.num_stages,
-                                      **self.options)
+            with cuda_device_context(query.device, tensor=query):
+                self.merge = warmup_triton(_merge_splits.fn, self.merge_args, self.merge_grid,
+                                           num_warps=_MERGE_CONFIG.num_warps,
+                                           num_stages=_MERGE_CONFIG.num_stages, **self.merge_options)
+        with cuda_device_context(query.device, tensor=query):
+            self.compiled = warmup_triton(self._kernel().fn, self._args(key_cache, value_cache), self.grid,
+                                          num_warps=_CONFIG.num_warps, num_stages=_CONFIG.num_stages,
+                                          **self.options)
 
     def _kernel(self):
         # Looked up by name: compile workers receive this object pickled, and Triton
@@ -249,23 +253,25 @@ class PreparedSparseAttention:
     def __call__(self, key_cache, value_cache, *, query=None, selected=None, block_table=None,
                  requests=None, positions=None):
         if self.output is None:
-            shape, stride, dtype = self.output_layout
-            output = torch.empty_strided(shape, stride, dtype=dtype, device=query.device).zero_()
-            common = (query.stride(0), key_cache.stride(0), key_cache.stride(1), value_cache.stride(0),
-                      value_cache.stride(1), selected.stride(0), block_table.stride(0))
-            operands = (query, key_cache, value_cache, selected, block_table, requests, positions)
-            if self.splits == 1:
-                args = (*operands, output, *common, output.stride(0))
-            else:
-                partial = torch.zeros(self.partial_shape, dtype=torch.float32, device=query.device)
-                lse = torch.zeros(self.partial_shape[:-1], dtype=torch.float32, device=query.device)
-                args = (*operands, partial, lse, *common)
-            launch_triton(self._kernel(), self.compiled, args, self.grid, **self.options)
+            with cuda_device_context(query.device, tensor=query):
+                shape, stride, dtype = self.output_layout
+                output = torch.empty_strided(shape, stride, dtype=dtype, device=query.device).zero_()
+                common = (query.stride(0), key_cache.stride(0), key_cache.stride(1), value_cache.stride(0),
+                          value_cache.stride(1), selected.stride(0), block_table.stride(0))
+                operands = (query, key_cache, value_cache, selected, block_table, requests, positions)
+                if self.splits == 1:
+                    args = (*operands, output, *common, output.stride(0))
+                else:
+                    partial = torch.zeros(self.partial_shape, dtype=torch.float32, device=query.device)
+                    lse = torch.zeros(self.partial_shape[:-1], dtype=torch.float32, device=query.device)
+                    args = (*operands, partial, lse, *common)
+                launch_triton(self._kernel(), self.compiled, args, self.grid, **self.options)
+                if self.splits > 1:
+                    launch_triton(_merge_splits, self.merge, (partial, lse, output, output.stride(0)),
+                                  self.merge_grid, **self.merge_options)
+                return output
+        with cuda_device_context(self.query.device, tensor=self.query):
+            launch_triton(self._kernel(), self.compiled, self._args(key_cache, value_cache), self.grid, **self.options)
             if self.splits > 1:
-                launch_triton(_merge_splits, self.merge, (partial, lse, output, output.stride(0)),
-                              self.merge_grid, **self.merge_options)
-            return output
-        launch_triton(self._kernel(), self.compiled, self._args(key_cache, value_cache), self.grid, **self.options)
-        if self.splits > 1:
-            launch_triton(_merge_splits, self.merge, self.merge_args, self.merge_grid, **self.merge_options)
-        return self.output
+                launch_triton(_merge_splits, self.merge, self.merge_args, self.merge_grid, **self.merge_options)
+            return self.output

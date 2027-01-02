@@ -19,6 +19,7 @@ import triton.language as tl
 from triton.language.extra.cuda import libdevice
 from transformers.models.qwen3.modeling_qwen3 import Qwen3DecoderLayer, Qwen3RMSNorm
 
+from hyperflare_recipes.components._cuda_device import cuda_device_context, same_operand_device
 from hyperflare_recipes.components.collectives import PreparedAllGather, PreparedAllReduce, PreparedChunkedAllGather
 from hyperflare_recipes.components.embedding import PreparedShardedEmbedding
 from hyperflare_recipes.components.linear import QuantizedProjection, UnquantizedProjection
@@ -431,15 +432,28 @@ class PreparedContext:
         rms_norm_columns(projected, self.hidden_norm, normalized, self.eps)
         kv = self.project_kv(normalized)
         if self.use_fused_context and kv.dtype == torch.bfloat16 and kv.is_contiguous():
+            stage_tensors = tuple(t for stage in self.fused_stages for t in stage)
+            target_device, first_tensor = same_operand_device(
+                kv,
+                m.positions,
+                m.starts,
+                m.requests,
+                m.state_rows,
+                counts,
+                self.inverse,
+                *stage_tensors,
+                op_name="PreparedContext",
+            )
             half = self.kv_heads * self.head_dim
             layer_width = 2 * half
-            for index, (k_norm, k_cache, v_cache) in enumerate(self.fused_stages):
-                torch.library.wrap_triton(_draft_context_layer_write)[(kv.shape[0], self.kv_heads)](
-                    kv, k_norm, m.positions, m.starts, m.requests, m.state_rows, counts, self.inverse,
-                    k_cache, v_cache, kv.stride(0), index * layer_width, half,
-                    k_cache.stride(0), k_cache.stride(1), k_cache.stride(2),
-                    v_cache.stride(0), v_cache.stride(1), v_cache.stride(2),
-                    float(self.eps), WINDOW=self.window, HEAD_DIM=self.head_dim, num_warps=1)
+            with cuda_device_context(target_device, tensor=first_tensor):
+                for index, (k_norm, k_cache, v_cache) in enumerate(self.fused_stages):
+                    torch.library.wrap_triton(_draft_context_layer_write)[(kv.shape[0], self.kv_heads)](
+                        kv, k_norm, m.positions, m.starts, m.requests, m.state_rows, counts, self.inverse,
+                        k_cache, v_cache, kv.stride(0), index * layer_width, half,
+                        k_cache.stride(0), k_cache.stride(1), k_cache.stride(2),
+                        v_cache.stride(0), v_cache.stride(1), v_cache.stride(2),
+                        float(self.eps), WINDOW=self.window, HEAD_DIM=self.head_dim, num_warps=1)
             return
         offset = m.positions - m.starts[m.requests]
         count = counts[m.requests]
@@ -547,37 +561,55 @@ class DraftAttention(torch.nn.Module):
                 and qkv.is_contiguous() and self.key_cache.dtype == torch.bfloat16
                 and self.value_cache.dtype == torch.bfloat16
                 and self.key_cache.stride(-1) == 1 and self.value_cache.stride(-1) == 1):
+            target_device, first_tensor = same_operand_device(
+                hidden_states,
+                qkv,
+                self.q_norm_weight,
+                self.k_norm_weight,
+                m.positions,
+                self.inverse,
+                self.key_cache,
+                self.value_cache,
+                m.starts,
+                m.lengths,
+                m.state_rows,
+                m.query_start_loc,
+                op_name="DraftAttention",
+            )
             tokens = qkv.shape[0]
             rows = m.starts.numel()
             capacity = self.window_shape[0] * self.window_shape[1] // rows
             query = torch.empty(self.query_shape, dtype=hidden_states.dtype, device=hidden_states.device)
             key = torch.empty(self.key_shape, dtype=hidden_states.dtype, device=hidden_states.device)
-            torch.library.wrap_triton(_draft_qkv_prep)[(tokens, q_heads + kv_heads)](
-                qkv, self.q_norm_weight, self.k_norm_weight, m.positions, self.inverse, query, key,
-                qkv.stride(0), query.stride(0), key.stride(0),
-                float(self.eps), float(self.query_scale),
-                Q_HEADS=q_heads, HEAD_DIM=width, PADDED_HEAD_DIM=PADDED_HEAD, num_warps=1)
             staged_key = torch.empty(self.window_shape, dtype=hidden_states.dtype, device=hidden_states.device)
             staged_value = torch.empty(self.window_shape, dtype=hidden_states.dtype, device=hidden_states.device)
             lengths = torch.empty((rows,), dtype=torch.int32, device=hidden_states.device)
             pos_block = 16
-            torch.library.wrap_triton(_draft_stage_kv_windows)[(rows, triton.cdiv(capacity, pos_block))](
-                self.key_cache, self.value_cache, key, qkv, m.starts, m.lengths, m.state_rows, m.query_start_loc,
-                staged_key, staged_value, lengths,
-                self.key_cache.stride(0), self.key_cache.stride(1), self.key_cache.stride(2),
-                self.value_cache.stride(0), self.value_cache.stride(1), self.value_cache.stride(2),
-                key.stride(0), qkv.stride(0), q_width + kv_width,
-                TOKENS=tokens, WINDOW=self.window, CAPACITY=capacity, KV_HEADS=kv_heads,
-                HEAD_DIM=width, PADDED_HEAD_DIM=PADDED_HEAD, POS_BLOCK=pos_block, num_warps=2)
+            with cuda_device_context(target_device, tensor=first_tensor):
+                torch.library.wrap_triton(_draft_qkv_prep)[(tokens, q_heads + kv_heads)](
+                    qkv, self.q_norm_weight, self.k_norm_weight, m.positions, self.inverse, query, key,
+                    qkv.stride(0), query.stride(0), key.stride(0),
+                    float(self.eps), float(self.query_scale),
+                    Q_HEADS=q_heads, HEAD_DIM=width, PADDED_HEAD_DIM=PADDED_HEAD, num_warps=1)
+                torch.library.wrap_triton(_draft_stage_kv_windows)[(rows, triton.cdiv(capacity, pos_block))](
+                    self.key_cache, self.value_cache, key, qkv, m.starts, m.lengths, m.state_rows, m.query_start_loc,
+                    staged_key, staged_value, lengths,
+                    self.key_cache.stride(0), self.key_cache.stride(1), self.key_cache.stride(2),
+                    self.value_cache.stride(0), self.value_cache.stride(1), self.value_cache.stride(2),
+                    key.stride(0), qkv.stride(0), q_width + kv_width,
+                    TOKENS=tokens, WINDOW=self.window, CAPACITY=capacity, KV_HEADS=kv_heads,
+                    HEAD_DIM=width, PADDED_HEAD_DIM=PADDED_HEAD, POS_BLOCK=pos_block, num_warps=2)
             attended = self.attention(query, k_cache=staged_key, v_cache=staged_value,
                                       cache_seqlens=lengths, cu_seqlens_q=m.query_start_loc)
             if PADDED_HEAD == width:
                 heads = attended.reshape(tokens, q_width)
             else:
                 heads = torch.empty((tokens, q_width), dtype=attended.dtype, device=attended.device)
-                torch.library.wrap_triton(_draft_unpad_heads)[(tokens, q_heads)](
-                    attended, heads, attended.stride(0), heads.stride(0),
-                    HEAD_DIM=width, PADDED_HEAD_DIM=PADDED_HEAD, num_warps=2)
+                att_device, att_tensor = same_operand_device(attended, heads, op_name="DraftAttention")
+                with cuda_device_context(att_device, tensor=att_tensor):
+                    torch.library.wrap_triton(_draft_unpad_heads)[(tokens, q_heads)](
+                        attended, heads, attended.stride(0), heads.stride(0),
+                        HEAD_DIM=width, PADDED_HEAD_DIM=PADDED_HEAD, num_warps=2)
             partial = self.output(heads)
             return (self.reduce(partial) if reduce else partial), None
         q, k, v = qkv.split((q_width, kv_width, kv_width), -1)

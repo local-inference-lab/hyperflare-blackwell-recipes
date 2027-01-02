@@ -85,7 +85,7 @@ def test_equal_selection_stages_reuse_owners_and_preserve_representative_geometr
     _assert_geometry(tail.indexer.args[4], full.indexer.args[4][:1])
     for part, (start, end) in ((full, (0, 128)), (tail, (256, 257))):
         _assert_geometry(part.indexer.args[0], prepared.projections[0].args[2][start:end].view(end - start, 32, 128))
-        _assert_geometry(part.indexer.args[1], prepared.projections[2].args[2][start:end])
+        _assert_geometry(part.indexer.args[1], prepared.projections[1].args[2][start:end, 128:])
         _assert_geometry(part.indexer.args[3], part.indexer.args[3][:1].expand(end - start, -1))
         assert part.indexer.args[5] is None
         assert part.local is part.scores is None

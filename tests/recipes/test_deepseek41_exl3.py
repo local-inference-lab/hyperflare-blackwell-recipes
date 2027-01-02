@@ -2605,12 +2605,14 @@ def test_exl3_mixed_sm103_tp3_fit_and_row_shard_prefill_auto_selection(tmp_path:
     assert all(gpu.capability == (12, 1) for gpu in plan_nvfp4.gpus)
 
 
-    # 3x SM120 at 108 GiB free (0 reserve) and 110 GiB free (4 GiB reserve) + 1x SM103 at 280 GiB free:
+    # 3x SM120 at 107.375 GiB free (0 reserve; above weights+graphs+headroom at 107.19 GiB, below
+    # live state + min KV pages at 107.50 GiB) and 110 GiB free (4 GiB reserve) + 1x SM103 at 280 GiB free:
     # TP2 cannot fit with live state, min KV pages, and configured reserve, so planning.fit must select TP3.
+    tp2_borderline_free = (107 << 30) + (384 << 20)
     mixed_108 = (
-        planning.Gpu(0, "RTX PRO 6000", "GPU-0", 112 << 30, 108 << 30, (12, 0)),
-        planning.Gpu(1, "RTX PRO 6000", "GPU-1", 112 << 30, 108 << 30, (12, 0)),
-        planning.Gpu(2, "RTX PRO 6000", "GPU-2", 112 << 30, 108 << 30, (12, 0)),
+        planning.Gpu(0, "RTX PRO 6000", "GPU-0", 112 << 30, tp2_borderline_free, (12, 0)),
+        planning.Gpu(1, "RTX PRO 6000", "GPU-1", 112 << 30, tp2_borderline_free, (12, 0)),
+        planning.Gpu(2, "RTX PRO 6000", "GPU-2", 112 << 30, tp2_borderline_free, (12, 0)),
         planning.Gpu(3, "B300", "GPU-3", 288 << 30, 280 << 30, (10, 3)),
     )
     plan_108 = planning.plan(recipe.RECIPE, ckpt, mixed_108, reserve_bytes=0)

@@ -24,6 +24,7 @@ from ignition.components.completion import CompletionOutputs, VECTOR_TOKENS_FIEL
 from ignition.components.sampling import AdmissionBuffers, DeviceRequestState
 from ignition.components.state_transfer import StateCommands
 from ignition.components.vision_state import PrefillVisionInputs, VisionState
+from ignition.preparation import core_snapshot
 from ignition.preparation.bootstrap import BasePreparationConfig, validate_host_topology
 from ignition.preparation.capture import capture_forwards
 from ignition.preparation.checkpoint import inspect_indexed_checkpoint
@@ -65,7 +66,7 @@ from .vision import (
     VisionInputs,
     VisionScratch,
 )
-from .weights import ModelWeights
+from .weights import ModelWeights, annotate_muse_glimmer_weights
 
 
 @dataclass(frozen=True)
@@ -308,6 +309,8 @@ def prepare_rank(snapshot, config: PreparationConfig, *, rank: int, group, progr
                 ring_open=config.roce_chain,
             )
         prefill_collective = vocabulary_collective = embedding_collective = collective
+        from .decoder import mlp_activation_ladder
+
         identity = hashlib.sha256(
             json.dumps(
                 dict(
@@ -319,6 +322,7 @@ def prepare_rank(snapshot, config: PreparationConfig, *, rank: int, group, progr
                     vision=weights.config.vision if config.vision else None,
                     kv_dtype=kv_dtype_name,
                     world_size=world_size,
+                    mlp_activation_ladder=mlp_activation_ladder(device),
                     contract="muse-glimmer.multimodal.v1" if config.vision else "muse-glimmer.text.v1",
                     **({"kv_cache_quant_algo": weights.config.kv_cache_quant_algo} if weights.config.kv_cache_quant_algo is not None else {}),
                     **({"online_mxfp8": True} if config.online_mxfp8 else {}),
@@ -784,6 +788,7 @@ def prepare_rank(snapshot, config: PreparationConfig, *, rank: int, group, progr
             disposable.append(forward.decoder.scratch_tensors())
         if hasattr(forward, "encoder") and hasattr(forward.encoder, "scratch_tensors"):
             disposable.append(forward.encoder.scratch_tensors())
+    annotate_muse_glimmer_weights(weights, lcm_shards=core_snapshot.current_lcm_shards())
     return PreparedModel(
         rebuild_weights=declare_weights(
             weights,

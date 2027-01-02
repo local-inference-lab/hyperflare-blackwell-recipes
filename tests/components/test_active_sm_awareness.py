@@ -130,7 +130,7 @@ def test_mega_attention_uses_get_active_sm_count(monkeypatch):
             # max_ctas is positional arg index 21 (after *state=4 tensors, None, mode, nsub, True).
             decode_max_ctas.append(args[21])
 
-    def fake_prepare(_cache, *, num_sms=0):
+    def fake_prepare(_cache, *, num_sms=0, device=None):
         prepare_calls.append(num_sms)
         return _FakeAttnLib()
 
@@ -577,21 +577,34 @@ def test_w1_attn_cu_cap_sms_honors_override_and_per_device_sm_count(tmp_path) ->
         / "hyperflare_recipes/components/mega_attention_kernel/csrc/w1_attn.cu"
     )
     src = w1_path.read_text(encoding="utf-8")
-    start = src.index("std::atomic<int> g_num_sms_override{0};")
-    end = src.index("constexpr uint32_t kSmemPar", start)
+    start = src.index("constexpr int kMaxCachedDevices = 64;")
+    end = src.index("void launch_cx(", start)
     snippet = src[start:end]
+    prep_start = src.index("void w1_attn_prepare() {")
+    prep_end = src.index("PYBIND11_MODULE(", prep_start)
+    prep_snippet = src[prep_start:prep_end]
+
+    # Verify w1_attn_decode also uses per-device latches instead of process-global static bool.
+    assert "static bool cfg_seq" not in src
+    assert "static bool configured" not in src
+    assert "configure_smem_for_current_device(cfg_seq, attn_seq_kernel" in src
+    assert "configure_smem_for_current_device(configured, attn_kernel" in src
 
     harness = f"""
 #include <algorithm>
 #include <atomic>
 #include <cassert>
 #include <cstdint>
+#include <map>
+#include <utility>
 
 enum cudaError_t {{ cudaSuccess = 0, cudaErrorInvalidValue = 1 }};
 enum cudaDeviceAttr {{ cudaDevAttrMultiProcessorCount = 16 }};
+enum cudaFuncAttribute {{ cudaFuncAttributeMaxDynamicSharedMemorySize = 8 }};
 
 static int g_mock_dev = 0;
 static int g_mock_sms[4] = {{160, 48, 84, 188}};
+static std::map<std::pair<int, const void*>, int> g_func_attr_calls;
 
 static cudaError_t cudaGetDevice(int* dev) {{
     *dev = g_mock_dev;
@@ -604,9 +617,30 @@ static cudaError_t cudaDeviceGetAttribute(int* value, cudaDeviceAttr attr, int d
     return cudaSuccess;
 }}
 
+template <typename T>
+static cudaError_t cudaFuncSetAttribute(T fn, cudaFuncAttribute attr, int value) {{
+    if (attr != cudaFuncAttributeMaxDynamicSharedMemorySize || value <= 0) return cudaErrorInvalidValue;
+    g_func_attr_calls[{{g_mock_dev, reinterpret_cast<const void*>(fn)}}] += 1;
+    return cudaSuccess;
+}}
+
+namespace w1 {{
+struct ParScore {{ static constexpr uint32_t kSmemBytes = 198720; }};
+struct ParPV {{ static constexpr uint32_t kSmemBytes = 198720; }};
+template <int T, int HS = 1>
+struct AttnSS {{ static constexpr uint32_t kSmemBytes = 227328; }};
+struct AttnCX {{ static constexpr uint32_t kSmemBytes = 229376; }};
+}}
+
+static void attn_par_kernel() {{}}
+template <int T, int HS = 1>
+static void attn_ss_kernel() {{}}
+static void attn_cx_kernel() {{}}
+
 #define TORCH_CHECK(cond, ...) do {{ assert(cond); }} while (0)
 
 {snippet}
+{prep_snippet}
 
 int main() {{
     g_mock_dev = 0;
@@ -621,7 +655,7 @@ int main() {{
     assert(num_sms() == 48);
     assert(cap_sms(120) == 48);
 
-    // cap_sms(max_ctas) must clamp against num_sms() when set_num_sms() is active.
+    // set_num_sms() must isolate per CUDA device without clobbering device 0.
     set_num_sms(32);
     assert(get_num_sms() == 32);
     assert(cap_sms(0) == 32);
@@ -629,16 +663,56 @@ int main() {{
     assert(cap_sms(16) == 16);
 
     g_mock_dev = 0;
-    assert(get_num_sms() == 32);
-    assert(cap_sms(144) == 32);
+    assert(get_num_sms() == 160);
+    assert(cap_sms(144) == 144);
+    set_num_sms(64);
+    assert(get_num_sms() == 64);
+    assert(cap_sms(144) == 64);
 
-    // Clearing override restores per-device SM count.
+    // Device 1 retains its independent override of 32.
+    g_mock_dev = 1;
+    assert(get_num_sms() == 32);
+
+    // Clearing override on each device restores its own physical SM count.
+    set_num_sms(0);
+    assert(get_num_sms() == 48);
+    assert(cap_sms(144) == 48);
+    g_mock_dev = 0;
+    assert(get_num_sms() == 64);
     set_num_sms(0);
     assert(get_num_sms() == 160);
     assert(cap_sms(144) == 144);
+
+    // w1_attn_prepare() must configure cudaFuncSetAttribute on BOTH device 0 and device 1.
+    g_mock_dev = 0;
+    w1_attn_prepare();
+    assert(g_func_attr_calls.size() == 6);
+    for (const auto& kv : g_func_attr_calls) {{
+        assert(kv.first.first == 0 && kv.second == 1);
+    }}
+    // Repeated prepare on device 0 is idempotent.
+    w1_attn_prepare();
+    for (const auto& kv : g_func_attr_calls) {{
+        assert(kv.second == 1);
+    }}
+
+    // Preparing device 1 must configure all 6 kernels on device 1 rather than no-oping.
     g_mock_dev = 1;
-    assert(get_num_sms() == 48);
-    assert(cap_sms(144) == 48);
+    w1_attn_prepare();
+    assert(g_func_attr_calls.size() == 12);
+    int dev1_configured = 0;
+    for (const auto& kv : g_func_attr_calls) {{
+        if (kv.first.first == 1) {{
+            assert(kv.second == 1);
+            dev1_configured += 1;
+        }}
+    }}
+    assert(dev1_configured == 6);
+
+    // Overflow device index (>= 64) still applies cudaFuncSetAttribute without latching out.
+    g_mock_dev = 64;
+    w1_attn_prepare();
+    assert(g_func_attr_calls.size() == 18);
     return 0;
 }}
 """

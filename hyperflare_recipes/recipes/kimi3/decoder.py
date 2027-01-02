@@ -14,6 +14,7 @@ from hyperflare_recipes.components.collectives import (
     ConcurrentChunkedAllReduce,
     ConcurrentGatherShards,
     ConcurrentReduceScatter,
+    ConcurrentRowToColAllToAll,
     PreparedChunkedAllGather,
     PreparedChunkedAllReduce,
     PreparedGatherShards,
@@ -42,7 +43,7 @@ from ignition.preparation.tuning import register_finalizer
 
 from .attention import PreparedMLA
 from .kda import PreparedKDA
-from .pointwise import rms_norm_columns, rms_norm_rows, scale_columns, situ
+from .pointwise import _rms_norm_rows, rms_norm_columns, rms_norm_rows, scale_columns, situ
 from .projections import prepare_projection
 from .residual import ADD, REPLACE, TILES, ResidualStream, _mix
 from .routing import MAX_ROWS as ROUTE_ROWS, PreparedRouteGather
@@ -219,6 +220,110 @@ def _aux_residual_mix(
 @_aux_residual_mix.register_fake
 def _fake_aux_residual_mix(
     prefix, delta, blocks, score, norm, output, eps, output_eps, sources, write, mode, auxiliary_stream
+) -> None:
+    pass
+
+
+@torch.library.custom_op(
+    "flare::kimi3_aux_rms_norm_rows",
+    mutates_args=("output",),
+)
+def _aux_rms_norm_rows(
+    source: torch.Tensor,
+    output: torch.Tensor,
+    eps: float,
+    auxiliary_stream: int,
+) -> None:
+    main = torch.cuda.current_stream(source.device)
+    auxiliary = torch.cuda.ExternalStream(auxiliary_stream, device=source.device)
+    auxiliary.wait_stream(main)
+    source.record_stream(auxiliary)
+    output.record_stream(auxiliary)
+    rows, width = source.shape
+    block = triton.next_power_of_2(width)
+    with torch.cuda.stream(auxiliary):
+        _rms_norm_rows[(rows,)](
+            source, output, source.stride(0), output.stride(0), float(eps), width, block,
+            num_warps=4 if block <= 2048 else 8,
+        )
+
+
+@_aux_rms_norm_rows.register_fake
+def _fake_aux_rms_norm_rows(source, output, eps, auxiliary_stream) -> None:
+    pass
+
+
+@torch.library.custom_op(
+    "flare::kimi3_aux_residual_mix_steered",
+    mutates_args=("prefix", "blocks", "output", "gate_buf"),
+)
+def _aux_residual_mix_steered(
+    prefix: torch.Tensor,
+    delta: torch.Tensor,
+    blocks: torch.Tensor,
+    score: torch.Tensor,
+    norm: torch.Tensor,
+    output: torch.Tensor,
+    basis: torch.Tensor,
+    strength_tensor: torch.Tensor | None,
+    strength_scalar: float,
+    read_basis: torch.Tensor | None,
+    gate_probe: torch.Tensor | None,
+    gate_tau: float,
+    gate_temp: float,
+    token_scale: torch.Tensor,
+    gate_buf: torch.Tensor | None,
+    has_gate_in: bool,
+    gate_latch: bool,
+    gate_mode: str,
+    eps: float,
+    output_eps: float,
+    sources: int,
+    write: int,
+    mode: int,
+    auxiliary_stream: int,
+) -> None:
+    from hyperflare_recipes.recipes.kimi31.steering import Kimi31LayerSteering, steer_attnres_mixture
+
+    main = torch.cuda.current_stream(prefix.device)
+    auxiliary = torch.cuda.ExternalStream(auxiliary_stream, device=prefix.device)
+    auxiliary.wait_stream(main)
+    for live in (delta, token_scale, output, gate_buf):
+        if live is not None:
+            live.record_stream(auxiliary)
+    rows, hidden = prefix.shape
+    tile, warps = TILES[min(sources, len(TILES) - 1)]
+    steering = Kimi31LayerSteering(
+        basis=basis,
+        strength=strength_scalar if strength_tensor is None else strength_tensor,
+        read_basis=read_basis,
+        gate_probe=gate_probe,
+        gate_tau=None if gate_probe is None else gate_tau,
+        gate_temp=None if gate_probe is None else gate_temp,
+    )
+    with torch.cuda.stream(auxiliary):
+        raw_mixed = torch.empty((rows, hidden), dtype=prefix.dtype, device=prefix.device)
+        _mix[(rows,)](
+            prefix, delta, blocks, score, norm, output, raw_mixed,
+            prefix.stride(0), delta.stride(0), blocks.stride(0), blocks.stride(1),
+            output.stride(0), raw_mixed.stride(0), float(eps), float(output_eps),
+            hidden, sources, write, mode, True, triton.next_power_of_2(hidden),
+            tile, num_warps=warps,
+        )
+        gate_in = gate_buf if (has_gate_in and gate_buf is not None) else None
+        steer_attnres_mixture(
+            raw_mixed, output, norm, eps=float(eps), output_eps=float(output_eps),
+            steering=steering, token_scale=token_scale, gate_state=gate_in,
+            latch=bool(gate_latch), gate_mode=gate_mode,
+            inplace_output=True, return_mixed=False, state_out=gate_buf,
+        )
+
+
+@_aux_residual_mix_steered.register_fake
+def _fake_aux_residual_mix_steered(
+    prefix, delta, blocks, score, norm, output, basis, strength_tensor, strength_scalar,
+    read_basis, gate_probe, gate_tau, gate_temp, token_scale, gate_buf, has_gate_in,
+    gate_latch, gate_mode, eps, output_eps, sources, write, mode, auxiliary_stream,
 ) -> None:
     pass
 
@@ -405,6 +510,7 @@ class PreparedLatentMoE:
         self.up = prepare_projection(up_input, weights["latent_up"], buffer("output", hidden),
             session=session, name=name + ".latent_up", workspace=workspace).functional(session=session)
         self.expert_reduce = self.expert_rs = self.expert_a2a = None
+        self._concurrent_expert_rs_op = self._concurrent_expert_a2a_op = None
         if self.row_shard_prefill:
             expert_shard = declaration_tensor(
                 examples, "kimi.moe.expert_shard",
@@ -425,6 +531,14 @@ class PreparedLatentMoE:
             self.expert_a2a = PreparedRowToColAllToAll(
                 expert_shard, up_input, runtime=runtime, coordinator=coordinator,
                 session=session, name=name + ".expert_a2a",
+            )
+            self._concurrent_expert_a2a_op = (
+                PreparedRowToColAllToAll(
+                    expert_shard, up_input, runtime=runtime, coordinator=coordinator,
+                    session=session, name=name + ".expert_a2a.concurrent",
+                )
+                if self.pipelined
+                else None
             )
         else:
             self.expert_reduce = PreparedChunkedAllReduce(expert_output_chunk, buffer("latent_sum", latent),
@@ -527,11 +641,17 @@ class PreparedLatentMoE:
                     self.down = prepare_projection(work_source, weights["latent_down_rows"], down_output,
                         session=session, name=name + ".latent_down_rows", workspace=workspace)
                     paired_buffers = examples.setdefault("kimi.moe.paired_columns", {})
+                    rg_transport = (
+                        "ws_ro"
+                        if (self.row_shard_prefill and self.pipelined and _island_row_shard(prefill_route_runtime))
+                        else None
+                    )
                     self.prefill_route_gather = PreparedColumnPairGather(down_output, local_logits, latent_chunk, logits_chunk,
                         runtime=prefill_route_runtime, session=session, coordinator=coordinator,
                         name=name + ".latent_router_gather",
                         buffers=paired_buffers,
-                        concurrent=self.pipelined)
+                        concurrent=self.pipelined,
+                        transport=rg_transport)
                     if self.row_shard_prefill and self.pipelined and _island_row_shard(prefill_route_runtime):
                         self.prefill_route_gather_sm = PreparedColumnPairGather(down_output, local_logits, latent_chunk, logits_chunk,
                             runtime=prefill_route_runtime, session=session, coordinator=coordinator,
@@ -565,6 +685,7 @@ class PreparedLatentMoE:
                 moe_reserve_sms,
                 _collective_reserve_sms(rs_runtime),
                 _collective_reserve_sms(prefill_route_runtime),
+                _collective_reserve_sms(runtime) if self._concurrent_expert_a2a_op is not None else 0,
             )
         self.experts = PreparedRoutedExperts(latent_full, weights["experts"], routes.ids, routes.weights,
             expert_output_full, workspace=workspace, session=session, name=name + ".experts",
@@ -577,6 +698,7 @@ class PreparedLatentMoE:
             parallel_plans=shared_parallel, examples=examples)
         self.concurrent_expert_reduce = None
         self.concurrent_expert_rs = None
+        self.concurrent_expert_a2a = None
         self.all_plans = ()
         if self.pipelined:
             self.all_plans = (
@@ -592,13 +714,14 @@ class PreparedLatentMoE:
             )
             self.prefill_route_gather.enable_concurrent(
                 workspace=workspace, session=session, parallel_plans=self.all_plans)
-            if self.prefill_route_gather_sm is not None:
-                self.prefill_route_gather_sm.enable_concurrent(
-                    workspace=workspace, session=session, parallel_plans=self.all_plans)
             if self.row_shard_prefill:
                 self.concurrent_expert_rs = ConcurrentReduceScatter(
                     self._concurrent_expert_rs_op, workspace=workspace, session=session,
                     parallel_plans=self.all_plans)
+                if self._concurrent_expert_a2a_op is not None:
+                    self.concurrent_expert_a2a = ConcurrentRowToColAllToAll(
+                        self._concurrent_expert_a2a_op, workspace=workspace, session=session,
+                        parallel_plans=self.all_plans)
             elif len(self.expert_reduce.parts) == 1:
                 self.concurrent_expert_reduce = ConcurrentAllReduce(
                     self.expert_reduce.parts[0], workspace=workspace, session=session,
@@ -617,6 +740,8 @@ class PreparedLatentMoE:
             self.concurrent_expert_rs.functional(session=session)
         if self.expert_a2a is not None:
             self.expert_a2a.functional(session=session)
+        if self.concurrent_expert_a2a is not None:
+            self.concurrent_expert_a2a.functional(session=session)
         if self.prefill_route_gather is not None:
             self.prefill_route_gather.functional(session=session)
         if self.prefill_route_gather_sm is not None:
@@ -882,7 +1007,7 @@ class PreparedDecoder:
                         source[j * reduce_step:(j + 1) * reduce_step], shard_sub,
                         runtime=rs_runtime, coordinator=coordinator, session=session,
                         name=f"{prefix}.rs.{j}",
-                    )
+                    ).functional(session=session)
                     for j in range(n_sub)
                 )
                 ag_parts = tuple(
@@ -890,22 +1015,18 @@ class PreparedDecoder:
                         shard_sub, total[j * reduce_step:(j + 1) * reduce_step],
                         runtime=rs_runtime, coordinator=coordinator, session=session,
                         name=f"{prefix}.ag.{j}",
-                    )
+                    ).functional(session=session)
                     for j in range(n_sub)
                 )
+                from hyperflare_recipes.components.collectives import _island_row_shard
+
+                is_island = _island_row_shard(rs_runtime)
+                use_ws_rs = bool(is_island and reduce_step >= 512)
                 crs_ops = tuple(
                     PreparedReduceScatter(
                         source[j * reduce_step:(j + 1) * reduce_step], shard_sub,
                         runtime=rs_runtime, coordinator=coordinator, session=session,
                         name=f"{prefix}.crs.{j}", concurrent=True,
-                    )
-                    for j in range(n_sub)
-                )
-                cag_ops = tuple(
-                    PreparedGatherShards(
-                        shard_sub, total[j * reduce_step:(j + 1) * reduce_step],
-                        runtime=rs_runtime, coordinator=coordinator, session=session,
-                        name=f"{prefix}.cag.{j}", concurrent=True,
                     )
                     for j in range(n_sub)
                 )
@@ -920,18 +1041,66 @@ class PreparedDecoder:
                     ConcurrentReduceScatter(p, workspace=workspace, session=session, parallel_plans=rs_parallel).functional(session=session)
                     for p in crs_ops
                 )
-                cag = tuple(
-                    ConcurrentGatherShards(p, workspace=workspace, session=session, parallel_plans=ag_parallel).functional(session=session)
-                    for p in cag_ops
-                )
-                crs_sm = tuple(
-                    ConcurrentReduceScatter(p, workspace=workspace, session=session, parallel_plans=rs_parallel).functional(session=session)
-                    for p in rs_parts
-                )
-                cag_sm = tuple(
-                    ConcurrentGatherShards(p, workspace=workspace, session=session, parallel_plans=ag_parallel).functional(session=session)
-                    for p in ag_parts
-                )
+                if is_island:
+                    sm_transport = "ws_ro" if use_ws_rs else "sm_local"
+                    if use_ws_rs:
+                        # PreparedReduceScatter already defaults to ws_ro at reduce_step >= 512.
+                        crs_sm = crs
+                    else:
+                        crs_sm_src = tuple(
+                            PreparedReduceScatter(
+                                source[j * reduce_step : (j + 1) * reduce_step],
+                                shard_sub,
+                                runtime=rs_runtime,
+                                coordinator=coordinator,
+                                session=session,
+                                name=f"{prefix}.crs_sm.{j}",
+                                concurrent=True,
+                                transport=sm_transport,
+                            )
+                            for j in range(n_sub)
+                        )
+                        crs_sm = tuple(
+                            ConcurrentReduceScatter(
+                                p, workspace=workspace, session=session, parallel_plans=rs_parallel
+                            ).functional(session=session)
+                            for p in crs_sm_src
+                        )
+                    cag_sm_src = tuple(
+                        PreparedGatherShards(
+                            shard_sub,
+                            total[j * reduce_step : (j + 1) * reduce_step],
+                            runtime=rs_runtime,
+                            coordinator=coordinator,
+                            session=session,
+                            name=f"{prefix}.cag_sm.{j}",
+                            concurrent=True,
+                            transport=sm_transport,
+                        )
+                        for j in range(n_sub)
+                    )
+                    cag_sm = tuple(
+                        ConcurrentGatherShards(
+                            p, workspace=workspace, session=session, parallel_plans=ag_parallel
+                        ).functional(session=session)
+                        for p in cag_sm_src
+                    )
+                    cag = cag_sm
+                else:
+                    cag_ops = tuple(
+                        PreparedGatherShards(
+                            shard_sub, total[j * reduce_step:(j + 1) * reduce_step],
+                            runtime=rs_runtime, coordinator=coordinator, session=session,
+                            name=f"{prefix}.cag.{j}", concurrent=True,
+                        )
+                        for j in range(n_sub)
+                    )
+                    cag = tuple(
+                        ConcurrentGatherShards(p, workspace=workspace, session=session, parallel_plans=ag_parallel).functional(session=session)
+                        for p in cag_ops
+                    )
+                    crs_sm = crs
+                    cag_sm = cag
                 if isinstance(mlp, PreparedLatentMoE) and mlp.prefill_route_gather is not None and mlp.prefill_route_gather.concurrent is not None:
                     for item in mlp.prefill_route_gather.concurrent:
                         required_sms = _collective_reserve_sms(getattr(item.gather, "runtime", None))
@@ -974,7 +1143,7 @@ class PreparedDecoder:
             if prev_rs_ops is not None and next_rs_ops is not None:
                 _, _, prev_crs, _, prev_crs_sm, _ = prev_rs_ops
                 _, _, next_crs, next_cag, next_crs_sm, next_cag_sm = next_rs_ops
-                for crs in (*prev_crs, *prev_crs_sm):
+                for crs in dict.fromkeys((*prev_crs, *prev_crs_sm)):
                     required_sms = _collective_reserve_sms(getattr(crs.reduce, "runtime", None))
                     for local_plan in next_in_plans:
                         workspace.register_parallel(crs.reduce.plan, local_plan, reserve_sms=required_sms)
@@ -983,11 +1152,16 @@ class PreparedDecoder:
                     required_sms = _collective_reserve_sms(getattr(expert_rs, "runtime", None))
                     for local_plan in next_in_plans:
                         workspace.register_parallel(expert_rs.plan, local_plan, reserve_sms=required_sms)
-                for cag in (*next_cag, *next_cag_sm):
+                if isinstance(prev_mlp, PreparedLatentMoE) and getattr(prev_mlp, "concurrent_expert_a2a", None) is not None:
+                    expert_a2a = prev_mlp.concurrent_expert_a2a.all_to_all
+                    required_sms = _collective_reserve_sms(getattr(expert_a2a, "runtime", None))
+                    for local_plan in next_in_plans:
+                        workspace.register_parallel(expert_a2a.plan, local_plan, reserve_sms=required_sms)
+                for cag in dict.fromkeys((*next_cag, *next_cag_sm)):
                     required_sms = _collective_reserve_sms(getattr(cag.gather, "runtime", None))
                     for local_plan in prev_mlp.all_plans:
                         workspace.register_parallel(cag.gather.plan, local_plan, reserve_sms=required_sms)
-                for crs in (*next_crs, *next_crs_sm):
+                for crs in dict.fromkeys((*next_crs, *next_crs_sm)):
                     required_sms = _collective_reserve_sms(getattr(crs.reduce, "runtime", None))
                     for local_plan in prev_mlp.all_plans:
                         workspace.register_parallel(crs.reduce.plan, local_plan, reserve_sms=required_sms)
@@ -1052,6 +1226,40 @@ class PreparedDecoder:
 
     def __call__(self, metadata):
         m, c = metadata, self.weights.config.text
+        sidecar = getattr(self.weights, "steering", None)
+        read_site = getattr(sidecar, "read_site", "post_attn_res_mix")
+        if sidecar is not None:
+            token_scale = getattr(m, "steering_scale", None)
+            if token_scale is None:
+                raise ValueError("Kimi K3.1 steering requires steering_scale in the target metadata")
+            if self.row_shard_prefill:
+                token_scale = torch.cat([token_scale.index_select(0, rows) for rows in self.shard_rows])
+        gate_state = None
+
+        def mix_mlp(stream, update, mode, layer, *, half=None, **kwargs):
+            nonlocal gate_state
+            if layer is None:
+                return stream.mix(update, mode, **kwargs)
+            # Keep gates in the same row order as the residual. Split or join only
+            # when switching between a pipelined pair and a full-stream mix.
+            if half is None:
+                if isinstance(gate_state, list):
+                    gate_state = None if gate_state[0] is None else torch.cat(gate_state)
+                scale, state = token_scale, gate_state
+            else:
+                if not isinstance(gate_state, list):
+                    gate_state = [None, None] if gate_state is None else list(gate_state.chunk(2))
+                rows = update.shape[0]
+                scale, state = token_scale[half * rows:(half + 1) * rows], gate_state[half]
+            output, state = stream.mix(update, mode, steering=layer, token_scale=scale, gate_state=state,
+                                       gate_latch=sidecar.gate_latch, gate_mode=sidecar.gate_mode,
+                                       read_site=read_site, return_gate_state=True, **kwargs)
+            if half is None:
+                gate_state = state
+            else:
+                gate_state[half] = state
+            return output
+
         d = DeltaMetadata.allocate(self.sequences, m.token_ids.device, verification_columns=self.verification_columns)
         active = m.lengths > 0
         d.query_start_loc.copy_(m.query_start_loc)
@@ -1141,7 +1349,13 @@ class PreparedDecoder:
             slice_valid_tokens(live_tokens, 0, 2 * self.pipeline_chunk)
             if self.pipeline_chunk is not None else None
         )
+        # The embedding has no steering layer. Each MLP update is consumed by
+        # the following pre-attention mix, or by the output mix for the last MLP.
+        next_steering = None
         for index, (w, attention, mlp, reduce, concurrent_reduce, row_shard_ops) in enumerate(self.layers):
+            prev_steering = next_steering
+            if sidecar is not None:
+                next_steering = sidecar.layers.get(index)
             committed, boundary = -(-index // size), index % size == 0
             captured = None
             if index in self.auxiliary_layers:
@@ -1162,7 +1376,6 @@ class PreparedDecoder:
                 kind = self.weights.config.layers[index]
                 write_block = index // size if boundary else -1
                 crs_halves = (crs[:sc], crs[sc:])
-                cag_halves = (cag[:sc], cag[sc:])
                 crs_sm_halves = (crs_sm[:sc], crs_sm[sc:])
                 cag_sm_halves = (cag_sm[:sc], cag_sm[sc:])
                 rs_halves = (rs_parts[:sc], rs_parts[sc:])
@@ -1239,7 +1452,8 @@ class PreparedDecoder:
                     cap_chunk = None if captured is None else captured[begin:end]
                     chunk_stream = ResidualStream(residual.prefix[begin:end], residual.blocks[begin:end],
                         torch.empty((half_st, self.hidden), dtype=delta_sh_half.dtype, device=delta_sh_half.device))
-                    mixed = chunk_stream.mix(delta_sh_half, mode, sources=committed, write=write_block,
+                    mixed = mix_mlp(chunk_stream, delta_sh_half, mode, prev_steering, half=half_idx,
+                        sources=committed, write=write_block,
                         score=w["attention_res_score"], norm=w["input_layernorm"], eps=eps, output_eps=eps,
                         mixture=cap_chunk if self.auxiliary_stream == "attn_res" else None)
                     if cap_chunk is not None and self.auxiliary_stream == "prefix":
@@ -1258,20 +1472,80 @@ class PreparedDecoder:
                         score=w["mlp_res_score"], norm=w["post_attention_layernorm"], eps=eps, output_eps=eps)
 
                 has_aux_stream = bool(getattr(self, "_has_aux_stream", False))
+                can_chain_next = (
+                    defer_to_next
+                    and sc == 1
+                    and split_kda
+                    and (next_steering is None or read_site == "post_attn_res_mix")
+                    and not isinstance(self.layers[index + 1][2], PreparedMLP)
+                    and (index + 1) not in self.auxiliary_layers
+                )
 
-                def aux_mix_sh(half_idx, delta_sh_half, *, mix_mode, sources, write, score, norm):
+                def aux_rms_norm_rows_op(src_tensor, norm_eps):
+                    out = torch.empty_like(src_tensor)
+                    _aux_rms_norm_rows(src_tensor, out, float(norm_eps), self.stream_handle)
+                    return out
+
+                def aux_mix_sh(half_idx, delta_sh_half, *, mix_mode, sources, write, score, norm, layer=None):
+                    nonlocal gate_state
                     begin, end = half_idx * half_st, (half_idx + 1) * half_st
                     out = torch.empty((half_st, self.hidden), dtype=delta_sh_half.dtype, device=delta_sh_half.device)
                     if not has_aux_stream:
-                        return ResidualStream(residual.prefix[begin:end], residual.blocks[begin:end], out).mix(
-                            delta_sh_half, mix_mode, sources=sources, write=write,
-                            score=score, norm=norm, eps=eps, output_eps=eps)
-                    _aux_residual_mix(
+                        stream = ResidualStream(residual.prefix[begin:end], residual.blocks[begin:end], out)
+                        return mix_mlp(stream, delta_sh_half, mix_mode, layer, half=half_idx,
+                                       sources=sources, write=write, score=score, norm=norm, eps=eps, output_eps=eps)
+                    if layer is None:
+                        _aux_residual_mix(
+                            residual.prefix[begin:end], delta_sh_half, residual.blocks[begin:end],
+                            score, norm, out, float(eps), float(eps), sources, write, mix_mode,
+                            self.stream_handle,
+                        )
+                        return out
+                    if not isinstance(gate_state, list):
+                        gate_state = (
+                            [None, None]
+                            if gate_state is None
+                            else [part.contiguous().clone() for part in gate_state.chunk(2)]
+                        )
+                    scale_half = token_scale[begin:end]
+                    has_probe = layer.gate_probe is not None
+                    has_gate_in = gate_state[half_idx] is not None
+                    if has_probe and sidecar.gate_latch:
+                        if gate_state[half_idx] is None:
+                            gate_state[half_idx] = torch.empty(
+                                (half_st, 1), dtype=torch.float32, device=delta_sh_half.device
+                            )
+                        gate_buf = gate_state[half_idx]
+                    else:
+                        gate_buf = gate_state[half_idx]
+                    strength_is_tensor = isinstance(layer.strength, torch.Tensor)
+                    _aux_residual_mix_steered(
                         residual.prefix[begin:end], delta_sh_half, residual.blocks[begin:end],
-                        score, norm, out, float(eps), float(eps), sources, write, mix_mode,
+                        score, norm, out,
+                        layer.basis,
+                        layer.strength if strength_is_tensor else None,
+                        0.0 if strength_is_tensor else float(layer.strength),
+                        layer.read_basis,
+                        layer.gate_probe,
+                        0.0 if layer.gate_tau is None else float(layer.gate_tau),
+                        1.0 if layer.gate_temp is None else float(layer.gate_temp),
+                        scale_half,
+                        gate_buf,
+                        has_gate_in,
+                        bool(sidecar.gate_latch),
+                        sidecar.gate_mode,
+                        float(eps), float(eps), sources, write, mix_mode,
                         self.stream_handle,
                     )
                     return out
+
+                def aux_mix_deps(half_idx, layer):
+                    if layer is None or not has_aux_stream:
+                        return ()
+                    deps = [token_scale]
+                    if isinstance(gate_state, list) and gate_state[half_idx] is not None:
+                        deps.append(gate_state[half_idx])
+                    return tuple(deps)
 
                 # Steady-state two-microbatch split-KDA + MoE pipeline:
                 # chains att_rs(1)->mix->mlp_ag(1) during MoE(0) and mlp_rs(0)->mix->next att_ag(0)
@@ -1284,20 +1558,31 @@ class PreparedDecoder:
                     and pending_tail is not None
                 ):
                     rg = mlp.prefill_route_gather
-                    rg_sm = getattr(mlp, "prefill_route_gather_sm", None) or rg
                     er_rs = mlp.concurrent_expert_rs
                     tail_kind = pending_tail[0]
                     sharded_deltas = None
                     if tail_kind == "precomputed_hidden_0":
                         _, hidden_0, prev_partial_1, prev_shared_1, prev_mlp, prev_crs_1, prev_rs_1, prev_last_comm = pending_tail
                         pending_tail = None
-                        p_prev_er_1 = prev_mlp.concurrent_expert_rs.start(
-                            prev_partial_1, dependencies=(prev_last_comm,), clone=False, anchors=(hidden_0,)
-                        )
-                        att_out_0 = attention(hidden_0, d0)
-                        prev_normed_1_raw = prev_mlp.concurrent_expert_rs.finish(p_prev_er_1, att_out_0)
-                        prev_normed_1 = prev_mlp.norm_expert_shard(prev_normed_1_raw)
-                        prev_col_1 = prev_mlp.expert_a2a(prev_normed_1, dependencies=(prev_normed_1_raw,))
+                        if has_aux_stream and getattr(prev_mlp, "concurrent_expert_a2a", None) is not None:
+                            p_prev_er_1 = prev_mlp.concurrent_expert_rs.start(
+                                prev_partial_1, dependencies=(prev_last_comm,), clone=False,
+                            )
+                            prev_normed_1 = aux_rms_norm_rows_op(p_prev_er_1.output, prev_mlp.eps)
+                            p_prev_col_1 = prev_mlp.concurrent_expert_a2a.start(
+                                prev_normed_1, dependencies=(p_prev_er_1.output,), clone=False, anchors=(hidden_0,),
+                            )
+                            att_out_0 = attention(hidden_0, d0)
+                            _ = prev_mlp.concurrent_expert_rs.finish(p_prev_er_1, att_out_0)
+                            prev_col_1 = prev_mlp.concurrent_expert_a2a.finish(p_prev_col_1, att_out_0)
+                        else:
+                            p_prev_er_1 = prev_mlp.concurrent_expert_rs.start(
+                                prev_partial_1, dependencies=(prev_last_comm,), clone=False, anchors=(hidden_0,)
+                            )
+                            att_out_0 = attention(hidden_0, d0)
+                            prev_normed_1_raw = prev_mlp.concurrent_expert_rs.finish(p_prev_er_1, att_out_0)
+                            prev_normed_1 = prev_mlp.norm_expert_shard(prev_normed_1_raw)
+                            prev_col_1 = prev_mlp.expert_a2a(prev_normed_1, dependencies=(prev_normed_1_raw,))
 
                         p_att_rs_0 = start_rs_half(
                             crs_sm_halves[0], att_out_0, dependencies=(prev_col_1,), anchors=(prev_col_1,)
@@ -1331,11 +1616,11 @@ class PreparedDecoder:
                         m_sh_0 = post_attn_mix_sh(0, att_sh_0)
                         mlp_in_0 = run_ag_half_sync(ag_halves[0], m_sh_0, dependencies=(att_sh_0,))
 
-                    p_ag_1 = start_ag_half(cag_halves[1], h_sh_1, dependencies=(mlp_in_0,), anchors=(mlp_in_0,))
+                    p_ag_1 = start_ag_half(cag_sm_halves[1], h_sh_1, dependencies=(mlp_in_0,), anchors=(mlp_in_0,))
                     logits_0 = mlp.router_projection(mlp_in_0)
                     down_0 = mlp.down(mlp_in_0)
                     shared_0 = mlp.shared(mlp_in_0)
-                    hidden_1 = finish_ag_half(cag_halves[1], p_ag_1, shared_0)
+                    hidden_1 = finish_ag_half(cag_sm_halves[1], p_ag_1, shared_0)
 
                     p_rg_0 = rg.start(down_0, logits_0, dependencies=(hidden_1,), anchors=(hidden_1,))
                     att_out_1 = attention(hidden_1, d1)
@@ -1374,20 +1659,11 @@ class PreparedDecoder:
                     normed_0 = mlp.norm_expert_shard(normed_0_raw)
                     col_0 = mlp.expert_a2a(normed_0, dependencies=(normed_0_raw,))
 
-                    p_rg_1 = rg_sm.start(down_1, logits_1, dependencies=(col_0,), anchors=(col_0,))
+                    p_rg_1 = rg.start(down_1, logits_1, dependencies=(col_0,), anchors=(col_0,))
                     out_0 = mlp.post_moe_sharded(col_0, shared_0)
-                    latent_1, full_logits_1 = rg_sm.finish(p_rg_1, out_0)
+                    latent_1, full_logits_1 = rg.finish(p_rg_1, out_0)
 
-                    can_chain_next = (
-                        defer_to_next
-                        and sc == 1
-                        and split_kda
-                        and self.weights.config.layers[index + 1] == "kda"
-                        and not isinstance(self.layers[index + 1][2], PreparedMLP)
-                        and (index + 1) not in self.auxiliary_layers
-                        and er_rs is not None
-                    )
-                    if can_chain_next:
+                    if can_chain_next and er_rs is not None:
                         next_w, _, _, _, _, next_rs_ops = self.layers[index + 1]
                         next_cag_sm_0 = (next_rs_ops[5] if len(next_rs_ops) == 6 else next_rs_ops[3])[:sc]
                         next_committed = -(-(index + 1) // size)
@@ -1397,10 +1673,12 @@ class PreparedDecoder:
                         next_h_sh_0 = aux_mix_sh(
                             0, p_mlp_rs_0[0].output, mix_mode=ADD, sources=next_committed,
                             write=next_write_block, score=next_w["attention_res_score"],
-                            norm=next_w["input_layernorm"],
+                            norm=next_w["input_layernorm"], layer=next_steering,
                         )
                         p_next_ag_0 = start_ag_half(
-                            next_cag_sm_0, next_h_sh_0, dependencies=(p_mlp_rs_0[0].output,), anchors=(full_logits_1,)
+                            next_cag_sm_0, next_h_sh_0,
+                            dependencies=(p_mlp_rs_0[0].output, *aux_mix_deps(0, next_steering)),
+                            anchors=(full_logits_1,),
                         )
                         routes_1 = mlp.router(full_logits_1, num_valid_tokens=pipe_valid_1)
                         partial_1 = mlp.experts(latent_1, routes_1.ids, routes_1.weights)
@@ -1408,7 +1686,7 @@ class PreparedDecoder:
                         next_hidden_0 = finish_ag_half(next_cag_sm_0, p_next_ag_0, partial_1)
                         pending_tail = (
                             "precomputed_hidden_0", next_hidden_0, partial_1, shared_1,
-                            mlp, crs_halves[1], rs_halves[1], next_hidden_0,
+                            mlp, crs_sm_halves[1], rs_halves[1], next_hidden_0,
                         )
                     else:
                         p_mlp_rs_0 = start_rs_half(
@@ -1423,7 +1701,7 @@ class PreparedDecoder:
                         col_1 = mlp.expert_a2a(normed_1, dependencies=(normed_1_raw,))
 
                         if defer_to_next:
-                            pending_tail = ("post_moe_1", delta_sh_0, col_1, shared_1, mlp, crs_halves[1], rs_halves[1], col_1)
+                            pending_tail = ("post_moe_1", delta_sh_0, col_1, shared_1, mlp, crs_sm_halves[1], rs_halves[1], col_1)
                         else:
                             out_1 = mlp.post_moe_sharded(col_1, shared_1)
                             delta_sh_1 = run_rs_half_sync(rs_halves[1], out_1, dependencies=(col_1,))
@@ -1437,12 +1715,12 @@ class PreparedDecoder:
                     h_sh_0 = pre_attn_mix_sh(0, sharded_deltas[0])
                     h_sh_1 = pre_attn_mix_sh(1, sharded_deltas[1])
                     hidden_0 = run_ag_half_sync(ag_halves[0], h_sh_0, dependencies=(sharded_deltas[1],))
-                    p_ag_1 = start_ag_half(cag_halves[1], h_sh_1, dependencies=(hidden_0,), anchors=(hidden_0,))
+                    p_ag_1 = start_ag_half(cag_sm_halves[1], h_sh_1, dependencies=(hidden_0,), anchors=(hidden_0,))
                     att_out_0 = attention(hidden_0, d0)
-                    hidden_1 = finish_ag_half(cag_halves[1], p_ag_1, att_out_0)
-                    p_att_rs_0 = start_rs_half(crs_halves[0], att_out_0, dependencies=(hidden_1,), anchors=(hidden_1,))
+                    hidden_1 = finish_ag_half(cag_sm_halves[1], p_ag_1, att_out_0)
+                    p_att_rs_0 = start_rs_half(crs_sm_halves[0], att_out_0, dependencies=(hidden_1,), anchors=(hidden_1,))
                     att_out_1 = attention(hidden_1, d1)
-                    att_sh_0 = finish_rs_half(crs_halves[0], p_att_rs_0, att_out_1)
+                    att_sh_0 = finish_rs_half(crs_sm_halves[0], p_att_rs_0, att_out_1)
                     sharded_deltas, pending_tail = None, None
                 else:
                     last_comm = None
@@ -1450,9 +1728,36 @@ class PreparedDecoder:
                         h_sh_0 = pre_attn_mix_sh(0, sharded_deltas[0])
                         h_sh_1 = pre_attn_mix_sh(1, sharded_deltas[1])
                         hidden_0 = run_ag_half_sync(ag_halves[0], h_sh_0, dependencies=(sharded_deltas[1],))
-                        p_ag_1 = start_ag_half(cag_halves[1], h_sh_1, dependencies=(hidden_0,), anchors=(hidden_0,))
+                        p_ag_1 = start_ag_half(cag_sm_halves[1], h_sh_1, dependencies=(hidden_0,), anchors=(hidden_0,))
                         proj_0 = attention.project_input_chunk(hidden_0)
-                        hidden_1 = finish_ag_half(cag_halves[1], p_ag_1, proj_0)
+                        hidden_1 = finish_ag_half(cag_sm_halves[1], p_ag_1, proj_0)
+                        proj_1 = attention.project_input_chunk(hidden_1)
+                        last_comm = hidden_1
+                    elif pending_tail[0] == "precomputed_hidden_0":
+                        _, hidden_0, prev_partial_1, prev_shared_1, prev_mlp, prev_crs_1, prev_rs_1, prev_last_comm = pending_tail
+                        if has_aux_stream and getattr(prev_mlp, "concurrent_expert_a2a", None) is not None:
+                            p_prev_er_1 = prev_mlp.concurrent_expert_rs.start(
+                                prev_partial_1, dependencies=(prev_last_comm,), clone=False,
+                            )
+                            prev_normed_1 = aux_rms_norm_rows_op(p_prev_er_1.output, prev_mlp.eps)
+                            p_prev_col_1 = prev_mlp.concurrent_expert_a2a.start(
+                                prev_normed_1, dependencies=(p_prev_er_1.output,), clone=False, anchors=(hidden_0,),
+                            )
+                            proj_0 = attention.project_input_chunk(hidden_0)
+                            _ = prev_mlp.concurrent_expert_rs.finish(p_prev_er_1, proj_0)
+                            prev_col_1 = prev_mlp.concurrent_expert_a2a.finish(p_prev_col_1, proj_0)
+                        else:
+                            p_prev_er_1 = prev_mlp.concurrent_expert_rs.start(
+                                prev_partial_1, dependencies=(prev_last_comm,), clone=False, anchors=(hidden_0,),
+                            )
+                            proj_0 = attention.project_input_chunk(hidden_0)
+                            prev_normed_1_raw = prev_mlp.concurrent_expert_rs.finish(p_prev_er_1, proj_0)
+                            prev_normed_1 = prev_mlp.norm_expert_shard(prev_normed_1_raw)
+                            prev_col_1 = prev_mlp.expert_a2a(prev_normed_1, dependencies=(prev_normed_1_raw,))
+                        out_1_prev = prev_mlp.post_moe_sharded(prev_col_1, prev_shared_1)
+                        delta_sh_1 = run_rs_half_sync(prev_rs_1, out_1_prev, dependencies=(prev_col_1,))
+                        h_sh_1 = pre_attn_mix_sh(1, delta_sh_1)
+                        hidden_1 = run_ag_half_sync(ag_halves[1], h_sh_1, dependencies=(delta_sh_1,))
                         proj_1 = attention.project_input_chunk(hidden_1)
                         last_comm = hidden_1
                     else:
@@ -1465,9 +1770,9 @@ class PreparedDecoder:
                         hidden_0 = finish_ag_half(cag_sm_halves[0], p_ag_0, out_1_prev)
                         delta_sh_1 = run_rs_half_sync(prev_rs_1, out_1_prev, dependencies=(hidden_0,))
                         h_sh_1 = pre_attn_mix_sh(1, delta_sh_1)
-                        p_ag_1 = start_ag_half(cag_halves[1], h_sh_1, dependencies=(delta_sh_1,), anchors=(hidden_0,))
+                        p_ag_1 = start_ag_half(cag_sm_halves[1], h_sh_1, dependencies=(delta_sh_1,), anchors=(hidden_0,))
                         proj_0 = attention.project_input_chunk(hidden_0)
-                        hidden_1 = finish_ag_half(cag_halves[1], p_ag_1, proj_0)
+                        hidden_1 = finish_ag_half(cag_sm_halves[1], p_ag_1, proj_0)
                         proj_1 = attention.project_input_chunk(hidden_1)
                         last_comm = hidden_1
                     sharded_deltas, pending_tail = None, None
@@ -1484,18 +1789,32 @@ class PreparedDecoder:
                         att_out_1 = attention.project_output_chunk(gated[h:])
                     else:
                         hidden_full = torch.cat((hidden_0, hidden_1), dim=0)
-                        if kind == "dsa":
-                            core_out, gate_full = attention.run_core(hidden_full, projected, m, shared_index=shared_index)
+                        split_dsa_fn = getattr(attention, "supports_split_core", None)
+                        if kind == "dsa" and callable(split_dsa_fn) and split_dsa_fn(h):
+                            dsa_state = attention.prepare_core(hidden_full, projected, m)
+                            core_0 = attention.attend_chunk(0, h, dsa_state, m)
+                            att_out_0 = attention.finish_chunk(core_0, dsa_state[0].gate[:h])
+                            p_att_rs_0 = start_rs_half(
+                                crs_sm_halves[0],
+                                att_out_0,
+                                dependencies=() if last_comm is None else (last_comm,),
+                                anchors=(dsa_state[0].absorbed, dsa_state[1], dsa_state[2]),
+                            )
+                            core_1 = attention.attend_chunk(h, 2 * h, dsa_state, m)
+                            att_out_1 = attention.finish_chunk(core_1, dsa_state[0].gate[h:])
                         else:
-                            core_out, gate_full = attention.run_core(hidden_full, projected, m)
-                        att_out_0 = attention.finish_chunk(core_out[:h], gate_full[:h])
-                        p_att_rs_0 = start_rs_half(
-                            crs_sm_halves[0],
-                            att_out_0,
-                            dependencies=() if last_comm is None else (last_comm,),
-                            anchors=(core_out,),
-                        )
-                        att_out_1 = attention.finish_chunk(core_out[h:], gate_full[h:])
+                            if kind == "dsa":
+                                core_out, gate_full = attention.run_core(hidden_full, projected, m, shared_index=shared_index)
+                            else:
+                                core_out, gate_full = attention.run_core(hidden_full, projected, m)
+                            att_out_0 = attention.finish_chunk(core_out[:h], gate_full[:h])
+                            p_att_rs_0 = start_rs_half(
+                                crs_sm_halves[0],
+                                att_out_0,
+                                dependencies=() if last_comm is None else (last_comm,),
+                                anchors=(core_out,),
+                            )
+                            att_out_1 = attention.finish_chunk(core_out[h:], gate_full[h:])
                     att_sh_0 = finish_rs_half(crs_sm_halves[0], p_att_rs_0, att_out_1)
 
                 if isinstance(mlp, PreparedMLP):
@@ -1503,12 +1822,12 @@ class PreparedDecoder:
                     m_sh_0 = post_attn_mix_sh(0, att_sh_0)
                     m_sh_1 = post_attn_mix_sh(1, att_sh_1)
                     mlp_in_0 = run_ag_half_sync(ag_halves[0], m_sh_0, dependencies=(att_sh_1,))
-                    p_att_ag_1 = start_ag_half(cag_halves[1], m_sh_1, dependencies=(mlp_in_0,), anchors=(mlp_in_0,))
+                    p_att_ag_1 = start_ag_half(cag_sm_halves[1], m_sh_1, dependencies=(mlp_in_0,), anchors=(mlp_in_0,))
                     out_0 = mlp(mlp_in_0)
-                    mlp_in_1 = finish_ag_half(cag_halves[1], p_att_ag_1, out_0)
-                    p_mlp_rs_0 = start_rs_half(crs_halves[0], out_0, dependencies=(mlp_in_1,), anchors=(mlp_in_1,))
+                    mlp_in_1 = finish_ag_half(cag_sm_halves[1], p_att_ag_1, out_0)
+                    p_mlp_rs_0 = start_rs_half(crs_sm_halves[0], out_0, dependencies=(mlp_in_1,), anchors=(mlp_in_1,))
                     out_1 = mlp(mlp_in_1)
-                    delta_sh_0 = finish_rs_half(crs_halves[0], p_mlp_rs_0, out_1)
+                    delta_sh_0 = finish_rs_half(crs_sm_halves[0], p_mlp_rs_0, out_1)
                     delta_sh_1 = run_rs_half_sync(rs_halves[1], out_1, dependencies=(delta_sh_0,))
                     sharded_deltas = [delta_sh_0, delta_sh_1]
                 elif getattr(mlp, "split_moe", False):
@@ -1518,21 +1837,41 @@ class PreparedDecoder:
                     m_sh_0 = post_attn_mix_sh(0, att_sh_0)
                     mlp_in_0 = run_ag_half_sync(ag_halves[0], m_sh_0, dependencies=(att_sh_0,))
 
-                    p_att_rs_1 = start_rs_half(crs_halves[1], att_out_1, dependencies=(mlp_in_0,), anchors=(mlp_in_0,))
-                    logits_0 = mlp.router_projection(mlp_in_0)
-                    down_0 = mlp.down(mlp_in_0)
-                    shared_0 = mlp.shared(mlp_in_0)
-                    att_sh_1 = finish_rs_half(crs_halves[1], p_att_rs_1, shared_0)
+                    if sc == 1:
+                        logits_0 = mlp.router_projection(mlp_in_0)
+                        down_0 = mlp.down(mlp_in_0)
+                        p_rg_0 = rg.start(down_0, logits_0, dependencies=(mlp_in_0,), anchors=(mlp_in_0,))
+                        shared_0 = mlp.shared(mlp_in_0)
+                        latent_0, full_logits_0 = rg.finish(p_rg_0, shared_0)
 
-                    m_sh_1 = post_attn_mix_sh(1, att_sh_1)
-                    latent_0, full_logits_0 = rg_sm(down_0, logits_0, dependencies=(att_sh_1,))
+                        p_att_rs_1 = start_rs_half(crs_halves[1], att_out_1, dependencies=(latent_0,))
+                        m_sh_1 = aux_mix_sh(
+                            1, p_att_rs_1[0].output, mix_mode=att_mode, sources=att_sources,
+                            write=-1, score=w["mlp_res_score"], norm=w["post_attention_layernorm"],
+                        )
+                        p_mlp_ag_1 = start_ag_half(
+                            cag_sm_halves[1], m_sh_1, dependencies=(p_att_rs_1[0].output,), anchors=(full_logits_0,)
+                        )
+                        routes_0 = mlp.router(full_logits_0, num_valid_tokens=pipe_valid_0)
+                        partial_0 = mlp.experts(latent_0, routes_0.ids, routes_0.weights)
+                        _ = finish_rs_half(crs_halves[1], p_att_rs_1, partial_0)
+                        mlp_in_1 = finish_ag_half(cag_sm_halves[1], p_mlp_ag_1, partial_0)
+                    else:
+                        p_att_rs_1 = start_rs_half(crs_sm_halves[1], att_out_1, dependencies=(mlp_in_0,), anchors=(mlp_in_0,))
+                        logits_0 = mlp.router_projection(mlp_in_0)
+                        down_0 = mlp.down(mlp_in_0)
+                        shared_0 = mlp.shared(mlp_in_0)
+                        att_sh_1 = finish_rs_half(crs_sm_halves[1], p_att_rs_1, shared_0)
 
-                    p_mlp_ag_1 = start_ag_half(
-                        cag_halves[1], m_sh_1, dependencies=(latent_0,), anchors=(full_logits_0,)
-                    )
-                    routes_0 = mlp.router(full_logits_0, num_valid_tokens=pipe_valid_0)
-                    partial_0 = mlp.experts(latent_0, routes_0.ids, routes_0.weights)
-                    mlp_in_1 = finish_ag_half(cag_halves[1], p_mlp_ag_1, partial_0)
+                        m_sh_1 = post_attn_mix_sh(1, att_sh_1)
+                        latent_0, full_logits_0 = rg_sm(down_0, logits_0, dependencies=(att_sh_1,))
+
+                        p_mlp_ag_1 = start_ag_half(
+                            cag_sm_halves[1], m_sh_1, dependencies=(latent_0,), anchors=(full_logits_0,)
+                        )
+                        routes_0 = mlp.router(full_logits_0, num_valid_tokens=pipe_valid_0)
+                        partial_0 = mlp.experts(latent_0, routes_0.ids, routes_0.weights)
+                        mlp_in_1 = finish_ag_half(cag_sm_halves[1], p_mlp_ag_1, partial_0)
 
                     p_er_0 = er_rs.start(partial_0, dependencies=(mlp_in_1,), clone=False, anchors=(mlp_in_1,))
                     logits_1 = mlp.router_projection(mlp_in_1)
@@ -1543,20 +1882,11 @@ class PreparedDecoder:
                     normed_0 = mlp.norm_expert_shard(normed_0_raw)
                     col_0 = mlp.expert_a2a(normed_0, dependencies=(normed_0_raw,))
 
-                    p_rg_1 = rg_sm.start(down_1, logits_1, dependencies=(col_0,), anchors=(col_0,))
+                    p_rg_1 = rg.start(down_1, logits_1, dependencies=(col_0,), anchors=(col_0,))
                     out_0 = mlp.post_moe_sharded(col_0, shared_0)
-                    latent_1, full_logits_1 = rg_sm.finish(p_rg_1, out_0)
+                    latent_1, full_logits_1 = rg.finish(p_rg_1, out_0)
 
-                    can_chain_next = (
-                        defer_to_next
-                        and sc == 1
-                        and split_kda
-                        and self.weights.config.layers[index + 1] == "kda"
-                        and not isinstance(self.layers[index + 1][2], PreparedMLP)
-                        and (index + 1) not in self.auxiliary_layers
-                        and er_rs is not None
-                    )
-                    if can_chain_next:
+                    if can_chain_next and er_rs is not None:
                         next_w, _, _, _, _, next_rs_ops = self.layers[index + 1]
                         next_cag_sm_0 = (next_rs_ops[5] if len(next_rs_ops) == 6 else next_rs_ops[3])[:sc]
                         next_committed = -(-(index + 1) // size)
@@ -1566,10 +1896,12 @@ class PreparedDecoder:
                         next_h_sh_0 = aux_mix_sh(
                             0, p_mlp_rs_0[0].output, mix_mode=ADD, sources=next_committed,
                             write=next_write_block, score=next_w["attention_res_score"],
-                            norm=next_w["input_layernorm"],
+                            norm=next_w["input_layernorm"], layer=next_steering,
                         )
                         p_next_ag_0 = start_ag_half(
-                            next_cag_sm_0, next_h_sh_0, dependencies=(p_mlp_rs_0[0].output,), anchors=(full_logits_1,)
+                            next_cag_sm_0, next_h_sh_0,
+                            dependencies=(p_mlp_rs_0[0].output, *aux_mix_deps(0, next_steering)),
+                            anchors=(full_logits_1,),
                         )
                         routes_1 = mlp.router(full_logits_1, num_valid_tokens=pipe_valid_1)
                         partial_1 = mlp.experts(latent_1, routes_1.ids, routes_1.weights)
@@ -1577,7 +1909,7 @@ class PreparedDecoder:
                         next_hidden_0 = finish_ag_half(next_cag_sm_0, p_next_ag_0, partial_1)
                         pending_tail = (
                             "precomputed_hidden_0", next_hidden_0, partial_1, shared_1,
-                            mlp, crs_halves[1], rs_halves[1], next_hidden_0,
+                            mlp, crs_sm_halves[1], rs_halves[1], next_hidden_0,
                         )
                     else:
                         p_mlp_rs_0 = start_rs_half(
@@ -1592,7 +1924,7 @@ class PreparedDecoder:
                         col_1 = mlp.expert_a2a(normed_1, dependencies=(normed_1_raw,))
 
                         if defer_to_next:
-                            pending_tail = ("post_moe_1", delta_sh_0, col_1, shared_1, mlp, crs_halves[1], rs_halves[1], col_1)
+                            pending_tail = ("post_moe_1", delta_sh_0, col_1, shared_1, mlp, crs_sm_halves[1], rs_halves[1], col_1)
                         else:
                             out_1 = mlp.post_moe_sharded(col_1, shared_1)
                             delta_sh_1 = run_rs_half_sync(rs_halves[1], out_1, dependencies=(col_1,))
@@ -1605,11 +1937,11 @@ class PreparedDecoder:
                     m_sh_1 = post_attn_mix_sh(1, att_sh_1)
                     mlp_in_0 = run_ag_half_sync(ag_halves[0], m_sh_0, dependencies=(att_sh_1,))
 
-                    p_att_ag_1 = start_ag_half(cag_halves[1], m_sh_1, dependencies=(mlp_in_0,), anchors=(mlp_in_0,))
+                    p_att_ag_1 = start_ag_half(cag_sm_halves[1], m_sh_1, dependencies=(mlp_in_0,), anchors=(mlp_in_0,))
                     logits_0 = mlp.router_projection(mlp_in_0)
                     down_0 = mlp.down(mlp_in_0)
                     shared_0 = mlp.shared(mlp_in_0)
-                    mlp_in_1 = finish_ag_half(cag_halves[1], p_att_ag_1, shared_0)
+                    mlp_in_1 = finish_ag_half(cag_sm_halves[1], p_att_ag_1, shared_0)
 
                     p_rg_0 = rg.start(down_0, logits_0, dependencies=(mlp_in_1,), anchors=(mlp_in_1,))
                     logits_1 = mlp.router_projection(mlp_in_1)
@@ -1692,7 +2024,8 @@ class PreparedDecoder:
                     cap_chunk = None if captured is None else captured[begin:end]
                     chunk_stream = ResidualStream(residual.prefix[begin:end], residual.blocks[begin:end],
                         torch.empty((h, self.hidden), dtype=delta_chunk.dtype, device=delta_chunk.device))
-                    hidden_chunk = chunk_stream.mix(delta_chunk, mode, sources=committed, write=write_block,
+                    hidden_chunk = mix_mlp(chunk_stream, delta_chunk, mode, prev_steering, half=chunk_index,
+                        sources=committed, write=write_block,
                         score=w["attention_res_score"], norm=w["input_layernorm"], eps=eps, output_eps=eps,
                         mixture=cap_chunk if self.auxiliary_stream == "attn_res" else None)
                     if cap_chunk is not None and self.auxiliary_stream == "prefix":
@@ -1811,7 +2144,7 @@ class PreparedDecoder:
                 preceding, preceding_addend = None, None
                 mode = ADD
                 continue
-            hidden = residual.mix(delta, mode, sources=committed, write=index // size if boundary else -1,
+            hidden = mix_mlp(residual, delta, mode, prev_steering, sources=committed, write=index // size if boundary else -1,
                 score=w["attention_res_score"], norm=w["input_layernorm"], eps=eps, output_eps=eps,
                 mixture=captured if self.auxiliary_stream == "attn_res" else None, output=torch.empty_like(delta),
                 reduction_choice=preceding, addend=preceding_addend)
@@ -1829,6 +2162,14 @@ class PreparedDecoder:
             else:
                 attended = attention(hidden, m)
             after_attention, preceding = (None, None) if self.row_mixes is None else self.row_mixes[index]
+            if (
+                index == len(self.layers) - 1
+                and not self.sample
+                and self.scoring is None
+                and after_attention is None
+                and preceding is None
+            ):
+                break
             if after_attention is None:
                 attended = reduce(attended)
             hidden = residual.mix(attended, REPLACE if boundary else ADD, sources=committed + boundary, write=-1,
@@ -1838,9 +2179,10 @@ class PreparedDecoder:
             mlp_kwargs = {"num_valid_tokens": m.live_counts[:1]}
             if offload_rt is not None:
                 mlp_kwargs["pending_pred_out"] = pending_pred
-            if preceding is not None and preceding.fused and isinstance(mlp, PreparedLatentMoE):
+            fuse_add = isinstance(mlp, PreparedLatentMoE) and (next_steering is None or read_site == "post_attn_res_mix")
+            if fuse_add and preceding is not None and preceding.fused:
                 delta, preceding_addend = mlp(hidden, fuse_add=True, **mlp_kwargs)
-            elif (preceding is None and isinstance(mlp, PreparedLatentMoE)
+            elif (fuse_add and preceding is None
                   and mlp_reduce is not None and getattr(mlp_reduce, "fused_addend", False)):
                 delta, shared = mlp(hidden, fuse_add=True, **mlp_kwargs)
                 delta, preceding_addend = mlp_reduce(delta, addend=shared), None
@@ -1875,7 +2217,7 @@ class PreparedDecoder:
             hidden = None
             if self.sample or self.scoring is not None:
                 delta_sh = torch.cat(sharded_deltas, dim=0)
-                hidden_sh = residual.mix(delta_sh, mode, sources=-(-len(self.layers) // size), write=-1,
+                hidden_sh = mix_mlp(residual, delta_sh, mode, next_steering, sources=-(-len(self.layers) // size), write=-1,
                     score=self.weights.output_res_score, norm=self.weights.norm, eps=eps, output_eps=eps,
                     output=torch.empty_like(delta_sh))
                 hidden, gather_deps = gather_all_subchunks(hidden_sh)
@@ -1889,7 +2231,7 @@ class PreparedDecoder:
                 auxiliary = torch.cat(aux_cols, dim=1)
         else:
             hidden = (
-                residual.mix(delta, mode, sources=-(-len(self.layers) // size), write=-1,
+                mix_mlp(residual, delta, mode, next_steering, sources=-(-len(self.layers) // size), write=-1,
                     score=self.weights.output_res_score, norm=self.weights.norm, eps=eps, output_eps=eps,
                     output=torch.empty_like(delta), reduction_choice=preceding, addend=preceding_addend)
                 if (self.sample or self.scoring is not None or preceding is not None)

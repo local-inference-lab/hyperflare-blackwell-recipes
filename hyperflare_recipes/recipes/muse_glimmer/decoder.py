@@ -112,8 +112,32 @@ class Scratch:
         )
 
 
+# Measured cold-DRAM NVFP4 MLP activation crossovers on Muse-Glimmer (H=6656, I=19968 / 9984):
+# A16 TC-GEMV + rounded SwiGLU beats W4A4 quantized execution through M=64 on SM120
+# and through M=32 on SM121, while W4A4 wins at higher batches and prefill.
+_MLP_AUTO_MAX_TOKENS_SM120 = 64
+_MLP_AUTO_MAX_TOKENS_SM121 = 32
+
+
+def mlp_activation_ladder(device: torch.device) -> str:
+    """Return the architecture MLP activation threshold ladder for ``device``."""
+    if device.type == "cuda" and torch.cuda.get_device_capability(device) == (12, 1):
+        return "sm121"
+    return "sm120"
+
+
+def _mlp_activation_mode(tokens: int, device: torch.device) -> str:
+    """Select A16-admitting auto mode on low-token decode and quantized W4A4 on larger batches."""
+    max_auto = (
+        _MLP_AUTO_MAX_TOKENS_SM121
+        if mlp_activation_ladder(device) == "sm121"
+        else _MLP_AUTO_MAX_TOKENS_SM120
+    )
+    return "auto" if int(tokens) <= max_auto else "quantized"
+
+
 class PreparedFeedForward(torch.nn.Module):
-    """SwiGLU MLP backed by PreparedMLP (fused silu_and_mul + NVFP4 down_proj)."""
+    """SwiGLU MLP backed by PreparedMLP (auto A16/SwiGLU on low-token decode, W4A4 on prefill)."""
 
     def __init__(
         self,
@@ -128,6 +152,10 @@ class PreparedFeedForward(torch.nn.Module):
     ) -> None:
         super().__init__()
         mlp_weights = MLPWeights(weights.mlp_gate_up, weights.mlp_down)
+        self.activation_mode = _mlp_activation_mode(
+            int(scratch.normalized.shape[0]),
+            scratch.normalized.device,
+        )
         self.mlp = PreparedMLP(
             scratch.normalized,
             mlp_weights,
@@ -137,7 +165,7 @@ class PreparedFeedForward(torch.nn.Module):
             session=session,
             name=name,
             workspace=workspace,
-            activation_mode="quantized",
+            activation_mode=self.activation_mode,
         ).functional(session=session)
         self.reduction = (
             None

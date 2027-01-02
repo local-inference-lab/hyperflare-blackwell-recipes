@@ -711,3 +711,129 @@ def test_wide_paged_decode_merge_evict_first_ptx_and_parity():
     ).to(torch.bfloat16)
     torch.testing.assert_close(out.float(), ref.float(), rtol=1e-2, atol=1e-2)
     assert torch.count_nonzero(out[0, 0]) == 0
+
+
+@pytest.mark.parametrize("kv_dtype", [torch.float8_e4m3fn, torch.bfloat16])
+@pytest.mark.parametrize("width", [1, 6])
+@torch.no_grad()
+def test_wide_paged_decode_default_tactics_parity(kv_dtype, width):
+    from hyperflare_recipes.components import wide_paged_decode as wpd
+
+    device = torch.device("cuda", torch.cuda.current_device())
+    batch, num_q_heads, num_kv_heads, page_size, seq_len = 2, 16, 2, 128, 512
+    pages_per_req = seq_len // page_size
+    num_pages = batch * pages_per_req + 2
+    tokens = batch * width
+    sm_scale = 1.0 / math.sqrt(512.0)
+
+    torch.manual_seed(3001 + width + (0 if kv_dtype == torch.float8_e4m3fn else 100))
+    q = torch.randn((tokens, num_q_heads, 512), dtype=torch.bfloat16, device=device) * 0.2
+    k_cache = (torch.randn((num_pages, page_size, num_kv_heads, 512), device=device) * 0.25).to(kv_dtype)
+    v_lo = (torch.randn((num_pages, page_size, num_kv_heads, 256), device=device) * 0.25).to(kv_dtype)
+    v_hi = (torch.randn((num_pages, page_size, num_kv_heads, 256), device=device) * 0.25).to(kv_dtype)
+    page_table = torch.arange(batch * pages_per_req, dtype=torch.int32, device=device).view(batch, pages_per_req)
+    cache_seqlens = torch.full((batch,), seq_len, dtype=torch.int32, device=device)
+    cu_seqlens_q = torch.arange(0, batch + 1, dtype=torch.int32, device=device) * width
+    k_descale = torch.ones((1,), dtype=torch.float32, device=device)
+    v_descale = torch.ones((1,), dtype=torch.float32, device=device)
+    out = torch.full_like(q, float("nan"))
+
+    tensors = (q, k_cache, v_lo, v_hi, page_table, cache_seqlens, cu_seqlens_q, k_descale, v_descale, out)
+    query = wpd.Query(
+        operands=tuple(wpd.tensor_facts(t) for t in tensors),
+        width=width,
+        softmax_scale=sm_scale,
+    )
+    tactic = wpd._tactics(query)[0]
+    assert tactic[1:] == (16, 32, 4), tactic
+    num_splits, _bq, _bn, num_warps = tactic
+    partial_out = torch.empty((tokens, num_splits, num_q_heads, 512), dtype=torch.float32, device=device)
+    partial_lse = torch.empty((tokens, num_splits, num_q_heads), dtype=torch.float32, device=device)
+    sg, sa, sc = wpd._split_args(tensors, partial_out, partial_lse, query, tactic)
+    mg, ma, mc = wpd._merge_args(tensors, partial_out, partial_lse, query, num_splits)
+    wpd._wide_paged_decode_split_kernel[sg[:2]](*sa, **sc, num_warps=num_warps, num_stages=2)
+    wpd._wide_paged_decode_merge_kernel[mg](*ma, **mc, num_warps=4)
+    torch.cuda.synchronize(device)
+
+    expected = _reference_attention(
+        q, k_cache, v_lo, v_hi, page_table, cache_seqlens, cu_seqlens_q, softmax_scale=sm_scale
+    )
+    assert torch.isfinite(out).all()
+    torch.testing.assert_close(out.float(), expected.float(), rtol=2e-2, atol=2e-2)
+
+
+@pytest.mark.parametrize("kv_dtype", [torch.float8_e4m3fn, torch.bfloat16])
+@pytest.mark.parametrize("width", [1, 6])
+@torch.no_grad()
+def test_wide_paged_decode_default_tactics_sass_zero_spills(kv_dtype, width):
+    import re
+    import shutil
+    import subprocess
+    import tempfile
+    from hyperflare_recipes.components import wide_paged_decode as wpd
+
+    if os.environ.get("TRITON_INTERPRET") == "1":
+        pytest.skip("SASS check requires Triton JIT compiler")
+    cuobjdump = shutil.which("cuobjdump") or "/usr/local/cuda/bin/cuobjdump"
+    if not os.path.isfile(cuobjdump):
+        pytest.skip("cuobjdump not available")
+
+    device = torch.device("cuda", torch.cuda.current_device())
+    batch, num_q_heads, num_kv_heads, page_size, seq_len = 2, 16, 2, 128, 512
+    pages_per_req = seq_len // page_size
+    num_pages = batch * pages_per_req + 2
+    tokens = batch * width
+    sm_scale = 1.0 / math.sqrt(512.0)
+
+    q = torch.zeros((tokens, num_q_heads, 512), dtype=torch.bfloat16, device=device)
+    k_cache = torch.zeros((num_pages, page_size, num_kv_heads, 512), dtype=kv_dtype, device=device)
+    v_lo = torch.zeros((num_pages, page_size, num_kv_heads, 256), dtype=kv_dtype, device=device)
+    v_hi = torch.zeros((num_pages, page_size, num_kv_heads, 256), dtype=kv_dtype, device=device)
+    page_table = torch.arange(batch * pages_per_req, dtype=torch.int32, device=device).view(batch, pages_per_req)
+    cache_seqlens = torch.full((batch,), seq_len, dtype=torch.int32, device=device)
+    cu_seqlens_q = torch.arange(0, batch + 1, dtype=torch.int32, device=device) * width
+    k_descale = torch.ones((1,), dtype=torch.float32, device=device)
+    v_descale = torch.ones((1,), dtype=torch.float32, device=device)
+    out = torch.empty_like(q)
+
+    tensors = (q, k_cache, v_lo, v_hi, page_table, cache_seqlens, cu_seqlens_q, k_descale, v_descale, out)
+    query = wpd.Query(
+        operands=tuple(wpd.tensor_facts(t) for t in tensors),
+        width=width,
+        softmax_scale=sm_scale,
+    )
+    tactic = wpd._tactics(query)[0]
+    assert tactic[1:] == (16, 32, 4), tactic
+    num_splits, _bq, _bn, num_warps = tactic
+    partial_out = torch.empty((tokens, num_splits, num_q_heads, 512), dtype=torch.float32, device=device)
+    partial_lse = torch.empty((tokens, num_splits, num_q_heads), dtype=torch.float32, device=device)
+    sg, sa, sc = wpd._split_args(tensors, partial_out, partial_lse, query, tactic)
+    compiled = wpd._wide_paged_decode_split_kernel[sg[:2]](*sa, **sc, num_warps=num_warps, num_stages=2)
+    torch.cuda.synchronize(device)
+
+    with tempfile.NamedTemporaryFile(suffix=".cubin") as f:
+        f.write(compiled.asm["cubin"])
+        f.flush()
+        ru = subprocess.run(
+            [cuobjdump, "--dump-resource-usage", f.name],
+            capture_output=True,
+            text=True,
+            check=True,
+        ).stdout
+        sass = subprocess.run(
+            [cuobjdump, "--dump-sass", f.name],
+            capture_output=True,
+            text=True,
+            check=True,
+        ).stdout
+    m_stk = re.search(r"STACK:(\d+)", ru)
+    assert m_stk is not None, ru
+    stack_bytes = int(m_stk.group(1))
+    ops = re.findall(r"\*/\s*(?:@!?P\d+\s+)?([A-Z0-9_.]+)", sass)
+    ldl = sum(1 for o in ops if o.startswith("LDL"))
+    stl = sum(1 for o in ops if o.startswith("STL"))
+    if kv_dtype == torch.float8_e4m3fn:
+        assert stack_bytes == 0 and ldl == 0 and stl == 0, (ru, ldl, stl)
+    else:
+        # BF16 (16, 32, 4) reduces stack spills ~10x vs previous (32, 32, 8) (~384 B).
+        assert stack_bytes <= 64 and ldl <= 16 and stl <= 16, (ru, ldl, stl)

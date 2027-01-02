@@ -1340,3 +1340,97 @@ def test_custom_op_schemas_with_opcheck_cuda():
         (positions, requests, page_tables, extra_idx, extra_len, 64, 128, 128),
         test_utils=checks,
     )
+
+
+@torch.no_grad()
+def test_loop_gate_aligned_fast_path_cubin_sass_and_fallback_dispatch_cuda():
+    """Aligned inputs dispatch to 128-bit vectorized kernels with 1 cubin per beta_dtype and zero spills."""
+    from pathlib import Path
+    import re
+    import shutil
+    import subprocess
+    import tempfile
+
+    import triton
+
+    device = _require_cuda()
+    torch.manual_seed(4277)
+
+    aligned_beta = loop_gate._loop_gate_beta_aligned_kernel
+    aligned_res = loop_gate._loop_damp_residual_aligned_kernel
+    aligned_beta.device_caches.clear()
+    aligned_res.device_caches.clear()
+
+    for hidden_size in (256, 6144):
+        w = torch.randn((1, hidden_size), dtype=torch.bfloat16, device=device) * (hidden_size**-0.5)
+        b = torch.randn((1,), dtype=torch.bfloat16, device=device) * 0.25
+        gate = PreparedLoopDampGate(w, b, beta_dtype=torch.float32)
+        for tokens in (1, 17, 128):
+            x_in = torch.randn((tokens, hidden_size), dtype=torch.bfloat16, device=device)
+            x_out = torch.randn((tokens, hidden_size), dtype=torch.bfloat16, device=device)
+            beta = gate.compute_beta(x_in)
+            out = gate.apply_residual(x_in, x_out, beta)
+
+            # Compare aligned fast-path result directly against unaligned fallback kernel.
+            ref_beta = torch.empty_like(beta)
+            ref_out = torch.empty_like(out)
+            loop_gate._loop_gate_beta_kernel[(tokens,)](
+                x_in, w, b, ref_beta, x_in.stride(0), ref_beta.stride(0), hidden_size,
+                loop_gate.DEFAULT_LOOP_GATE_EPS, **loop_gate._LAUNCH_OPTIONS,
+            )
+            loop_gate._loop_damp_residual_kernel[(tokens, triton.cdiv(hidden_size, loop_gate._BLOCK_D))](
+                x_in, x_out, ref_beta, ref_out,
+                x_in.stride(0), x_out.stride(0), ref_beta.stride(0), ref_out.stride(0),
+                hidden_size, **loop_gate._LAUNCH_OPTIONS,
+            )
+            torch.testing.assert_close(beta, ref_beta, rtol=1e-5, atol=1e-5)
+            torch.testing.assert_close(out.float(), ref_out.float(), rtol=1e-2, atol=1e-2)
+
+    assert len(_triton_cache_entries(aligned_beta)) == 1
+    assert len(_triton_cache_entries(aligned_res)) == 1
+
+    # Unaligned slice routes cleanly to fallback without adding aligned cache entries.
+    backing = torch.randn((4, 272), dtype=torch.bfloat16, device=device)
+    x_un = backing[:, 1:257]
+    y_un = backing[:, 1:257].clone()
+    w_un = torch.randn((272,), dtype=torch.bfloat16, device=device)[1:257]
+    b_un = torch.randn((1,), dtype=torch.bfloat16, device=device)
+    un_beta = compute_loop_gate_beta(x_un, w_un, b_un)
+    un_out = apply_loop_damp_residual(x_un, y_un, un_beta)
+    assert torch.isfinite(un_beta).all() and torch.isfinite(un_out).all()
+    assert len(_triton_cache_entries(aligned_beta)) == 1
+    assert len(_triton_cache_entries(aligned_res)) == 1
+
+    cuobjdump = shutil.which("cuobjdump")
+    if cuobjdump is None:
+        for cand in sorted(Path("/usr/local").glob("cuda*/bin/cuobjdump"), reverse=True):
+            if cand.is_file():
+                cuobjdump = str(cand)
+                break
+    if cuobjdump is None:
+        return
+
+    for tag, kernel in (("beta", aligned_beta), ("damp", aligned_res)):
+        compiled = next(iter(kernel.device_caches[0][0].values()))
+        with tempfile.NamedTemporaryFile(suffix=".cubin", delete=False) as tf:
+            tf.write(compiled.asm["cubin"])
+            cpath = tf.name
+        try:
+            res = subprocess.check_output([cuobjdump, "--dump-resource-usage", cpath], text=True)
+            sass = subprocess.check_output([cuobjdump, "--dump-sass", cpath], text=True)
+        finally:
+            Path(cpath).unlink(missing_ok=True)
+        stack = int(re.search(r"STACK:(\d+)", res).group(1))
+        opcodes = [
+            m.group(1)
+            for line in sass.splitlines()
+            if (m := re.search(r"\*/\s*(?:@!?P\d+\s+)?([A-Z0-9_.]+)", line))
+        ]
+        ldg128_ef = sum(op.startswith("LDG.E") and ".128" in op and ".EF" in op for op in opcodes)
+        stg_ef = sum(op.startswith("STG.E") and ".EF" in op for op in opcodes)
+        assert stack == 0, f"{tag}: {res}"
+        assert ldg128_ef > 0, f"{tag}: expected 128-bit streaming LDG.E*.EF"
+        assert stg_ef == 0, f"{tag}: stores must remain write-back"
+        if tag == "damp":
+            stg128 = sum(op.startswith("STG.E") and ".128" in op for op in opcodes)
+            assert stg128 > 0, "damp: expected 128-bit write-back STG.E.128"

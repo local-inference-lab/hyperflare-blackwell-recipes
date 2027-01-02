@@ -27,6 +27,7 @@ from b12x._lib.intrinsics.conversion import (
 )
 from b12x._lib.intrinsics.math import fabs_f32, fmax_f32
 from b12x._lib.intrinsics.memory import (
+    ld_global_cs_v4_u32,
     ld_global_nc_v4_u32,
     ld_global_v4_u32,
     st_global_f32,
@@ -508,7 +509,7 @@ class _ResLayerNorm:
                 r0, r1, r2, r3 = ld_global_v4_u32(Int64(residual.toint()) + row_bf16)
                 r_pairs = (r0, r1, r2, r3)
                 if cutlass.const_expr(self.add_residual):
-                    u0, u1, u2, u3 = ld_global_v4_u32(Int64(update.toint()) + row_bf16)
+                    u0, u1, u2, u3 = ld_global_cs_v4_u32(Int64(update.toint()) + row_bf16)
                     u_pairs = (u0, u1, u2, u3)
                     h_out = cute.make_rmem_tensor((4,), Uint32)
                     for i in cutlass.range_constexpr(4):
@@ -670,7 +671,7 @@ def _get_res_ln(device: torch.device, hidden_dim: int, add_residual: bool, emit_
                     Int32(16),
                     Int32(128),
                     current_cuda_stream(target),
-                    compile_spec=KernelCompileSpec.from_key("nemo.res_ln", 1, spec_key),
+                    compile_spec=KernelCompileSpec.from_key("nemo.res_ln", 2, spec_key),
                 )
             _CACHE[key] = compiled
         return compiled
@@ -828,7 +829,7 @@ class _RadioQkvSplit:
             if sub < Int32(9):
                 src_in_part = Int64(head * Int32(72) + sub * Int32(8)) * Int64(2)
                 # Q
-                a0, a1, a2, a3 = ld_global_v4_u32(qkv_base + src_in_part)
+                a0, a1, a2, a3 = ld_global_cs_v4_u32(qkv_base + src_in_part)
                 x0, x1 = _unpack_bf16x2_to_f32x2(a0)
                 x2, x3 = _unpack_bf16x2_to_f32x2(a1)
                 x4, x5 = _unpack_bf16x2_to_f32x2(a2)
@@ -838,7 +839,7 @@ class _RadioQkvSplit:
                 hi = cvt_f32x4_to_e4m3x4(x4 * s_qk, x5 * s_qk, x6 * s_qk, x7 * s_qk)
                 st_global_u64(Int64(q_out.toint()) + dst_off, (Uint64(hi) << Uint64(32)) | Uint64(lo))
                 # K
-                a0, a1, a2, a3 = ld_global_v4_u32(qkv_base + Int64(1152 * 2) + src_in_part)
+                a0, a1, a2, a3 = ld_global_cs_v4_u32(qkv_base + Int64(1152 * 2) + src_in_part)
                 x0, x1 = _unpack_bf16x2_to_f32x2(a0)
                 x2, x3 = _unpack_bf16x2_to_f32x2(a1)
                 x4, x5 = _unpack_bf16x2_to_f32x2(a2)
@@ -847,7 +848,7 @@ class _RadioQkvSplit:
                 hi = cvt_f32x4_to_e4m3x4(x4 * s_qk, x5 * s_qk, x6 * s_qk, x7 * s_qk)
                 st_global_u64(Int64(k_out.toint()) + dst_off, (Uint64(hi) << Uint64(32)) | Uint64(lo))
                 # V
-                a0, a1, a2, a3 = ld_global_v4_u32(qkv_base + Int64(2304 * 2) + src_in_part)
+                a0, a1, a2, a3 = ld_global_cs_v4_u32(qkv_base + Int64(2304 * 2) + src_in_part)
                 x0, x1 = _unpack_bf16x2_to_f32x2(a0)
                 x2, x3 = _unpack_bf16x2_to_f32x2(a1)
                 x4, x5 = _unpack_bf16x2_to_f32x2(a2)
@@ -864,9 +865,9 @@ class _RadioQkvSplit:
             if tid < Int32(144):
                 off = Int64(tid * 16)
                 dst_row = Int64(row) * Int64(1152 * 2) + off
-                q0, q1, q2, q3 = ld_global_v4_u32(qkv_base + off)
-                k0, k1, k2, k3 = ld_global_v4_u32(qkv_base + Int64(1152 * 2) + off)
-                v0, v1, v2, v3 = ld_global_v4_u32(qkv_base + Int64(2304 * 2) + off)
+                q0, q1, q2, q3 = ld_global_cs_v4_u32(qkv_base + off)
+                k0, k1, k2, k3 = ld_global_cs_v4_u32(qkv_base + Int64(1152 * 2) + off)
+                v0, v1, v2, v3 = ld_global_cs_v4_u32(qkv_base + Int64(2304 * 2) + off)
                 st_global_v4_u32(Int64(q_out.toint()) + dst_row, q0, q1, q2, q3)
                 st_global_v4_u32(Int64(k_out.toint()) + dst_row, k0, k1, k2, k3)
                 st_global_v4_u32(Int64(v_out.toint()) + dst_row, v0, v1, v2, v3)
@@ -911,7 +912,7 @@ class _RadioAttnUnpad72:
                 head = tid // Int32(9)
                 sub = tid - head * Int32(9)
                 src_addr = Int64(attn_128.toint()) + (Int64(row) * Int64(16 * 128) + Int64(head * Int32(128) + sub * Int32(8))) * Int64(2)
-                a0, a1, a2, a3 = ld_global_v4_u32(src_addr)
+                a0, a1, a2, a3 = ld_global_cs_v4_u32(src_addr)
                 st_global_v4_u32(dst_addr, a0, a1, a2, a3)
             else:
                 st_global_v4_u32(dst_addr, Uint32(0), Uint32(0), Uint32(0), Uint32(0))
@@ -941,7 +942,7 @@ def _get_radio_qkv_split(device: torch.device, emit_fp8: bool):
                     _dummy_ptr(ct, 16),
                     Int32(16),
                     current_cuda_stream(target),
-                    compile_spec=KernelCompileSpec.from_key("nemo.radio_qkv_split", 2, spec_key),
+                    compile_spec=KernelCompileSpec.from_key("nemo.radio_qkv_split", 3, spec_key),
                 )
             _CACHE[key] = compiled
         return compiled
@@ -962,7 +963,7 @@ def _get_radio_attn_unpad72(device: torch.device):
                     _dummy_ptr(BFloat16, 16),
                     Int32(16),
                     current_cuda_stream(target),
-                    compile_spec=KernelCompileSpec.from_key("nemo.radio_unpad72", 2, spec_key),
+                    compile_spec=KernelCompileSpec.from_key("nemo.radio_unpad72", 3, spec_key),
                 )
             _CACHE[key] = compiled
         return compiled
@@ -1163,7 +1164,7 @@ class _GeluExactMXFP8:
                 y = cute.make_rmem_tensor((8,), Float32)
                 if col < Int32(self.real_dim):
                     src_off = Int64(row) * Int64(self.pad_dim * 2) + Int64(col * 2)
-                    a0, a1, a2, a3 = ld_global_v4_u32(Int64(inp.toint()) + src_off)
+                    a0, a1, a2, a3 = ld_global_cs_v4_u32(Int64(inp.toint()) + src_off)
                     b0, b1, b2, b3 = ld_global_nc_v4_u32(Int64(bias.toint()) + Int64(col * 2))
                     ap = (a0, a1, a2, a3)
                     bp = (b0, b1, b2, b3)
@@ -1242,7 +1243,7 @@ def _get_gelu_exact_mxfp8(device: torch.device, real_dim: int, pad_dim: int):
                     Int32(16),
                     Int32(128),
                     current_cuda_stream(target),
-                    compile_spec=KernelCompileSpec.from_key("nemo.gelu_mxfp8", 1, spec_key),
+                    compile_spec=KernelCompileSpec.from_key("nemo.gelu_mxfp8", 2, spec_key),
                 )
             _CACHE[key] = compiled
         return compiled
@@ -1480,7 +1481,7 @@ class _RadioNeckFinalize:
         nf = nf_t[0]
         dst_addr = Int64(out.toint()) + Int64(row) * Int64(1024 * 2) + Int64(tid * 16)
         if (nf > Int32(0)) & (row < nf - Int32(1)):
-            a0, a1, a2, a3 = ld_global_v4_u32(Int64(feats.toint()) + Int64(row) * Int64(1024 * 2) + Int64(tid * 16))
+            a0, a1, a2, a3 = ld_global_cs_v4_u32(Int64(feats.toint()) + Int64(row) * Int64(1024 * 2) + Int64(tid * 16))
             st_global_v4_u32(dst_addr, a0, a1, a2, a3)
         elif (nf > Int32(0)) & (row == nf - Int32(1)):
             a0, a1, a2, a3 = ld_global_nc_v4_u32(Int64(summary.toint()) + Int64(tid * 16))
@@ -1506,7 +1507,7 @@ def _get_radio_neck_finalize(device: torch.device):
                     _dummy_ptr(BFloat16, 16),
                     Int32(16),
                     current_cuda_stream(target),
-                    compile_spec=KernelCompileSpec.from_key("nemo.neck_finalize", 1, spec_key),
+                    compile_spec=KernelCompileSpec.from_key("nemo.neck_finalize", 2, spec_key),
                 )
             _CACHE[key] = compiled
         return compiled

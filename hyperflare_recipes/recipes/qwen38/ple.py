@@ -8,25 +8,28 @@ from __future__ import annotations
 
 import json
 import math
+from contextlib import nullcontext
 from dataclasses import dataclass, fields
 
 import torch
+from torch.fx.experimental.proxy_tensor import get_proxy_mode
 import triton
 import triton.language as tl
-from b12x.preparation import PreparationSession, PreparedCall
+from b12x.preparation import PreparationSession
 from b12x.sequence import ple_embedding, short_conv
 from b12x.sequence.short_conv import short_conv_out
 from safetensors import safe_open
 
+from hyperflare_recipes.components._cuda_device import cuda_device_context
 from hyperflare_recipes.components.linear import UnquantizedProjection
+from hyperflare_recipes.components.recurrent import prepare_sequence_binding
 from hyperflare_recipes.recipes.qwen38.checkpoint import CheckpointManifest
 from ignition.progress import phase
 from .checkpoint_schema import PLE_PREFIX, TEXT_PREFIX
 from .geometry import QWEN38_GEOMETRY
 from ignition.preparation.persistent import persistent_copy
-from ignition.preparation.scratch import planned_scratch, prime_owners
 from ignition.preparation.triton import warmup_triton
-from ignition.preparation.tuning import declare, register_finalizer
+from ignition.preparation.tuning import register_finalizer
 
 PLE_LAYER_PREFIX = f"{TEXT_PREFIX}.layers.1.ple"
 TABLE_ROWS = 320001536
@@ -36,6 +39,12 @@ TABLE_BYTES = TABLE_ROWS * 90
 # so warmup_triton and wrapped whole-forward launches share identical specialization options.
 _PLE_KERNEL_CONFIG = triton.Config({}, num_warps=4, num_stages=2)
 _PLE_MAX_INLINE_SEQS = 512
+
+
+def _launch_device_context(device, tensor):
+    if torch.compiler.is_compiling() or get_proxy_mode() is not None:
+        return nullcontext()
+    return cuda_device_context(device, tensor=tensor)
 
 
 def _supports_fused_ple_triton(
@@ -1064,15 +1073,16 @@ class PreparedPLE:
                 ),
                 invocation=short_conv.invocation_from_tensors(**args),
             )
-            self.convolution_binding = self._prepare_binding(
+            self.convolution_binding = prepare_sequence_binding(
                 self.convolution_plan,
                 args,
-                session,
-                f"{name}.convolution",
-                short_conv.bind,
+                session=session,
+                name=f"{name}.convolution",
+                public_bind=short_conv.bind,
+                mode=mode,
                 bind_plan=True,
-                attribute="convolution_binding",
                 workspace=workspace,
+                set_binding=lambda binding: setattr(self, "convolution_binding", binding),
             )
         else:
             self.convolutions = tuple(PreparedPLEConvolution(module, part.scratch, convolution_state,
@@ -1107,49 +1117,50 @@ class PreparedPLE:
                 "enable_fp_fusion": False,
             }
             sig_gate = torch.empty((self.tokens, 4), dtype=torch.bfloat16, device=self.device)
-            warmup_triton(
-                _ple_gate_norm_512.fn,
-                (
-                    scratch.key,
-                    scratch.value,
-                    source.view(self.tokens, self.residual_width),
-                    self._w_key,
-                    self._w_query,
-                    self._w_conv,
-                    metadata.query_start_loc,
-                    metadata.convolution_slots,
-                    metadata.num_seqs,
-                    metadata.num_tokens,
-                    sig_gate,
-                    scratch.normalized,
-                ),
-                self._ple_grid,
-                num_warps=_PLE_KERNEL_CONFIG.num_warps,
-                num_stages=_PLE_KERNEL_CONFIG.num_stages,
-                **self._gate_options,
-            )
-            for add_residual in (False, True):
+            with _launch_device_context(self.device, source):
                 warmup_triton(
-                    _ple_combine_output_512.fn,
+                    _ple_gate_norm_512.fn,
                     (
-                        source.view(self.tokens, self.residual_width),
-                        scratch.convolved,
+                        scratch.key,
                         scratch.value,
-                        sig_gate,
+                        source.view(self.tokens, self.residual_width),
+                        self._w_key,
+                        self._w_query,
                         self._w_conv,
-                        scratch.output,
-                        scratch.gated,
+                        metadata.query_start_loc,
+                        metadata.convolution_slots,
+                        metadata.num_seqs,
+                        metadata.num_tokens,
+                        sig_gate,
+                        scratch.normalized,
                     ),
                     self._ple_grid,
                     num_warps=_PLE_KERNEL_CONFIG.num_warps,
                     num_stages=_PLE_KERNEL_CONFIG.num_stages,
-                    ADD_RESIDUAL=add_residual,
-                    EMIT_NORM=False,
-                    NORM_EPS=0.0,
-                    EVICT_IO=self._evict_io,
-                    H=self.hidden_size,
-                    enable_fp_fusion=False,
+                    **self._gate_options,
                 )
+                for add_residual in (False, True):
+                    warmup_triton(
+                        _ple_combine_output_512.fn,
+                        (
+                            source.view(self.tokens, self.residual_width),
+                            scratch.convolved,
+                            scratch.value,
+                            sig_gate,
+                            self._w_conv,
+                            scratch.output,
+                            scratch.gated,
+                        ),
+                        self._ple_grid,
+                        num_warps=_PLE_KERNEL_CONFIG.num_warps,
+                        num_stages=_PLE_KERNEL_CONFIG.num_stages,
+                        ADD_RESIDUAL=add_residual,
+                        EMIT_NORM=False,
+                        NORM_EPS=0.0,
+                        EVICT_IO=self._evict_io,
+                        H=self.hidden_size,
+                        enable_fp_fusion=False,
+                    )
 
     def prepare_residual_down_mix(self, layer1_hc) -> bool:
         """Warm up fused PLE residual combine + factored layer-1 down projection + MXFP8 gate."""
@@ -1200,21 +1211,22 @@ class PreparedPLE:
         src_flat = residual.view(self.tokens, self.residual_width)
         sig_gate = torch.empty((self.tokens, 4), dtype=torch.bfloat16, device=residual.device)
         normalized = torch.empty((self.tokens, self.residual_width), dtype=torch.bfloat16, device=residual.device)
-        torch.library.wrap_triton(_ple_gate_norm_512)[self._ple_grid](
-            key_raw,
-            value,
-            src_flat,
-            self._w_key,
-            self._w_query,
-            self._w_conv,
-            metadata.query_start_loc,
-            metadata.convolution_slots,
-            metadata.num_seqs,
-            metadata.num_tokens,
-            sig_gate,
-            normalized,
-            **self._gate_options,
-        )
+        with _launch_device_context(residual.device, residual):
+            torch.library.wrap_triton(_ple_gate_norm_512)[self._ple_grid](
+                key_raw,
+                value,
+                src_flat,
+                self._w_key,
+                self._w_query,
+                self._w_conv,
+                metadata.query_start_loc,
+                metadata.convolution_slots,
+                metadata.num_seqs,
+                metadata.num_tokens,
+                sig_gate,
+                normalized,
+                **self._gate_options,
+            )
         convolved = self._run_convolve(normalized, metadata, partitions)
         out, inv_rms, bottleneck, next_inj = launch_ple_combine_down_no_norm(
             src_flat,
@@ -1244,48 +1256,28 @@ class PreparedPLE:
         self._next_norm_gain = norm_gain
         self._next_norm_eps = float(eps)
         sig_gate = torch.empty((self.tokens, 4), dtype=torch.bfloat16, device=self.device)
-        warmup_triton(
-            _ple_combine_output_512.fn,
-            (
-                self.source.view(self.tokens, self.residual_width),
-                self.scratch.convolved,
-                self.scratch.value,
-                sig_gate,
-                norm_gain,
-                self.scratch.output,
-                self.scratch.gated,
-            ),
-            self._ple_grid,
-            num_warps=_PLE_KERNEL_CONFIG.num_warps,
-            num_stages=_PLE_KERNEL_CONFIG.num_stages,
-            ADD_RESIDUAL=True,
-            EMIT_NORM=True,
-            NORM_EPS=self._next_norm_eps,
-            EVICT_IO=self._evict_io,
-            H=self.hidden_size,
-            enable_fp_fusion=False,
-        )
-
-    def _prepare_binding(self, plan, args, session, name, public_bind, *,
-                         attribute, bind_plan=False, workspace=None):
-
-        def prepare_call(prepared):
-            specs = plan.scratch_specs() if bind_plan else prepared.layout.scratch_specs()
-            scratch = planned_scratch(specs, workspace)
-            binding = prepared.bind(
-                scratch=scratch, **args, **({"plan": plan} if bind_plan else {})
+        with _launch_device_context(self.device, self.source):
+            warmup_triton(
+                _ple_combine_output_512.fn,
+                (
+                    self.source.view(self.tokens, self.residual_width),
+                    self.scratch.convolved,
+                    self.scratch.value,
+                    sig_gate,
+                    norm_gain,
+                    self.scratch.output,
+                    self.scratch.gated,
+                ),
+                self._ple_grid,
+                num_warps=_PLE_KERNEL_CONFIG.num_warps,
+                num_stages=_PLE_KERNEL_CONFIG.num_stages,
+                ADD_RESIDUAL=True,
+                EMIT_NORM=True,
+                NORM_EPS=self._next_norm_eps,
+                EVICT_IO=self._evict_io,
+                H=self.hidden_size,
+                enable_fp_fusion=False,
             )
-            return PreparedCall(run=lambda: prepared.run(binding), owners=prime_owners(workspace, scratch, binding))
-
-        declare(session, (plan.request(name=name, prepare_call=prepare_call),))
-
-        def refresh():
-            scratch = planned_scratch(plan.scratch_specs(), workspace)
-            setattr(self, attribute, public_bind(plan, scratch=scratch, **args))
-        setattr(self, attribute, None)
-
-        register_finalizer(session, refresh, workspace=workspace)
-        return getattr(self, attribute)
 
     def functional(self, *, session):
         self.embedding_lookup.functional(session=session)
@@ -1363,21 +1355,22 @@ class PreparedPLE:
         src_flat = source.view(self.tokens, self.residual_width)
         sig_gate = torch.empty((self.tokens, 4), dtype=torch.bfloat16, device=source.device)
         normalized = torch.empty((self.tokens, self.residual_width), dtype=torch.bfloat16, device=source.device)
-        torch.library.wrap_triton(_ple_gate_norm_512)[self._ple_grid](
-            key_raw,
-            value,
-            src_flat,
-            self._w_key,
-            self._w_query,
-            self._w_conv,
-            metadata.query_start_loc,
-            metadata.convolution_slots,
-            metadata.num_seqs,
-            metadata.num_tokens,
-            sig_gate,
-            normalized,
-            **self._gate_options,
-        )
+        with _launch_device_context(source.device, source):
+            torch.library.wrap_triton(_ple_gate_norm_512)[self._ple_grid](
+                key_raw,
+                value,
+                src_flat,
+                self._w_key,
+                self._w_query,
+                self._w_conv,
+                metadata.query_start_loc,
+                metadata.convolution_slots,
+                metadata.num_seqs,
+                metadata.num_tokens,
+                sig_gate,
+                normalized,
+                **self._gate_options,
+            )
         convolved = self._run_convolve(normalized, metadata, partitions)
         out = torch.empty((self.tokens, self.residual_width), dtype=torch.bfloat16, device=source.device)
         if emit_norm:
@@ -1388,21 +1381,22 @@ class PreparedPLE:
             next_norm = torch.empty((1,), dtype=torch.bfloat16, device=source.device)
             gain = self._w_conv
             norm_eps = 0.0
-        torch.library.wrap_triton(_ple_combine_output_512)[self._ple_grid](
-            src_flat,
-            convolved,
-            value,
-            sig_gate,
-            gain,
-            out,
-            next_norm,
-            ADD_RESIDUAL=add_residual,
-            EMIT_NORM=emit_norm,
-            NORM_EPS=norm_eps,
-            EVICT_IO=self._evict_io,
-            H=self.hidden_size,
-            enable_fp_fusion=False,
-        )
+        with _launch_device_context(source.device, source):
+            torch.library.wrap_triton(_ple_combine_output_512)[self._ple_grid](
+                src_flat,
+                convolved,
+                value,
+                sig_gate,
+                gain,
+                out,
+                next_norm,
+                ADD_RESIDUAL=add_residual,
+                EMIT_NORM=emit_norm,
+                NORM_EPS=norm_eps,
+                EVICT_IO=self._evict_io,
+                H=self.hidden_size,
+                enable_fp_fusion=False,
+            )
         return out, (next_norm if emit_norm else None)
 
     def add_to_residual(self, residual: torch.Tensor, metadata, partitions=None) -> tuple[torch.Tensor, torch.Tensor | None]:
@@ -1446,8 +1440,6 @@ class PreparedPLEConvolution:
     """Phase-specific history update after the shared PLE projections and gates."""
 
     def __init__(self, module, scratch, state, metadata, *, mode, session, name, workspace):
-        from hyperflare_recipes.components.recurrent import prepare_sequence_binding
-
         caps = short_conv.Caps(device=scratch.normalized.device, mode=mode,
             channels=scratch.normalized.shape[1],
             kernel_size=4, dilation=3, max_tokens=scratch.normalized.shape[0],

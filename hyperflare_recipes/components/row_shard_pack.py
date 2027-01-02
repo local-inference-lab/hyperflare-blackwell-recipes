@@ -10,6 +10,8 @@ import torch
 import triton
 import triton.language as tl
 
+from hyperflare_recipes.components._cuda_device import cuda_device_context, same_operand_device
+
 _PACK_TRITON_CONFIG = triton.Config({}, num_warps=4)
 _PACKED_ALIGN_BYTES = 64
 
@@ -81,15 +83,24 @@ def _unpack_mxfp8_to_bases_kernel(
     if row < ROWS:
         in_row = PACKED + row * TOTAL_I32
         val_row = A_VALUES + row * H_I32
-        for off in tl.static_range(0, H_I32, 256):
-            idx = off + tl.arange(0, 256)
+        for off in tl.static_range(0, H_I32, 512):
+            idx = off + tl.arange(0, 512)
             mask = idx < H_I32
-            tl.store(val_row + idx, tl.load(in_row + idx, mask=mask), mask=mask)
-        sc_words = tl.load(in_row + H_I32 + kt, mask=kt_mask)
+            tl.store(
+                val_row + idx,
+                tl.load(in_row + idx, mask=mask, eviction_policy="evict_first"),
+                mask=mask,
+            )
+        sc_words = tl.load(in_row + H_I32 + kt, mask=kt_mask, eviction_policy="evict_first")
         tl.store(SCALE_ROWS + row * K_TILES + kt, sc_words, mask=kt_mask)
         tl.store(SCALE_MMA + mma_idx, sc_words, mask=kt_mask)
     else:
-        tl.store(SCALE_MMA + mma_idx, tl.full((K_TILES_POW2,), 0x7F7F7F7F, dtype=tl.int32), mask=kt_mask)
+        tl.store(
+            SCALE_MMA + mma_idx,
+            tl.full((K_TILES_POW2,), 0x7F7F7F7F, dtype=tl.int32),
+            mask=kt_mask,
+            eviction_policy="evict_first",
+        )
 
 
 @triton.autotune(configs=[_PACK_TRITON_CONFIG], key=[])
@@ -123,11 +134,15 @@ def _unpack_mxfp8_extra_to_bases_kernel(
     if row < ROWS:
         in_row = PACKED + row * TOTAL_I32
         val_row = A_VALUES + row * H_I32
-        for off in tl.static_range(0, H_I32, 256):
-            idx = off + tl.arange(0, 256)
+        for off in tl.static_range(0, H_I32, 512):
+            idx = off + tl.arange(0, 512)
             mask = idx < H_I32
-            tl.store(val_row + idx, tl.load(in_row + idx, mask=mask), mask=mask)
-        sc_words = tl.load(in_row + H_I32 + kt, mask=kt_mask)
+            tl.store(
+                val_row + idx,
+                tl.load(in_row + idx, mask=mask, eviction_policy="evict_first"),
+                mask=mask,
+            )
+        sc_words = tl.load(in_row + H_I32 + kt, mask=kt_mask, eviction_policy="evict_first")
         tl.store(SCALE_ROWS + row * K_TILES + kt, sc_words, mask=kt_mask)
         tl.store(SCALE_MMA + mma_idx, sc_words, mask=kt_mask)
         col_off = tl.load(EXTRA_COL_OFF_I32_PTR).to(tl.int64)
@@ -136,11 +151,21 @@ def _unpack_mxfp8_extra_to_bases_kernel(
         ex_load_mask = ex_mask & (col_off >= 0) & (col_off + ex < EXTRA_BF16_I32)
         tl.store(
             EXTRA_OUT + row * EXTRA_SLICE_I32 + ex,
-            tl.load(in_row + H_I32 + K_TILES + col_off + ex, mask=ex_load_mask, other=0),
+            tl.load(
+                in_row + H_I32 + K_TILES + col_off + ex,
+                mask=ex_load_mask,
+                other=0,
+                eviction_policy="evict_first",
+            ),
             mask=ex_mask,
         )
     else:
-        tl.store(SCALE_MMA + mma_idx, tl.full((K_TILES_POW2,), 0x7F7F7F7F, dtype=tl.int32), mask=kt_mask)
+        tl.store(
+            SCALE_MMA + mma_idx,
+            tl.full((K_TILES_POW2,), 0x7F7F7F7F, dtype=tl.int32),
+            mask=kt_mask,
+            eviction_policy="evict_first",
+        )
 
 
 def write_extra_into_packed_mxfp8(
@@ -152,8 +177,11 @@ def write_extra_into_packed_mxfp8(
     """Write [rows, extra_cols] BF16 into an already-MXFP8-populated packed buffer (in-place)."""
     if packed.ndim != 2 or extra_bf16.ndim != 2:
         raise ValueError("write_extra_into_packed_mxfp8 requires 2D packed and extra_bf16 tensors")
-    if extra_bf16.device != packed.device:
-        raise ValueError("write_extra_into_packed_mxfp8 requires packed and extra_bf16 on the same device")
+    target_device, first_tensor = same_operand_device(
+        packed,
+        extra_bf16,
+        op_name="write_extra_into_packed_mxfp8",
+    )
     rows = int(packed.shape[0])
     extra_cols = int(extra_bf16.shape[1])
     if extra_cols <= 0:
@@ -179,14 +207,15 @@ def write_extra_into_packed_mxfp8(
         return packed
     ex_off_i32 = hidden // 4 + hidden // 128
     ex_i32 = extra_cols // 2
-    torch.library.wrap_triton(_write_extra_into_packed_mxfp8_kernel)[(rows,)](
-        extra_bf16.view(torch.int32),
-        packed.view(torch.int32),
-        ex_off_i32,
-        ex_i32,
-        triton.next_power_of_2(ex_i32),
-        total_bf16_cols // 2,
-    )
+    with cuda_device_context(target_device, tensor=first_tensor):
+        torch.library.wrap_triton(_write_extra_into_packed_mxfp8_kernel)[(rows,)](
+            extra_bf16.view(torch.int32),
+            packed.view(torch.int32),
+            ex_off_i32,
+            ex_i32,
+            triton.next_power_of_2(ex_i32),
+            total_bf16_cols // 2,
+        )
     return packed
 
 
@@ -217,13 +246,17 @@ def unpack_mxfp8_to_encoded_bases(
             raise ValueError("extra_slice_cols must be even and <= extra_bf16_cols")
         if (
             extra_col_offset_i32 is None
-            or extra_col_offset_i32.device != packed.device
             or extra_col_offset_i32.dtype is not torch.int32
             or extra_col_offset_i32.numel() != 1
         ):
             raise ValueError(
                 "extra_col_offset_i32 must be a 1-element int32 tensor on packed.device when extra_slice_cols > 0"
             )
+    target_device, first_tensor = same_operand_device(
+        packed,
+        extra_col_offset_i32 if has_extra else None,
+        op_name="unpack_mxfp8_to_encoded_bases",
+    )
 
     if not packed.is_cuda:
         if has_extra:
@@ -271,35 +304,37 @@ def unpack_mxfp8_to_encoded_bases(
         ex_bf16_i32 = extra_bf16_cols // 2
         ex_slice_i32 = extra_slice_cols // 2
         extra_out = torch.empty((rows, extra_slice_cols), dtype=torch.bfloat16, device=dev)
-        torch.library.wrap_triton(_unpack_mxfp8_extra_to_bases_kernel)[(padded_rows,)](
+        with cuda_device_context(target_device, tensor=first_tensor):
+            torch.library.wrap_triton(_unpack_mxfp8_extra_to_bases_kernel)[(padded_rows,)](
+                packed.view(torch.int32),
+                a_values.view(torch.int32),
+                scale_rows.view(torch.int32),
+                scale_mma.view(torch.int32),
+                extra_out.view(torch.int32),
+                extra_col_offset_i32,
+                rows,
+                h_i32,
+                k_tiles,
+                kt_pow2,
+                ex_bf16_i32,
+                ex_slice_i32,
+                triton.next_power_of_2(ex_slice_i32),
+                total_i32,
+            )
+        return (a_values, scale_rows, scale_mma), extra_out
+
+    with cuda_device_context(target_device, tensor=first_tensor):
+        torch.library.wrap_triton(_unpack_mxfp8_to_bases_kernel)[(padded_rows,)](
             packed.view(torch.int32),
             a_values.view(torch.int32),
             scale_rows.view(torch.int32),
             scale_mma.view(torch.int32),
-            extra_out.view(torch.int32),
-            extra_col_offset_i32,
             rows,
             h_i32,
             k_tiles,
             kt_pow2,
-            ex_bf16_i32,
-            ex_slice_i32,
-            triton.next_power_of_2(ex_slice_i32),
             total_i32,
         )
-        return (a_values, scale_rows, scale_mma), extra_out
-
-    torch.library.wrap_triton(_unpack_mxfp8_to_bases_kernel)[(padded_rows,)](
-        packed.view(torch.int32),
-        a_values.view(torch.int32),
-        scale_rows.view(torch.int32),
-        scale_mma.view(torch.int32),
-        rows,
-        h_i32,
-        k_tiles,
-        kt_pow2,
-        total_i32,
-    )
     return (a_values, scale_rows, scale_mma)
 
 
@@ -315,6 +350,10 @@ def warmup_mxfp8_pack(
     """Pre-warm MXFP8 extra-write and unpack Triton kernels before CUDA graph capture."""
     from ignition.preparation.triton import warmup_triton
 
+    target_device = torch.device(device)
+    if target_device.type != "cuda":
+        raise ValueError(f"warmup_mxfp8_pack requires a CUDA device, got {target_device!r}")
+
     total_bf16_cols = packed_mxfp8_columns(hidden, extra_bf16_cols=extra_bf16_cols)
     h_i32 = hidden // 4
     k_tiles = hidden // 128
@@ -323,59 +362,61 @@ def warmup_mxfp8_pack(
     padded_full = ((rows_full + 127) // 128) * 128
     m_tiles = padded_full // 128
 
-    if extra_bf16_cols > 0:
-        ex_i32 = extra_bf16_cols // 2
-        ex_pow2 = triton.next_power_of_2(ex_i32)
-        ex_sh = torch.empty((rows_sh, ex_i32), dtype=torch.int32, device=device)
-        packed_sh = torch.empty((rows_sh, total_i32), dtype=torch.int32, device=device)
-        warmup_triton(
-            _write_extra_into_packed_mxfp8_kernel.fn,
-            (ex_sh, packed_sh),
-            (rows_sh,),
-            EXTRA_OFF_I32=h_i32 + k_tiles,
-            EXTRA_I32=ex_i32,
-            EXTRA_POW2=ex_pow2,
-            TOTAL_I32=total_i32,
-            num_warps=4,
-        )
+    if extra_slice_cols > 0 and (extra_slice_cols % 2 != 0 or extra_slice_cols > extra_bf16_cols):
+        raise ValueError("extra_slice_cols must be even and <= extra_bf16_cols")
 
-    packed_full = torch.empty((rows_full, total_i32), dtype=torch.int32, device=device)
-    a_val_full = torch.empty((rows_full, h_i32), dtype=torch.int32, device=device)
-    sc_rows_full = torch.empty((rows_full, k_tiles), dtype=torch.int32, device=device)
-    sc_mma_full = torch.empty((m_tiles, k_tiles, 32, 4), dtype=torch.int32, device=device)
-    if extra_slice_cols > 0:
-        if extra_slice_cols % 2 != 0 or extra_slice_cols > extra_bf16_cols:
-            raise ValueError("extra_slice_cols must be even and <= extra_bf16_cols")
-        ex_bf16_i32 = extra_bf16_cols // 2
-        ex_slice_i32 = extra_slice_cols // 2
-        ex_out = torch.empty((rows_full, ex_slice_i32), dtype=torch.int32, device=device)
-        off_ptr = torch.zeros((1,), dtype=torch.int32, device=device)
-        warmup_triton(
-            _unpack_mxfp8_extra_to_bases_kernel.fn,
-            (packed_full, a_val_full, sc_rows_full, sc_mma_full, ex_out, off_ptr),
-            (padded_full,),
-            ROWS=rows_full,
-            H_I32=h_i32,
-            K_TILES=k_tiles,
-            K_TILES_POW2=kt_pow2,
-            EXTRA_BF16_I32=ex_bf16_i32,
-            EXTRA_SLICE_I32=ex_slice_i32,
-            EXTRA_SLICE_POW2=triton.next_power_of_2(ex_slice_i32),
-            TOTAL_I32=total_i32,
-            num_warps=4,
-        )
-    else:
-        warmup_triton(
-            _unpack_mxfp8_to_bases_kernel.fn,
-            (packed_full, a_val_full, sc_rows_full, sc_mma_full),
-            (padded_full,),
-            ROWS=rows_full,
-            H_I32=h_i32,
-            K_TILES=k_tiles,
-            K_TILES_POW2=kt_pow2,
-            TOTAL_I32=total_i32,
-            num_warps=4,
-        )
+    with cuda_device_context(target_device):
+        if extra_bf16_cols > 0:
+            ex_i32 = extra_bf16_cols // 2
+            ex_pow2 = triton.next_power_of_2(ex_i32)
+            ex_sh = torch.empty((rows_sh, ex_i32), dtype=torch.int32, device=target_device)
+            packed_sh = torch.empty((rows_sh, total_i32), dtype=torch.int32, device=target_device)
+            warmup_triton(
+                _write_extra_into_packed_mxfp8_kernel.fn,
+                (ex_sh, packed_sh),
+                (rows_sh,),
+                EXTRA_OFF_I32=h_i32 + k_tiles,
+                EXTRA_I32=ex_i32,
+                EXTRA_POW2=ex_pow2,
+                TOTAL_I32=total_i32,
+                num_warps=4,
+            )
+
+        packed_full = torch.empty((rows_full, total_i32), dtype=torch.int32, device=target_device)
+        a_val_full = torch.empty((rows_full, h_i32), dtype=torch.int32, device=target_device)
+        sc_rows_full = torch.empty((rows_full, k_tiles), dtype=torch.int32, device=target_device)
+        sc_mma_full = torch.empty((m_tiles, k_tiles, 32, 4), dtype=torch.int32, device=target_device)
+        if extra_slice_cols > 0:
+            ex_bf16_i32 = extra_bf16_cols // 2
+            ex_slice_i32 = extra_slice_cols // 2
+            ex_out = torch.empty((rows_full, ex_slice_i32), dtype=torch.int32, device=target_device)
+            off_ptr = torch.zeros((1,), dtype=torch.int32, device=target_device)
+            warmup_triton(
+                _unpack_mxfp8_extra_to_bases_kernel.fn,
+                (packed_full, a_val_full, sc_rows_full, sc_mma_full, ex_out, off_ptr),
+                (padded_full,),
+                ROWS=rows_full,
+                H_I32=h_i32,
+                K_TILES=k_tiles,
+                K_TILES_POW2=kt_pow2,
+                EXTRA_BF16_I32=ex_bf16_i32,
+                EXTRA_SLICE_I32=ex_slice_i32,
+                EXTRA_SLICE_POW2=triton.next_power_of_2(ex_slice_i32),
+                TOTAL_I32=total_i32,
+                num_warps=4,
+            )
+        else:
+            warmup_triton(
+                _unpack_mxfp8_to_bases_kernel.fn,
+                (packed_full, a_val_full, sc_rows_full, sc_mma_full),
+                (padded_full,),
+                ROWS=rows_full,
+                H_I32=h_i32,
+                K_TILES=k_tiles,
+                K_TILES_POW2=kt_pow2,
+                TOTAL_I32=total_i32,
+                num_warps=4,
+            )
 
 
 def packed_a4_route_columns(hidden: int, top_k: int) -> int:
@@ -512,7 +553,6 @@ def pack_a4_routes(
         x_sf.shape != (rows, sf_i32)
         or x_sf.dtype is not torch.int32
         or not x_sf.is_contiguous()
-        or x_sf.device != x_q.device
     ):
         raise ValueError(f"pack_a4_routes requires contiguous int32 [{rows}, {sf_i32}] x_sf")
     if (
@@ -520,7 +560,6 @@ def pack_a4_routes(
         or route_ids.shape[0] != rows
         or route_ids.dtype is not torch.int32
         or not route_ids.is_contiguous()
-        or route_ids.device != x_q.device
     ):
         raise ValueError("pack_a4_routes requires contiguous int32 [rows, top_k] route_ids")
     top_k = int(route_ids.shape[1])
@@ -528,9 +567,15 @@ def pack_a4_routes(
         route_weights.shape != (rows, top_k)
         or route_weights.dtype is not torch.float32
         or not route_weights.is_contiguous()
-        or route_weights.device != x_q.device
     ):
         raise ValueError("pack_a4_routes requires contiguous float32 [rows, top_k] route_weights")
+    target_device, first_tensor = same_operand_device(
+        x_q,
+        x_sf,
+        route_ids,
+        route_weights,
+        op_name="pack_a4_routes",
+    )
     total_bf16_cols = packed_a4_route_columns(hidden, top_k)
     total_i32 = total_bf16_cols // 2
     if rows == 0:
@@ -544,20 +589,21 @@ def pack_a4_routes(
         return out_i32.view(torch.bfloat16)
 
     out = torch.empty((rows, total_bf16_cols), dtype=torch.bfloat16, device=x_q.device)
-    torch.library.wrap_triton(_pack_a4_routes_kernel)[(rows,)](
-        x_q,
-        x_sf,
-        route_ids,
-        route_weights.view(torch.int32),
-        out.view(torch.int32),
-        q_i32,
-        triton.next_power_of_2(q_i32),
-        sf_i32,
-        triton.next_power_of_2(sf_i32),
-        top_k,
-        triton.next_power_of_2(top_k),
-        total_i32,
-    )
+    with cuda_device_context(target_device, tensor=first_tensor):
+        torch.library.wrap_triton(_pack_a4_routes_kernel)[(rows,)](
+            x_q,
+            x_sf,
+            route_ids,
+            route_weights.view(torch.int32),
+            out.view(torch.int32),
+            q_i32,
+            triton.next_power_of_2(q_i32),
+            sf_i32,
+            triton.next_power_of_2(sf_i32),
+            top_k,
+            triton.next_power_of_2(top_k),
+            total_i32,
+        )
     return out
 
 
@@ -595,24 +641,26 @@ def unpack_a4_routes(
         wts = in_i32[:, q_i32 + sf_i32 + top_k : q_i32 + sf_i32 + 2 * top_k].contiguous().view(torch.float32)
         return x_q, x_sf, ids, wts
 
+    target_device, first_tensor = same_operand_device(packed, op_name="unpack_a4_routes")
     x_q = torch.empty((rows, q_i32), dtype=torch.int32, device=packed.device)
     x_sf = torch.empty((rows, sf_i32), dtype=torch.int32, device=packed.device)
     ids = torch.empty((rows, top_k), dtype=torch.int32, device=packed.device)
     wts = torch.empty((rows, top_k), dtype=torch.float32, device=packed.device)
-    torch.library.wrap_triton(_unpack_a4_routes_kernel)[(rows,)](
-        packed.view(torch.int32),
-        x_q,
-        x_sf,
-        ids,
-        wts.view(torch.int32),
-        q_i32,
-        triton.next_power_of_2(q_i32),
-        sf_i32,
-        triton.next_power_of_2(sf_i32),
-        top_k,
-        triton.next_power_of_2(top_k),
-        total_i32,
-    )
+    with cuda_device_context(target_device, tensor=first_tensor):
+        torch.library.wrap_triton(_unpack_a4_routes_kernel)[(rows,)](
+            packed.view(torch.int32),
+            x_q,
+            x_sf,
+            ids,
+            wts.view(torch.int32),
+            q_i32,
+            triton.next_power_of_2(q_i32),
+            sf_i32,
+            triton.next_power_of_2(sf_i32),
+            top_k,
+            triton.next_power_of_2(top_k),
+            total_i32,
+        )
     return x_q, x_sf, ids, wts
 
 
@@ -627,6 +675,10 @@ def warmup_a4_route_pack(
     """Pre-warm A4 route pack/unpack Triton kernels before CUDA graph capture."""
     from ignition.preparation.triton import warmup_triton
 
+    target_device = torch.device(device)
+    if target_device.type != "cuda":
+        raise ValueError(f"warmup_a4_route_pack requires a CUDA device, got {target_device!r}")
+
     total_bf16_cols = packed_a4_route_columns(hidden, top_k)
     q_i32 = hidden // 8
     sf_i32 = hidden // 64
@@ -635,40 +687,41 @@ def warmup_a4_route_pack(
     sf_pow2 = triton.next_power_of_2(sf_i32)
     k_pow2 = triton.next_power_of_2(top_k)
 
-    xq_sh = torch.empty((rows_sh, q_i32), dtype=torch.int32, device=device)
-    xsf_sh = torch.empty((rows_sh, sf_i32), dtype=torch.int32, device=device)
-    ids_sh = torch.empty((rows_sh, top_k), dtype=torch.int32, device=device)
-    wts_sh = torch.empty((rows_sh, top_k), dtype=torch.int32, device=device)
-    packed_sh = torch.empty((rows_sh, total_i32), dtype=torch.int32, device=device)
-    warmup_triton(
-        _pack_a4_routes_kernel.fn,
-        (xq_sh, xsf_sh, ids_sh, wts_sh, packed_sh),
-        (rows_sh,),
-        Q_I32=q_i32,
-        Q_POW2=q_pow2,
-        SF_I32=sf_i32,
-        SF_POW2=sf_pow2,
-        K=top_k,
-        K_POW2=k_pow2,
-        TOTAL_I32=total_i32,
-        num_warps=4,
-    )
+    with cuda_device_context(target_device):
+        xq_sh = torch.empty((rows_sh, q_i32), dtype=torch.int32, device=target_device)
+        xsf_sh = torch.empty((rows_sh, sf_i32), dtype=torch.int32, device=target_device)
+        ids_sh = torch.empty((rows_sh, top_k), dtype=torch.int32, device=target_device)
+        wts_sh = torch.empty((rows_sh, top_k), dtype=torch.int32, device=target_device)
+        packed_sh = torch.empty((rows_sh, total_i32), dtype=torch.int32, device=target_device)
+        warmup_triton(
+            _pack_a4_routes_kernel.fn,
+            (xq_sh, xsf_sh, ids_sh, wts_sh, packed_sh),
+            (rows_sh,),
+            Q_I32=q_i32,
+            Q_POW2=q_pow2,
+            SF_I32=sf_i32,
+            SF_POW2=sf_pow2,
+            K=top_k,
+            K_POW2=k_pow2,
+            TOTAL_I32=total_i32,
+            num_warps=4,
+        )
 
-    packed_full = torch.empty((rows_full, total_i32), dtype=torch.int32, device=device)
-    xq_full = torch.empty((rows_full, q_i32), dtype=torch.int32, device=device)
-    xsf_full = torch.empty((rows_full, sf_i32), dtype=torch.int32, device=device)
-    ids_full = torch.empty((rows_full, top_k), dtype=torch.int32, device=device)
-    wts_full = torch.empty((rows_full, top_k), dtype=torch.int32, device=device)
-    warmup_triton(
-        _unpack_a4_routes_kernel.fn,
-        (packed_full, xq_full, xsf_full, ids_full, wts_full),
-        (rows_full,),
-        Q_I32=q_i32,
-        Q_POW2=q_pow2,
-        SF_I32=sf_i32,
-        SF_POW2=sf_pow2,
-        K=top_k,
-        K_POW2=k_pow2,
-        TOTAL_I32=total_i32,
-        num_warps=4,
-    )
+        packed_full = torch.empty((rows_full, total_i32), dtype=torch.int32, device=target_device)
+        xq_full = torch.empty((rows_full, q_i32), dtype=torch.int32, device=target_device)
+        xsf_full = torch.empty((rows_full, sf_i32), dtype=torch.int32, device=target_device)
+        ids_full = torch.empty((rows_full, top_k), dtype=torch.int32, device=target_device)
+        wts_full = torch.empty((rows_full, top_k), dtype=torch.int32, device=target_device)
+        warmup_triton(
+            _unpack_a4_routes_kernel.fn,
+            (packed_full, xq_full, xsf_full, ids_full, wts_full),
+            (rows_full,),
+            Q_I32=q_i32,
+            Q_POW2=q_pow2,
+            SF_I32=sf_i32,
+            SF_POW2=sf_pow2,
+            K=top_k,
+            K_POW2=k_pow2,
+            TOTAL_I32=total_i32,
+            num_warps=4,
+        )

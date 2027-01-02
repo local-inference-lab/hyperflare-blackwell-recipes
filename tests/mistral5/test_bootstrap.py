@@ -945,7 +945,8 @@ def test_conv_state_for_batch_matches_max_draft_tokens_cpu(monkeypatch, max_draf
     ctx.weights = SimpleNamespace(config=cfg, shard=TensorParallelShard(0, 1))
     ctx.pool = pool
     ctx.max_width = max_draft_tokens + 1
-    ctx.conv_states_by_batch = {}
+    ctx.max_conv_batch = 2
+    ctx.shared_conv_state = None
     ctx._gdp_conv_views = tuple(state.conv_state for state in pool.gdp_states())
 
     state = ctx.conv_state_for_batch(batch=2, max_width=2)
@@ -990,17 +991,21 @@ def test_context_shards_mapping_cpu(world: int) -> None:
     totals = sum(s.local_tokens(lengths) for s in shards)
     assert torch.equal(totals, lengths)
 
-    # Every global token position maps to exactly one rank with consistent page/slot indexing.
+    # Every global token position maps to exactly one rank with consistent grouped-superpage indexing (GROUP=16).
+    from hyperflare_recipes.recipes.mistral5.dcp import GROUP_TOKENS
+
     pt = PAGE_TOKENS * world
     pages = torch.tensor([[3, 7, 11]], dtype=torch.int32)
     positions = torch.arange(pt * 2 + 13, dtype=torch.int64)
     for rank, shard in enumerate(shards):
         slots = shard.token_slots(positions, pages)
         for pos in range(positions.numel()):
-            owner = pos % world
+            grp = pos // GROUP_TOKENS
+            owner = grp % world
             if owner == rank:
                 logical_page = pos // pt
-                local_in_page = (pos % pt) // world
+                local_idx = (grp // world) * GROUP_TOKENS + (pos % GROUP_TOKENS)
+                local_in_page = local_idx % PAGE_TOKENS
                 expected = int(pages[0, logical_page].item()) * PAGE_TOKENS + local_in_page
                 assert int(slots[pos].item()) == expected
             else:
@@ -3513,7 +3518,7 @@ def test_gdp_quantization_parameters_and_planning_cpu(tmp_path, world_size: int)
         _mxfp8_gdp_weight_savings,
     )
 
-    expected_savings = {1: 1_840_250_880, 2: 920_125_440, 4: 460_062_720}
+    expected_savings = {1: 1_901_592_576, 2: 950_796_288, 4: 475_398_144}
     assert _mxfp8_gdp_weight_savings(world_size) == expected_savings[world_size]
 
     cfg_path = tmp_path / "flare.toml"

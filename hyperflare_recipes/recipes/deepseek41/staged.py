@@ -1137,6 +1137,24 @@ def _layer_structural_signature(
         _engram_obj_sig(getattr(layer, "engram_side_stage1", None)),
         _engram_obj_sig(getattr(layer, "engram_side_stage2", None)),
     )
+    steering = getattr(layer, "steering", None)
+    if steering is None:
+        steering_sig = None
+    elif hasattr(steering, "basis"):
+        strength = getattr(steering, "strength", None)
+        strength_sig = (
+            ("tensor", tuple(strength.shape))
+            if isinstance(strength, torch.Tensor)
+            else ("float", float(strength))
+        )
+        steering_sig = (
+            type(steering).__name__,
+            tuple(steering.basis.shape),
+            getattr(steering, "read_basis", None) is not None,
+            strength_sig,
+        )
+    else:
+        steering_sig = (type(steering).__name__,)
     return (
         int(getattr(layer, "tokens", 0) or 0),
         int(getattr(layer, "full_pad_tokens", 0) or 0),
@@ -1172,7 +1190,7 @@ def _layer_structural_signature(
         bool(getattr(layer, "defer_mlp_reduce", False)),
         bool(getattr(layer, "defer_ffn_sinkhorn", False)),
         getattr(layer, "prev_ffn_hc", None) is not None,
-        getattr(layer, "steering", None) is not None,
+        steering_sig,
         _engram_obj_sig(getattr(layer, "engram", None)),
         bool(getattr(layer, "no_engram", False)),
         engram_side_sig,
