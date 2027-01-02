@@ -54,14 +54,17 @@ DeepGEMM dependency.
 
 DS41 SM103 fused decode attention kernels
 -----------------------------------------
-hyperflare_recipes/components/mega_attention_kernel/include/ carries unchanged
+hyperflare_recipes/components/mega_attention_kernel/include/ carries
 MIT-licensed ds41 W1 attention headers from chronarion/dsv41 commit
 f8cd311caf3328ed6f4bb158a7c12811e32a06f8 (sourced from Garner McCloud's
-dgx-station-recipes, deepseek-v4.1-flash recipe, commit 8043a68), and
-hyperflare_recipes/components/mega_attention_kernel/csrc/w1_attn.cu carries the
-upstream launcher with a thread-safe set_num_sms/get_num_sms override of
-num_sms() for CUDA Green Context cooperative launch clamping. The upstream MIT
-license and attribution notices are retained in
+dgx-station-recipes, deepseek-v4.1-flash recipe, commit 8043a68);
+include/w1/stage_attn_cx.cuh adds fence_proxy_async_smem() before the
+cluster-mode (CX) Q-publish barrier to order generic-proxy Q stores before
+async-proxy tcgen05.mma reads, while the remaining include/ headers are
+unchanged. hyperflare_recipes/components/mega_attention_kernel/csrc/w1_attn.cu
+carries the upstream launcher with a thread-safe set_num_sms/get_num_sms
+override of num_sms() for CUDA Green Context cooperative launch clamping. The
+upstream MIT license and attribution notices are retained in
 hyperflare_recipes/components/mega_attention_kernel/LICENSE.ds41,
 hyperflare_recipes/components/mega_attention_kernel/NOTICE, and
 hyperflare_recipes/components/mega_attention_kernel/NOTICE.upstream.

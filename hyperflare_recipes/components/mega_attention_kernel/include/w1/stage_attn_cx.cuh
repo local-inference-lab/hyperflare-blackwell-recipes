@@ -810,6 +810,9 @@ struct AttnCX {
                 *ptr = make_uint4(w[0], w[1], w[2], w[3]);
             }
         }
+        // Publish the generic-proxy Q stores (the swizzled copy and the in-place RoPE) to the
+        // async proxy before the barrier that releases warp 8's tcgen05.mma consumer.
+        fence_proxy_async_smem();
         named_bar(kBarInit, kInitThreads);  // RoPE'd Q
         if (t == 0) cx_stamp(p, 123);
         // K of pair 0 (warps 0-7) and pair 1 (loaders) first: QK can start; then their V (pair 1's tile held Q's
