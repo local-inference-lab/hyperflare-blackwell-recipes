@@ -305,7 +305,7 @@ def _start_worker(anchor: torch.Tensor, destinations: list[torch.Tensor],
                   min_cold: int, kernel_cache: str, max_cold_rows: int = 0) -> None:
     from hyperflare_recipes.components.sm103_mover_kernel import prepare as prepare_mover
 
-    prepare_mover(Path(kernel_cache)).launch_stage_request(
+    prepare_mover(Path(kernel_cache), device=anchor.device).launch_stage_request(
         queue_header,
         layer_idx,
         destinations[0],
@@ -351,7 +351,7 @@ def _start_compact(anchor: torch.Tensor, sources: list[torch.Tensor],
     if handle == 0:
         from hyperflare_recipes.components.sm103_swizzle_kernel import prepare as prepare_swizzle
 
-        lib = prepare_swizzle()
+        lib = prepare_swizzle(device=anchor.device)
         with torch.cuda.stream(auxiliary):
             lib.launch_stage_cold_experts_compact_pdl(
                 sources[0], sources[1], sources[2], sources[3],
@@ -461,14 +461,14 @@ class PreparedExpertStage:
         if self.compact and is_sm103(mapping.device) and tier.rows <= 1024:
             from hyperflare_recipes.components.sm103_swizzle_kernel import prepare as prepare_swizzle
 
-            prepare_swizzle()
+            prepare_swizzle(device=mapping.device)
             self.plan = None
             return
         self.plan = native_plan(contract=CONTRACT, query=q, device=mapping.device,
             scratch_bytes=lambda tactic: sum((s[0] + 255) // 256 * 256 for s in self.dest_shapes),
             compile_jobs=lambda tactic, device: (CompileJob.create(
                 "hyperflare_recipes.components.megamoe_staging:compile_copies",
-                dict(query=CONTRACT.encode_query(q), ctas=tactic), device.ordinal),),
+                dict(query=CONTRACT.encode_query(q), ctas=tactic), CompileJob.DEVICE_ORDINAL),),
             materialize=lambda tactic: _State(q, tactic, mapping.device))
 
         def prepare(state):

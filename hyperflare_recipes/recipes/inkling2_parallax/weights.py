@@ -350,7 +350,7 @@ def load_inkling2_parallax_layer_experts(
         for t in (w13_scale_hbm, w2_scale_hbm):
             record_numeric_tensor(t)
         kcache = kernel_cache or (Path.home() / ".cache" / "flare" / "kernels-sm103")
-        csf_ext = prepare_csf_kernels(kcache)
+        csf_ext = prepare_csf_kernels(kcache, device=device)
         tmp_csf_dev = csf_rows_cpu.to(device=device)
         hot_src = torch.arange(E, dtype=torch.int32, device=device)
         hot_cnt = torch.tensor([E], dtype=torch.int32, device=device)
@@ -385,7 +385,7 @@ def load_inkling2_parallax_layer_experts(
 
             tier.attach_expanded_scale_planes(storage)
             kcache = kernel_cache or (Path.home() / ".cache" / "flare" / "kernels-sm103")
-            csf_ext = prepare_csf_kernels(kcache)
+            csf_ext = prepare_csf_kernels(kcache, device=device)
             all_idx = torch.arange(E, dtype=torch.int32, device=device)
             all_cnt = torch.tensor([E], dtype=torch.int32, device=device)
             assert tier.csf_device is not None and tier.w13_scale_device is not None and tier.w2_scale_device is not None
@@ -427,7 +427,7 @@ def load_inkling2_parallax_layer_experts(
                 from hyperflare_recipes.components.sm103_nvfp4_csf_kernel import prepare as prepare_csf_kernels
 
                 kcache = kernel_cache or (Path.home() / ".cache" / "flare" / "kernels-sm103")
-                csf_ext = prepare_csf_kernels(kcache)
+                csf_ext = prepare_csf_kernels(kcache, device=device)
                 hot_src = torch.tensor(list(initial_hbm), dtype=torch.int32, device=device)
                 hot_dst = torch.arange(len(initial_hbm), dtype=torch.int32, device=device)
                 hot_cnt = torch.tensor([len(initial_hbm)], dtype=torch.int32, device=device)

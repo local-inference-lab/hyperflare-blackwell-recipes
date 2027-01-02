@@ -357,3 +357,265 @@ def test_nemotron_h_load_layer_batched_flushes_on_disk_cuda(monkeypatch, tmp_pat
             atol=1e-6,
             rtol=1e-6,
         )
+
+
+def _reference_dequantize_nvfp4_g16_bf16(w: torch.Tensor, s: torch.Tensor, gain: float) -> torch.Tensor:
+    lut = torch.tensor(nemotron_weights._FP4_E2M1_TABLE, dtype=torch.float32, device=w.device)
+    rows, half_hidden = w.shape
+    hidden = half_hidden * 2
+    lo = lut[(w & 0x0F).to(torch.int64)]
+    hi = lut[((w >> 4) & 0x0F).to(torch.int64)]
+    deq = torch.stack((lo, hi), dim=-1).view(rows, hidden // 16, 16)
+    return (deq * (s.float() * gain).unsqueeze(-1)).reshape(rows, hidden).to(torch.bfloat16)
+
+
+@pytest.mark.parametrize("hidden", [16, 48, 2688, 4096, 5120])
+def test_nemotron_h_nvfp4_embedding_dequant_sm120_ptx(hidden):
+    """Offline SM120 PTX check: streaming evict_first loads/stores, 128-bit stores on aligned widths, and unit-stride safety."""
+    import triton.compiler
+    from triton.backends.compiler import GPUTarget
+    from triton.compiler import ASTSource
+
+    if os.environ.get("TRITON_INTERPRET") == "1":
+        pytest.skip("offline PTX compilation is unavailable under TRITON_INTERPRET=1")
+
+    sig = {
+        "W": "*u8",
+        "S": "*fp8e4nv",
+        "OutU32": "*u32",
+        "rows": "i32",
+        "gain": "fp32",
+        "w_stride": "i64",
+        "s_stride": "i64",
+        "out_stride": "i64",
+    }
+    cx = {
+        "HALF_HIDDEN": hidden // 2,
+        "BLOCK_ROWS": nemotron_weights._EMBED_DEQUANT_BLOCK_ROWS,
+        "BLOCK_GROUPS": nemotron_weights._EMBED_DEQUANT_BLOCK_GROUPS,
+    }
+    attrs = {(0,): [["tt.divisibility", 16]], (1,): [["tt.divisibility", 16]], (2,): [["tt.divisibility", 16]]}
+    if (hidden // 2) % 16 == 0:
+        attrs[(5,)] = [["tt.divisibility", 16]]
+        attrs[(7,)] = [["tt.divisibility", 16]]
+    if (hidden // 16) % 16 == 0:
+        attrs[(6,)] = [["tt.divisibility", 16]]
+
+    compiled = triton.compiler.compile(
+        ASTSource(
+            fn=nemotron_weights._dequant_nvfp4_g16_bf16_kernel,
+            signature=sig,
+            constexprs=cx,
+            attrs=attrs,
+        ),
+        target=GPUTarget("cuda", 120, 32),
+        options={"num_warps": 4},
+    )
+    ptx = compiled.asm["ptx"]
+    assert "L2::evict_first" in ptx
+    ld_ef = [line for line in ptx.splitlines() if "ld.global" in line and "evict_first" in line]
+    st_ef = [line for line in ptx.splitlines() if "st.global" in line and "evict_first" in line]
+    assert len(ld_ef) >= 2
+    assert len(st_ef) >= 1
+    if hidden % 32 == 0 and hidden >= 512:
+        st_v4 = [line for line in st_ef if "v4" in line]
+        assert len(st_v4) >= 1, "expected 128-bit vectorized evict_first stores on aligned Nemotron-H hidden width"
+
+
+def test_nemotron_h_load_embedding_cpu_fallback_and_validation(monkeypatch):
+    """CPU fallback of load_embedding matches reference bit-for-bit across chunks and rejects invalid storage."""
+    monkeypatch.setattr(nemotron_weights, "persistent_empty", lambda shape, dtype, device: torch.empty(shape, dtype=dtype, device=device))
+    monkeypatch.setattr(nemotron_weights, "record_numeric_tensor", lambda t: None)
+
+    vocab, hidden = 4105, 64
+    gen = torch.Generator().manual_seed(7701)
+    w_src = torch.randint(0, 256, (vocab, hidden // 2), dtype=torch.uint8, generator=gen)
+    # Include all 16 FP4 nibbles (including -0.0 = 0x8) in row 0.
+    w_src[0, :8] = torch.tensor([(2 * i) | ((2 * i + 1) << 4) for i in range(8)], dtype=torch.uint8)
+    s_src = (torch.randn((vocab, hidden // 16), generator=gen) * 0.5).clamp(-448.0, 448.0).to(torch.float8_e4m3fn)
+    gain = 0.03125
+    prefix = f"{nemotron_weights.PREFIX}.embeddings"
+    cfg = SimpleNamespace(vocabulary=vocab, hidden=hidden)
+    loader, st = _make_cpu_loader(
+        cfg,
+        {
+            f"{prefix}.weight": w_src,
+            f"{prefix}.weight_scale": s_src,
+            f"{prefix}.weight_scale_2": torch.tensor([gain], dtype=torch.float32),
+        },
+    )
+    loader.quantization = {prefix: {"quant_algo": "W4A16_NVFP4", "group_size": 16}}
+    loader.linear_format = lambda p: "nvfp4"
+    loader._copy = lambda dst, src, *, numeric=True: dst.copy_(src)
+
+    actual = loader.load_embedding()
+    expected = _reference_dequantize_nvfp4_g16_bf16(w_src, s_src, gain)
+    assert st["flushes"] == 2
+    assert torch.equal(actual.view(torch.uint16), expected.view(torch.uint16))
+
+    # Non-16-divisible hidden width must be rejected explicitly.
+    bad_cfg = SimpleNamespace(vocabulary=4, hidden=24)
+    bad_loader, _ = _make_cpu_loader(
+        bad_cfg,
+        {
+            f"{prefix}.weight": torch.zeros((4, 12), dtype=torch.uint8),
+            f"{prefix}.weight_scale": torch.zeros((4, 1), dtype=torch.float8_e4m3fn),
+            f"{prefix}.weight_scale_2": torch.tensor([1.0], dtype=torch.float32),
+        },
+    )
+    bad_loader.quantization = {prefix: {"quant_algo": "W4A16_NVFP4", "group_size": 16}}
+    bad_loader.linear_format = lambda p: "nvfp4"
+    with pytest.raises(ValueError, match="invalid W4A16_NVFP4 embedding storage"):
+        bad_loader.load_embedding()
+
+    # Direct helper validation: zero rows is a no-op; invalid rank/dtype/shape/contiguity raise ValueError.
+    empty_out = torch.empty((0, 16), dtype=torch.bfloat16)
+    nemotron_weights._dequantize_nvfp4_g16_to_bf16(
+        torch.empty((0, 8), dtype=torch.uint8),
+        torch.empty((0, 1), dtype=torch.float8_e4m3fn),
+        1.0,
+        empty_out,
+    )
+    with pytest.raises(ValueError, match="2D"):
+        nemotron_weights._dequantize_nvfp4_g16_to_bf16(
+            torch.zeros((8,), dtype=torch.uint8),
+            torch.zeros((1, 1), dtype=torch.float8_e4m3fn),
+            1.0,
+            torch.empty((1, 16), dtype=torch.bfloat16),
+        )
+    with pytest.raises(ValueError, match="invalid contiguous"):
+        nemotron_weights._dequantize_nvfp4_g16_to_bf16(
+            torch.zeros((2, 8), dtype=torch.uint8),
+            torch.zeros((2, 1), dtype=torch.float8_e4m3fn),
+            1.0,
+            torch.empty((2, 32), dtype=torch.bfloat16)[:, :16],
+        )
+
+
+@cuda
+def test_nemotron_h_load_embedding_nvfp4_on_disk_cuda(monkeypatch, tmp_path):
+    """Exercise real on-disk safetensors NemotronWeightLoader.load_embedding() across full+tail chunks on CUDA."""
+    from ignition.preparation.checkpoint import inspect_indexed_checkpoint
+
+    device = torch.device("cuda", torch.cuda.current_device())
+    torch.cuda.set_device(device)
+    vocab, hidden = 4105, 64
+    gen = torch.Generator(device="cpu").manual_seed(7755)
+    w_src = torch.randint(0, 256, (vocab, hidden // 2), dtype=torch.uint8, generator=gen)
+    w_src[0, :8] = torch.tensor([(2 * i) | ((2 * i + 1) << 4) for i in range(8)], dtype=torch.uint8)
+    s_src = (torch.randn((vocab, hidden // 16), generator=gen) * 0.5).clamp(-448.0, 448.0).to(torch.float8_e4m3fn)
+    gain = 0.03125
+    prefix = f"{nemotron_weights.PREFIX}.embeddings"
+    ckpt_dir = _save_indexed(
+        tmp_path / "nemotron_embed",
+        {
+            f"{prefix}.weight": w_src,
+            f"{prefix}.weight_scale": s_src,
+            f"{prefix}.weight_scale_2": torch.tensor([gain], dtype=torch.float32),
+        },
+    )
+    manifest = inspect_indexed_checkpoint(ckpt_dir)
+
+    class _EmbedHarness(nemotron_weights.NemotronWeightLoader):
+        def __init__(self):
+            DirectWeightLoader.__init__(self, manifest, device)
+            self.config = SimpleNamespace(vocabulary=vocab, hidden=hidden)
+            self.shard = TensorParallelShard(0, 1)
+            self.nrv2_mock_mode = None
+            self.expert_scale_compression = None
+            self.expert_scale_scratch = {}
+
+        _selected_names = DirectWeightLoader._selected_names
+
+        @property
+        def quantization(self):
+            return {prefix: {"quant_algo": "W4A16_NVFP4", "group_size": 16}}
+
+        def linear_format(self, p):
+            return "nvfp4"
+
+    with _EmbedHarness() as loader:
+        actual = loader.load_embedding()
+        torch.cuda.synchronize(device)
+    expected = _reference_dequantize_nvfp4_g16_bf16(w_src, s_src, gain)
+    assert actual.device == device and actual.dtype == torch.bfloat16 and actual.shape == (vocab, hidden)
+    assert torch.equal(actual.cpu().view(torch.uint16), expected.view(torch.uint16))
+
+
+@cuda
+@pytest.mark.parametrize(("rows", "hidden"), [(17, 16), (33, 48), (4105, 2688), (4105, 4096)])
+def test_nemotron_h_nvfp4_embedding_dequant_triton_cuda_bit_exact(rows, hidden):
+    """Triton W4A16_NVFP4 G16 embedding dequantizer matches eager FP32-LUT reference bit-for-bit across all nibbles and scales."""
+    device = torch.device("cuda", torch.cuda.current_device())
+    torch.cuda.set_device(device)
+    gen = torch.Generator(device="cpu").manual_seed(7800 + rows + hidden)
+    w = torch.randint(0, 256, (rows, hidden // 2), dtype=torch.uint8, generator=gen).to(device)
+    s = (torch.randn((rows, hidden // 16), generator=gen) * 1.5).clamp(-448.0, 448.0).to(torch.float8_e4m3fn).to(device)
+    # Exercise all 16 FP4 nibbles (including -0.0) and all finite FP8 E4M3FN encodings in early rows.
+    if hidden >= 16:
+        nib_pairs = torch.tensor([(2 * i) | ((2 * i + 1) << 4) for i in range(8)], dtype=torch.uint8, device=device)
+        w[0, :8] = nib_pairs
+        all_fp8 = torch.arange(256, dtype=torch.uint8, device=device).view(torch.float8_e4m3fn)
+        finite_fp8 = all_fp8[~torch.isnan(all_fp8.float())]
+        for r in range(min(rows, finite_fp8.numel())):
+            s[r, 0] = finite_fp8[r]
+
+    gain = 0.0471234
+    out = torch.empty((rows, hidden), dtype=torch.bfloat16, device=device)
+    nemotron_weights._dequantize_nvfp4_g16_to_bf16(w, s, gain, out)
+    torch.cuda.synchronize(device)
+
+    ref = _reference_dequantize_nvfp4_g16_bf16(w, s, gain)
+    assert torch.equal(out.view(torch.uint16), ref.view(torch.uint16))
+
+
+@cuda
+def test_nemotron_h_nvfp4_embedding_dequant_sass_single_cubin_and_zero_stack(tmp_path):
+    """Verify _dequant_nvfp4_g16_bf16_kernel compiles 1 cubin across full+tail chunks with STACK:0 and LDG/STG.EF."""
+    import re
+    import shutil
+    import subprocess
+    import sys
+
+    cuobjdump = shutil.which("cuobjdump")
+    if cuobjdump is None:
+        for base in (os.environ.get("CUDA_HOME"), os.environ.get("CUDA_PATH"), "/usr/local/cuda"):
+            if base:
+                candidate = os.path.join(base, "bin", "cuobjdump")
+                if os.path.exists(candidate):
+                    cuobjdump = candidate
+                    break
+    if cuobjdump is None:
+        pytest.skip("cuobjdump not available")
+
+    cache_dir = tmp_path / "triton_nemotron_embed"
+    cache_dir.mkdir(parents=True, exist_ok=True)
+    dev_idx = torch.cuda.current_device()
+    repo_root = Path(__file__).resolve().parents[3]
+    script = f"""
+import torch
+from hyperflare_recipes.recipes.nemotron_h.weights import _dequantize_nvfp4_g16_to_bf16
+device = torch.device("cuda", {dev_idx})
+torch.cuda.set_device(device)
+hidden = 4096
+out = torch.empty((4105, hidden), dtype=torch.bfloat16, device=device)
+w = torch.zeros((4096, hidden // 2), dtype=torch.uint8, device=device)
+s = torch.ones((4096, hidden // 16), dtype=torch.float8_e4m3fn, device=device)
+_dequantize_nvfp4_g16_to_bf16(w, s, 0.25, out[:4096])
+_dequantize_nvfp4_g16_to_bf16(w[:9], s[:9], 0.25, out[4096:])
+torch.cuda.synchronize(device)
+"""
+    env = dict(os.environ)
+    env["TRITON_CACHE_DIR"] = str(cache_dir)
+    env["PYTHONPATH"] = f"{repo_root}:{env.get('PYTHONPATH', '')}".rstrip(":")
+    subprocess.run([sys.executable, "-c", script], cwd=str(tmp_path), env=env, check=True)
+
+    cubins = sorted(cache_dir.rglob("*.cubin"))
+    assert len(cubins) == 1, f"expected 1 cubin across full+tail chunks, got {len(cubins)}"
+    res = subprocess.check_output([cuobjdump, "--dump-resource-usage", str(cubins[0])], text=True)
+    assert "STACK:0" in res, f"unexpected stack spill in _dequant_nvfp4_g16_bf16_kernel:\n{res}"
+    sass = subprocess.check_output([cuobjdump, "--dump-sass", str(cubins[0])], text=True)
+    ldg_ef = len(re.findall(r"\bLDG\.E(?:\.[A-Z0-9]+)*\.EF\b", sass))
+    stg_ef = len(re.findall(r"\bSTG\.E(?:\.[A-Z0-9]+)*\.EF\b", sass))
+    assert ldg_ef > 0, "expected LDG.E*.EF in SASS"
+    assert stg_ef > 0, "expected STG.E*.EF in SASS"

@@ -408,3 +408,260 @@ def test_sm103_predict_only_survives_torch_compile_dce(monkeypatch):
         ind_res, codes = run_and_get_code(ind_fn, ids, live_slot_map, queue_header, out)
     assert ind_res.shape == out.shape
     assert any("sm103_predict_only" in code for code in codes), "Inductor eliminated sm103_predict_only"
+
+
+def test_batched_wv_per_device_attrs_and_device_parity_host_harness(tmp_path):
+    """Compile the host dispatch of sm103_batched_wv_kernel.cu and verify per-device opt-in and operand parity."""
+    import shutil
+    import subprocess
+
+    cxx = shutil.which("c++") or shutil.which("g++") or shutil.which("clang++")
+    if cxx is None:
+        pytest.skip("C++ compiler unavailable for sm103_batched_wv host harness")
+
+    repo_root = Path(__file__).resolve().parents[2]
+    cu_path = repo_root / "hyperflare_recipes/components/sm103_swizzle_kernel/csrc/sm103_batched_wv_kernel.cu"
+    src = cu_path.read_text(encoding="utf-8")
+    start = src.index("constexpr int kMaxCachedDevices = 64;")
+    end = src.index("}  // namespace batched_wv", start)
+    snippet = src[start:end]
+
+    harness = f"""
+#include <atomic>
+#include <cassert>
+#include <cstdint>
+#include <map>
+#include <optional>
+#include <sstream>
+#include <stdexcept>
+#include <string>
+#include <tuple>
+#include <vector>
+
+using CUtensorMap = uint64_t;
+using cudaStream_t = void*;
+enum cudaError_t {{ cudaSuccess = 0, cudaErrorInvalidValue = 1 }};
+enum cudaFuncAttribute {{
+    cudaFuncAttributeMaxDynamicSharedMemorySize = 8,
+    cudaFuncAttributeNonPortableClusterSizeAllowed = 10,
+}};
+enum cudaLaunchAttributeID {{
+    cudaLaunchAttributeProgrammaticStreamSerialization = 1,
+    cudaLaunchAttributeClusterDimension = 2,
+}};
+
+struct dim3 {{
+    unsigned int x, y, z;
+    dim3(unsigned int x_ = 1, unsigned int y_ = 1, unsigned int z_ = 1) : x(x_), y(y_), z(z_) {{}}
+}};
+struct cudaLaunchAttributeValue {{
+    int programmaticStreamSerializationAllowed;
+    struct {{ unsigned int x, y, z; }} clusterDim;
+}};
+struct cudaLaunchAttribute {{
+    cudaLaunchAttributeID id;
+    cudaLaunchAttributeValue val;
+}};
+struct cudaLaunchConfig_t {{
+    dim3 gridDim;
+    dim3 blockDim;
+    size_t dynamicSmemBytes;
+    cudaStream_t stream;
+    cudaLaunchAttribute* attrs;
+    int numAttrs;
+}};
+
+static const char* cudaGetErrorString(cudaError_t err) {{
+    return err == cudaSuccess ? "cudaSuccess" : "cudaErrorInvalidValue";
+}}
+
+static int g_active_dev = 0;
+static int g_fail_attr_dev = -1;
+static int g_fail_attr_kind = -1;
+static std::map<std::tuple<int, const void*, int>, int> g_attr_calls;
+static std::vector<std::tuple<int, uintptr_t, size_t>> g_launches;
+
+template <typename T>
+static cudaError_t cudaFuncSetAttribute(T fn, cudaFuncAttribute attr, int value) {{
+    if (value <= 0) return cudaErrorInvalidValue;
+    if (g_active_dev == g_fail_attr_dev && static_cast<int>(attr) == g_fail_attr_kind) {{
+        return cudaErrorInvalidValue;
+    }}
+    g_attr_calls[{{g_active_dev, reinterpret_cast<const void*>(fn), static_cast<int>(attr)}}] += 1;
+    return cudaSuccess;
+}}
+
+template <typename Fn, typename... Args>
+static cudaError_t cudaLaunchKernelEx(const cudaLaunchConfig_t* cfg, Fn, Args&&...) {{
+    g_launches.push_back({{g_active_dev, reinterpret_cast<uintptr_t>(cfg->stream), cfg->dynamicSmemBytes}});
+    return cudaSuccess;
+}}
+
+namespace c10 {{
+template <typename T>
+using optional = std::optional<T>;
+struct Device {{
+    bool cuda;
+    int idx;
+    bool operator==(const Device& o) const {{ return cuda == o.cuda && idx == o.idx; }}
+    int index() const {{ return idx; }}
+}};
+static std::ostream& operator<<(std::ostream& os, const Device& d) {{
+    return os << (d.cuda ? "cuda:" : "cpu:") << d.idx;
+}}
+namespace cuda {{
+struct CUDAGuard {{
+    int prev;
+    explicit CUDAGuard(Device d) : prev(g_active_dev) {{
+        if (!d.cuda) throw std::logic_error("CUDAGuard requires CUDA device");
+        g_active_dev = d.idx;
+    }}
+    ~CUDAGuard() {{ g_active_dev = prev; }}
+}};
+struct CUDAStream {{
+    int dev;
+    cudaStream_t stream() const {{ return reinterpret_cast<cudaStream_t>(static_cast<uintptr_t>(0x1000 + dev * 0x100)); }}
+}};
+static CUDAStream getCurrentCUDAStream(int dev = -1) {{
+    return CUDAStream{{dev >= 0 ? dev : g_active_dev}};
+}}
+}}  // namespace cuda
+}}  // namespace c10
+
+namespace torch {{
+struct Tensor {{
+    c10::Device dev;
+    int64_t m_rows;
+    bool is_cuda() const {{ return dev.cuda; }}
+    c10::Device device() const {{ return dev; }}
+    int64_t size(int) const {{ return m_rows; }}
+    int64_t stride(int) const {{ return 1; }}
+    void* data_ptr() const {{ return reinterpret_cast<void*>(0x4000); }}
+    template <typename T>
+    T* data_ptr() const {{ return reinterpret_cast<T*>(0x4000); }}
+}};
+}}  // namespace torch
+
+template <typename... Args>
+static std::string _fmt_msg(Args&&... args) {{
+    std::ostringstream oss;
+    (oss << ... << args);
+    return oss.str();
+}}
+#define TORCH_CHECK(cond, ...) do {{ if (!(cond)) throw std::runtime_error(_fmt_msg(__VA_ARGS__)); }} while (0)
+
+namespace batched_wv {{
+namespace {{
+template <int M_TILE, int SPLIT_K, int NUM_STAGES>
+struct SmemStorageV2 {{ char buf[65536]; }};
+
+template <int M_TILE, int SPLIT_K, int NUM_STAGES, bool QUANTIZE_OUT>
+static void sm103_batched_wv_v2_kernel(CUtensorMap, CUtensorMap, const uint8_t*, const int32_t*, int64_t, int64_t, int64_t, void*, int32_t*, int) {{}}
+
+static CUtensorMap get_or_build_w_tmap(const void*) {{ return 1; }}
+template <int M_TILE>
+static CUtensorMap build_x_tmap(const void*, int) {{ return 2; }}
+
+{snippet}
+}}  // namespace batched_wv
+
+static torch::Tensor mk(bool cuda, int dev, int64_t m = 8) {{
+    return torch::Tensor{{c10::Device{{cuda, dev}}, m}};
+}}
+
+template <typename F>
+static void expect_throws(F&& f) {{
+    bool threw = false;
+    try {{
+        f();
+    }} catch (const std::runtime_error&) {{
+        threw = true;
+    }}
+    assert(threw);
+}}
+
+int main() {{
+    g_active_dev = 0;
+
+    // 1. Per-device cudaFuncSetAttribute opt-in (SPLIT_K=2 requires both SMEM and cluster attributes).
+    auto run_on = [](int dev, int64_t split_k, bool quant) {{
+        auto t = mk(true, dev, 8);
+        c10::optional<torch::Tensor> sf = quant ? c10::optional<torch::Tensor>(t) : std::nullopt;
+        batched_wv::run_batched_wv(t, t, t, t, t, sf, split_k, quant);
+    }};
+
+    run_on(0, 2, false);
+    assert(g_active_dev == 0);
+    assert(g_attr_calls.size() == 2);
+    assert(g_launches.size() == 1 && std::get<0>(g_launches.back()) == 0 && std::get<1>(g_launches.back()) == 0x1000);
+
+    // Repeated call on cuda:0 is idempotent.
+    run_on(0, 2, false);
+    for (const auto& kv : g_attr_calls) assert(kv.second == 1);
+
+    // Launch on cuda:1 while ambient is cuda:0 must switch device, query cuda:1 stream, and configure cuda:1 attrs.
+    run_on(1, 2, false);
+    assert(g_active_dev == 0);
+    assert(g_attr_calls.size() == 4);
+    assert(std::get<0>(g_launches.back()) == 1 && std::get<1>(g_launches.back()) == 0x1100);
+    int dev1_attrs = 0;
+    for (const auto& kv : g_attr_calls) {{
+        if (std::get<0>(kv.first) == 1) {{
+            assert(kv.second == 1);
+            dev1_attrs += 1;
+        }}
+    }}
+    assert(dev1_attrs == 2);
+
+    // Overflow device index (>= 64) still configures attributes without latching out.
+    run_on(64, 2, false);
+    assert(g_active_dev == 0);
+    assert(g_attr_calls.size() == 6);
+
+    // 2. Failed cudaFuncSetAttribute (either SMEM or cluster opt-in) raises TORCH_CHECK and does NOT latch.
+    g_fail_attr_dev = 2;
+    g_fail_attr_kind = cudaFuncAttributeMaxDynamicSharedMemorySize;
+    expect_throws([&]() {{ run_on(2, 2, false); }});
+    assert(g_active_dev == 0);
+    g_fail_attr_kind = cudaFuncAttributeNonPortableClusterSizeAllowed;
+    expect_throws([&]() {{ run_on(2, 2, false); }});
+    assert(g_active_dev == 0);
+    // Retrying after clearing the fault succeeds and configures both attributes on cuda:2.
+    g_fail_attr_dev = -1;
+    g_fail_attr_kind = -1;
+    run_on(2, 2, false);
+    assert(g_active_dev == 0);
+    int dev2_cluster_calls = 0;
+    for (const auto& kv : g_attr_calls) {{
+        if (std::get<0>(kv.first) == 2 && std::get<2>(kv.first) == cudaFuncAttributeNonPortableClusterSizeAllowed) {{
+            dev2_cluster_calls += kv.second;
+        }}
+    }}
+    assert(dev2_cluster_calls == 1);
+
+    // 3. Symmetric CPU and cross-device operand rejection before launch.
+    const size_t launches_before = g_launches.size();
+    auto d1 = mk(true, 1, 8);
+    auto d0 = mk(true, 0, 8);
+    auto cpu = mk(false, 0, 8);
+    expect_throws([&]() {{ batched_wv::run_batched_wv(cpu, d1, d1, d1, d1, std::nullopt, 1, false); }});
+    expect_throws([&]() {{ batched_wv::run_batched_wv(d1, cpu, d1, d1, d1, std::nullopt, 1, false); }});
+    expect_throws([&]() {{ batched_wv::run_batched_wv(d1, d0, d1, d1, d1, std::nullopt, 1, false); }});
+    expect_throws([&]() {{ batched_wv::run_batched_wv(d1, d1, d0, d1, d1, std::nullopt, 1, false); }});
+    expect_throws([&]() {{ batched_wv::run_batched_wv(d1, d1, d1, d0, d1, std::nullopt, 1, false); }});
+    expect_throws([&]() {{ batched_wv::run_batched_wv(d1, d1, d1, d1, d0, std::nullopt, 1, false); }});
+    expect_throws([&]() {{ batched_wv::run_batched_wv(d1, d1, d1, d1, d1, cpu, 1, false); }});
+    expect_throws([&]() {{ batched_wv::run_batched_wv(d1, d1, d1, d1, d1, d0, 1, true); }});
+    assert(g_launches.size() == launches_before);
+    assert(g_active_dev == 0);
+    return 0;
+}}
+"""
+    cpp_path = tmp_path / "batched_wv_host_harness.cpp"
+    bin_path = tmp_path / "batched_wv_host_harness"
+    cpp_path.write_text(harness, encoding="utf-8")
+    subprocess.run(
+        [cxx, "-std=c++20", "-Wall", "-Wextra", "-Werror", str(cpp_path), "-o", str(bin_path)],
+        check=True,
+    )
+    subprocess.run([str(bin_path)], check=True)

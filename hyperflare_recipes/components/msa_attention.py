@@ -22,6 +22,7 @@ from ignition.preparation.persistent import persistent_empty
 from ignition.preparation.scratch import planned_scratch, prime_owners
 from ignition.preparation.tuning import benchmark_resource, declare, register_finalizer
 
+from ._cuda_device import cuda_device_context
 from .native_operator import native_contract, native_plan
 from .selected_attention import metadata_tensor, tensor_facts
 
@@ -212,9 +213,10 @@ class PackedState:
     program: object
 
     def run(self, tensors):
-        self.program[(tensors[0].shape[0], tensors[0].shape[1] // 128, 1)](
-            *tensors, *_constants(tensors, self.query)
-        )
+        with cuda_device_context(tensors[0].device, tensor=tensors[0]):
+            self.program[(tensors[0].shape[0], tensors[0].shape[1] // 128, 1)](
+                *tensors, *_constants(tensors, self.query)
+            )
 
 
 @torch.library.custom_op(
@@ -420,7 +422,8 @@ class PreparedPackedAttention:
 
         def materialize(warps):
             program = compile_packed(payload, warps, device.index)
-            load_programs(program)
+            with cuda_device_context(device):
+                load_programs(program)
             return attach_programs(PackedState(q, program), program)
 
         self.plan = native_plan(
@@ -434,7 +437,7 @@ class PreparedPackedAttention:
                     "hyperflare_recipes.components.msa_attention:compile_packed",
                     payload,
                     t,
-                    d.ordinal,
+                    CompileJob.DEVICE_ORDINAL,
                 ),
             ),
         )

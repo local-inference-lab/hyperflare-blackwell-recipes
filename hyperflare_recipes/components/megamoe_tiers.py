@@ -56,6 +56,16 @@ class MegaMoeLayerWeights:
     split_down: SplitTierDownWeights | None = None
 
 
+@dataclass(frozen=True)
+class MegaMoeZeroTrimmedLayerWeights:
+    """Weight declaration view omitting cache-only HBM routed slots warm-filled from host_tier at boot."""
+
+    shared: MegaMoeWeights | None
+    host_tier: object | None
+    csf_scales: MegaMoeCsfScales | None = None
+    split_down: SplitTierDownWeights | None = None
+
+
 def make_hbm_csf_control(experts: int, csf_desc: torch.Tensor, *, device) -> torch.Tensor:
     """Create a MegaMoE control block for all-HBM experts using inline 1-bit CSF scales."""
     header = torch.zeros(16 + experts, dtype=torch.int32)
@@ -81,7 +91,8 @@ class MegaMoeLayerLayout:
     host_lane_clusters: int = 4
 
     def load(self, loader, prefixes, *, shared_prefix, block_size,
-             projection_names=("w1", "w3", "w2"), scale_name="scale", name):
+             projection_names=("w1", "w3", "w2"), scale_name="scale", name,
+             tiled_weights=False):
         prefixes = tuple(prefixes)
         g = self.workspace.geometry
         physical = self.host_experts + self.hbm_experts
@@ -107,7 +118,8 @@ class MegaMoeLayerLayout:
         for ids, target in destinations:
             load_mxfp4_weights_into(loader, [prefixes[i] for i in ids], target,
                 hidden_size=g.hidden, intermediate_size=g.intermediate,
-                projection_names=projection_names, scale_name=scale_name)
+                projection_names=projection_names, scale_name=scale_name,
+                tiled_weights=tiled_weights)
         shared = (pack_shared_fp8_planes(load_shared_fp8_planes(loader, shared_prefix,
             hidden_size=g.hidden, intermediate_size=g.intermediate * g.shared_experts, block_size=block_size,
             projection_names=projection_names, scale_name=scale_name)) if shared_prefix is not None else None)

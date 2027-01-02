@@ -952,3 +952,228 @@ def test_pack_unpack_a4_routes_cuda_bit_exact_and_graph_replay(
     finally:
         stream.synchronize()
         graph.reset()
+
+
+def test_unpack_mxfp8_kernels_sm120_ptx_v4_and_evict_first():
+    import triton
+    from triton.backends.compiler import GPUTarget
+    from triton.compiler import ASTSource, compile as triton_compile
+    from hyperflare_recipes.components import row_shard_pack as rsp
+
+    if os.environ.get("TRITON_INTERPRET") == "1":
+        pytest.skip("SM120 PTX compilation check requires Triton JIT compiler")
+
+    target = GPUTarget("cuda", 120, 32)
+    hidden = 2560
+    h_i32 = hidden // 4
+    k_tiles = hidden // 128
+    kt_pow2 = triton.next_power_of_2(k_tiles)
+
+    div16_attrs = {
+        (0,): [["tt.divisibility", 16]],
+        (1,): [["tt.divisibility", 16]],
+        (2,): [["tt.divisibility", 16]],
+        (3,): [["tt.divisibility", 16]],
+    }
+    base_total_i32 = packed_mxfp8_columns(hidden) // 2
+    base_ptx = triton_compile(
+        ASTSource(
+            fn=rsp._unpack_mxfp8_to_bases_kernel.fn,
+            signature={
+                "PACKED": "*i32",
+                "A_VALUES": "*i32",
+                "SCALE_ROWS": "*i32",
+                "SCALE_MMA": "*i32",
+            },
+            constexprs={
+                "ROWS": 130,
+                "H_I32": h_i32,
+                "K_TILES": k_tiles,
+                "K_TILES_POW2": kt_pow2,
+                "TOTAL_I32": base_total_i32,
+            },
+            attrs=div16_attrs,
+        ),
+        target=target,
+        options={"num_warps": 4},
+    ).asm["ptx"]
+
+    extra_cols, slice_cols = 96, 48
+    extra_total_i32 = packed_mxfp8_columns(hidden, extra_bf16_cols=extra_cols) // 2
+    extra_ptx = triton_compile(
+        ASTSource(
+            fn=rsp._unpack_mxfp8_extra_to_bases_kernel.fn,
+            signature={
+                "PACKED": "*i32",
+                "A_VALUES": "*i32",
+                "SCALE_ROWS": "*i32",
+                "SCALE_MMA": "*i32",
+                "EXTRA_OUT": "*i32",
+                "EXTRA_COL_OFF_I32_PTR": "*i32",
+            },
+            constexprs={
+                "ROWS": 130,
+                "H_I32": h_i32,
+                "K_TILES": k_tiles,
+                "K_TILES_POW2": kt_pow2,
+                "EXTRA_BF16_I32": extra_cols // 2,
+                "EXTRA_SLICE_I32": slice_cols // 2,
+                "EXTRA_SLICE_POW2": triton.next_power_of_2(slice_cols // 2),
+                "TOTAL_I32": extra_total_i32,
+            },
+            attrs=div16_attrs,
+        ),
+        target=target,
+        options={"num_warps": 4},
+    ).asm["ptx"]
+
+    for tag, ptx in (("base", base_ptx), ("extra", extra_ptx)):
+        lines = ptx.splitlines()
+        v4_evict_loads = [
+            line
+            for line in lines
+            if "ld.global" in line
+            and "v4." in line
+            and ("evict_first" in line or "L2::cache_hint" in line or ".cs" in line)
+        ]
+        v4_wb_stores = [
+            line
+            for line in lines
+            if "st.global" in line
+            and "v4." in line
+            and "evict_first" not in line
+            and "L2::cache_hint" not in line
+            and ".cs" not in line
+        ]
+        v4_evict_stores = [
+            line
+            for line in lines
+            if "st.global" in line
+            and "v4." in line
+            and ("evict_first" in line or "L2::cache_hint" in line or ".cs" in line)
+        ]
+        assert len(v4_evict_loads) >= 1, f"{tag}: expected 128-bit streaming PACKED loads"
+        assert len(v4_wb_stores) >= 1, f"{tag}: expected 128-bit write-back A_VALUES stores"
+        assert len(v4_evict_stores) == 0, f"{tag}: live 128-bit A_VALUES stores must stay write-back"
+        assert any(
+            "st.global" in line and ("evict_first" in line or "L2::cache_hint" in line or ".cs" in line)
+            for line in lines
+        ), f"{tag}: expected evict_first on dead pad-row 0x7F7F7F7F SCALE_MMA store"
+
+
+@pytest.mark.skipif(
+    os.environ.get("FLARE_RUN_CUDA_TESTS") != "1",
+    reason="requires FLARE_RUN_CUDA_TESTS=1",
+)
+def test_unpack_mxfp8_kernels_cuda_sass_128bit_evict_first_and_parity():
+    from pathlib import Path
+    import re
+    import shutil
+    import subprocess
+    import tempfile
+    import triton
+    from hyperflare_recipes.components import row_shard_pack as rsp
+
+    dev = _require_cuda()
+    cuobjdump = shutil.which("cuobjdump")
+    if cuobjdump is None:
+        for cand in sorted(Path("/usr/local").glob("cuda*/bin/cuobjdump"), reverse=True):
+            if cand.is_file():
+                cuobjdump = str(cand)
+                break
+
+    hidden, rows = 2560, 130
+    padded_rows = ((rows + 127) // 128) * 128
+    h_i32 = hidden // 4
+    k_tiles = hidden // 128
+    kt_pow2 = triton.next_power_of_2(k_tiles)
+    gen = torch.Generator(device="cpu").manual_seed(2701)
+    a_vals = (torch.randn((rows, hidden), generator=gen) * 2.0).to(torch.float8_e4m3fn)
+    a_scales = torch.randint(100, 150, (rows, hidden // 32), generator=gen, dtype=torch.uint8)
+
+    # 1. Base unpack kernel
+    packed_cpu = _populate_packed_mxfp8(a_vals, a_scales)
+    ref_v, ref_sr, ref_sm = unpack_mxfp8_to_encoded_bases(packed_cpu, hidden=hidden)
+    packed_gpu = packed_cpu.to(dev)
+    v_gpu, sr_gpu, sm_gpu = unpack_mxfp8_to_encoded_bases(packed_gpu, hidden=hidden)
+    assert torch.equal(v_gpu.cpu().view(torch.uint8), ref_v.view(torch.uint8))
+    assert torch.equal(sr_gpu.cpu(), ref_sr)
+    assert torch.equal(sm_gpu.cpu(), ref_sm)
+
+    # 2. Extra unpack kernel
+    extra_cols, slice_cols = 96, 48
+    extra_cpu = (torch.randn((rows, extra_cols), generator=gen) * 0.5).bfloat16()
+    packed_ex_cpu = _populate_packed_mxfp8(a_vals, a_scales, extra_cols=extra_cols)
+    write_extra_into_packed_mxfp8(packed_ex_cpu, extra_cpu, hidden=hidden)
+    off_cpu = torch.tensor([slice_cols // 2], dtype=torch.int32)
+    (ref_ev, ref_esr, ref_esm), ref_ex = unpack_mxfp8_to_encoded_bases(
+        packed_ex_cpu,
+        hidden=hidden,
+        extra_bf16_cols=extra_cols,
+        extra_slice_cols=slice_cols,
+        extra_col_offset_i32=off_cpu,
+    )
+    (ev_gpu, esr_gpu, esm_gpu), ex_gpu = unpack_mxfp8_to_encoded_bases(
+        packed_ex_cpu.to(dev),
+        hidden=hidden,
+        extra_bf16_cols=extra_cols,
+        extra_slice_cols=slice_cols,
+        extra_col_offset_i32=off_cpu.to(dev),
+    )
+    assert torch.equal(ev_gpu.cpu().view(torch.uint8), ref_ev.view(torch.uint8))
+    assert torch.equal(esr_gpu.cpu(), ref_esr)
+    assert torch.equal(esm_gpu.cpu(), ref_esm)
+    assert torch.equal(ex_gpu.cpu().view(torch.uint16), ref_ex.view(torch.uint16))
+
+    if cuobjdump is None:
+        return
+
+    c_base = rsp._unpack_mxfp8_to_bases_kernel.fn[(padded_rows,)](
+        packed_gpu.view(torch.int32),
+        v_gpu.view(torch.int32),
+        sr_gpu.view(torch.int32),
+        sm_gpu.view(torch.int32),
+        rows,
+        h_i32,
+        k_tiles,
+        kt_pow2,
+        packed_gpu.shape[1] // 2,
+        num_warps=4,
+    )
+    c_extra = rsp._unpack_mxfp8_extra_to_bases_kernel.fn[(padded_rows,)](
+        packed_ex_cpu.to(dev).view(torch.int32),
+        ev_gpu.view(torch.int32),
+        esr_gpu.view(torch.int32),
+        esm_gpu.view(torch.int32),
+        ex_gpu.view(torch.int32),
+        off_cpu.to(dev),
+        rows,
+        h_i32,
+        k_tiles,
+        kt_pow2,
+        extra_cols // 2,
+        slice_cols // 2,
+        triton.next_power_of_2(slice_cols // 2),
+        packed_ex_cpu.shape[1] // 2,
+        num_warps=4,
+    )
+    torch.cuda.synchronize(dev)
+
+    for tag, compiled in (("base", c_base), ("extra", c_extra)):
+        with tempfile.NamedTemporaryFile(suffix=".cubin", delete=False) as tf:
+            tf.write(compiled.asm["cubin"])
+            cpath = tf.name
+        try:
+            res = subprocess.check_output([cuobjdump, "--dump-resource-usage", cpath], text=True)
+            sass = subprocess.check_output([cuobjdump, "--dump-sass", cpath], text=True)
+        finally:
+            Path(cpath).unlink(missing_ok=True)
+        stack = int(re.search(r"STACK:(\d+)", res).group(1))
+        opcodes = [m.group(1) for line in sass.splitlines() if (m := re.search(r"\*/\s*([A-Z0-9_.]+)", line))]
+        ldg128_ef = sum(op.startswith("LDG.E") and ".128" in op and ".EF" in op for op in opcodes)
+        stg128_wb = sum(op.startswith("STG.E") and ".128" in op and ".EF" not in op for op in opcodes)
+        stg128_ef = sum(op.startswith("STG.E") and ".128" in op and ".EF" in op for op in opcodes)
+        assert stack == 0, f"{tag}: {res}"
+        assert ldg128_ef > 0, f"{tag}: expected 128-bit streaming LDG.E*.EF"
+        assert stg128_wb > 0, f"{tag}: expected 128-bit write-back STG.E*.128"
+        assert stg128_ef == 0, f"{tag}: live 128-bit A_VALUES stores must stay write-back"

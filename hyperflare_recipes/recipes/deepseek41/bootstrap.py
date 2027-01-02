@@ -740,6 +740,8 @@ class PreparationConfig(BasePreparationConfig):
     trellismx_sidecar_sha256: str | None = None
     trellismx_source: object | None = None
     is_exl3: bool = False
+    bvt_tp_degree: int | None = None
+    bvt_manifest_sha256: str | None = None
     policy: DeepSeek41TP3Policy | None = None
 
     @property
@@ -845,12 +847,18 @@ class PreparationConfig(BasePreparationConfig):
                 else NON_AR_PACKED_PREFILL_MAX_TOKENS
             )
         )
+        candidates_kw = (
+            {"candidates": policy.prefill.packed_prefill_candidates}
+            if (policy is not None and policy.prefill.packed_prefill_candidates is not None)
+            else {}
+        )
         return _packed_prefill_shapes(
             enabled=self.packed_prefill,
             max_active=self.max_active,
             request_capacity=self.request_capacity,
             prefill_chunk_size=self.prefill_chunk_size,
             max_tokens=max_tokens,
+            **candidates_kw,
         )
 
     @property
@@ -961,8 +969,6 @@ class PreparationConfig(BasePreparationConfig):
                 raise ValueError("reference SM103 preparation does not support vocabulary-parallel sampling on one GPU")
             if self.is_dfly2:
                 raise ValueError("reference SM103 preparation does not support --speculative-method dfly2")
-            if self.steering_sidecar is not None:
-                raise ValueError("reference SM103 preparation does not support --steering-sidecar")
             if self.engram_presharded is not None:
                 raise ValueError("reference SM103 preparation does not support --engram-presharded")
             if self.draft_head_quantization not in (None, "nvfp4", "mxfp8"):
@@ -987,14 +993,31 @@ class PreparationConfig(BasePreparationConfig):
                 raise ValueError("DeepSeek V4.1 EXL3 checkpoints do not support SM103 preparation")
             if self.trellismx_source is not None or self.trellismx_sidecar_sha256 is not None:
                 raise ValueError("DeepSeek V4.1 EXL3 checkpoints do not support TrellisMX sidecars")
-        has_trellismx = self.trellismx_sidecar_sha256 is not None or self.trellismx_source is not None
+        if self.bvt_tp_degree is not None or self.bvt_manifest_sha256 is not None:
+            if self.sm103 is not None:
+                raise ValueError("DeepSeek V4.1 BVT checkpoints do not support SM103 preparation")
+            if self.tiered_moe_offload.uses_shared_extents:
+                raise ValueError(
+                    "DeepSeek V4.1 BVT checkpoints do not support tiered MoE offload or --offload-extents-dir"
+                )
+            if self.trellismx_source is not None or self.trellismx_sidecar_sha256 is not None:
+                raise ValueError("DeepSeek V4.1 BVT checkpoints do not support TrellisMX sidecars")
+        has_trellismx_sidecar = self.trellismx_sidecar_sha256 is not None or self.trellismx_source is not None
+        has_trellismx = (
+            has_trellismx_sidecar
+            or self.bvt_tp_degree is not None
+            or self.bvt_manifest_sha256 is not None
+        )
         worlds = (
             (1,) if self.sm103 is not None
             else (
-                (1, 2, 3, 6) if self.is_exl3
+                (int(self.bvt_tp_degree),) if self.bvt_tp_degree is not None
                 else (
-                    (1, 2, 3, 4, 6) if self.tiered_moe_offload.enabled
-                    else ((2, 3, 4, 6) if has_trellismx else (3, 4, 6))
+                    (1, 2, 3, 6) if self.is_exl3
+                    else (
+                        (1, 2, 3, 4, 6) if self.tiered_moe_offload.enabled
+                        else ((2, 3, 4, 6) if has_trellismx else (3, 4, 6))
+                    )
                 )
             )
         )
@@ -1030,7 +1053,7 @@ class PreparationConfig(BasePreparationConfig):
             validate_trellismx_duo_layout(
                 trellismx_duo_layout=duo_layout,
                 world_size=len(self.devices),
-                trellismx=has_trellismx,
+                trellismx=has_trellismx_sidecar,
                 is_exl3=self.is_exl3,
                 is_dfly2=self.is_dfly2,
                 is_sm103=self.sm103 is not None,
@@ -1188,6 +1211,9 @@ class PreparationConfig(BasePreparationConfig):
             supported_world_sizes=self.parameters.row_shard_prefill_world_sizes,
         )
         ladder = aligned_prefill_capacities(self.prefill_chunk_size, alignment=alignment)
+        if self.sm103 is not None and alignment is None and self.prefill_chunk_size == 8192:
+            # Include 128 for small terminal prompt tails and 1024-step mid buckets up to 8192.
+            ladder = (128, 256, 512, 1024, 2048, 3072, 4096, 5120, 6144, 7168, 8192)
         policy = getattr(self, "policy", None)
         kept = None if policy is None else policy.prefill.prefill_graphs
         if kept is None:
@@ -2115,6 +2141,8 @@ def _seed_reference_deepgemm_workspaces(
                     _dg.get_sparse_mqa_logits_metadata(
                         _ks, _ke, 0, _sblk, torch.float8_e4m3fn, 16,
                     )
+                if hasattr(_dg, "get_mqa_logits_metadata"):
+                    _dg.get_mqa_logits_metadata(_ks, _ke, 128, 32)
         _seed_stream.synchronize()
     for _seed_stream in cublaslt_streams:
         with torch.cuda.stream(_seed_stream):
@@ -2153,6 +2181,13 @@ def _prepare_reference_rank(snapshot, config, *, rank, group, progress=None, cor
         raise ValueError(
             f"SM103 reference DeepSeek V4.1 path does not support engram_quantization={config.engram_quantization!r}"
         )
+    if getattr(config, "bvt_tp_degree", None) is not None or getattr(config, "bvt_manifest_sha256", None) is not None:
+        raise ValueError("DeepSeek V4.1 BVT checkpoints do not support SM103 preparation")
+    cfg_path = Path(snapshot).resolve() / "config.json"
+    if cfg_path.is_file():
+        qcfg = json.loads(cfg_path.read_text(encoding="utf-8")).get("quantization_config")
+        if isinstance(qcfg, dict) and qcfg.get("quant_method") == "bvt":
+            raise ValueError("DeepSeek V4.1 BVT checkpoints do not support SM103 preparation")
     import gc
     from deepinfer.model_executor.execution_settings import ExecutionSettings
     from deepinfer.model_executor.parallel_utils.parallel_state import LocalProcessGroup, PG
@@ -2206,10 +2241,20 @@ def _prepare_reference_rank(snapshot, config, *, rank, group, progress=None, cor
     target_rows = tuple(sorted(target_row_set))
     draft_rows = tuple(sorted({batch * (width - 1) for batch, width, _ in config.packed_speculative_depth_shapes}))
 
-    identity = hashlib.sha256(json.dumps({"config": json.loads((metadata_path / "config.json").read_text()),
+    steering_sha256 = (
+        None
+        if config.steering_sidecar is None
+        else hashlib.sha256(Path(config.steering_sidecar).expanduser().read_bytes()).hexdigest()
+    )
+    identity_payload = {
+        "config": json.loads((metadata_path / "config.json").read_text()),
         "headers": [s.header_sha256 for s in checkpoint.source.shards], "world_size": 1,
         "contract": "deepseek41.reference-sm103.v2",
-        "sm103": config.sm103.to_dict()}, sort_keys=True).encode()).hexdigest()
+        "sm103": config.sm103.to_dict(),
+    }
+    if steering_sha256 is not None:
+        identity_payload["steering_sidecar_sha256"] = steering_sha256
+    identity = hashlib.sha256(json.dumps(identity_payload, sort_keys=True).encode()).hexdigest()
     session = RecordedPreparationSession(
         compile_workers=config.compile_workers, autotune_effort=config.autotune_effort,
         tuning_replica=config.tuning_replica, native_dense_activations=config.native_dense_activations,
@@ -2265,8 +2310,17 @@ def _prepare_reference_rank(snapshot, config, *, rank, group, progress=None, cor
                 kernel_cache=config.kernel_cache, session=session,
                 host_lane_clusters=config.sm103.host_lane_clusters, dspark=dspark_loaded,
                 dynamic_mover=config.sm103.dynamic_mover, compute_sm_count=compute_sm_count,
-                inline_csf=config.sm103.inline_csf)
+                inline_csf=config.sm103.inline_csf, tiled_weights=config.sm103.tiled_weights)
             model.attach_experts(experts)
+        if config.steering_sidecar is not None:
+            from .steering import SteeringSidecar
+
+            model.steering = SteeringSidecar.load(
+                config.steering_sidecar,
+                device,
+                hidden_size=model.cfg.hidden_size,
+                layer_count=model.cfg.num_hidden_layers,
+            )
         gc.collect()
         release_unused()
         torch.cuda.empty_cache()
@@ -2316,6 +2370,7 @@ def _assemble_reference_prepared_model(model, *, config, metadata_path, snapshot
 
     target_small_rows = sorted({
         *(r for r in config.batch_capacities if r <= LOW_LATENCY_FP8_MAX_ROWS),
+        *(r for r in getattr(config, "prefill_capacities", ()) if r <= LOW_LATENCY_FP8_MAX_ROWS),
         *(b for b, _ in config.speculative_shapes if b <= LOW_LATENCY_FP8_MAX_ROWS),
         *(t for _, _, t in config.packed_speculative_depth_shapes if t <= LOW_LATENCY_FP8_MAX_ROWS),
     })
@@ -2330,7 +2385,11 @@ def _assemble_reference_prepared_model(model, *, config, metadata_path, snapshot
     sm103_decode_resources = model.bind_sm103_decode_optimizations(
         target_rows=target_small_rows, draft_rows=draft_small_rows,
         kernel_cache=config.kernel_cache, session=session,
-        stream_overlap=config.stream_overlap, compute_sm_count=compute_sm_count)
+        stream_overlap=config.stream_overlap, compute_sm_count=compute_sm_count,
+        dynamic_mover=None if config.sm103 is None else config.sm103.dynamic_mover)
+    has_steering = getattr(model, "steering", None) is not None
+    if has_steering:
+        model.bind_steering(model.steering)
     with phase(progress, "Allocate reference model state"):
         verification_width = max(config.speculative_widths) if dspark_loaded else 1
         geometry = ReferenceCacheLayout.from_config(model.cfg, verification_width=verification_width,
@@ -2358,7 +2417,9 @@ def _assemble_reference_prepared_model(model, *, config, metadata_path, snapshot
         session.register_scratch(arena)
         history = ReferenceEngramHistory.from_config(pool.reserved_region("engram_history"), model.cfg)
         requests = DeviceRequestState.allocate(device, vocab_size=model.cfg.vocab_size, capacity=slots)
-        inputs = BatchInputs.allocate(max(config.prefill_chunk_size, slots), blocks, device, capacity=slots)
+        inputs = BatchInputs.allocate(
+            max(config.prefill_chunk_size, slots), blocks, device, capacity=slots, steering=has_steering
+        )
         admission = AdmissionBuffers.allocate(device, vocab_size=model.cfg.vocab_size, capacity=slots)
         commands = StateCommands.allocate(device, capacity=slots)
         completion = CompletionOutputs.allocate(
@@ -2482,7 +2543,8 @@ def _assemble_reference_prepared_model(model, *, config, metadata_path, snapshot
                     for graph_kind, terminal in variants:
                         rows = 1 if mode == "prefill" else capacity
                         name = f"{graph_kind}{capacity}" + (suffix if mode == "prefill" else "")
-                        batch_op = PreparedBatch(inputs, requests, Metadata.allocate(capacity, rows, blocks, device),
+                        batch_op = PreparedBatch(
+                            inputs, requests, Metadata.allocate(capacity, rows, blocks, device, steering=has_steering),
                             mode=mode, shard=shard, pool=pool,
                             input_vocabulary=INPUT_VOCABULARY if vision_state is not None else None,
                             validate_prefill=vision_state.validate_prefill
@@ -2516,7 +2578,8 @@ def _assemble_reference_prepared_model(model, *, config, metadata_path, snapshot
                 packed_inputs += ("speculative_prefix_limits",)
             for batch, _ in reversed(config.speculative_shapes):
                 name = f"speculative{batch}x1"
-                batch_op = PreparedBatch(inputs, requests, Metadata.allocate(batch, batch, blocks, device),
+                batch_op = PreparedBatch(
+                    inputs, requests, Metadata.allocate(batch, batch, blocks, device, steering=has_steering),
                     mode="decode", shard=shard, pool=pool, verification_width=1)
                 forward = ReferenceSpeculation(model, batch_op, history, completion, frame, sequence,
                     rng=rng, proposal_generation=proposal_generation, proposal_offset=proposal_offset,
@@ -2526,7 +2589,8 @@ def _assemble_reference_prepared_model(model, *, config, metadata_path, snapshot
                     key=lambda shape: (shape[2], shape[0], shape[1]), reverse=True):
                 depth = logical_width - 1
                 name = f"packed-speculative{batch}x{logical_width}-drafts{depth}-tokens{packed_tokens}"
-                batch_op = PreparedBatch(inputs, requests, Metadata.allocate(batch, batch, blocks, device),
+                batch_op = PreparedBatch(
+                    inputs, requests, Metadata.allocate(batch, batch, blocks, device, steering=has_steering),
                     mode="decode", shard=shard, pool=pool, verification_width=logical_width)
                 forward = ReferenceSpeculation(model, batch_op, history, completion, frame, sequence,
                     rng=rng, proposal_generation=proposal_generation, proposal_offset=proposal_offset,
@@ -2548,13 +2612,14 @@ def _assemble_reference_prepared_model(model, *, config, metadata_path, snapshot
         draft_excluded = (tuple(f"layer{model.cfg.num_hidden_layers + i}.window"
                                 for i in range(len(model.draft.layers)))
                           if model.draft is not None else ())
+        resume_inputs = (*row_inputs, *(("steering_scales",) if has_steering else ()), "sampling_grammar_mask")
         for enabled in modes:
             suffix = "-no-mtp" if config.dspark and not enabled else ""
             for capacity in config.batch_capacities:
                 name = f"resume{capacity}" + suffix
                 forward = ReferenceResume(model, requests, pool, inputs, completion, frame, sequence,
                     rows=capacity, session=session, speculation_enabled=enabled, workspace=arena, name=name)
-                add(name, forward, "resume", capacity, 1, (*row_inputs, "sampling_grammar_mask"), enabled=enabled)
+                add(name, forward, "resume", capacity, 1, resume_inputs, enabled=enabled)
                 for mode in ("init", "restore", "snapshot"):
                     name = f"{mode}{capacity}" + suffix
                     forward = PreparedMaintenance(mode, requests, pool, commands, inputs, completion, frame, sequence,
@@ -2656,6 +2721,27 @@ def _assemble_reference_prepared_model(model, *, config, metadata_path, snapshot
     torch.cuda.synchronize(device)
     for stager in expert_stagers.values():
         stager.decision.zero_()
+    zero_trim_layers = []
+    zero_trimmed_hbm_tensors = []
+    if (
+        config.sm103 is not None
+        and config.sm103.zero_trim_hbm_cache
+        and experts.mover is not None
+    ):
+        for name, w in experts.weights.items():
+            if not name.startswith("layers.") or w.host_tier is None:
+                continue
+            tier = w.host_tier
+            # Only zero-trim dynamic layers where every canonical expert is backed in Grace host RAM.
+            if int(tier.rows) != int(tier.experts):
+                continue
+            tier.live_slot_map.fill_(-1)
+            tier.slot_owner.fill_(-1)
+            tier.control[16 : 16 + int(tier.experts)].fill_(-1)
+            zero_trim_layers.append(name)
+            for plane in (*w.routed.gate_up, *w.routed.down):
+                if plane.numel() > 0:
+                    zero_trimmed_hbm_tensors.append(plane)
     if experts.mover is not None:
         experts.mover.reset_runtime_state()
     torch.cuda.synchronize(device)
@@ -2673,7 +2759,7 @@ def _assemble_reference_prepared_model(model, *, config, metadata_path, snapshot
         "model_contract": prepare_contract(signatures, buffers, pool,
             image_slots=config.image_concurrency if vision_state is not None else 0,
             page_tokens=PAGE_TOKENS, draft_lag=0 if config.dspark else None, rows=1,
-            embedding_tables=range(delivery.num_tables))}
+            embedding_tables=range(delivery.num_tables), steering=has_steering)}
     staging_estimate = 0
     if config.sm103 is not None and config.sm103.prefill_staging is not None:
         from types import SimpleNamespace
@@ -2692,6 +2778,8 @@ def _assemble_reference_prepared_model(model, *, config, metadata_path, snapshot
         "catalog_operand_bytes": catalog_bytes,
         "weights_bytes": weights_bytes, "mapped_host_bytes": expert_host_bytes,
         "expert_tier_bytes": tier_bytes,
+        "zero_trimmed_hbm_layers": len(zero_trim_layers),
+        "zero_trimmed_hbm_bytes": sum(t.nbytes for t in zero_trimmed_hbm_tensors),
         "expert_staging_scratch_estimate": staging_estimate,
         "megamoe_workspace_bytes": workspace_bytes,
         "expert_scale_compression": None,
@@ -2713,7 +2801,8 @@ def _assemble_reference_prepared_model(model, *, config, metadata_path, snapshot
         "free_device_bytes": free, "total_device_bytes": total, "headroom_bytes": config.headroom_bytes,
         "allocated_bytes": torch.cuda.memory_allocated(device), "reserved_bytes": torch.cuda.memory_reserved(device),
         "tuning": tuning, "compiled_decoder": config.compile_decoder,
-        "draft_prefix_selection": config.draft_prefix_selection}
+        "draft_prefix_selection": config.draft_prefix_selection,
+        "steering_sidecar_sha256": None if not has_steering else model.steering.sha256.hex()}
     if config.dspark:
         server_config.update(speculative_widths=config.speculative_widths,
             speculative_token_capacity=speculative_token_capacity(
@@ -2724,11 +2813,11 @@ def _assemble_reference_prepared_model(model, *, config, metadata_path, snapshot
             packed_speculative_depth_shapes=config.packed_speculative_depth_shapes,
             speculative_graph_budget=config.speculative_graph_budget,
             packed_speculative_graphs=len(config.packed_speculative_depth_shapes))
-    disposable = [delivery.buffers()]
+    disposable = [delivery.buffers(), *zero_trimmed_hbm_tensors]
     if vision_state is not None:
         disposable.append(vision_state.arena)
     worker_kwargs = {"persistent_workers": (persistent_worker,)} if persistent_worker is not None else {}
-    prepared = PreparedModel(rebuild_weights=declare_reference_weights(model),
+    prepared = PreparedModel(rebuild_weights=declare_reference_weights(model, zero_trim_layers=zero_trim_layers),
         device=config.devices[0], graphs=graphs, buffers=buffers, signatures=signatures,
         max_active=config.max_active, session=session, server_config=server_config, memory_report=memory,
         export_zero_ranges=(*storage_ranges(disposable), *completion.zero_ranges(),
@@ -2832,6 +2921,7 @@ def _resolve_resident_canonical_offload_params(
     tmx_source: object | None,
     device_capability: tuple[int, int] | Callable[[], tuple[int, int]] | None,
     is_exl3: bool = False,
+    is_bvt: bool = False,
     tuning_replica: object | None = None,
 ) -> TieredMoeOffloadParameters:
     """Enable canonical LCM MXFP4 atom sharing under ignition's ``lcm_atom_dir`` for pure-resident multi-TP exports.
@@ -2846,6 +2936,7 @@ def _resolve_resident_canonical_offload_params(
         or offload_params.enabled
         or offload_params.extents_dir is not None
         or is_exl3
+        or is_bvt
         or tmx_source is not None
         or lcm_shards is None
         or int(lcm_shards) <= 1
@@ -2869,6 +2960,7 @@ def _preparation_identity_payload(
     world_size: int,
     expert_scale_compression: str | None = None,
     trellismx_manifest_sha256: str | None = None,
+    bvt_manifest_sha256: str | None = None,
     dfly_identity: Mapping[str, object] | None = None,
     steering_sidecar_sha256: str | None = None,
     engram_presharded_sha256: str | None = None,
@@ -2886,6 +2978,8 @@ def _preparation_identity_payload(
         payload["expert_scale_compression"] = expert_scale_compression
     if trellismx_manifest_sha256 is not None:
         payload["trellismx_manifest_sha256"] = trellismx_manifest_sha256
+    if bvt_manifest_sha256 is not None:
+        payload["bvt_manifest_sha256"] = bvt_manifest_sha256
     if dfly_identity is not None:
         payload["speculative_method"] = "dfly2"
         payload["dfly2"] = dfly_identity
@@ -3092,10 +3186,10 @@ def _is_resident_trellismx(tmx_source, tiered_moe_offload) -> bool:
 
 
 def _declaration_scratch_pools(core_storage, *, world_size, total_memory, spans_hosts,
-                               offload_params, is_exl3, tmx_source, vision):
+                               offload_params, is_exl3, tmx_source, vision, is_bvt=False):
     """Defer disposable scratch only for standalone, memory-constrained resident TP3."""
     if (world_size != 3 or total_memory > (100 << 30) or spans_hosts
-            or offload_params.uses_shared_extents or is_exl3 or tmx_source is not None):
+            or offload_params.uses_shared_extents or is_exl3 or tmx_source is not None or is_bvt):
         return (), None
     decoder_scratch_pools = (core_storage.scratch_pool(), core_storage.scratch_pool())
     vision_scratch_pool = core_storage.scratch_pool() if vision else None
@@ -3434,6 +3528,9 @@ def _prepare_rank_impl(
     manifest = None
     metadata_path = None
     is_exl3 = config.is_exl3
+    bvt_manifest_sha256 = config.bvt_manifest_sha256
+    bvt_source = None
+    is_bvt = config.bvt_tp_degree is not None or bvt_manifest_sha256 is not None
     tmx_source = None
     dfly_identity = None
     offload_params = config.tiered_moe_offload
@@ -3531,9 +3628,31 @@ def _prepare_rank_impl(
                     "DeepSeek V4.1 EXL3 checkpoints do not support tiered MoE offload or --offload-extents-dir"
                 )
             _preflight_exl3_engram_tables(metadata_path, manifest)
+        else:
+            from hyperflare_recipes.components.bvt_moe import detect_bvt_checkpoint
+            from .config import TEXT_GEOMETRY
+
+            bvt_source = detect_bvt_checkpoint(
+                manifest.snapshot,
+                expected_layers=range(int(TEXT_GEOMETRY["num_hidden_layers"])),
+                expected_ranks=(int(shard.rank),),
+                world_size=shard.world_size,
+            )
+            if bvt_source is not None:
+                if bvt_manifest_sha256 is None:
+                    bvt_manifest_sha256 = bvt_source.manifest_sha256
+                if is_sm103(device):
+                    raise ValueError(
+                        "DeepSeek V4.1 BVT checkpoints are not supported on SM103; select SM120 or SM121 GPUs"
+                    )
+                if config.tiered_moe_offload.uses_shared_extents:
+                    raise ValueError(
+                        "DeepSeek V4.1 BVT checkpoints do not support tiered MoE offload or --offload-extents-dir"
+                    )
+        is_bvt = bvt_source is not None or is_bvt
         tmx_source = (
             None
-            if is_exl3
+            if (is_exl3 or is_bvt)
             else (
                 config.trellismx_source
                 if config.trellismx_source is not None
@@ -3575,6 +3694,7 @@ def _prepare_rank_impl(
                 tmx_source=tmx_source,
                 device_capability=lambda: torch.cuda.get_device_capability(device),
                 is_exl3=is_exl3,
+                is_bvt=is_bvt,
                 tuning_replica=config.tuning_replica,
             )
         tiered = TieredMoeAttachment.configure(
@@ -3760,7 +3880,7 @@ def _prepare_rank_impl(
         if snapshots < 1:
             raise ValueError("snapshot budget must hold a complete DeepSeek continuation")
         slots, blocks = config.request_capacity, config.context // page_tokens
-        execution_rows = slots * (max(config.speculative_widths) if config.dspark else 1)
+        execution_rows = slots
         state_rows = snapshots + execution_rows
         pages = (config.prefill_chunk_size + page_tokens - 1) // page_tokens + 2 * slots
         if config.kv_pages is not None:
@@ -4061,7 +4181,7 @@ def _prepare_rank_impl(
             offload_enabled=tiered.enabled,
             share_expert_slabs=tiered.shares_resident_slabs,
             lcm_shards=lcm_shards,
-            trellismx=tmx_source is not None,
+            trellismx=(tmx_source is not None or is_bvt),
         )
         if importer is not None:
             tuning_payload = _preparation_identity_payload(
@@ -4082,6 +4202,7 @@ def _prepare_rank_impl(
                 world_size=shard.world_size,
                 expert_scale_compression=effective_scale_compression,
                 trellismx_manifest_sha256=None if tmx_source is None else tmx_source.manifest_sha256,
+                bvt_manifest_sha256=bvt_manifest_sha256,
                 dfly_identity=dfly_identity,
                 steering_sidecar_sha256=None if getattr(weights, "steering", None) is None else weights.steering.sha256.hex(),
                 engram_presharded_sha256=getattr(tables, "presharded_manifest_sha256", None),
@@ -4196,7 +4317,8 @@ def _prepare_rank_impl(
         decoder_scratch_pools, deferred_vision_pool = _declaration_scratch_pools(
             core_storage, world_size=shard.world_size, total_memory=total_memory,
             spans_hosts=coordinator is not None and coordinator.spans_hosts,
-            offload_params=offload_params, is_exl3=weights.config.is_exl3, tmx_source=tmx_source, vision=has_vision,
+            offload_params=offload_params, is_exl3=weights.config.is_exl3, tmx_source=tmx_source,
+            vision=has_vision, is_bvt=is_bvt,
         )
         decoder_storage = Scratch.allocate(
             config.decode_tokens, verification_samples, shard.world_size, device,
@@ -4629,7 +4751,9 @@ def _prepare_rank_impl(
             release_unused()
             torch.cuda.empty_cache()
 
-        is_trellismx = _is_resident_trellismx(tmx_source, config.tiered_moe_offload)
+        is_trellismx = _is_resident_trellismx(tmx_source, config.tiered_moe_offload) or (
+            is_bvt and not config.tiered_moe_offload.enabled
+        )
         growth_scope = _tuning_growth_scope(
             device, is_exl3=weights.config.is_exl3, world_size=shard.world_size,
             is_trellismx=is_trellismx,

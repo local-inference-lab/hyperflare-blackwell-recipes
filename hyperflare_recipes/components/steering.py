@@ -33,6 +33,13 @@ T = TypeVar("T")
 STEERING_PARAMETER = "steering_scale"
 STEERING_BUFFER = "steering_scales"
 MAX_SUBSPACE_RANK = 3
+MAX_HEADER_BYTES = 64 << 20
+SCHEMA_V3_FORMAT = "flare-runtime-steering-v3"
+SCHEMA_V3_GATE_LATCH_CHOICES: Mapping[str, float] = MappingProxyType({"true": 1.0, "false": 0.0})
+SCHEMA_V3_GATE_MODE_CHOICES: Mapping[str, float] = MappingProxyType({"soft": 0.0, "hard": 1.0})
+_V3_KEY_RE = re.compile(r"^layers\.([0-9]+)\.([a-z_]+)\Z")
+_V3_GATE_FIELDS = frozenset(("gate_probe", "gate_tau", "gate_temp"))
+_V3_ALL_FIELDS = frozenset(("basis", "strength", "read_basis")) | _V3_GATE_FIELDS
 
 TEXT_FORWARD_GRAPH_KINDS: frozenset[str] = frozenset((
     "prefill",
@@ -49,20 +56,25 @@ def bind_steering_contract(
     inputs: dict[str, dict[str, dict]],
     *,
     enabled: bool,
+    maximum: float = 1.0,
+    parameter_name: str = STEERING_PARAMETER,
 ) -> tuple[dict, ...]:
-    """Attach the existing scale-only contract to text-forward graph input maps."""
+    """Attach the scale-only contract to text-forward graph input maps."""
+    if not math.isfinite(maximum) or maximum <= 0.0:
+        raise ValueError("steering scale maximum must be finite and positive")
     if not enabled:
         return ()
+    parameter = c.core_parameter(parameter_name, 0.0, minimum=0.0, maximum=maximum)
     steering_binding = c.binding(
         STEERING_BUFFER,
         p.CORE_PARAMETER,
         p.SUBMISSION_ROW,
-        parameter=STEERING_PARAMETER,
+        parameter=parameter_name,
     )
     for kind, kind_inputs in inputs.items():
         if kind in TEXT_FORWARD_GRAPH_KINDS:
             kind_inputs[STEERING_BUFFER] = steering_binding
-    return (c.core_parameter(STEERING_PARAMETER, 0.0, minimum=0.0, maximum=1.0),)
+    return (parameter,)
 
 
 def gather_token_steering_scale(
@@ -87,16 +99,36 @@ def gather_token_steering_scale(
 _STANDARD_FORMATS = ("flare-runtime-steering-v1", "flare-runtime-steering-v2")
 
 
+def _unique_json_fields(pairs: list[tuple[str, object]]) -> dict[str, object]:
+    fields = dict(pairs)
+    if len(fields) != len(pairs):
+        raise ValueError("duplicate field in steering sidecar header")
+    return fields
+
+
 def validate_sidecar_metadata(
-    raw_metadata: Mapping[str, str] | None, *, allow_legacy_format: bool = False
+    raw_metadata: Mapping[str, str] | None,
+    *,
+    allow_legacy_format: bool = False,
+    supported_versions: tuple[str, ...] = ("1", "2"),
+    allowed_read_sites: tuple[str, ...] = ("pre_o_proj", "post_o_proj"),
+    validate_gate_metadata: bool = False,
 ) -> dict[str, str]:
     """Validate optional safetensors header metadata fields for steering sidecars."""
+    if raw_metadata is not None and (
+        not isinstance(raw_metadata, Mapping)
+        or not all(isinstance(k, str) and isinstance(v, str) for k, v in raw_metadata.items())
+    ):
+        raise ValueError("steering sidecar __metadata__ must be a string mapping")
     metadata = dict(raw_metadata or {})
-    if "read_site" in metadata and metadata["read_site"] not in ("pre_o_proj", "post_o_proj"):
-        raise ValueError("steering read_site must be pre_o_proj or post_o_proj")
+    if "read_site" in metadata and metadata["read_site"] not in allowed_read_sites:
+        sites = " or ".join(allowed_read_sites)
+        raise ValueError(f"steering read_site must be {sites}")
     version = metadata.get("schema_version")
-    if version is not None and version not in ("1", "2"):
-        raise ValueError("steering schema_version must be '1' or '2'")
+    if version is not None and version not in supported_versions:
+        versions = " or ".join(repr(v) for v in supported_versions)
+        raise ValueError(f"steering schema_version must be {versions}")
+    standard_formats = tuple(f"flare-runtime-steering-v{v}" for v in supported_versions)
     fmt = metadata.get("format")
     legacy_fmt_ok = (
         allow_legacy_format
@@ -105,13 +137,106 @@ def validate_sidecar_metadata(
         and fmt is not None
         and not fmt.startswith("flare-runtime-steering-")
     )
-    if fmt is not None and fmt not in _STANDARD_FORMATS and not legacy_fmt_ok:
-        raise ValueError("steering format must be flare-runtime-steering-v1 or flare-runtime-steering-v2")
-    if fmt == "flare-runtime-steering-v2" and version is not None and version != "2":
-        raise ValueError("flare-runtime-steering-v2 requires schema_version '2'")
-    if fmt == "flare-runtime-steering-v1" and version is not None and version != "1":
-        raise ValueError("flare-runtime-steering-v1 requires schema_version '1'")
+    if fmt is not None and fmt not in standard_formats and not legacy_fmt_ok:
+        formats = " or ".join(standard_formats)
+        raise ValueError(f"steering format must be {formats}")
+    if fmt in standard_formats and version is not None and fmt != f"flare-runtime-steering-v{version}":
+        expected_version = fmt.removeprefix("flare-runtime-steering-v")
+        raise ValueError(f"{fmt} requires schema_version {expected_version!r}")
+    if validate_gate_metadata:
+        if metadata.get("gate_mode", "soft") not in SCHEMA_V3_GATE_MODE_CHOICES:
+            raise ValueError("steering gate_mode must be 'soft' or 'hard'")
+        if metadata.get("gate_latch", "true") not in SCHEMA_V3_GATE_LATCH_CHOICES:
+            raise ValueError("steering gate_latch must be 'true' or 'false'")
     return metadata
+
+
+def validate_steering_header_v3(
+    stream,
+    size: int,
+    *,
+    layer_count: int | None = None,
+    hidden_size: int | None = None,
+    allowed_read_sites: tuple[str, ...] = ("post_attn_res_mix", "post_mlp_residual"),
+    max_subspace_rank: int = MAX_SUBSPACE_RANK,
+    max_header_bytes: int = MAX_HEADER_BYTES,
+) -> tuple[dict[str, str], dict[int, dict[str, str]], int]:
+    """Validate a schema-v1/v2/v3 steering safetensors header without reading tensor payloads."""
+    length = int.from_bytes(stream.read(8), "little")
+    if not 0 < length <= min(max_header_bytes, size - 8):
+        raise ValueError("invalid or truncated steering sidecar header size")
+    try:
+        entries = json.loads(stream.read(length).decode("utf-8"), object_pairs_hook=_unique_json_fields)
+    except (UnicodeDecodeError, json.JSONDecodeError) as exc:
+        raise ValueError("steering sidecar header must be UTF-8 JSON") from exc
+    if not isinstance(entries, dict):
+        raise ValueError("steering sidecar header must be a JSON object")
+    raw_metadata = entries.pop("__metadata__", {})
+    metadata = validate_sidecar_metadata(
+        raw_metadata,
+        supported_versions=("1", "2", "3"),
+        allowed_read_sites=allowed_read_sites,
+        validate_gate_metadata=True,
+    )
+
+    layers: dict[int, dict[str, str]] = {}
+    spans: list[list[int]] = []
+    for key, desc in entries.items():
+        match = _V3_KEY_RE.match(key)
+        if match is None or match[2] not in _V3_ALL_FIELDS:
+            raise ValueError(f"unexpected steering tensor key: {key!r}")
+        index, name = int(match[1]), match[2]
+        if layer_count is not None and index >= layer_count:
+            raise ValueError(f"steering layer {index} outside the {layer_count}-layer decoder")
+        fields = layers.setdefault(index, {})
+        if name in fields:
+            raise ValueError(f"duplicate steering tensor for layers.{index}.{name}")
+        fields[name] = key
+        if not isinstance(desc, dict) or desc.get("dtype") not in ("F32", "BF16"):
+            raise ValueError(f"{key} must be FP32 or BF16")
+        shape, offsets = desc.get("shape"), desc.get("data_offsets")
+        if not isinstance(shape, list) or len(shape) > 2 or any(type(n) is not int or n < 1 for n in shape):
+            raise ValueError(f"invalid shape for {key}")
+        itemsize = 4 if desc["dtype"] == "F32" else 2
+        if (
+            not isinstance(offsets, list)
+            or len(offsets) != 2
+            or any(type(n) is not int for n in offsets)
+            or offsets[1] - offsets[0] != math.prod(shape) * itemsize
+        ):
+            raise ValueError(f"invalid data_offsets for {key}")
+        spans.append(offsets)
+    if not layers:
+        raise ValueError("steering sidecar contains no layer entries")
+    end = 0
+    for start, stop in sorted(spans):
+        if start != end:
+            raise ValueError("steering sidecar data_offsets must cover the payload without overlaps or holes")
+        end = stop
+    if end != size - 8 - length:
+        raise ValueError("steering sidecar data_offsets do not match the payload size")
+
+    for index, fields in layers.items():
+        if not {"basis", "strength"} <= fields.keys():
+            raise ValueError(f"layers.{index} requires both basis and strength")
+        if _V3_GATE_FIELDS.intersection(fields) and not _V3_GATE_FIELDS <= fields.keys():
+            raise ValueError(f"layers.{index} requires gate_probe, gate_tau and gate_temp together")
+        shape = entries[fields["basis"]]["shape"]
+        if len(shape) != 2 or not 1 <= shape[0] <= max_subspace_rank:
+            raise ValueError(f"layers.{index}.basis requires shape [R,H] with rank 1 to {max_subspace_rank}")
+        rank, width = shape
+        if hidden_size is None:
+            hidden_size = width
+        if width != hidden_size:
+            raise ValueError(f"layers.{index}.basis requires hidden size {hidden_size}")
+        if entries[fields["strength"]]["shape"] not in ([], [rank]):
+            raise ValueError(f"layers.{index}.strength must be a scalar or [{rank}]")
+        for name, expected in (("read_basis", shape), ("gate_probe", [width]), ("gate_tau", []), ("gate_temp", [])):
+            if name in fields and entries[fields[name]]["shape"] != expected:
+                raise ValueError(f"layers.{index}.{name} requires shape {expected}")
+    # Scalar strengths and thresholds are Python constants. All vectors and matrices persist as FP32.
+    weight_bytes = 4 * sum(math.prod(desc["shape"]) for desc in entries.values() if desc["shape"])
+    return metadata, layers, weight_bytes
 
 
 def load_sidecar_metadata(raw_bytes: bytes, *, allow_legacy_format: bool = False) -> dict[str, str]:

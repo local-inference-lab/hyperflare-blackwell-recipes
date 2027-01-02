@@ -88,7 +88,11 @@
   model card (`temperature=1.0`, `top_p=0.95`, `top_k=64`).
 - **Text precision and KV storage:** Target text layers support both
   `W4A16_NVFP4` and `MXFP8` (`weight_scale` or `weight_scale_inv`) attention
-  and output projections, `NVFP4` (W4A4) SwiGLU MLPs, `W4A16_NVFP4`/`NVFP4`
+  and output projections, calibrated `NVFP4` SwiGLU MLPs (using `auto`
+  A16-admitting activations on low-token decode/verify for `M <= 64` on SM120
+  and `M <= 32` on SM121 and `quantized` W4A4 above those thresholds, unless
+  `--native-dense-activations` is passed to force W4A4 across all row counts),
+  `W4A16_NVFP4`/`NVFP4`
   (expanded on load) or unquantized `BF16` embeddings, and `W4A16_NVFP4`,
   `MXFP8`, native per-tensor `FP8`, or unquantized `BF16` `lm_head`. When the
   checkpoint stores an unquantized `BF16` `lm_head`, `--online-mxfp8` repacks
@@ -119,6 +123,18 @@
   (`original-el8/Muse-Glimmer-1.5-30B-NVFP4-MXFP8-QAD`) with `--online-mxfp8`,
   calibrated FP8 KV, 50-layer MXFP8 vision, 15-token DFlash2 (`--include-no-mtp`),
   and `--steering-sidecar`, followed by live `flare run` serving.
+- **Unified multi-TP LCM weight sharing:** `annotate_muse_glimmer_weights`
+  attaches canonical Heliopause LCM partition descriptors when
+  `core_snapshot.current_lcm_shards() > 1`, deduplicating embeddings, 52 decoder
+  layers, checkpoint-NVFP4 or BF16 DFlash-2 draft weights, vision, and steering
+  across `TP=1` and `TP=2` deployments (and enabling cross-architecture shard
+  relocation between SM121 and SM120 TP1 builds via `ignition relocate-weights`).
+  Tail-padded vocabulary heads (such as `vocab_size=202048` where
+  `202048 % (lcm_shards * 128) != 0`), online rank-local `draft_head`, and
+  online rank-local BF16-to-NVFP4 draft dense projections remain fail-closed
+  `Opaque`. Verified via CPU byte-exact TP1/TP2 reconstruction tests and live
+  SM121 GB10 `TP=1+TP=2` export (`--fail-on-divergence`) plus SM120 GB202
+  relocation and serving.
 - **Multimodal vision (`PATCH_MERGE_IMAGE_PREPARATION` + `BRACKETED_IMAGE_LAYOUT`):**
   Prepares the 50-layer windowed/global vision tower (`MXFP8` attention and
   `mlp.fc2`, `W4A16_NVFP4` or `MXFP8` `mlp.fc1`, BF16 patch embedder with `(T,C)->(C,T)`

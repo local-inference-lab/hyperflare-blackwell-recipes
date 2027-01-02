@@ -146,87 +146,211 @@ class TetherWeights:
         def bake_tanh(gate: torch.Tensor) -> torch.Tensor:
             return persistent_copy(torch.tanh(gate.float()).to(torch.bfloat16))
 
+        pred_key = (
+            "candidate_selector.predecessor_codebook.weight"
+            if "candidate_selector.predecessor_codebook.weight" in manifest.tensors
+            else "candidate_selector.predecessor_codebook"
+        )
+        succ_key = (
+            "candidate_selector.successor_codebook.weight"
+            if "candidate_selector.successor_codebook.weight" in manifest.tensors
+            else "candidate_selector.successor_codebook"
+        )
+
+        # Collect all persistent tensors into one DirectWeightLoader flush so static
+        # parameters incur zero extra peak memory and minimal transfer-session overhead.
+        persistent_names: list[str] = [
+            "enorm.weight",
+            "hc_norm.weight",
+            "final_norm.weight",
+            "slot_hc_gate",
+            "slot_ctx_bias",
+            "slot_ctx_scale",
+            "slot_bonus_gate",
+            "slot_embeddings",
+            "pre_head_norm.weight",
+            "candidate_selector.hidden_projection.weight",
+            pred_key,
+            succ_key,
+        ]
+        if load_ple:
+            persistent_names.extend(("ple_in_norm.weight", "slot_ple_gate"))
+
+        top_proj_names = ["hc_proj.weight", "tok_in_proj.weight"]
+        if load_ple:
+            top_proj_names.append("ple_in_proj.weight")
+        top_proj_names.append("out_proj.weight")
+        if not repack:
+            persistent_names.extend(top_proj_names)
+
+        layer_temp_plan: list[tuple[str, ...]] = []
+        for i in range(config.layers):
+            p = f"layers.{i}"
+            persistent_names.extend((
+                f"{p}.ctx_attn.pre_norm.weight",
+                f"{p}.ctx_attn.q_norm.weight",
+            ))
+            if config.use_gdn_state_readout:
+                persistent_names.extend((
+                    f"{p}.gdn_attn.pre_norm.weight",
+                    f"{p}.gdn_attn.z_proj.weight",
+                    f"{p}.gdn_attn.z_bias",
+                    f"{p}.gdn_attn.head_norm.weight",
+                ))
+            persistent_names.extend((
+                f"{p}.blk_attn.pre_norm.weight",
+                f"{p}.mlp.pre_norm.weight",
+            ))
+            if config.use_dynamic_conv:
+                persistent_names.extend((
+                    f"{p}.attention_conv.base_kernel",
+                    f"{p}.attention_conv.kernel_projection.weight",
+                    f"{p}.mlp_conv.base_kernel",
+                    f"{p}.mlp_conv.kernel_projection.weight",
+                ))
+
+            layer_projs = [
+                f"{p}.ctx_attn.q_proj.weight",
+                f"{p}.ctx_attn.o_proj.weight",
+            ]
+            if config.use_gdn_state_readout:
+                layer_projs.extend((
+                    f"{p}.gdn_attn.q_proj.weight",
+                    f"{p}.gdn_attn.o_proj.weight",
+                ))
+            layer_projs.extend((
+                f"{p}.blk_attn.qkv_proj.weight",
+                f"{p}.blk_attn.o_proj.weight",
+                f"{p}.blk_attn.adj_proj.weight",
+            ))
+            if not config.split_swiglu_proj:
+                layer_projs.append(f"{p}.mlp.gate_up_proj.weight")
+            layer_projs.append(f"{p}.mlp.down_proj.weight")
+
+            layer_temps = [f"{p}.ctx_attn.gate"]
+            if config.use_gdn_state_readout:
+                layer_temps.append(f"{p}.gdn_attn.gate")
+            layer_temps.append(f"{p}.blk_attn.adj_gate")
+            if config.split_swiglu_proj:
+                layer_temps.extend((
+                    f"{p}.mlp.gate_proj.weight",
+                    f"{p}.mlp.up_proj.weight",
+                ))
+            if repack:
+                layer_temps.extend(layer_projs)
+            else:
+                persistent_names.extend(layer_projs)
+            layer_temp_plan.append(tuple(layer_temps))
+
         layers = []
         with DirectWeightLoader(manifest, device, progress=progress, progress_label="Load Tether weights") as loader:
-            def tensor(name: str, *, temporary: bool = False) -> torch.Tensor:
-                return loader.load_tensor(name, temporary=temporary)
-
-            def linear(prefix: str) -> Weight | torch.Tensor:
-                return pack(tensor(prefix + ".weight", temporary=repack))
-
-            enorm, hc_norm, final_norm = loader.load_tensors(
-                ("enorm.weight", "hc_norm.weight", "final_norm.weight")
-            )
-            hc_proj = linear("hc_proj")
-            tok_in_proj = linear("tok_in_proj")
-            slot_hc_gate, slot_ctx_bias, slot_ctx_scale, slot_bonus_gate, slot_embeddings = loader.load_tensors((
-                "slot_hc_gate",
-                "slot_ctx_bias",
-                "slot_ctx_scale",
-                "slot_bonus_gate",
-                "slot_embeddings",
-            ))
-            if load_ple:
-                ple_in_norm, slot_ple_gate = loader.load_tensors(("ple_in_norm.weight", "slot_ple_gate"))
-                ple_in_proj = linear("ple_in_proj")
-            else:
-                ple_in_norm = ple_in_proj = slot_ple_gate = None
-
-            out_proj = linear("out_proj")
-            pre_head_norm = tensor("pre_head_norm.weight")
-
-            for i in range(config.layers):
-                p = f"layers.{i}"
-                ctx_pre_norm, ctx_q_norm = loader.load_tensors(
-                    (f"{p}.ctx_attn.pre_norm.weight", f"{p}.ctx_attn.q_norm.weight")
+            pers = dict(
+                zip(
+                    persistent_names,
+                    loader.load_tensors(tuple(persistent_names)),
+                    strict=True,
                 )
-                ctx_q_proj = linear(f"{p}.ctx_attn.q_proj")
-                ctx_o_proj = linear(f"{p}.ctx_attn.o_proj")
-                ctx_tanh_gate = bake_tanh(tensor(f"{p}.ctx_attn.gate", temporary=True))
+            )
+
+            enorm = pers.pop("enorm.weight")
+            hc_norm = pers.pop("hc_norm.weight")
+            final_norm = pers.pop("final_norm.weight")
+            slot_hc_gate = pers.pop("slot_hc_gate")
+            slot_ctx_bias = pers.pop("slot_ctx_bias")
+            slot_ctx_scale = pers.pop("slot_ctx_scale")
+            slot_bonus_gate = pers.pop("slot_bonus_gate")
+            slot_embeddings = pers.pop("slot_embeddings")
+            pre_head_norm = pers.pop("pre_head_norm.weight")
+            sel_proj = pers.pop("candidate_selector.hidden_projection.weight")
+            sel_pred = pers.pop(pred_key)
+            sel_succ = pers.pop(succ_key)
+            if load_ple:
+                ple_in_norm = pers.pop("ple_in_norm.weight")
+                slot_ple_gate = pers.pop("slot_ple_gate")
+            else:
+                ple_in_norm = slot_ple_gate = None
+
+            if repack:
+                top_temps = dict(
+                    zip(
+                        top_proj_names,
+                        loader.load_tensors(tuple(top_proj_names), temporary=True),
+                        strict=True,
+                    )
+                )
+                hc_proj = pack(top_temps.pop("hc_proj.weight"))
+                tok_in_proj = pack(top_temps.pop("tok_in_proj.weight"))
+                ple_in_proj = pack(top_temps.pop("ple_in_proj.weight")) if load_ple else None
+                out_proj = pack(top_temps.pop("out_proj.weight"))
+                del top_temps
+            else:
+                hc_proj = pers.pop("hc_proj.weight")
+                tok_in_proj = pers.pop("tok_in_proj.weight")
+                ple_in_proj = pers.pop("ple_in_proj.weight") if load_ple else None
+                out_proj = pers.pop("out_proj.weight")
+
+            cat_fn = torch.cat if repack else persistent_cat
+
+            def take_proj(layer_temps: dict[str, torch.Tensor], name: str):
+                return pack(layer_temps.pop(name)) if repack else pers.pop(name)
+
+            for i, temp_names in enumerate(layer_temp_plan):
+                p = f"layers.{i}"
+                temps = dict(
+                    zip(
+                        temp_names,
+                        loader.load_tensors(temp_names, temporary=True),
+                        strict=True,
+                    )
+                )
+
+                ctx_pre_norm = pers.pop(f"{p}.ctx_attn.pre_norm.weight")
+                ctx_q_norm = pers.pop(f"{p}.ctx_attn.q_norm.weight")
+                ctx_q_proj = take_proj(temps, f"{p}.ctx_attn.q_proj.weight")
+                ctx_o_proj = take_proj(temps, f"{p}.ctx_attn.o_proj.weight")
+                ctx_tanh_gate = bake_tanh(temps.pop(f"{p}.ctx_attn.gate"))
 
                 if config.use_gdn_state_readout:
-                    gdn_pre_norm, gdn_z_proj, gdn_z_bias, gdn_head_norm = loader.load_tensors((
-                        f"{p}.gdn_attn.pre_norm.weight",
-                        f"{p}.gdn_attn.z_proj.weight",
-                        f"{p}.gdn_attn.z_bias",
-                        f"{p}.gdn_attn.head_norm.weight",
-                    ))
-                    gdn_q_proj = linear(f"{p}.gdn_attn.q_proj")
-                    gdn_o_proj = linear(f"{p}.gdn_attn.o_proj")
-                    gdn_tanh_gate = bake_tanh(tensor(f"{p}.gdn_attn.gate", temporary=True))
+                    gdn_pre_norm = pers.pop(f"{p}.gdn_attn.pre_norm.weight")
+                    gdn_z_proj = pers.pop(f"{p}.gdn_attn.z_proj.weight")
+                    gdn_z_bias = pers.pop(f"{p}.gdn_attn.z_bias")
+                    gdn_head_norm = pers.pop(f"{p}.gdn_attn.head_norm.weight")
+                    gdn_q_proj = take_proj(temps, f"{p}.gdn_attn.q_proj.weight")
+                    gdn_o_proj = take_proj(temps, f"{p}.gdn_attn.o_proj.weight")
+                    gdn_tanh_gate = bake_tanh(temps.pop(f"{p}.gdn_attn.gate"))
                 else:
                     gdn_pre_norm = gdn_q_proj = gdn_z_proj = gdn_z_bias = None
                     gdn_head_norm = gdn_o_proj = gdn_tanh_gate = None
 
-                blk_pre_norm = tensor(f"{p}.blk_attn.pre_norm.weight")
-                blk_qkv_proj = linear(f"{p}.blk_attn.qkv_proj")
-                blk_o_proj = linear(f"{p}.blk_attn.o_proj")
-                blk_adj_proj = linear(f"{p}.blk_attn.adj_proj")
-                blk_tanh_adj_gate = bake_tanh(tensor(f"{p}.blk_attn.adj_gate", temporary=True))
+                blk_pre_norm = pers.pop(f"{p}.blk_attn.pre_norm.weight")
+                blk_qkv_proj = take_proj(temps, f"{p}.blk_attn.qkv_proj.weight")
+                blk_o_proj = take_proj(temps, f"{p}.blk_attn.o_proj.weight")
+                blk_adj_proj = take_proj(temps, f"{p}.blk_attn.adj_proj.weight")
+                blk_tanh_adj_gate = bake_tanh(temps.pop(f"{p}.blk_attn.adj_gate"))
 
-                mlp_pre_norm = tensor(f"{p}.mlp.pre_norm.weight")
+                mlp_pre_norm = pers.pop(f"{p}.mlp.pre_norm.weight")
                 if config.split_swiglu_proj:
-                    cat_fn = torch.cat if repack else persistent_cat
-                    gate_w = tensor(f"{p}.mlp.gate_proj.weight", temporary=True)
-                    up_w = tensor(f"{p}.mlp.up_proj.weight", temporary=True)
+                    gate_w = temps.pop(f"{p}.mlp.gate_proj.weight")
+                    up_w = temps.pop(f"{p}.mlp.up_proj.weight")
                     gate_up = pack(cat_fn((gate_w, up_w)))
                     del gate_w, up_w
                 else:
-                    gate_up = linear(f"{p}.mlp.gate_up_proj")
-                down = linear(f"{p}.mlp.down_proj")
+                    gate_up = take_proj(temps, f"{p}.mlp.gate_up_proj.weight")
+                down = take_proj(temps, f"{p}.mlp.down_proj.weight")
                 mlp = MLPWeights(gate_up, down)
 
                 if config.use_dynamic_conv:
-                    def load_conv(cname: str) -> dict:
-                        base, proj = loader.load_tensors(
-                            (f"{p}.{cname}.base_kernel", f"{p}.{cname}.kernel_projection.weight")
-                        )
-                        return {"base": base, "projection": proj}
-
-                    attn_conv = load_conv("attention_conv")
-                    mlp_conv = load_conv("mlp_conv")
+                    attn_conv = {
+                        "base": pers.pop(f"{p}.attention_conv.base_kernel"),
+                        "projection": pers.pop(f"{p}.attention_conv.kernel_projection.weight"),
+                    }
+                    mlp_conv = {
+                        "base": pers.pop(f"{p}.mlp_conv.base_kernel"),
+                        "projection": pers.pop(f"{p}.mlp_conv.kernel_projection.weight"),
+                    }
                 else:
                     attn_conv = mlp_conv = None
+                del temps
 
                 layers.append(TetherLayerWeights(
                     ctx_pre_norm=ctx_pre_norm,
@@ -251,22 +375,6 @@ class TetherWeights:
                     attention_conv=attn_conv,
                     mlp_conv=mlp_conv,
                 ))
-
-            pred_key = (
-                "candidate_selector.predecessor_codebook.weight"
-                if "candidate_selector.predecessor_codebook.weight" in manifest.tensors
-                else "candidate_selector.predecessor_codebook"
-            )
-            succ_key = (
-                "candidate_selector.successor_codebook.weight"
-                if "candidate_selector.successor_codebook.weight" in manifest.tensors
-                else "candidate_selector.successor_codebook"
-            )
-            sel_proj, sel_pred, sel_succ = loader.load_tensors((
-                "candidate_selector.hidden_projection.weight",
-                pred_key,
-                succ_key,
-            ))
 
         return cls(
             enorm=enorm,

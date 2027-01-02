@@ -223,7 +223,9 @@ def _flash_rank_costs(world_size: int, state_row_bytes: int, page_bytes: int) ->
         graph_bytes=_FLASH_GRAPH_BYTES,
         vision_bytes=_flash_vision_bytes(world_size),
         vision_slot_bytes=_FLASH_VISION_SLOT_BYTES,
-        page_tokens=64 * world_size if world_size > 1 else None,
+        # Non-None marks DCP enablement for planning.fit; effective page_tokens is computed via
+        # adjust_page_tokens(recipe.page_tokens, context) = 64 * effective_size(world_size) (256 at TP8 default DCP=4).
+        page_tokens=64 * (4 if world_size > 4 else world_size) if world_size > 1 else None,
     )
 
 
@@ -269,8 +271,8 @@ def _nano_checkpoint(alias: str) -> Checkpoint:
         architecture="Mistral5ForConditionalGeneration",
         stored_bytes=_NANO_STORED_BYTES,
         device_bytes=_NANO_DEVICE_BYTES,
+        scale_compressed_device_bytes=MappingProxyType({"csf": _NANO_CSF_DEVICE_BYTES}),
         draft_bytes=_NANO_DRAFT_BYTES,
-        scale_compressed_device_bytes={"csf": _NANO_CSF_DEVICE_BYTES},
         ranks=_NANO_RANKS,
         plain_ranks=_NANO_PLAIN_RANKS,
         served_model_name=_NANO_SERVED_NAME,
@@ -285,8 +287,8 @@ def _flash_checkpoint(alias: str) -> Checkpoint:
         architecture="Mistral5ForConditionalGeneration",
         stored_bytes=_FLASH_STORED_BYTES,
         device_bytes=_FLASH_DEVICE_BYTES,
+        scale_compressed_device_bytes=MappingProxyType({"csf": _FLASH_CSF_DEVICE_BYTES}),
         draft_bytes=_FLASH_DRAFT_BYTES,
-        scale_compressed_device_bytes={"csf": _FLASH_CSF_DEVICE_BYTES},
         ranks=_FLASH_RANKS,
         plain_ranks=_FLASH_PLAIN_RANKS,
         served_model_name=_FLASH_SERVED_NAME,
@@ -443,9 +445,9 @@ def _mxfp8_gdp_weight_savings(
     qkv_rows = qkv_gate_rows // world_size
     o_cols = out_cols // world_size
     qkv_bf16 = qkv_rows * hidden_size * 2
-    qkv_mx = mxfp8_packed_bytes(qkv_rows, hidden_size)
+    qkv_mx = mxfp8_packed_bytes(qkv_rows, hidden_size, retain_scale_rows=False)
     wo_bf16 = hidden_size * o_cols * 2
-    wo_mx = mxfp8_packed_bytes(hidden_size, o_cols)
+    wo_mx = mxfp8_packed_bytes(hidden_size, o_cols, retain_scale_rows=False)
     return gdp_layers * ((qkv_bf16 - qkv_mx) + (wo_bf16 - wo_mx))
 
 
@@ -476,7 +478,7 @@ class GDPQuantizationParameters(ParameterGroup):
         scope=ParameterScope.TARGET_WEIGHT,
         default_label="checkpoint precision",
         help="quantize GDP wqkv_gate and wo projections to MXFP8 while keeping w_decay_beta in BF16;"
-        " saves ~1.71 GiB / world_size (Nano) or ~6.55 GiB / world_size (Flash) and accelerates decode and prefill",
+        " saves ~1.77 GiB / world_size (Nano) or ~6.76 GiB / world_size (Flash) and accelerates decode and prefill",
         status_label=lambda v: f"GDP {v}" if v else None,
     )
 
@@ -807,13 +809,59 @@ class LMHeadQuantizationParameters(ParameterGroup):
 
 
 @dataclass(frozen=True)
+class _Mistral5ContextParallelParameters(ContextParallelParameters):
+    """Mistral 5 grouped-superpage DCP supporting full TP or subgroup DCP (e.g. DCP=2 on TP=4)."""
+
+    allow_disable: bool = True
+    size: int | None = param(
+        None,
+        flag="--dcp-size",
+        group="advanced options",
+        metavar="N",
+        value_type=int,
+        choices=(2, 4),
+        manifest_key="context_parallel_size",
+        dict_key="context_parallel_size",
+        scope=ParameterScope.DEPLOYMENT,
+        default_label="tensor-parallel size",
+        help="decode context-parallel ranks per group (e.g. 2 for PIX subgroups or 4 for full TP4)",
+    )
+
+    def effective_size(self, world_size: int | None) -> int:
+        if self.size is not None:
+            return self.size
+        if world_size is None:
+            return 1
+        return 4 if world_size > 4 else world_size
+
+    def validate(self, context: ParameterContext) -> None:
+        super().validate(context)
+        if not self.enabled and self.size is not None:
+            raise UsageError("--dcp-size cannot be combined with --no-context-parallel")
+        if self.enabled and self.size is not None and context.world_size is not None:
+            if context.world_size == 1:
+                raise UsageError("--dcp-size requires tensor-parallel world size > 1")
+            if self.size not in (2, 4) or context.world_size % self.size != 0:
+                raise UsageError(
+                    f"Mistral 5 supports --dcp-size in (2, 4) dividing TP={context.world_size}, got {self.size}"
+                )
+
+    def reproduction_args(self, context: ParameterContext) -> list[str]:
+        if not self.enabled and self.allow_disable:
+            return ["--no-context-parallel"]
+        if self.enabled and self.size is not None and context.world_size is not None and self.size != context.world_size:
+            return ["--dcp-size", str(self.size)]
+        return []
+
+
+@dataclass(frozen=True)
 class Mistral5Parameters(RecipeParameters):
     """Preparation parameters for Mistral 5."""
 
     native_dense_activations: NativeDenseActivationsParameters = NativeDenseActivationsParameters()
     packed_prefill: PackedPrefillParameters = PackedPrefillParameters()
     stream_overlap: StreamOverlapParameters = StreamOverlapParameters()
-    context_parallel: ContextParallelParameters = ContextParallelParameters()
+    context_parallel: ContextParallelParameters = _Mistral5ContextParallelParameters()
     mixed_prefill: MixedPrefillParameters = _Mistral5MixedPrefillParameters()
     draft_quantization: DraftQuantizationParameters = DraftQuantizationParameters(
         draft_head_choices=("nvfp4", "mxfp8"),
@@ -826,6 +874,20 @@ class Mistral5Parameters(RecipeParameters):
     dense_quantization: DenseQuantizationParameters = DenseQuantizationParameters()
     lm_head_quantization: LMHeadQuantizationParameters = LMHeadQuantizationParameters()
     expert_scale_compression: ExpertScaleCompressionParameters = ExpertScaleCompressionParameters()
+    moe_w2_compact: str | None = param(
+        None,
+        flag="--moe-w2-compact",
+        metavar="MODE",
+        choices=("auto", "e4m1", "e3m1"),
+        group="capacity and compression",
+        scope=ParameterScope.TARGET_WEIGHT,
+        help=(
+            "pack routed MoE experts into unified static-dead-pruned jagged W1 (MXFP4+CSF) + "
+            "K-major compact W2_T ('auto': E4M1 on >=10% dead layers / E3M1 on dense layers; "
+            "'e4m1': 6-bit bit-exact; 'e3m1': 5-bit) for dynamic ReLU2 sparse decode and prefill"
+        ),
+        status_label=lambda v: f"compact-sparse MoE ({v})" if v else None,
+    )
     steering_sidecar: str | None = param(
         None,
         flag="--steering-sidecar",
@@ -864,6 +926,15 @@ class Mistral5Parameters(RecipeParameters):
                 self,
                 "mixed_prefill",
                 _Mistral5MixedPrefillParameters(enabled=self.mixed_prefill.enabled),
+            )
+        if type(self.context_parallel) is ContextParallelParameters:
+            object.__setattr__(
+                self,
+                "context_parallel",
+                _Mistral5ContextParallelParameters(
+                    enabled=self.context_parallel.enabled,
+                    size=self.context_parallel.size,
+                ),
             )
         if self.steering_sidecar is not None and (
             not isinstance(self.steering_sidecar, str) or not self.steering_sidecar.strip()
@@ -916,6 +987,13 @@ class Mistral5Parameters(RecipeParameters):
                 raise UsageError(
                     "--expert-scale-compression csf is not supported with --enable-offload / --offload-extents-dir"
                 )
+        if self.moe_w2_compact is not None:
+            if any(gpu.capability not in ((12, 0), (12, 1)) for gpu in context.gpus):
+                raise UsageError("--moe-w2-compact requires SM120/121 GPUs")
+            if self.tiered_moe_offload.enabled or self.tiered_moe_offload.extents_dir is not None:
+                raise UsageError(
+                    "--moe-w2-compact is not supported with --enable-offload / --offload-extents-dir"
+                )
         if self.tiered_moe_offload.enabled or self.tiered_moe_offload.extents_dir is not None:
             if _is_prequantized_mxfp8_checkpoint(context.checkpoint):
                 raise UsageError(
@@ -923,6 +1001,14 @@ class Mistral5Parameters(RecipeParameters):
                     "Mistral 5 Flash checkpoints until tiered MoE supports per-layer expert widths"
                 )
         if self.tiered_moe_offload.enabled:
+            if self.expert_scale_compression.encoding is not None:
+                raise UsageError(
+                    "--expert-scale-compression cannot be combined with tiered MoE offload"
+                )
+            if self.moe_w2_compact is not None:
+                raise UsageError(
+                    "--moe-w2-compact cannot be combined with tiered MoE offload"
+                )
             if self.tiered_moe_offload.predictor_weights is not None:
                 raise UsageError(
                     "--offload-predictor-weights is not supported for Mistral 5 "
@@ -1025,6 +1111,62 @@ class Mistral5Parameters(RecipeParameters):
             )
         if self.lm_head_quantization.lm_head_quantization == "bf12" and context.world_size is not None:
             weights_bytes -= _bf12_lm_head_weight_savings(context.world_size, hidden_size=hidden_size)
+        if self.moe_w2_compact is not None:
+            world = max(1, context.world_size or 1)
+            # Compact W2 packing supersedes --expert-scale-compression csf (weights.py sets use_csf=False
+            # whenever use_compact=True), so first cancel super()'s CSF reduction if applied so the planned
+            # weight budget is identical whether --expert-scale-compression csf was passed or omitted.
+            csf_encoding = self.expert_scale_compression.effective_encoding(context)
+            if (
+                csf_encoding is not None
+                and context.recipe is not None
+                and context.checkpoint is not None
+                and context.world_size is not None
+                and csf_encoding in context.checkpoint.scale_compressed_device_bytes
+            ):
+                compressed_device = context.checkpoint.scale_compressed_device_bytes[csf_encoding]
+                native_base = context.recipe.base_weights_bytes(
+                    context.checkpoint, context.world_size, self.speculation
+                )
+                csf_base = context.recipe.base_weights_bytes(
+                    context.checkpoint, context.world_size, self.speculation, device_bytes=compressed_device
+                )
+                weights_bytes += native_base - csf_base
+            # Single conservative delta relative to native uncompressed MXFP4 routed experts.
+            # Derivation invariant (coupled to b12x.decode._mistral5_compact.W2_COMPACT_AUTO_DEAD_THRESHOLD = 0.10):
+            #   - `pack_mistral5_compact_moe` prunes statically dead W2 columns from jagged W1 + W2_T,
+            #     encodes W1 scales with 1-bit CSF (~-6.5% vs uncompressed UE8M0), and packs live W2_T
+            #     as 6-bit bit-exact E4M1 (24 u32 / 128 cols) or 5-bit lossy E3M1 (20 u32 / 128 cols),
+            #     choosing E3M1 in `auto` mode only when dead_frac < 0.10 and every row fits E3M1 range.
+            #   - Flash-422B (37 MoE layers, 15.77% mean dead, 13/36 backbone layers >= 0.10 dead):
+            #     native routed = 221.61 GB; measured SM120 TP4 auto export = ~203.3 GB (-18.3 GB);
+            #     budgeted conservatively (-11.4 GB auto, -13.3 GB e3m1, +4.5 GB e4m1) to leave margin.
+            #   - Nano-95B (29 MoE layers, 2.09% mean dead, all layers < 0.10 dead):
+            #     native routed = 49.63 GB; measured SM120 TP1 auto export = +2.78 GB vs native;
+            #     budgeted conservatively (+2.85 GB auto/e3m1, +8.90 GB e4m1).
+            #   Update these constants if W2_COMPACT_AUTO_DEAD_THRESHOLD or W2_T packing width changes.
+            if prequantized_mxfp8:
+                # Pruned checkpoints already omit dead neurons; only the 5-bit/6-bit W2 delta applies.
+                delta_vs_native = 15_000_000_000 if self.moe_w2_compact == "e4m1" else 0
+            elif is_flash:
+                # Native 37-layer Flash routed = 221.61 GB. Measured auto = ~203.3 GB (-18.3 GB);
+                # budget conservatively (-11.4 GB auto, -13.3 GB e3m1, +4.5 GB e4m1) to avoid over-commit.
+                delta_vs_native = (
+                    -11_400_000_000
+                    if self.moe_w2_compact == "auto"
+                    else (-13_300_000_000 if self.moe_w2_compact == "e3m1" else 4_500_000_000)
+                )
+                if not spec_active:
+                    delta_vs_native = (delta_vs_native * 36) // 37
+            else:
+                # Native 29-layer Nano routed = 49.63 GB (2.09% mean dead). Measured auto = +2.78 GB vs native;
+                # budget conservatively (+2.85 GB auto/e3m1, +8.90 GB e4m1).
+                delta_vs_native = (
+                    2_850_000_000 if self.moe_w2_compact in ("auto", "e3m1") else 8_900_000_000
+                )
+                if not spec_active:
+                    delta_vs_native = (delta_vs_native * 28) // 29
+            weights_bytes = max(0, weights_bytes + delta_vs_native // world)
         if self.uses_low_vram_host_mapped_weights(context):
             embed_bytes = _FLASH_EMBEDDING_BYTES if is_flash else _NANO_EMBEDDING_BYTES
             world = max(1, context.world_size or 1)

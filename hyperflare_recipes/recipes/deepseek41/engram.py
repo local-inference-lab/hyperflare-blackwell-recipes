@@ -1613,7 +1613,8 @@ class PreparedTableRequests:
             ops, mbs = _build_prepared_ops(name)
             self.operations = ops
             self.lookahead_ops = tuple((op, mb) for op, mb in zip(ops, mbs, strict=True) if mb is not None)
-            self.supports_split_publish = len(ops) >= 2
+            # Keep every Engram request mailbox published ahead of Layer 0 cross-rank work.
+            self.supports_split_publish = False
             return
         if lookahead_inputs is not None and any(tables.prefetch_mailboxes.get(layer) is not None for layer in tables.inputs):
             ops, mbs = _build_prepared_ops(f"{name}.lookahead")
@@ -1646,7 +1647,9 @@ class PreparedTableRequests:
             layer_specs.append((multipliers[idx], primes[idx], offsets[idx], row_mapping, hashes, mailbox))
         self.layer_specs = tuple(layer_specs)
         self.layer_pairs = tuple(tuple(layer_specs[i : i + 2]) for i in range(0, len(layer_specs), 2))
-        self.supports_split_publish = len(self.layer_specs) >= 2
+        # Publish all Engram request mailboxes at the start of the graph ahead of Layer 0
+        # cross-rank P2P/collective work so transfer streams cannot alias Layer 0 hardware queues.
+        self.supports_split_publish = False
         rows = metadata.starts.numel()
         starts_dtype = metadata.starts.dtype
 
@@ -1686,7 +1689,7 @@ class PreparedTableRequests:
                         TWO_LAYERS=two, grid=(1,), num_warps=1,
                     )
                     pub._init_handles()
-                if len(self.layer_specs) >= 2 and split_publish:
+                if self.supports_split_publish and split_publish:
                     for m0, p0, o0, r0, h0, mb0 in self.layer_specs:
                         has_r0 = r0 is not None
                         rm0 = r0 if has_r0 else h0

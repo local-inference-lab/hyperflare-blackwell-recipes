@@ -229,7 +229,46 @@ def prepare_experts_weights(*, plan, weights, w4a8_weight_pack: str | None = Non
                 "W4A8_WEIGHT_PACK_CANONICAL_PRESPLIT and prepare_weights(..., w4a8_weight_pack=...) support"
             )
         kwargs["w4a8_weight_pack"] = resolved_pack
-    return _retain_prepared_workspace(moe.prepare_weights(plan=plan, weights=weights, **kwargs))
+    prepared = _retain_prepared_workspace(moe.prepare_weights(plan=plan, weights=weights, **kwargs))
+    _record_prepared_expert_numeric_tensors(prepared)
+    return prepared
+
+
+def _record_prepared_expert_numeric_tensors(root) -> None:
+    """Mark every weight-bearing tensor inside prepared MoE containers as pure numeric data."""
+    import torch
+    from ignition.preparation.rebuild_manifest import CONTAINER_FIELDS
+    from ignition.preparation.tensor_metadata import record_numeric_tensor
+
+    seen: set[int] = set()
+    stack = [root]
+    while stack:
+        obj = stack.pop()
+        if obj is None or id(obj) in seen:
+            continue
+        seen.add(id(obj))
+        if isinstance(obj, torch.Tensor):
+            record_numeric_tensor(obj)
+            continue
+        if isinstance(obj, (tuple, list)):
+            stack.extend(obj)
+            continue
+        if isinstance(obj, dict):
+            stack.extend(obj.values())
+            continue
+        cls = type(obj)
+        fqn = f"{cls.__module__}.{cls.__qualname__}"
+        fields = CONTAINER_FIELDS.get(fqn) or CONTAINER_FIELDS.get(cls)
+        if fields is None:
+            for base in cls.__mro__[1:]:
+                bfqn = f"{base.__module__}.{base.__qualname__}"
+                fields = CONTAINER_FIELDS.get(bfqn) or CONTAINER_FIELDS.get(base)
+                if fields is not None:
+                    break
+        if fields is not None:
+            for field_name in fields:
+                if hasattr(obj, field_name):
+                    stack.append(getattr(obj, field_name))
 
 
 # Weight-bearing fields of external b12x containers. Every other field of these
@@ -280,6 +319,8 @@ for _container, _fields in (
     ('b12x.gemm.blockscaled._iq2_xs.BlockQuantLinearWeight', ('values', 'metadata', 'global_scale')),
     ('hyperflare_recipes.components.megamoe_tiers.MegaMoeLayerWeights',
      ('routed', 'shared', 'host_tier', 'csf_scales', 'split_down')),
+    ('hyperflare_recipes.components.megamoe_tiers.MegaMoeZeroTrimmedLayerWeights',
+     ('shared', 'host_tier', 'csf_scales', 'split_down')),
     ('hyperflare_recipes.components.megamoe_tiers.MegaMoeHostTier', ('weights',)),
     ('hyperflare_recipes.components.megamoe_tiers.MegaMoeStaticL1HostTier', ('weights',)),
     ('hyperflare_recipes.components.megamoe_tiers.MegaMoeStaticCsfHostTier', ('weights',)),
@@ -1210,7 +1251,20 @@ class DirectWeightLoader:
             values.append(float(scalar.item()))
         return algorithm, tuple(values)
 
-    def _load_nvfp4_group(self, prefixes, *, row_ranges, columns=None, temporary=False, row_alignment=1):
+    def _load_nvfp4_group(
+        self,
+        prefixes,
+        *,
+        row_ranges,
+        columns=None,
+        temporary=False,
+        row_alignment=1,
+        weight_name="weight",
+        global_scale_name="weight_scale_2",
+        global_scale_reciprocal=False,
+        input_scale_name="input_scale",
+        input_scale_reciprocal=True,
+    ):
         if type(row_alignment) is not int or row_alignment <= 0:
             raise ValueError("row_alignment must be a positive integer")
         import torch
@@ -1223,10 +1277,10 @@ class DirectWeightLoader:
             raise ValueError("fused NVFP4 projections require identical weight and activation calibration")
         parts, sources = [], []
         for prefix, rows in zip(prefixes, row_ranges, strict=True):
-            source = self._sources[f"{prefix}.weight"]
+            source = self._sources[f"{prefix}.{weight_name}"]
             scale = self._sources[f"{prefix}.weight_scale"]
             if source.ndim != 2 or source.dtype != torch.uint8:
-                raise ValueError(f"{prefix}: NVFP4 weight must be a packed uint8 matrix")
+                raise ValueError(f"{prefix}: NVFP4 {weight_name} must be a packed uint8 matrix")
             n, packed_k = source.shape
             k = packed_k * 2
             if (k % 16 or scale.ndim != 2 or scale.dtype != torch.float8_e4m3fn
@@ -1235,7 +1289,7 @@ class DirectWeightLoader:
             r0, r1 = _aligned_range(rows, n, 1)
             c0, c1 = _aligned_range(columns, k, 16)
             parts.append((source[r0:r1, c0 // 2:c1 // 2], scale[r0:r1, c0 // 16:c1 // 16]))
-            sources.append(dict(tensor=f"{prefix}.weight", ranges=((r0, r1), (c0 // 2, c1 // 2))))
+            sources.append(dict(tensor=f"{prefix}.{weight_name}", ranges=((r0, r1), (c0 // 2, c1 // 2))))
         logical_k = parts[0][0].shape[1] * 2
         if any(part.shape[1] * 2 != logical_k for part, _ in parts):
             raise ValueError("packed projections must share input width")
@@ -1253,17 +1307,22 @@ class DirectWeightLoader:
             self._copy(values[offset:end, :logical_k // 2], source)
             self._copy(scales[offset:end, :logical_k // 16], scale)
             offset = end
-        scalar = self._sources[f"{prefixes[0]}.weight_scale_2"]
+        scalar = self._sources[f"{prefixes[0]}.{global_scale_name}"]
+        if global_scale_reciprocal:
+            scalar = scalar.reciprocal()
+            if not bool((torch.isfinite(scalar) & (scalar > 0)).all()):
+                raise ValueError(f"{prefixes[0]}.{global_scale_name} reciprocal must remain positive and finite")
         gain = empty(scalar.shape, dtype=torch.float32, device=self.device)
         self._copy(gain, scalar)
         activation_scale = None
         if calibration[0] == "NVFP4":
-            activation = self._sources[f"{prefixes[0]}.input_scale"]
-            reciprocal = activation.reciprocal()
-            if not bool(torch.isfinite(reciprocal).all()):
-                raise ValueError(f"{prefixes[0]}.input_scale reciprocal must remain finite")
+            activation = self._sources[f"{prefixes[0]}.{input_scale_name}"]
+            if input_scale_reciprocal:
+                activation = activation.reciprocal()
+                if not bool(torch.isfinite(activation).all()):
+                    raise ValueError(f"{prefixes[0]}.{input_scale_name} reciprocal must remain finite")
             activation_scale = empty(activation.shape, dtype=activation.dtype, device=self.device)
-            self._copy(activation_scale, reciprocal)
+            self._copy(activation_scale, activation)
         self._session.flush()
         weight = pack_weight(values, swizzle_block_scale(scales, allocate=allocate), recipe="nvfp4",
                              global_scale=gain, global_scale_kind="multiplier",

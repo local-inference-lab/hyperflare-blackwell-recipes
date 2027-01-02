@@ -1,6 +1,11 @@
 """Prepared circular staging preserves mutable metadata and exact FP8 output bytes."""
 
 import os
+from pathlib import Path
+import re
+import shutil
+import subprocess
+import sys
 from types import SimpleNamespace
 
 import pytest
@@ -713,3 +718,71 @@ def test_compiled_mutable_staging_bf16_lossless(history_dtype, heads, dim, batch
                 stage_windows(h, v, ref, m, counts=counts)
                 torch.testing.assert_close(out.view(torch.uint16), ref.view(torch.uint16), rtol=0, atol=0)
             torch.testing.assert_close(output_storage[..., dim:].view(torch.uint16), padding, rtol=0, atol=0)
+
+
+@pytest.mark.parametrize(
+    ("hist_dtype", "out_dtype"),
+    [("float8_e4m3fn", "float8_e4m3fn"), ("bfloat16", "bfloat16")],
+)
+@pytest.mark.parametrize("zero_pad", [False, True], ids=["no_zero_pad", "zero_pad"])
+def test_window_staging_evict_first_sass_and_zero_stack(tmp_path, hist_dtype, out_dtype, zero_pad):
+    """Verify _window_stage_kernel emits LDG.EF, write-back live STG, zero-pad STG.EF, and STACK:0."""
+    cuobjdump = shutil.which("cuobjdump")
+    if cuobjdump is None:
+        for base in (os.environ.get("CUDA_HOME"), os.environ.get("CUDA_PATH"), "/usr/local/cuda"):
+            if base:
+                candidate = os.path.join(base, "bin", "cuobjdump")
+                if os.path.exists(candidate):
+                    cuobjdump = candidate
+                    break
+    if cuobjdump is None:
+        pytest.skip("cuobjdump not available")
+
+    cache_dir = tmp_path / f"triton_ws_{hist_dtype}_{out_dtype}_{zero_pad}"
+    cache_dir.mkdir(parents=True, exist_ok=True)
+    dev_idx = torch.cuda.current_device()
+    repo_root = Path(__file__).resolve().parents[2]
+    script = f"""
+from types import SimpleNamespace
+import torch
+from hyperflare_recipes.components.window_staging import PreparedWindowStaging
+device = torch.device("cuda", {dev_idx})
+torch.cuda.set_device(device)
+batch, window, capacity, heads, dim, cand = 4, 1024, 1088, 8, 256, 8
+hdt = torch.{hist_dtype}
+odt = torch.{out_dtype}
+hk = torch.zeros((batch + 1, window, heads, dim), dtype=hdt, device=device)
+hv = torch.zeros_like(hk)
+key = torch.zeros((batch * cand, heads, dim), dtype=torch.bfloat16, device=device)
+val = torch.zeros_like(key)
+ok = torch.zeros((batch * (capacity // 64), 64, heads, dim), dtype=odt, device=device)
+ov = torch.zeros_like(ok)
+m = SimpleNamespace(
+    starts=torch.full((batch,), window + 17, dtype=torch.int64, device=device),
+    state_rows=torch.arange(1, batch + 1, dtype=torch.int64, device=device),
+    query_start_loc=torch.arange(batch + 1, dtype=torch.int32, device=device) * cand,
+    lengths=torch.full((batch,), cand, dtype=torch.int32, device=device),
+)
+op = PreparedWindowStaging(hk, hv, key, val, ok, ov, m, zero_pad={zero_pad!r}, session=None, name="sass_audit")
+op()
+torch.cuda.synchronize(device)
+"""
+    env = dict(os.environ)
+    env["TRITON_CACHE_DIR"] = str(cache_dir)
+    env["PYTHONPATH"] = f"{repo_root}:{env.get('PYTHONPATH', '')}".rstrip(":")
+    subprocess.run([sys.executable, "-c", script], cwd=str(tmp_path), env=env, check=True)
+
+    cubins = sorted(cache_dir.rglob("*.cubin"))
+    assert len(cubins) == 1, f"expected 1 compiled cubin, got {len(cubins)}"
+    res = subprocess.check_output([cuobjdump, "--dump-resource-usage", str(cubins[0])], text=True)
+    assert "STACK:0" in res, f"unexpected stack spill in _window_stage_kernel:\n{res}"
+    sass = subprocess.check_output([cuobjdump, "--dump-sass", str(cubins[0])], text=True)
+    ldg_ef = len(re.findall(r"\bLDG\.E(?:\.[A-Z0-9]+)*\.EF\b", sass))
+    stg_ef = len(re.findall(r"\bSTG\.E(?:\.[A-Z0-9]+)*\.EF\b", sass))
+    stg_all = len(re.findall(r"\bSTG\.E\b|\bSTG\.E\.[A-Z0-9.]+\b", sass))
+    assert ldg_ef > 0, "expected LDG.E*.EF in SASS"
+    assert stg_all > stg_ef, "expected unhinted write-back STG instructions for live OK/OV outputs"
+    if zero_pad:
+        assert stg_ef > 0, "expected STG.E*.EF for dead zero-pad tail when zero_pad=True"
+    else:
+        assert stg_ef == 0, f"expected 0 STG.E*.EF when zero_pad=False, got {stg_ef}"

@@ -22,6 +22,12 @@ from ignition.preparation.checkpoint import CheckpointError, inspect_indexed_che
 
 FIXED = ".mxfp4_csf_fixed"
 EXCEPTIONS = ".mxfp4_csf_exceptions"
+CSF32_BASES = ".csf32_bases"
+CSF32_CODES = ".csf32_codes"
+CSF32_PAGE_BASES = ".csf32_page_bases"
+CSF32_OFFSETS = ".csf32_offsets"
+CSF32_EXCEPTIONS = ".csf32_exceptions"
+CSF32_SUFFIXES = (CSF32_BASES, CSF32_CODES, CSF32_PAGE_BASES, CSF32_OFFSETS, CSF32_EXCEPTIONS)
 
 
 @dataclass(frozen=True)
@@ -44,6 +50,7 @@ class ReferenceCheckpoint:
         self.tensors = {name: LogicalTensor(name, tensor.shape, tensor.dtype)
                         for name, tensor in self.source.tensors.items()}
         self.compressed_scales = set()
+        self._scale_encodings = {}
         for name, fixed in self.source.tensors.items():
             if not name.endswith(FIXED):
                 continue
@@ -63,15 +70,54 @@ class ReferenceCheckpoint:
                     or other.shape[0] > rows * columns):
                 raise CheckpointError(f"invalid MXFP4-CSF tensor geometry: {logical}")
             self.compressed_scales.add(logical)
+            self._scale_encodings[logical] = "csf"
             del self.tensors[name]
             del self.tensors[logical + EXCEPTIONS]
+            self.tensors[logical] = LogicalTensor(logical, (rows, columns), "F8_E8M0")
+        for name, bases in self.source.tensors.items():
+            if not name.endswith(CSF32_BASES):
+                continue
+            logical = name.removesuffix(CSF32_BASES)
+            parts = {suf: self.source.tensors.get(logical + suf) for suf in CSF32_SUFFIXES}
+            weight = self.source.tensors.get(logical.removesuffix(".scale") + ".weight")
+            if (not logical.endswith(".scale") or logical in self.source.tensors
+                    or logical in self.compressed_scales
+                    or any(part is None for part in parts.values())
+                    or weight is None or weight.dtype not in ("I8", "U8")
+                    or len(weight.shape) != 2):
+                raise CheckpointError(f"incomplete or ambiguous MXFP4-CSF32 tensor: {logical}")
+            rows, packed_columns = weight.shape
+            columns = packed_columns // 16
+            if (rows <= 0 or rows % 32 or packed_columns <= 0 or packed_columns % 16
+                    or (rows * columns) % 8
+                    or bases.dtype != "U8" or bases.shape != (rows,)
+                    or parts[CSF32_CODES].dtype != "U8" or parts[CSF32_CODES].shape != (rows * columns // 8,)
+                    or parts[CSF32_PAGE_BASES].dtype != "U32" or len(parts[CSF32_PAGE_BASES].shape) != 1
+                    or parts[CSF32_OFFSETS].dtype != "U16" or len(parts[CSF32_OFFSETS].shape) != 1
+                    or parts[CSF32_EXCEPTIONS].dtype != "U16" or len(parts[CSF32_EXCEPTIONS].shape) != 1
+                    or parts[CSF32_EXCEPTIONS].shape[0] > rows * columns):
+                raise CheckpointError(f"invalid MXFP4-CSF32 tensor geometry: {logical}")
+            self.compressed_scales.add(logical)
+            self._scale_encodings[logical] = "csf_32x2_v1"
+            for suf in CSF32_SUFFIXES:
+                del self.tensors[logical + suf]
             self.tensors[logical] = LogicalTensor(logical, (rows, columns), "F8_E8M0")
         if any(name.endswith(EXCEPTIONS) for name in self.tensors):
             raise CheckpointError("MXFP4-CSF exception tensor lacks its fixed tensor")
         if any(".csf32_" in name for name in self.tensors):
-            raise CheckpointError("the reference checkpoint reader requires native or row-base MXFP4-CSF scales")
+            raise CheckpointError("MXFP4-CSF32 scale tensor set is incomplete")
         self.tensors = MappingProxyType(self.tensors)
         self.compressed_scales = frozenset(self.compressed_scales)
+        self.compressed_scale_encodings = MappingProxyType(self._scale_encodings)
+
+    def physical_name(self, name):
+        """Return the physical checkpoint tensor name representing logical ``name``."""
+        encoding = self.compressed_scale_encodings.get(name)
+        if encoding == "csf":
+            return name + FIXED
+        if encoding == "csf_32x2_v1":
+            return name + CSF32_BASES
+        return name
 
     def _physical(self, name):
         metadata = self.source.tensors[name]
@@ -88,6 +134,27 @@ class ReferenceCheckpoint:
         if name not in self.compressed_scales:
             return self._physical(name)
         rows, columns = self.tensors[name].shape
+        if self.compressed_scale_encodings[name] == "csf_32x2_v1":
+            from b12x.loader._csf_blocks import CsfBlockPlane, logical_csf_components
+
+            plane = CsfBlockPlane(
+                rows=rows,
+                columns=columns,
+                quantization="mxfp4",
+                bases=self._physical(name + CSF32_BASES).view(torch.uint8).numpy(),
+                codes=self._physical(name + CSF32_CODES).view(torch.uint8).numpy(),
+                page_bases=self._physical(name + CSF32_PAGE_BASES).view(torch.int32).numpy().view("<u4"),
+                offsets=self._physical(name + CSF32_OFFSETS).view(torch.int16).numpy().view("<u2"),
+                exceptions=self._physical(name + CSF32_EXCEPTIONS).view(torch.int16).numpy().view("<u2"),
+            )
+            try:
+                plane.validate()
+            except ValueError as exc:
+                raise CheckpointError(f"invalid MXFP4-CSF32 payload for {name}: {exc}") from exc
+            bases, selectors, positions, values = logical_csf_components(plane)
+            decoded = (bases[:, None] + selectors).astype(np.uint8)
+            decoded.reshape(-1)[positions] = values
+            return torch.from_numpy(decoded).view(torch.float8_e8m0fnu)
         fixed = self._physical(name + FIXED).numpy().reshape(rows // 16, -1)
         bases = fixed[:, :16].reshape(rows, 1)
         if np.any(bases > 254):
@@ -122,8 +189,11 @@ class ReferenceCheckpoint:
 
         raw = json.loads((self.source.metadata_path / "config.json").read_text())
         model = ModelConfig.from_dict(raw)
-        if self.compressed_scales and model.quantization["quant_method"] != "mxfp4_csf":
+        encodings = set(self.compressed_scale_encodings.values())
+        if "csf" in encodings and model.quantization["quant_method"] != "mxfp4_csf":
             raise CheckpointError("compressed scale tensors require an MXFP4-CSF source declaration")
+        if "csf_32x2_v1" in encodings and model.quantization.get("weight_scale_encoding") != "csf_32x2_v1":
+            raise CheckpointError("csf_32x2_v1 scale tensors require weight_scale_encoding='csf_32x2_v1'")
         # The reference constructor needs the decoded arithmetic format, not
         # the source codec. This descriptor is never written as a checkpoint.
         raw["quantization_config"] = dict(quant_method="fp8", expert_dtype="fp4",

@@ -410,3 +410,257 @@ torch.cuda.synchronize(dev)
         assert int(m_reg.group(1)) <= 128, f"unexpected SM12x REG in: {res}"
     assert m_stk is not None and int(m_stk.group(1)) == 0, f"unexpected STACK in: {res}"
     assert len(re.findall(r"\bLDGSTS\b", sass)) > 0, "expected 128-bit LDGSTS in SASS"
+
+
+@pytest.mark.parametrize("splits", [4, 16, 32])
+def test_gkv_sink_reduce_and_ring_write_sm120_ptx_cpu(splits: int) -> None:
+    """Offline SM120 PTX checks for _gkv_sink_reduce_kernel, _gkv_fp8_splitk_attn_kernel, and _write_local_ring_kv_kernel."""
+    if os.environ.get("TRITON_INTERPRET") == "1":
+        pytest.skip("offline PTX compilation unavailable under TRITON_INTERPRET=1")
+
+    import triton.compiler
+    from triton.backends.compiler import GPUTarget
+    from triton.compiler import ASTSource
+
+    from hyperflare_recipes.recipes.mistral5.localspark import (
+        _gkv_fp8_splitk_attn_kernel,
+        _gkv_sink_reduce_kernel,
+        _write_local_ring_kv_kernel,
+    )
+
+    # 1. _gkv_sink_reduce_kernel: 128-bit evict_first on dead partial_o_ptr, normal on m/l/sink/pos and out_ptr.
+    c_red = triton.compiler.compile(
+        ASTSource(
+            fn=_gkv_sink_reduce_kernel,
+            signature={
+                "partial_o_ptr": "*fp32",
+                "partial_m_ptr": "*fp32",
+                "partial_l_ptr": "*fp32",
+                "attn_sink_ptr": "*fp32",
+                "positions_ptr": "*i64",
+                "out_ptr": "*bf16",
+            },
+            constexprs={"SPLITS": splits, "HEAD_DIM": 256},
+            attrs={(i,): [["tt.divisibility", 16]] for i in range(6)},
+        ),
+        target=GPUTarget("cuda", 120, 32),
+        options={"num_warps": 4},
+    )
+    ptx_red = c_red.asm["ptx"]
+    red_ev_ld = [ln for ln in ptx_red.splitlines() if "ld.global" in ln and "evict_first" in ln]
+    red_nm_ld = [ln for ln in ptx_red.splitlines() if "ld.global" in ln and "evict_first" not in ln]
+    red_ev_st = [ln for ln in ptx_red.splitlines() if "st.global" in ln and "evict_first" in ln]
+    red_nm_st = [ln for ln in ptx_red.splitlines() if "st.global" in ln and "evict_first" not in ln]
+    assert len(red_ev_ld) >= 2 and any(".v4.b32" in ln or ".b128" in ln for ln in red_ev_ld)
+    assert len(red_nm_ld) >= 3, "expected normal-cached metadata/m/l/sink loads"
+    assert len(red_ev_st) == 0, "expected live BF16 out_ptr store to stay write-back"
+    assert len(red_nm_st) > 0
+
+    if splits == 16:
+        # 2. _gkv_fp8_splitk_attn_kernel: dead-split zeroing partial_o_ptr stores use evict_first; live stores stay write-back.
+        c_attn = triton.compiler.compile(
+            ASTSource(
+                fn=_gkv_fp8_splitk_attn_kernel,
+                signature={
+                    "q_ptr": "*bf16",
+                    "k_cache_ptr": "*fp8e4nv",
+                    "v_cache_ptr": "*fp8e4nv",
+                    "k_scales_ptr": "*fp32",
+                    "v_scales_ptr": "*fp32",
+                    "phys_slots_ptr": "*i32",
+                    "k_limit_ptr": "*i32",
+                    "positions_ptr": "*i64",
+                    "partial_o_ptr": "*fp32",
+                    "partial_m_ptr": "*fp32",
+                    "partial_l_ptr": "*fp32",
+                    "total_slots": "i32",
+                },
+                constexprs={"SOFTMAX_SCALE": 0.0625, "K_SEL": 2048, "SPLITS": 16, "CHUNK_K": 128, "BLOCK_K": 32},
+                attrs={(i,): [["tt.divisibility", 16]] for i in range(11)},
+            ),
+            target=GPUTarget("cuda", 120, 32),
+            options={"num_warps": 4, "num_stages": 2},
+        )
+        ptx_attn = c_attn.asm["ptx"]
+        attn_ev_st = [ln for ln in ptx_attn.splitlines() if "st.global" in ln and "evict_first" in ln]
+        attn_nm_st = [ln for ln in ptx_attn.splitlines() if "st.global" in ln and "evict_first" not in ln]
+        assert len(attn_ev_st) > 0, "expected evict_first dead-split zeroing partial_o_ptr stores"
+        assert len(attn_nm_st) > 0, "expected write-back live partial_o_ptr/m/l stores"
+
+        # 3. _write_local_ring_kv_kernel: zero SMEM, vectorized stores (no b16), evict_first qkv_ptr loads.
+        raw_dns = list(getattr(_write_local_ring_kv_kernel, "do_not_specialize", ())) + list(
+            getattr(_write_local_ring_kv_kernel, "do_not_specialize_on_alignment", ())
+        )
+        arg_names = list(_write_local_ring_kv_kernel.arg_names)
+        dns_indices: set[int] = set()
+        dns_names: set[str] = set()
+        for entry in raw_dns:
+            if isinstance(entry, int):
+                dns_indices.add(entry)
+                if 0 <= entry < len(arg_names):
+                    dns_names.add(arg_names[entry])
+            else:
+                name = str(entry)
+                dns_names.add(name)
+                if name in arg_names:
+                    dns_indices.add(arg_names.index(name))
+        assert "lk_row_stride" not in dns_names and "lk_slot_stride" not in dns_names, (
+            f"expected lk_row_stride/lk_slot_stride to be specialized, got do_not_specialize={raw_dns!r}"
+        )
+        wr_attrs = {(i,): [["tt.divisibility", 16]] for i in (0, 3, 4, 5, 6, 7) if i not in dns_indices}
+        c_wr = triton.compiler.compile(
+            ASTSource(
+                fn=_write_local_ring_kv_kernel,
+                signature={
+                    "qkv_ptr": "*bf16",
+                    "state_rows_ptr": "*i64",
+                    "positions_ptr": "*i64",
+                    "local_k_ptr": "*bf16",
+                    "local_v_ptr": "*bf16",
+                    "qkv_stride": "i32",
+                    "lk_row_stride": "i32",
+                    "lk_slot_stride": "i32",
+                },
+                constexprs={"Q_SIZE": 2048, "HEAD_DIM": 256, "WINDOW_SIZE": 1024, "BLOCK_D": 256},
+                attrs=wr_attrs,
+            ),
+            target=GPUTarget("cuda", 120, 32),
+            options={"num_warps": 4},
+        )
+        assert c_wr.metadata.shared == 0, f"expected 0 SMEM in specialized _write_local_ring_kv_kernel, got {c_wr.metadata.shared}"
+        ptx_wr = c_wr.asm["ptx"]
+        wr_ev_ld = [ln for ln in ptx_wr.splitlines() if "ld.global" in ln and "evict_first" in ln]
+        wr_st = [ln for ln in ptx_wr.splitlines() if "st.global" in ln]
+        wr_st_b16 = [ln for ln in wr_st if ".b16" in ln and ".v" not in ln]
+        wr_ev_st = [ln for ln in wr_st if "evict_first" in ln]
+        assert len(wr_ev_ld) >= 2, "expected evict_first qkv_ptr loads"
+        assert len(wr_st_b16) == 0, f"expected zero scalar st.global.b16 stores, got {len(wr_st_b16)}"
+        assert len(wr_ev_st) == 0, "expected local_k/local_v ring stores to remain write-back"
+
+
+@torch.no_grad()
+def test_gkv_sink_reduce_and_ring_write_parity_cudagraph_and_sass_cuda(tmp_path) -> None:
+    """Verify CUDA parity, CUDAGraph replay, and cuobjdump SASS/STACK:0 for _gkv_sink_reduce_kernel and _write_local_ring_kv_kernel."""
+    device = _require_cuda()
+    from hyperflare_recipes.recipes.mistral5.localspark import (
+        _gkv_sink_reduce_kernel,
+        _write_local_ring_kv_kernel,
+    )
+
+    torch.manual_seed(2027)
+    bsz, splits, heads, head_dim = 8, 16, 16, 256
+    partial_o = torch.randn((bsz, splits, heads, head_dim), dtype=torch.float32, device=device)
+    partial_m = torch.randn((bsz, splits, heads), dtype=torch.float32, device=device)
+    partial_l = torch.rand((bsz, splits, heads), dtype=torch.float32, device=device) + 0.1
+    # Mark some splits empty (l == 0) and last row inactive (pos < 0).
+    partial_l[:, -3:, :] = 0.0
+    attn_sink = torch.randn((heads,), dtype=torch.float32, device=device)
+    positions = torch.tensor([10, 20, 30, 40, 50, 60, 70, -1], dtype=torch.int64, device=device)
+    out = torch.full((bsz, heads, head_dim), float("nan"), dtype=torch.bfloat16, device=device)
+
+    c_red = _gkv_sink_reduce_kernel[(bsz, heads)](
+        partial_o, partial_m, partial_l, attn_sink, positions, out,
+        SPLITS=splits, HEAD_DIM=head_dim, num_warps=4,
+    )
+    torch.cuda.synchronize(device)
+    assert c_red.n_spills == 0
+
+    # Reference reduction in FP32
+    valid_s = partial_l > 0.0
+    ms_safe = torch.where(valid_s, partial_m, torch.tensor(float("-inf"), device=device))
+    m_global = torch.maximum(ms_safe.max(dim=1).values, attn_sink[None, :])
+    ws = torch.where(valid_s, torch.exp(ms_safe - m_global[:, None, :]), torch.zeros_like(partial_m))
+    l_total = (partial_l * ws).sum(dim=1) + torch.exp(attn_sink[None, :] - m_global)
+    inv_l = torch.where(l_total > 0.0, 1.0 / l_total, torch.zeros_like(l_total))
+    o_sum = (torch.where(valid_s[..., None], partial_o, 0.0) * ws[..., None]).sum(dim=1)
+    ref = (o_sum * inv_l[..., None]).to(torch.bfloat16)
+    ref[-1].zero_()
+    torch.testing.assert_close(out, ref, atol=2e-2, rtol=2e-2)
+    assert (out[-1] == 0).all()
+
+    # Ring write kernel parity
+    rows, q_size, window = 12, 2048, 256
+    qkv = torch.randn((rows, q_size + 2 * head_dim), dtype=torch.bfloat16, device=device)
+    local_k = torch.full((rows + 2, window, head_dim), -7.0, dtype=torch.bfloat16, device=device)
+    local_v = torch.full((rows + 2, window, head_dim), 5.0, dtype=torch.bfloat16, device=device)
+    state_rows = torch.tensor([1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 0, 11], dtype=torch.int64, device=device)
+    wr_pos = torch.tensor([0, 17, window + 5, window * 3 + 9, 255, 1, 2, 3, 4, 5, 10, -1], dtype=torch.int64, device=device)
+
+    c_wr = _write_local_ring_kv_kernel[(rows,)](
+        qkv, state_rows, wr_pos, local_k, local_v,
+        qkv.stride(0), local_k.stride(0), local_k.stride(1),
+        Q_SIZE=q_size, HEAD_DIM=head_dim, WINDOW_SIZE=window, BLOCK_D=head_dim, num_warps=4,
+    )
+    torch.cuda.synchronize(device)
+    assert c_wr.n_spills == 0
+    assert c_wr.metadata.shared == 0, f"expected 0 SMEM in _write_local_ring_kv_kernel, got {c_wr.metadata.shared}"
+    for r in range(rows):
+        p = int(wr_pos[r].item())
+        sr = int(state_rows[r].item())
+        if p >= 0 and sr > 0:
+            slot = p % window
+            assert torch.equal(local_k[sr, slot], qkv[r, q_size : q_size + head_dim])
+            assert torch.equal(local_v[sr, slot], qkv[r, q_size + head_dim : q_size + 2 * head_dim])
+    assert (local_k[0] == -7.0).all() and (local_k[11] == -7.0).all()
+
+    # CUDAGraph capture + replay with mutated inputs
+    graph = torch.cuda.CUDAGraph()
+    with torch.cuda.graph(graph):
+        _gkv_sink_reduce_kernel[(bsz, heads)](
+            partial_o, partial_m, partial_l, attn_sink, positions, out,
+            SPLITS=splits, HEAD_DIM=head_dim, num_warps=4,
+        )
+        _write_local_ring_kv_kernel[(rows,)](
+            qkv, state_rows, wr_pos, local_k, local_v,
+            qkv.stride(0), local_k.stride(0), local_k.stride(1),
+            Q_SIZE=q_size, HEAD_DIM=head_dim, WINDOW_SIZE=window, BLOCK_D=head_dim, num_warps=4,
+        )
+    partial_o.normal_()
+    qkv.normal_()
+    out.fill_(float("nan"))
+    local_k.fill_(-3.0)
+    local_v.fill_(3.0)
+    graph.replay()
+    torch.cuda.synchronize(device)
+    got_out = out.clone()
+    got_k = local_k.clone()
+    got_v = local_v.clone()
+
+    out.fill_(float("nan"))
+    local_k.fill_(-3.0)
+    local_v.fill_(3.0)
+    _gkv_sink_reduce_kernel[(bsz, heads)](
+        partial_o, partial_m, partial_l, attn_sink, positions, out,
+        SPLITS=splits, HEAD_DIM=head_dim, num_warps=4,
+    )
+    _write_local_ring_kv_kernel[(rows,)](
+        qkv, state_rows, wr_pos, local_k, local_v,
+        qkv.stride(0), local_k.stride(0), local_k.stride(1),
+        Q_SIZE=q_size, HEAD_DIM=head_dim, WINDOW_SIZE=window, BLOCK_D=head_dim, num_warps=4,
+    )
+    torch.cuda.synchronize(device)
+    assert torch.equal(got_out, out)
+    assert torch.equal(got_k, local_k)
+    assert torch.equal(got_v, local_v)
+
+    cuobjdump = _find_cuobjdump()
+    if cuobjdump is not None:
+        for label, compiled, expect_ef_ld in (
+            ("gkv_sink_reduce", c_red, True),
+            ("write_local_ring_kv", c_wr, True),
+        ):
+            if "cubin" not in compiled.asm:
+                continue
+            cb = tmp_path / f"{label}.cubin"
+            cb.write_bytes(compiled.asm["cubin"])
+            res = subprocess.check_output([cuobjdump, "--dump-resource-usage", str(cb)], text=True)
+            assert "STACK:0" in res, f"{label}: unexpected stack spill:\n{res}"
+            sass = subprocess.check_output([cuobjdump, "--dump-sass", str(cb)], text=True)
+            ldg_ef = len(re.findall(r"\bLDG\.E[^\n]*\.EF\b", sass))
+            stg_ef = len(re.findall(r"\bSTG\.E[^\n]*\.EF\b", sass))
+            if expect_ef_ld:
+                assert ldg_ef > 0, f"{label}: expected LDG.E*.EF in SASS"
+            assert stg_ef == 0, f"{label}: expected 0 STG.E*.EF on live stores, got {stg_ef}"
+            if label == "write_local_ring_kv":
+                stg_u16 = len(re.findall(r"\bSTG\.E[^\n]*\.U16\b", sass))
+                assert stg_u16 == 0, f"{label}: expected 0 scalar STG.E*.U16 stores in SASS, got {stg_u16}"

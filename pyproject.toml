@@ -88,6 +88,7 @@ include = ["hyperflare_recipes*"]
 "hyperflare_recipes.recipes.ergo_parallax" = ["assets/*"]
 "hyperflare_recipes.recipes.mistral5" = ["assets/*"]
 "hyperflare_recipes.recipes.ovis_ocr3" = ["assets/*"]
+"hyperflare_recipes.recipes.voxtral" = ["assets/*"]
 
 [tool.pytest.ini_options]
 addopts = "--import-mode=importlib"

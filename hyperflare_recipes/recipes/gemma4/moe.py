@@ -4,12 +4,15 @@
 
 """Gemma 4 routed GeGLU MoE with BF16 and NVFP4 expert execution."""
 
+from contextlib import nullcontext
 import math
 import torch
+from torch.fx.experimental.proxy_tensor import get_proxy_mode
 import triton
 import triton.language as tl
 
 from b12x.moe import fused_moe
+from hyperflare_recipes.components._cuda_device import cuda_device_context
 from hyperflare_recipes.components.collectives import PreparedAllReduce
 from hyperflare_recipes.components.moe import PreparedRoutedExperts
 from hyperflare_recipes.components.parallel import TensorParallelShard
@@ -19,6 +22,12 @@ from ignition.preparation.triton import prepare_triton
 
 from .attention import declaration_tensor, prepare_projection, rms_norm, rms_norm_no_scale
 from .weights import BF16ExpertsWeight, NVFP4ExpertsWeight
+
+def _launch_device_context(device, tensor):
+    if torch.compiler.is_compiling() or get_proxy_mode() is not None:
+        return nullcontext()
+    return cuda_device_context(device, tensor=tensor)
+
 
 BLOCK_M = 16
 BLOCK_N = 64
@@ -425,145 +434,147 @@ class PreparedMoE:
         self.pair_ranks = zeros("pair_ranks", (total_pairs,), torch.int32)
         self.sorted_pair_ids = zeros("sorted_pair_ids", (max_padded_rows,), torch.int32)
         init_cap = max(max_padded_rows, max_tiles, self.num_experts)
-        init_bins = prepare_triton(
-            _init_bins_kernel,
-            (
-                self.expert_counts,
-                self.tile_expert_ids,
-                self.sorted_pair_ids,
-                self.num_experts,
-                max_tiles,
-                max_padded_rows,
-                256,
-            ),
-            (triton.cdiv(init_cap, 256), 1, 1),
-            num_warps=4,
-        )
-        count_routes = prepare_triton(
-            _count_routes_kernel,
-            (
-                self.top_k_index,
-                self.num_valid_tokens,
-                self.expert_counts,
-                self.pair_ranks,
-                self.top_k,
-                total_pairs,
-                256,
-            ),
-            (triton.cdiv(total_pairs, 256), 1, 1),
-            num_warps=4,
-        )
-        scan_experts = prepare_triton(
-            _scan_experts_kernel,
-            (
-                self.expert_counts,
-                self.expert_tile_starts,
-                self.expert_tile_counts,
-                self.num_experts,
-                BLOCK_M,
-            ),
-            (1, 1, 1),
-            num_warps=4,
-        )
-        scatter_routes = prepare_triton(
-            _scatter_routes_kernel,
-            (
-                self.top_k_index,
-                self.num_valid_tokens,
-                self.pair_ranks,
-                self.expert_tile_starts,
-                self.sorted_pair_ids,
-                self.tile_expert_ids,
-                self.top_k,
-                total_pairs,
-                BLOCK_M,
-                256,
-            ),
-            (triton.cdiv(total_pairs, 256), 1, 1),
-            num_warps=4,
-        )
+        with _launch_device_context(self.expert_counts.device, self.expert_counts):
+            init_bins = prepare_triton(
+                _init_bins_kernel,
+                (
+                    self.expert_counts,
+                    self.tile_expert_ids,
+                    self.sorted_pair_ids,
+                    self.num_experts,
+                    max_tiles,
+                    max_padded_rows,
+                    256,
+                ),
+                (triton.cdiv(init_cap, 256), 1, 1),
+                num_warps=4,
+            )
+            count_routes = prepare_triton(
+                _count_routes_kernel,
+                (
+                    self.top_k_index,
+                    self.num_valid_tokens,
+                    self.expert_counts,
+                    self.pair_ranks,
+                    self.top_k,
+                    total_pairs,
+                    256,
+                ),
+                (triton.cdiv(total_pairs, 256), 1, 1),
+                num_warps=4,
+            )
+            scan_experts = prepare_triton(
+                _scan_experts_kernel,
+                (
+                    self.expert_counts,
+                    self.expert_tile_starts,
+                    self.expert_tile_counts,
+                    self.num_experts,
+                    BLOCK_M,
+                ),
+                (1, 1, 1),
+                num_warps=4,
+            )
+            scatter_routes = prepare_triton(
+                _scatter_routes_kernel,
+                (
+                    self.top_k_index,
+                    self.num_valid_tokens,
+                    self.pair_ranks,
+                    self.expert_tile_starts,
+                    self.sorted_pair_ids,
+                    self.tile_expert_ids,
+                    self.top_k,
+                    total_pairs,
+                    BLOCK_M,
+                    256,
+                ),
+                (triton.cdiv(total_pairs, 256), 1, 1),
+                num_warps=4,
+            )
 
         return init_bins, count_routes, scan_experts, scatter_routes
 
     def _prepare_stages(self, experts, max_tiles):
-        if isinstance(experts, BF16ExpertsWeight):
-            self.stage1 = prepare_triton(
-                _moe_bf16_stage1_kernel,
-                (
-                    self.moe_input,
-                    experts.gate_up_proj,
-                    self.sorted_pair_ids,
-                    self.tile_expert_ids,
-                    self.intermediate,
-                    self.top_k,
-                    self.hidden,
-                    self.inter,
-                    BLOCK_M,
-                    BLOCK_N,
-                    BLOCK_K,
-                ),
-                (max_tiles, triton.cdiv(self.inter, BLOCK_N), 1),
-                num_warps=4,
-            )
-            self.stage2 = prepare_triton(
-                _moe_bf16_stage2_kernel,
-                (
-                    self.intermediate,
-                    experts.down_proj,
-                    self.top_k_weights,
-                    self.sorted_pair_ids,
-                    self.tile_expert_ids,
-                    self.routed_out,
-                    self.hidden,
-                    self.inter,
-                    BLOCK_M,
-                    BLOCK_N,
-                    BLOCK_K,
-                ),
-                (max_tiles, triton.cdiv(self.hidden, BLOCK_N), 1),
-                num_warps=4,
-            )
-        else:
-            self.stage1 = prepare_triton(
-                _moe_nvfp4_stage1_kernel,
-                (
-                    self.moe_input,
-                    experts.gate_up_weight,
-                    experts.gate_up_scale,
-                    experts.gate_up_scale_2,
-                    self.sorted_pair_ids,
-                    self.tile_expert_ids,
-                    self.intermediate,
-                    self.top_k,
-                    self.hidden,
-                    self.inter,
-                    BLOCK_M,
-                    BLOCK_N,
-                    BLOCK_K,
-                ),
-                (max_tiles, triton.cdiv(self.inter, BLOCK_N), 1),
-                num_warps=4,
-            )
-            self.stage2 = prepare_triton(
-                _moe_nvfp4_stage2_kernel,
-                (
-                    self.intermediate,
-                    experts.down_weight,
-                    experts.down_scale,
-                    experts.down_scale_2,
-                    self.top_k_weights,
-                    self.sorted_pair_ids,
-                    self.tile_expert_ids,
-                    self.routed_out,
-                    self.hidden,
-                    self.inter,
-                    BLOCK_M,
-                    BLOCK_N,
-                    BLOCK_K,
-                ),
-                (max_tiles, triton.cdiv(self.hidden, BLOCK_N), 1),
-                num_warps=4,
-            )
+        with _launch_device_context(self.moe_input.device, self.moe_input):
+            if isinstance(experts, BF16ExpertsWeight):
+                self.stage1 = prepare_triton(
+                    _moe_bf16_stage1_kernel,
+                    (
+                        self.moe_input,
+                        experts.gate_up_proj,
+                        self.sorted_pair_ids,
+                        self.tile_expert_ids,
+                        self.intermediate,
+                        self.top_k,
+                        self.hidden,
+                        self.inter,
+                        BLOCK_M,
+                        BLOCK_N,
+                        BLOCK_K,
+                    ),
+                    (max_tiles, triton.cdiv(self.inter, BLOCK_N), 1),
+                    num_warps=4,
+                )
+                self.stage2 = prepare_triton(
+                    _moe_bf16_stage2_kernel,
+                    (
+                        self.intermediate,
+                        experts.down_proj,
+                        self.top_k_weights,
+                        self.sorted_pair_ids,
+                        self.tile_expert_ids,
+                        self.routed_out,
+                        self.hidden,
+                        self.inter,
+                        BLOCK_M,
+                        BLOCK_N,
+                        BLOCK_K,
+                    ),
+                    (max_tiles, triton.cdiv(self.hidden, BLOCK_N), 1),
+                    num_warps=4,
+                )
+            else:
+                self.stage1 = prepare_triton(
+                    _moe_nvfp4_stage1_kernel,
+                    (
+                        self.moe_input,
+                        experts.gate_up_weight,
+                        experts.gate_up_scale,
+                        experts.gate_up_scale_2,
+                        self.sorted_pair_ids,
+                        self.tile_expert_ids,
+                        self.intermediate,
+                        self.top_k,
+                        self.hidden,
+                        self.inter,
+                        BLOCK_M,
+                        BLOCK_N,
+                        BLOCK_K,
+                    ),
+                    (max_tiles, triton.cdiv(self.inter, BLOCK_N), 1),
+                    num_warps=4,
+                )
+                self.stage2 = prepare_triton(
+                    _moe_nvfp4_stage2_kernel,
+                    (
+                        self.intermediate,
+                        experts.down_weight,
+                        experts.down_scale,
+                        experts.down_scale_2,
+                        self.top_k_weights,
+                        self.sorted_pair_ids,
+                        self.tile_expert_ids,
+                        self.routed_out,
+                        self.hidden,
+                        self.inter,
+                        BLOCK_M,
+                        BLOCK_N,
+                        BLOCK_K,
+                    ),
+                    (max_tiles, triton.cdiv(self.hidden, BLOCK_N), 1),
+                    num_warps=4,
+                )
 
     def functional(self, *, session):
         if self.b12x_experts is not None:
@@ -614,10 +625,11 @@ class PreparedMoE:
         scratch = _expert_scratch(
             self.layout, moe_input, indices, weights, num_valid_tokens, single_token=self.single_token
         )
-        for operation in (*self.bins, self.stage1, self.stage2):
-            args = list(operation.args)
-            for index, name in operation.scratch_slots:
-                args[index] = scratch[name]
-            launch_triton(operation.kernel, operation.compiled, tuple(args), operation.grid, **operation.options)
+        with _launch_device_context(residual.device, residual):
+            for operation in (*self.bins, self.stage1, self.stage2):
+                args = list(operation.args)
+                for index, name in operation.scratch_slots:
+                    args[index] = scratch[name]
+                launch_triton(operation.kernel, operation.compiled, tuple(args), operation.grid, **operation.options)
         partial = scratch["routed_out"].view(residual.shape[0], self.top_k, self.hidden).sum(dim=1)
         return rms_norm(self.reduce(partial), self.post_norm, self.eps)

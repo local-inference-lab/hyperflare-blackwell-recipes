@@ -85,7 +85,7 @@ def _rank_costs_table(
 
 @dataclass(frozen=True)
 class DeepSeek41Checkpoint(Checkpoint):
-    """DeepSeek V4.1 checkpoint carrying authoritative TrellisMX, EXL3, or pre-encoded MXFP4 CSF metadata."""
+    """DeepSeek V4.1 checkpoint carrying authoritative TrellisMX, EXL3, BVT, or pre-encoded MXFP4 CSF metadata."""
 
     trellismx_sidecar_bytes: int | None = None
     preencoded_mxfp4_csf: bool = False
@@ -93,10 +93,15 @@ class DeepSeek41Checkpoint(Checkpoint):
     exl3_replicated_bytes: int = 0
     exl3_draft_replicated_bytes: int = 0
     exl3_estimate: Any | None = None
+    bvt_tp_degree: int | None = None
 
 
 def _trellismx_sidecar_bytes(checkpoint: Checkpoint | None) -> int | None:
     return getattr(checkpoint, "trellismx_sidecar_bytes", None)
+
+
+def _bvt_tp_degree(checkpoint: Checkpoint | None) -> int | None:
+    return getattr(checkpoint, "bvt_tp_degree", None)
 
 
 def _is_exl3_checkpoint(checkpoint: Checkpoint | None) -> bool:
@@ -302,7 +307,7 @@ class DeepSeek41Parameters(RecipeParameters):
         value_type=str,
         group="advanced options",
         scope=ParameterScope.COMBINE,
-        help="path to a safetensors steering sidecar removing a layer direction from attention and shared-expert outputs, scaled per request by core_parameters.steering_scale in [0, 1]",
+        help="path to a safetensors steering sidecar (rank-1 or schema-v2 subspace) steering attention and shared-expert (SM120/SM121) or combined FFN (SM103) outputs, scaled per request by core_parameters.steering_scale in [0, 1]",
         status_label=lambda v: f"steering sidecar ({Path(v).name})" if v else None,
     )
     engram_presharded: str | None = param(
@@ -541,10 +546,15 @@ class DeepSeek41Parameters(RecipeParameters):
             else (
                 context is not None
                 and not _is_exl3_checkpoint(context.checkpoint)
-                and _trellismx_sidecar_bytes(context.checkpoint) is not None
+                and (
+                    _trellismx_sidecar_bytes(context.checkpoint) is not None
+                    or _bvt_tp_degree(context.checkpoint) is not None
+                )
             )
         )
-        if self.trellismx_duo_layout is not None and not is_trellismx:
+        if self.trellismx_duo_layout is not None and (
+            not is_trellismx or (context is not None and _bvt_tp_degree(context.checkpoint) is not None)
+        ):
             raise UsageError("--trellismx-duo-layout requires a TrellisMX checkpoint")
         resident_budget = min((gpu.total_bytes for gpu in gpus), default=None)
         lcm_shards = None if context is None else getattr(context, "lcm_shards", None)
@@ -644,7 +654,18 @@ class DeepSeek41Parameters(RecipeParameters):
                     )
                 if len(eligible_gpus) < len(context.gpus):
                     sizes = self._filter_mixed_sm103_world_sizes(context, sizes, eligible_gpus)
-        if not self.tiered_moe_offload.enabled:
+        bvt_tp = _bvt_tp_degree(context.checkpoint)
+        if bvt_tp is not None:
+            sizes = tuple(size for size in sizes if size == int(bvt_tp))
+            if context.gpus:
+                eligible_gpus = tuple(gpu for gpu in context.gpus if gpu.capability != (10, 3))
+                if not eligible_gpus:
+                    raise UsageError(
+                        "DeepSeek V4.1 BVT checkpoints are not supported on SM103; select SM120 or SM121 GPUs"
+                    )
+                if len(eligible_gpus) < len(context.gpus):
+                    sizes = self._filter_mixed_sm103_world_sizes(context, sizes, eligible_gpus)
+        elif not self.tiered_moe_offload.enabled:
             if not is_sm103 and not is_exl3:
                 sizes = tuple(size for size in sizes if size != 1)
             if not is_trellismx and not is_exl3:
@@ -724,6 +745,18 @@ class DeepSeek41Parameters(RecipeParameters):
                     f"DeepSeek V4.1 EXL3 requires world size dividing moe_intermediate_size/128 "
                     f"(got TP={exl3_world}; supported: 1, 2, 3, 6)"
                 )
+        if _bvt_tp_degree(context.checkpoint) is not None:
+            if (
+                any(gpu.capability == (10, 3) for gpu in context.gpus)
+                and not self._is_single_gpu_probe(context.gpus)
+            ):
+                raise UsageError(
+                    "DeepSeek V4.1 BVT checkpoints are not supported on SM103; select SM120 or SM121 GPUs"
+                )
+            if self.tiered_moe_offload.enabled:
+                raise UsageError("--enable-offload is not supported for DeepSeek V4.1 BVT checkpoints")
+            if self.tiered_moe_offload.extents_dir is not None:
+                raise UsageError("--offload-extents-dir is not supported for DeepSeek V4.1 BVT checkpoints")
         explicit_flags = getattr(context, "explicit_flags", frozenset()) or frozenset()
         if (
             ("--no-dcp" in explicit_flags or "dcp" in explicit_flags)
@@ -779,8 +812,6 @@ class DeepSeek41Parameters(RecipeParameters):
             sidecar_path = Path(self.steering_sidecar).expanduser()
             if not sidecar_path.is_file():
                 raise UsageError(f"--steering-sidecar file does not exist: {sidecar_path}")
-            if context.world_size == 1 and any(gpu.capability == (10, 3) for gpu in context.gpus):
-                raise UsageError("reference SM103 preparation does not support --steering-sidecar")
         if self.engram_presharded is not None:
             engram_manifest = Path(self.engram_presharded).expanduser()
             if not engram_manifest.is_file():
@@ -847,7 +878,14 @@ class DeepSeek41Parameters(RecipeParameters):
                     )
             if (
                 any(gpu.capability == (10, 3) for gpu in context.gpus)
-                and not ((_is_exl3_checkpoint(context.checkpoint) or self.engram_quantization == "nvfp4") and self._is_single_gpu_probe(context.gpus))
+                and not (
+                    (
+                        _is_exl3_checkpoint(context.checkpoint)
+                        or _bvt_tp_degree(context.checkpoint) is not None
+                        or self.engram_quantization == "nvfp4"
+                    )
+                    and self._is_single_gpu_probe(context.gpus)
+                )
             ):
                 raise UsageError("--row-shard-prefill is not qualified on SM103; select SM120 or SM121 GPUs")
         if self.resident_max_concurrency is not None and self.tiered_moe_offload.offload_max_concurrency is not None:
@@ -875,7 +913,10 @@ class DeepSeek41Parameters(RecipeParameters):
             validate_trellismx_duo_layout(
                 trellismx_duo_layout=self.trellismx_duo_layout,
                 world_size=duo_world,
-                trellismx=_trellismx_sidecar_bytes(context.checkpoint) is not None,
+                trellismx=(
+                    _trellismx_sidecar_bytes(context.checkpoint) is not None
+                    and _bvt_tp_degree(context.checkpoint) is None
+                ),
                 is_exl3=_is_exl3_checkpoint(context.checkpoint),
                 is_dfly2=bool(self.speculation is not None and self.speculation.method == "dfly2"),
                 is_roce=is_roce,
@@ -916,6 +957,7 @@ class DeepSeek41Parameters(RecipeParameters):
             and self.expert_scale_compression.encoding == "csf"
             and not _is_exl3_checkpoint(getattr(context, "checkpoint", None))
             and _trellismx_sidecar_bytes(getattr(context, "checkpoint", None)) is None
+            and _bvt_tp_degree(getattr(context, "checkpoint", None)) is None
         )
 
     def unified_export_entries(
@@ -983,7 +1025,11 @@ class DeepSeek41Parameters(RecipeParameters):
     def adjust_headroom_bytes(self, headroom_bytes: int, context: ParameterContext) -> int:
         headroom_bytes = super().adjust_headroom_bytes(headroom_bytes, context)
         if (
-            (_is_exl3_checkpoint(context.checkpoint) or self.engram_quantization == "nvfp4")
+            (
+                _is_exl3_checkpoint(context.checkpoint)
+                or _bvt_tp_degree(context.checkpoint) is not None
+                or self.engram_quantization == "nvfp4"
+            )
             and any(gpu.capability == (10, 3) for gpu in context.gpus)
         ):
             # Mark SM103 probes non-fitting during automatic selection on mixed hosts.
@@ -991,7 +1037,10 @@ class DeepSeek41Parameters(RecipeParameters):
         if (
             not self.tiered_moe_offload.enabled
             and context.world_size == 2
-            and _trellismx_sidecar_bytes(context.checkpoint) is not None
+            and (
+                _trellismx_sidecar_bytes(context.checkpoint) is not None
+                or _bvt_tp_degree(context.checkpoint) is not None
+            )
         ):
             # TP=2 resident 2.35 bpw TrellisMX keeps ~1.95 GiB free before tuning on 96 GiB
             # discrete GPUs, where _TUNING_GROWTH_BYTES (1 GiB) reserves physical headroom; on
@@ -1006,11 +1055,13 @@ class DeepSeek41Parameters(RecipeParameters):
             and context.world_size == 3
             and self.expert_scale_compression.encoding == "csf"
             and _trellismx_sidecar_bytes(context.checkpoint) is None
+            and _bvt_tp_degree(context.checkpoint) is None
             and self.resolve_policy(context).memory.tight_vram_export
         ):
-            # TP=3 all-resident (HOT=384) CSF MXFP4 on 96 GiB SM120 GPUs reserves physical
-            # headroom via tight tuning growth + VMM scratch splitting; drop base planning
-            # headroom so large chunks (up to PREFILL=18432) preserve >= 2.1M KV tokens.
+            # TP=3 all-resident (HOT=384) CSF MXFP4 with tight_vram_export (96 GiB SM120
+            # PCIe and 128 GiB SM121 RoCE) reserves physical headroom via tight tuning
+            # growth + VMM scratch splitting (plus integrated host headroom on SM121);
+            # drop base planning headroom so large chunks preserve KV capacity.
             return 0
         if (
             not self.tiered_moe_offload.enabled
@@ -1314,7 +1365,34 @@ def prepare(snapshot, plan, *, compile_forwards, kernel_cache, progress, retain_
             "--engram-quantization nvfp4 is supported on the SM120/SM121 native DeepSeek V4.1 path "
             "(not the SM103 reference path)"
         )
-    tmx_source = None if is_exl3 else resolve_trellismx_source(snapshot, world_size=plan.world_size)
+    bvt_tp_degree = _bvt_tp_degree(plan.checkpoint)
+    bvt_manifest_sha256: str | None = None
+    if not is_exl3:
+        from hyperflare_recipes.components.bvt_moe import detect_bvt_checkpoint
+        from .config import TEXT_GEOMETRY
+
+        bvt_src = detect_bvt_checkpoint(
+            snapshot,
+            expected_layers=range(int(TEXT_GEOMETRY["num_hidden_layers"])),
+            world_size=plan.world_size,
+        )
+        if bvt_src is not None:
+            bvt_tp_degree = int(bvt_src.tp_degree)
+            bvt_manifest_sha256 = bvt_src.manifest_sha256
+    if bvt_tp_degree is not None:
+        if any(gpu.capability == (10, 3) for gpu in plan.gpus):
+            raise UsageError(
+                "DeepSeek V4.1 BVT checkpoints are not supported on SM103; select SM120 or SM121 GPUs"
+            )
+        if plan.parameters.tiered_moe_offload.uses_shared_extents:
+            raise UsageError(
+                "DeepSeek V4.1 BVT checkpoints do not support tiered MoE offload or --offload-extents-dir"
+            )
+    tmx_source = (
+        None
+        if (is_exl3 or bvt_tp_degree is not None)
+        else resolve_trellismx_source(snapshot, world_size=plan.world_size)
+    )
     prep_kwargs = common_preparation_kwargs(
         plan, compile_forwards=compile_forwards, kernel_cache=kernel_cache, retain_graphs=retain_graphs,
     )
@@ -1338,19 +1416,21 @@ def prepare(snapshot, plan, *, compile_forwards, kernel_cache, progress, retain_
             world_size=plan.world_size,
         )
         prep_kwargs["parameters"] = replace(prep_kwargs["parameters"], tiered_moe_offload=resolved_offload)
-    extra_config = (
-        {
-            "trellismx_sidecar_sha256": tmx_source.manifest_sha256,
-            "trellismx_source": tmx_source,
-        }
-        if tmx_source is not None
-        else ({"is_exl3": True} if is_exl3 else {})
-    )
+    extra_config: dict[str, Any] = {}
+    if tmx_source is not None:
+        extra_config["trellismx_sidecar_sha256"] = tmx_source.manifest_sha256
+        extra_config["trellismx_source"] = tmx_source
+    elif is_exl3:
+        extra_config["is_exl3"] = True
+    if bvt_tp_degree is not None:
+        extra_config["bvt_tp_degree"] = int(bvt_tp_degree)
+    if bvt_manifest_sha256 is not None:
+        extra_config["bvt_manifest_sha256"] = bvt_manifest_sha256
     config = _build_preparation_config(
         plan,
         prep_kwargs=prep_kwargs,
         ranks=ranks,
-        trellismx=(tmx_source is not None),
+        trellismx=(tmx_source is not None or bvt_tp_degree is not None),
         draft_checkpoint=draft_checkpoint,
         draft_is_embedded=draft_is_embedded,
         extra_config=extra_config,
@@ -1428,6 +1508,79 @@ def _inspect_trellismx_replacement(metadata: Path, replacement: Checkpoint) -> C
     exl3 = _inspect_exl3_replacement(metadata, replacement)
     if exl3 is not None:
         return exl3
+
+    from hyperflare_recipes.components.bvt_moe import (
+        _checkpoint_file,
+        _is_pair8k_manifest,
+        _parse_positive_tp_degree,
+        detect_bvt_checkpoint,
+        estimate_bvt_rank_bytes,
+    )
+
+    cfg_path = metadata / "config.json"
+    if cfg_path.is_file():
+        raw_cfg = json.loads(cfg_path.read_text(encoding="utf-8"))
+        qcfg = raw_cfg.get("quantization_config")
+        if isinstance(qcfg, dict) and qcfg.get("quant_method") == "bvt":
+            is_local = Path(replacement.repository).is_absolute()
+            bvt_src = None
+            try:
+                manifest_name = str(qcfg.get("bvt_manifest") or "bvt_manifest.json")
+                manifest_path = _checkpoint_file(metadata, manifest_name, label="manifest")
+                if is_local or manifest_path.is_file():
+                    bvt_src = detect_bvt_checkpoint(metadata, verify_files=is_local)
+                    assert bvt_src is not None
+                    bvt_total_bytes = sum(
+                        estimate_bvt_rank_bytes(bvt_src, rank=rk, verify_files=is_local)
+                        for rk in bvt_src.ranks
+                    )
+                    bvt_tp = int(bvt_src.tp_degree)
+                else:
+                    # Remote Hugging Face metadata-only inspection before shard/manifest download.
+                    codec_contract = str(qcfg.get("codec_contract") or "").strip()
+                    fmt = str(qcfg.get("format") or "")
+                    codebook = str(qcfg.get("codebook") or "")
+                    if not _is_pair8k_manifest(codec_contract, fmt, codebook):
+                        raise ValueError(
+                            f"Unsupported BVT checkpoint codec_contract={codec_contract!r}, "
+                            f"format={fmt!r}, codebook={codebook!r}"
+                        )
+                    if qcfg.get("tp_degree") is None:
+                        raise ValueError(
+                            "Remote BVT checkpoint config.json must declare quantization_config.tp_degree"
+                        )
+                    bvt_tp = _parse_positive_tp_degree(
+                        qcfg.get("tp_degree"), source_label=str(cfg_path)
+                    )
+                    bvt_total_bytes = min(
+                        int(replacement.device_bytes),
+                        RECIPE.parameters.tiered_moe_offload.offloaded_expert_bytes,
+                    )
+            except (ValueError, FileNotFoundError) as error:
+                raise UsageError(f"{metadata}: {error}") from error
+            base_device_bytes = (
+                RECIPE.checkpoints[0].device_bytes
+                if bvt_src is not None
+                else replacement.device_bytes
+            )
+            non_moe_bytes = max(
+                0,
+                base_device_bytes - RECIPE.parameters.tiered_moe_offload.offloaded_expert_bytes,
+            )
+            device_bytes = bvt_total_bytes + non_moe_bytes
+            base_fields = {item.name: getattr(replacement, item.name) for item in fields(Checkpoint)}
+            base_fields.update(
+                device_bytes=device_bytes,
+                draft_bytes=replacement.draft_bytes,
+                scale_compressed_device_bytes={"csf": device_bytes},
+                ranks=_rank_costs_table(3_043_840, low_overhead_worlds=(1, 2)),
+                plain_ranks=_rank_costs_table(2_841_088, low_overhead_worlds=(1, 2)),
+            )
+            return DeepSeek41Checkpoint(
+                **base_fields,
+                trellismx_sidecar_bytes=bvt_total_bytes,
+                bvt_tp_degree=bvt_tp,
+            )
     from .trellismx import resolve_trellismx_source
 
     source = resolve_trellismx_source(metadata)
@@ -1528,6 +1681,7 @@ RECIPE = Recipe(
         vision=VisionParameters(),
         prompt_logprobs=PromptLogprobsParameters(),
     ),
+    verification_rows=0,
     max_images=4,
     image_bytes=32 << 20,
     ranks=_rank_costs_table(3_043_840),

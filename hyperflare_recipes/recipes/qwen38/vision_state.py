@@ -6,12 +6,15 @@
 
 from __future__ import annotations
 
+from contextlib import nullcontext
 from dataclasses import dataclass
 
 import torch
+from torch.fx.experimental.proxy_tensor import get_proxy_mode
 import triton
 import triton.language as tl
 
+from hyperflare_recipes.components._cuda_device import cuda_device_context
 from ignition.components.sampling import _completion_fields, _write_completion
 from ignition.preparation.triton import prepare_triton
 
@@ -96,8 +99,17 @@ def _require(tensor, shape, dtype, device, name):
         raise ValueError(f"{name} requires contiguous {dtype} {shape} on {device}")
 
 
+def _launch_device_context(device, tensor):
+    if torch.compiler.is_compiling() or get_proxy_mode() is not None:
+        return nullcontext()
+    return cuda_device_context(device, tensor=tensor)
+
+
 def _compile(kernel, args, grid):
-    return prepare_triton(kernel, args, grid, num_warps=4)
+    target = next((arg for arg in args if hasattr(arg, "device")), None)
+    ctx = nullcontext() if target is None else _launch_device_context(target.device, target)
+    with ctx:
+        return prepare_triton(kernel, args, grid, num_warps=4)
 
 
 @triton.jit
@@ -182,16 +194,27 @@ def _vision_sanitize(
     CAPACITY: tl.constexpr,
     BLOCK: tl.constexpr,
 ):
-    index = tl.program_id(0) * BLOCK + tl.arange(0, BLOCK)
+    base = tl.program_id(0) * BLOCK
+    index = base + tl.arange(0, BLOCK)
     count = tl.where(tl.load(Errors) == 0, tl.load(Num), 0)
-    pixel = tl.load(Pixels + index, index < count * 1536, other=0.0)
+    pixel = tl.load(
+        Pixels + index, index < count * 1536, other=0.0, eviction_policy="evict_first"
+    )
     tl.store(SafePixels + index, pixel, index < CAPACITY * 1536)
-    value = tl.load(Indices + index, index < count * 4, other=0)
-    tl.store(SafeIndices + index, value, index < CAPACITY * 4)
-    weight = tl.load(Weights + index, index < count * 4, other=0.0)
-    tl.store(SafeWeights + index, weight, index < CAPACITY * 4)
-    position = tl.load(Positions + index, index < count * 2, other=0)
-    tl.store(SafePositions + index, position, index < CAPACITY * 2)
+    if base < CAPACITY * 4:
+        value = tl.load(
+            Indices + index, index < count * 4, other=0, eviction_policy="evict_first"
+        )
+        tl.store(SafeIndices + index, value, index < CAPACITY * 4)
+        weight = tl.load(
+            Weights + index, index < count * 4, other=0.0, eviction_policy="evict_first"
+        )
+        tl.store(SafeWeights + index, weight, index < CAPACITY * 4)
+    if base < CAPACITY * 2:
+        position = tl.load(
+            Positions + index, index < count * 2, other=0, eviction_policy="evict_first"
+        )
+        tl.store(SafePositions + index, position, index < CAPACITY * 2)
     if tl.program_id(0) == 0:
         tl.store(SafeNum, count)
         tl.store(SafeCu, 0)
@@ -235,8 +258,13 @@ def _feature_copy(
         & (slot < SLOTS)
         & (index < count // 4 * FEATURE_WIDTH)
     )
-    value = tl.load(Output + index, valid, other=0)
-    tl.store(Arena + (slot * _JIT_FEATURES + offset) * FEATURE_WIDTH + index, value, valid)
+    value = tl.load(Output + index, valid, other=0, eviction_policy="evict_first")
+    tl.store(
+        Arena + (slot * _JIT_FEATURES + offset) * FEATURE_WIDTH + index,
+        value,
+        valid,
+        eviction_policy="evict_first",
+    )
 
 
 @triton.jit
@@ -488,7 +516,11 @@ class PreparedVisionHandoff:
 
         kernel, compiled, args, grid, options, slots = self._dynamic_calls[index]
         args = tuple(values[slots[i]] if i in slots else value for i, value in enumerate(args))
-        launch_triton(kernel, compiled, args, grid, **options)
+        target = values.get("errors")
+        if target is None or not hasattr(target, "device"):
+            target = next((arg for arg in args if hasattr(arg, "device")), self.features.arena)
+        with _launch_device_context(target.device, target):
+            launch_triton(kernel, compiled, args, grid, **options)
 
     def begin(self):
         if not self._prepared:
@@ -622,6 +654,7 @@ def _inject(
         + channel,
         valid & (channel < FEATURE_WIDTH),
         other=0,
+        eviction_policy="evict_first",
     )
     tl.store(
         Embedding + row * FEATURE_WIDTH + channel, value, valid & (channel < FEATURE_WIDTH)
@@ -753,8 +786,9 @@ class PreparedEmbeddingInjection:
                 raise ValueError("vision injection requires runtime role inputs")
             args[:5] = (inputs.vision_token_indices, inputs.row_slot_ids, inputs.row_generations,
                         inputs.query_lengths, inputs.live_rows)
-        launch_triton(self._validate.kernel, self._validate.compiled, tuple(args), self._validate.grid,
-                      **self._validate.options)
+        with _launch_device_context(errors.device, errors):
+            launch_triton(self._validate.kernel, self._validate.compiled, tuple(args), self._validate.grid,
+                          **self._validate.options)
         return errors
 
     def inject(self, embedding, errors, inputs=None):
@@ -768,8 +802,9 @@ class PreparedEmbeddingInjection:
                 raise ValueError("vision injection requires runtime role inputs")
             args[2:7] = (inputs.vision_token_indices, inputs.row_slot_ids, inputs.row_generations,
                          inputs.query_lengths, inputs.live_rows)
-        launch_triton(self._inject.kernel, self._inject.compiled, tuple(args), self._inject.grid,
-                      **self._inject.options)
+        with _launch_device_context(embedding.device, embedding):
+            launch_triton(self._inject.kernel, self._inject.compiled, tuple(args), self._inject.grid,
+                          **self._inject.options)
 
 
 __all__ = [

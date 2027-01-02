@@ -3,10 +3,12 @@
 
 """Paged attention over circular continuations and private candidate sequences."""
 
+from contextlib import nullcontext
 from dataclasses import dataclass, replace
 import math
 
 import torch
+from torch.fx.experimental.proxy_tensor import get_proxy_mode
 import triton
 import triton.language as tl
 from b12x.attention import paged
@@ -24,6 +26,7 @@ from ignition.preparation.persistent import persistent_empty
 from ignition.preparation.scratch import planned_scratch, prime_owners
 from ignition.preparation.tuning import benchmark_resource, declare, register_finalizer
 
+from ._cuda_device import cuda_device_context
 from .native_operator import native_contract, native_plan
 from .selected_attention import metadata_tensor, tensor_facts
 from .window_staging import mixed_window_tile
@@ -199,29 +202,35 @@ def commit_circular_kv(key, value, history_key, history_value, metadata, counts=
         and torch.cuda.is_available()
         and read_bytes * 8 >= torch.cuda.get_device_properties(key.device).L2_cache_size
     )
-    torch.library.wrap_triton(_commit_circular_kv)[grid](
-        flat_k,
-        flat_v,
-        history_key,
-        history_value,
-        metadata.starts,
-        metadata.query_start_loc,
-        counts,
-        metadata.state_rows,
-        history_key.stride(0),
-        history_value.stride(0),
-        flat_k.stride(0),
-        flat_v.stride(0),
-        width,
-        window,
-        clamp_fp8,
-        256,
-        evict_loads,
-        prompt_row,
-        rows if short_tokens else 1,
-        long_tokens,
-        short_tokens,
+    launch_ctx = (
+        nullcontext()
+        if (torch.compiler.is_compiling() or get_proxy_mode() is not None)
+        else cuda_device_context(key.device, tensor=key)
     )
+    with launch_ctx:
+        torch.library.wrap_triton(_commit_circular_kv)[grid](
+            flat_k,
+            flat_v,
+            history_key,
+            history_value,
+            metadata.starts,
+            metadata.query_start_loc,
+            counts,
+            metadata.state_rows,
+            history_key.stride(0),
+            history_value.stride(0),
+            flat_k.stride(0),
+            flat_v.stride(0),
+            width,
+            window,
+            clamp_fp8,
+            256,
+            evict_loads,
+            prompt_row,
+            rows if short_tokens else 1,
+            long_tokens,
+            short_tokens,
+        )
 
 
 @dataclass(frozen=True)
@@ -281,24 +290,25 @@ class State:
 
 def _run(query, key, value, history_key, history_value, requests, positions, starts, begins, states, output, output_gate, descale, scratch, state):
     splits, _ = state.tactic
-    paged.run_window_attention(
-        state.programs,
-        splits=splits,
-        query=query,
-        key=key,
-        value=value,
-        history_key=history_key,
-        history_value=history_value,
-        requests=requests,
-        positions=positions,
-        starts=starts,
-        begins=begins,
-        states=states,
-        output=output,
-        output_gate=output_gate,
-        descale=descale,
-        scratch=scratch,
-    )
+    with cuda_device_context(query.device, tensor=query):
+        paged.run_window_attention(
+            state.programs,
+            splits=splits,
+            query=query,
+            key=key,
+            value=value,
+            history_key=history_key,
+            history_value=history_value,
+            requests=requests,
+            positions=positions,
+            starts=starts,
+            begins=begins,
+            states=states,
+            output=output,
+            output_gate=output_gate,
+            descale=descale,
+            scratch=scratch,
+        )
 
 
 def _query_scale_for(softmax_scale: float | None, dim: int) -> float | None:
@@ -365,13 +375,15 @@ class PreparedWindowAttention:
 
         def materialize(tactic):
             programs = compile_attention(payload, tactic, device.index)
-            load_programs(programs)
+            with cuda_device_context(device):
+                load_programs(programs)
             return attach_programs(State(q, tactic, programs), *programs.values())
 
         self.plan = native_plan(contract=CONTRACT, query=q, device=query.device,
             scratch_bytes=q.scratch_bytes, materialize=materialize,
             compile_jobs=lambda t, d: (CompileJob.create(
-                "hyperflare_recipes.components.window_attention:compile_attention", payload, t, d.ordinal),))
+                "hyperflare_recipes.components.window_attention:compile_attention",
+                payload, t, CompileJob.DEVICE_ORDINAL),))
 
         declaration, declaration_gate = self.arguments, self.output_gate
 

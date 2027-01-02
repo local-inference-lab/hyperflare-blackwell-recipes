@@ -15,8 +15,11 @@ import triton.language as tl
 
 from b12x.gemm.blockscaled import NVFP4LinearWeight
 from b12x.preparation import (
+    AutotuneEffort,
     CompileJob,
+    FrozenMapping,
     Knob,
+    ParameterSpace,
     PreparedCall,
     TuningContract,
     attach_programs,
@@ -784,6 +787,32 @@ def _tether_legal_kv_splits(window: int) -> tuple[int, ...]:
     return tuple(splits for splits in _TETHER_KV_SPLIT_CANDIDATES if tiles % splits == 0)
 
 
+def _session_tether_autotune_effort(session) -> str:
+    if session is None:
+        return AutotuneEffort.OFF.value
+    autotune = getattr(session, "autotune", None)
+    if isinstance(autotune, bool) and not autotune:
+        return AutotuneEffort.OFF.value
+    for attr in ("autotune_effort", "_autotune_effort"):
+        effort = getattr(session, attr, None)
+        if effort is not None:
+            return AutotuneEffort(getattr(effort, "value", effort)).value
+    return AutotuneEffort.DEFAULT.value if autotune is True else AutotuneEffort.OFF.value
+
+
+def _unwrap_tether_device_identity(device) -> DeviceIdentity | None:
+    if device is None:
+        return None
+    if isinstance(device, DeviceIdentity):
+        return device
+    identity = getattr(device, "identity", None)
+    if isinstance(identity, DeviceIdentity):
+        return identity
+    if hasattr(device, "compute_capability") and hasattr(device, "sm_count"):
+        return device
+    return None
+
+
 @dataclass(frozen=True)
 class TetherCrossAttentionQuery:
     """Problem geometry and cache stride signature for Tether paged KV cross-attention."""
@@ -799,6 +828,7 @@ class TetherCrossAttentionQuery:
     kv_dtype: str
     k_strides: tuple[int, int, int]
     v_strides: tuple[int, int, int]
+    autotune_effort: str = "default"
 
     def __post_init__(self):
         if isinstance(self.k_strides, list):
@@ -839,8 +869,9 @@ def _tether_cross_attn_splits(query: TetherCrossAttentionQuery) -> tuple[int, ..
     )
 
 
-def _tether_default_kv_splits(query: TetherCrossAttentionQuery, device: DeviceIdentity | None) -> int:
-    capability = (0, 0) if device is None else tuple(device.compute_capability)
+def _tether_default_kv_splits(query: TetherCrossAttentionQuery, device) -> int:
+    identity = _unwrap_tether_device_identity(device)
+    capability = (0, 0) if identity is None else tuple(identity.compute_capability)
     legal = _tether_cross_attn_splits(query)
     preferred = _tether_kv_splits(query.batch, query.window, query.k_blk, capability)
     if preferred in legal:
@@ -848,10 +879,49 @@ def _tether_default_kv_splits(query: TetherCrossAttentionQuery, device: DeviceId
     return max((splits for splits in legal if splits <= preferred), default=legal[0])
 
 
-def _tether_cross_attn_tactics(query: TetherCrossAttentionQuery, device: DeviceIdentity | None) -> tuple[int, ...]:
+def _tether_cross_attn_tactics(query: TetherCrossAttentionQuery, device) -> tuple[int, ...]:
     legal = _tether_cross_attn_splits(query)
     default = _tether_default_kv_splits(query, device)
     return (default, *(splits for splits in legal if splits != default))
+
+
+def _tether_cross_attn_parameter_space(query: TetherCrossAttentionQuery, device) -> ParameterSpace:
+    _validate_tether_cross_attn_query(query, device)
+    identity = _unwrap_tether_device_identity(device)
+    cap = None if identity is None else tuple(identity.compute_capability)
+    legal = _tether_cross_attn_splits(query)
+    default = _tether_default_kv_splits(query, identity)
+    ordered = (default, *(splits for splits in legal if splits != default))
+    raw_sms = None if identity is None else getattr(identity, "sm_count", None)
+    sms = raw_sms if (type(raw_sms) is int and raw_sms > 0) else None
+    max_legal = max(legal)
+    base_ctas = query.batch * query.kv_heads
+
+    if cap == (12, 1) and sms is not None:
+        def _is_default_efficient(assignment) -> bool:
+            splits = int(assignment["tactic"])
+            if splits == default:
+                return True
+            total_ctas = base_ctas * splits
+            min_ctas = max(1, sms // 2)
+            max_ctas = 4 * sms
+            if min_ctas <= total_ctas <= max_ctas:
+                return True
+            if splits == max_legal and base_ctas * max_legal < min_ctas:
+                return True
+            if splits == 1 and base_ctas > max_ctas:
+                return True
+            return False
+
+        predicates = (_is_default_efficient,)
+    else:
+        predicates = ()
+    return ParameterSpace.create(
+        _TETHER_CROSS_ATTN_KNOBS,
+        values={"tactic": ordered},
+        efficiency_predicates=predicates,
+        autotune_effort=query.autotune_effort,
+    )
 
 
 def _validate_tether_cross_attn_query(query, device) -> None:
@@ -880,6 +950,11 @@ def _validate_tether_cross_attn_query(query, device) -> None:
             or any(type(s) is not int or s <= 0 for s in strides)
         ):
             raise ValueError(f"Tether cross-attention {name} must be a 3-tuple of positive integers")
+    if type(query.autotune_effort) is not str or query.autotune_effort not in ("off", "default", "audit"):
+        raise ValueError(
+            "Tether cross-attention autotune_effort must be one of "
+            f"'off', 'default', 'audit', got {query.autotune_effort!r}"
+        )
 
 
 def _validate_tether_cross_attn_config(query, config, device) -> None:
@@ -890,11 +965,12 @@ def _validate_tether_cross_attn_config(query, config, device) -> None:
         raise ValueError(f"{config.tactic!r} is not a legal flare.tether_cross_attention kv_splits value")
 
 
+_TETHER_CROSS_ATTN_KNOBS = (Knob(name="tactic", values=None),)
 _TETHER_CROSS_ATTN_QUERY_FIELDS = frozenset(field.name for field in fields(TetherCrossAttentionQuery))
 
 TETHER_CROSS_ATTN_CONTRACT = TuningContract(
     component_id="flare.tether_cross_attention",
-    query_schema_version=1,
+    query_schema_version=2,
     config_schema_version=1,
     query_fields=_TETHER_CROSS_ATTN_QUERY_FIELDS,
     config_fields=frozenset({"tactic"}),
@@ -904,10 +980,28 @@ TETHER_CROSS_ATTN_CONTRACT = TuningContract(
     validate_query=_validate_tether_cross_attn_query,
     validate_config=_validate_tether_cross_attn_config,
     default_config=lambda query, device: NativeConfig(_tether_default_kv_splits(query, device)),
-    knobs=(Knob(name="tactic", values=None),),
-    parameters=lambda query, device: {"tactic": _tether_cross_attn_tactics(query, device)},
+    knobs=_TETHER_CROSS_ATTN_KNOBS,
+    parameters=_tether_cross_attn_parameter_space,
+    candidate_contract_version=2,
     semantic_version=2,
 )
+
+
+def _tether_compile_payload(query: TetherCrossAttentionQuery) -> FrozenMapping:
+    """Canonicalize runtime-only ``batch`` and ``autotune_effort`` for Triton cubin reuse.
+
+    Neither ``_tether_paged_kv_cross_attn_split_kernel`` nor
+    ``_tether_paged_kv_merge_kernel`` takes ``batch`` as a ``tl.constexpr``, and
+    every tensor stride in ``compile_cross_attention`` is invariant to ``batch``.
+    Canonicalizing ``batch=1`` shares compiled cubins across all Tether decode
+    batch buckets.
+    """
+    canonical_query = replace(
+        query,
+        batch=1,
+        autotune_effort=AutotuneEffort.DEFAULT.value,
+    )
+    return FrozenMapping(TETHER_CROSS_ATTN_CONTRACT.encode_query(canonical_query))
 
 
 def _tether_split_views(
@@ -1004,6 +1098,7 @@ def _tether_cross_attn_merge_args(
 @program_cache(scope="preparation")
 def compile_cross_attention(payload, tactic, ordinal):
     query = TetherCrossAttentionQuery(**dict(payload))
+    _validate_tether_cross_attn_query(query, None)
     splits = int(tactic)
     kv_dtype = getattr(torch, query.kv_dtype)
     q_g = torch.empty((query.batch, query.kv_heads, query.m_q, query.head_dim), dtype=torch.bfloat16, device="meta")
@@ -1272,14 +1367,15 @@ class PreparedTetherCrossAttention:
             kv_dtype=str(k_cache.dtype).removeprefix("torch."),
             k_strides=tuple(int(s) for s in k_cache.stride()[:3]),
             v_strides=tuple(int(s) for s in v_cache.stride()[:3]),
+            autotune_effort=_session_tether_autotune_effort(session),
         )
         _validate_tether_cross_attn_query(query, None)
         self.query = query
-        payload = TETHER_CROSS_ATTN_CONTRACT.encode_query(query)
+        compile_payload = _tether_compile_payload(query)
 
         def materialize(splits):
             ordinal = torch.cuda.current_device() if device.index is None else device.index
-            programs = compile_cross_attention(payload, splits, ordinal)
+            programs = compile_cross_attention(compile_payload, splits, ordinal)
             load_programs(programs)
             return attach_programs(TetherCrossAttentionState(query, splits, programs), *programs.values())
 
@@ -1292,9 +1388,9 @@ class PreparedTetherCrossAttention:
             compile_jobs=lambda splits, detected: (
                 CompileJob.create(
                     "hyperflare_recipes.components.tether:compile_cross_attention",
-                    payload,
+                    compile_payload,
                     splits,
-                    detected.ordinal,
+                    CompileJob.DEVICE_ORDINAL,
                 ),
             ),
         )

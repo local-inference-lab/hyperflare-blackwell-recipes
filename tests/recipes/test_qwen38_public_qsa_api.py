@@ -552,3 +552,210 @@ def test_qsa_sharded_run_select_group_mode_cuda_matches_unsharded_with_strided_i
     )
     torch.cuda.synchronize(device)
     assert torch.equal(got_packed, ref_packed.view(torch.int32))
+
+
+def test_qwen38_tether_and_qsa_sharded_scope_raw_triton_launches_to_target_cuda_ordinal(monkeypatch):
+    from hyperflare_recipes.recipes.qwen38 import tether
+    from tests.components.test_multi_ordinal_cuda_device_scope import (
+        _FakeCudaTensor as _BaseFakeCudaTensor,
+        _MultiOrdinalCudaEnv,
+    )
+
+    class _FakeCudaTensor(_BaseFakeCudaTensor):
+        def view(self, dtype):
+            return _FakeCudaTensor(self.shape, dtype, device=self.device)
+
+        def copy_(self, _other):
+            return self
+
+        def __getitem__(self, _idx):
+            return self
+
+    env = _MultiOrdinalCudaEnv(monkeypatch)
+
+    # 1. tether._tether_ple_publish_op and _tether_ple_publish_inactive_op scope all 4 Triton launches.
+    tether_obs: list[tuple[str, int]] = []
+
+    def _mk_kernel(name: str):
+        class _K:
+            def __getitem__(self, _grid):
+                def _invoke(*_args, **_kwargs):
+                    tether_obs.append((name, env.active))
+
+                return _invoke
+
+        return _K()
+
+    monkeypatch.setattr(tether, "_tether_ple_hash_publish_kernel", _mk_kernel("hash_publish"))
+    monkeypatch.setattr(tether, "_clear_requests", _mk_kernel("clear_requests"))
+    monkeypatch.setattr(tether, "_publish_flag", _mk_kernel("publish_flag"))
+
+    d1, d0 = "cuda:1", "cuda:0"
+    bonus = _FakeCudaTensor((2,), torch.int64, device=d1)
+    history = _FakeCudaTensor((2, 8), torch.int64, device=d1)
+    act = _FakeCudaTensor((2,), torch.bool, device=d1)
+    mult = _FakeCudaTensor((8,), torch.int64, device=d1)
+    primes = _FakeCudaTensor((8,), torch.int64, device=d1)
+    offsets = _FakeCudaTensor((8,), torch.int64, device=d1)
+    hashes = _FakeCudaTensor((2, 16), torch.int64, device=d1)
+    mailbox = _FakeCudaTensor((65,), torch.int64, device=d1)
+    seq = _FakeCudaTensor((1,), torch.int64, device=d1)
+
+    tether._tether_ple_publish_op._init_fn(bonus, history, act, mult, primes, offsets, hashes, mailbox, seq, 4, 0)
+    tether._tether_ple_publish_inactive_op._init_fn(mailbox, seq, 2)
+    assert tether_obs == [
+        ("hash_publish", 1),
+        ("publish_flag", 1),
+        ("clear_requests", 1),
+        ("publish_flag", 1),
+    ]
+    assert env.active == 0
+
+    with pytest.raises(ValueError, match="requires all operands on cuda:1"):
+        tether._tether_ple_publish_op._init_fn(
+            bonus, history, act, mult, primes, offsets, hashes, mailbox,
+            _FakeCudaTensor((1,), torch.int64, device=d0), 4, 0,
+        )
+    with pytest.raises(ValueError, match="requires CUDA operands"):
+        tether._tether_ple_publish_inactive_op._init_fn(
+            _FakeCudaTensor((65,), torch.int64, device="cpu"), seq, 2
+        )
+    assert len(tether_obs) == 4
+    assert env.active == 0
+
+    # 2. qsa_sharded._launch and PreparedShardedQSA.run_select (group and row modes).
+    qsa_obs: list[tuple[str, int]] = []
+
+    class _LaunchKernel:
+        def __getitem__(self, _grid):
+            def _invoke(*_args, **_kwargs):
+                qsa_obs.append(("qsa_launch", env.active))
+
+            return _invoke
+
+    qsa_sharded._launch(
+        _LaunchKernel(),
+        (4,),
+        (_FakeCudaTensor((4,), torch.int32, device=d1), _FakeCudaTensor((4,), torch.int32, device=d1), 16),
+        num_warps=4,
+    )
+    assert qsa_obs == [("qsa_launch", 1)]
+    assert env.active == 0
+    with pytest.raises(ValueError, match="requires all operands on cuda:1"):
+        qsa_sharded._launch(
+            _LaunchKernel(),
+            (4,),
+            (_FakeCudaTensor((4,), torch.int32, device=d1), _FakeCudaTensor((4,), torch.int32, device=d0)),
+        )
+    assert qsa_obs == [("qsa_launch", 1)]
+    assert env.active == 0
+
+    class _PackKernel:
+        def __getitem__(self, _grid):
+            def _invoke(*_args, **_kwargs):
+                qsa_obs.append(("pack_group", env.active))
+
+            return _invoke
+
+    monkeypatch.setattr(qsa_sharded, "_pack_group_candidates_kernel", _PackKernel())
+    monkeypatch.setattr(qsa_sharded.qsa, "bind", lambda plan, **kw: SimpleNamespace(plan=plan, kw=kw))
+    monkeypatch.setattr(
+        qsa_sharded.qsa,
+        "select_groups",
+        lambda binding, **kw: SimpleNamespace(
+            group_ids=_FakeCudaTensor((4, 512), torch.int32, device=d1),
+            scores=_FakeCudaTensor((4, 512), torch.float32, device=d1),
+        ),
+    )
+    sharded = object.__new__(qsa_sharded.PreparedShardedQSA)
+    sharded.select_plan = object()
+    sharded.inactive_raw_slots = _FakeCudaTensor((1,), torch.int64, device=d1)
+    sharded.local_rows = 4
+    sharded.mode = "group"
+    sharded.world_size = 2
+    sharded.rank_tensor = _FakeCudaTensor((1,), torch.int32, device=d1)
+
+    reads = [None] * 15 + [
+        _FakeCudaTensor((4, 2, 4), torch.bfloat16, device=d1),
+        _FakeCudaTensor((4, 2051), torch.int32, device=d1),
+        _FakeCudaTensor((4, 4, 128), torch.bfloat16, device=d1),
+        _FakeCudaTensor((4,), torch.int64, device=d1),
+        _FakeCudaTensor((4,), torch.int64, device=d1),
+        _FakeCudaTensor((4, 3), torch.int64, device=d1),
+        _FakeCudaTensor((1,), torch.int32, device=d1),
+    ]
+    sharded.run_select(reads, _FakeCudaTensor((4, 512 * 4), torch.bfloat16, device=d1), _FakeCudaTensor((64,), torch.uint8, device=d1))
+    assert qsa_obs == [("qsa_launch", 1), ("pack_group", 1)]
+    assert env.active == 0
+
+    with pytest.raises(ValueError, match="requires all operands on cuda:1"):
+        sharded.run_select(
+            reads,
+            _FakeCudaTensor((4, 512 * 4), torch.bfloat16, device=d0),
+            _FakeCudaTensor((64,), torch.uint8, device=d1),
+        )
+    assert qsa_obs == [("qsa_launch", 1), ("pack_group", 1)]
+    assert env.active == 0
+
+    # Row mode validates device parity between selection.group_ids and send while keeping all-CPU support.
+    sharded.mode = "row"
+    sharded.run_select(reads, _FakeCudaTensor((4, 512 * 2), torch.bfloat16, device=d1), _FakeCudaTensor((64,), torch.uint8, device=d1))
+    with pytest.raises(ValueError, match="requires all operands on cuda:1"):
+        sharded.run_select(reads, _FakeCudaTensor((4, 512 * 2), torch.bfloat16, device=d0), _FakeCudaTensor((64,), torch.uint8, device=d1))
+
+
+def test_qsa_sharded_launch_and_cuda_device_context_skip_torch_cuda_device_under_tracing(monkeypatch):
+    from torch._subclasses.fake_tensor import FakeTensorMode
+    from torch._subclasses.functional_tensor import FunctionalTensor, FunctionalTensorMode
+    from torch.fx.experimental.proxy_tensor import make_fx
+
+    from hyperflare_recipes.components._cuda_device import cuda_device_context
+
+    monkeypatch.setattr(torch.cuda, "is_available", lambda: True)
+    monkeypatch.setattr(torch.cuda, "device_count", lambda: 2)
+
+    def _forbid_device(dev):
+        raise AssertionError(f"torch.cuda.device({dev!r}) must not be called under tracing")
+
+    monkeypatch.setattr(torch.cuda, "device", _forbid_device)
+
+    # 1. FunctionalTensor wrapping FakeTensor(cuda:1) must skip torch.cuda.device.
+    with FakeTensorMode():
+        fake_cuda = torch.empty((4,), dtype=torch.int32, device="cuda:1")
+        with FunctionalTensorMode():
+            func_cuda = FunctionalTensor.to_functional(fake_cuda)
+            with cuda_device_context(func_cuda.device, tensor=func_cuda):
+                pass
+            # Also verify no-tensor call inside FakeTensorMode does not touch torch.cuda.device.
+            with cuda_device_context(torch.device("cuda:1")):
+                pass
+        # Escaped FunctionalTensor(FakeTensor) outside FunctionalTensorMode also skips torch.cuda.device.
+        with cuda_device_context(func_cuda.device, tensor=func_cuda):
+            pass
+
+    # 2. qsa_sharded._launch under make_fx routes to wrap_triton without entering torch.cuda.device.
+    wrapped_calls: list[tuple[object, tuple]] = []
+
+    def _fake_wrap_triton(kernel):
+        class _Wrapped:
+            def __getitem__(self, grid):
+                def _invoke(*args, **meta):
+                    wrapped_calls.append((kernel, grid))
+
+                return _invoke
+
+        return _Wrapped()
+
+    monkeypatch.setattr(torch.library, "wrap_triton", _fake_wrap_triton)
+    dummy_kernel = object()
+
+    def _traced_fn(a: torch.Tensor, b: torch.Tensor) -> torch.Tensor:
+        qsa_sharded._launch(dummy_kernel, (4,), (a, b), num_warps=4)
+        return a + b
+
+    with FakeTensorMode():
+        fa = torch.empty((4,), dtype=torch.int32, device="cuda:1")
+        fb = torch.empty((4,), dtype=torch.int32, device="cuda:1")
+        gm = make_fx(_traced_fn)(fa, fb)
+        assert gm is not None
+    assert wrapped_calls == [(dummy_kernel, (4,))]

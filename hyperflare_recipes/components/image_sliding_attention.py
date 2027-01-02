@@ -28,6 +28,8 @@ from ignition.preparation.persistent import persistent_empty
 from ignition.preparation.scratch import prime_owners
 from ignition.preparation.tuning import benchmark_resource, declare, register_finalizer
 
+from ._cuda_device import cuda_device_context
+
 _BOUND_OPERAND = object()
 
 from .native_operator import native_contract, native_plan
@@ -346,7 +348,8 @@ class State:
 
     def run(self, tensors):
         grid, args, _ = _kernel_args(tensors, self.query, self.tactic)
-        self.programs["attend"][grid](*args)
+        with cuda_device_context(tensors[0].device, tensor=tensors[0]):
+            self.programs["attend"][grid](*args)
 
 
 @torch.library.custom_op("flare::image_sliding_attention", mutates_args=("output",))
@@ -499,7 +502,8 @@ class PreparedImageSlidingAttention:
 
         def materialize(tactic):
             programs = compile_attention(payload, tactic, device.index)
-            load_programs(programs)
+            with cuda_device_context(device):
+                load_programs(programs)
             return attach_programs(State(query, tactic, programs), *programs.values())
 
         self.plan = native_plan(
@@ -513,7 +517,7 @@ class PreparedImageSlidingAttention:
                     "hyperflare_recipes.components.image_sliding_attention:compile_attention",
                     payload,
                     t,
-                    d.ordinal,
+                    CompileJob.DEVICE_ORDINAL,
                 ),
             ),
         )

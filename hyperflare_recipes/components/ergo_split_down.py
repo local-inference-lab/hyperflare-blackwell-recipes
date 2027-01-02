@@ -13,6 +13,8 @@ from pathlib import Path
 import torch
 from b12x.preparation import get_active_sm_count
 
+from ._cuda_device import cuda_device_context
+
 _LOADED_MODULE = None
 DECODE_MAX_BLOCK_M = 16
 
@@ -54,6 +56,20 @@ def _prepare_cached(kernel_cache: str):
     )
 
 
+def _resolve_prepare_device(device: torch.device | int) -> tuple[torch.device, int]:
+    if isinstance(device, bool):
+        raise ValueError(f"ergo_split_down preparation requires a CUDA device, got {device!r}")
+    if isinstance(device, int):
+        if device < 0:
+            raise ValueError(f"ergo_split_down preparation requires a CUDA device, got {device!r}")
+        return torch.device("cuda", device), device
+    dev = torch.device(device)
+    if dev.type != "cuda":
+        raise ValueError(f"ergo_split_down preparation requires a CUDA device, got {dev}")
+    ordinal = torch.cuda.current_device() if dev.index is None else int(dev.index)
+    return torch.device("cuda", ordinal), ordinal
+
+
 def prepare(kernel_cache: Path | str | None = None, *, device: torch.device | int | None = None):
     """Compile and cache the SM103 split-tier down_proj CUDA extension.
 
@@ -63,16 +79,18 @@ def prepare(kernel_cache: Path | str | None = None, *, device: torch.device | in
     global _LOADED_MODULE
     if kernel_cache is None:
         kernel_cache = Path("/tmp/flare-ergo-split-down-cache")
-    mod = _prepare_cached(str(Path(kernel_cache).resolve()))
-    _LOADED_MODULE = mod
+    target_dev: torch.device | None = None
+    ordinal: int | None = None
     if device is not None:
-        dev = torch.device(device)
-        if dev.type != "cuda":
-            raise ValueError(f"ergo_split_down preparation requires a CUDA device, got {dev}")
-        ordinal = torch.cuda.current_device() if dev.index is None else int(dev.index)
-        if torch.cuda.is_current_stream_capturing():
-            raise RuntimeError("ergo_split_down per-device setup must run before graph capture")
-        mod.prepare_persistent_prefill(ordinal)
+        target_dev, ordinal = _resolve_prepare_device(device)
+    cache_key = str(Path(kernel_cache).resolve())
+    with cuda_device_context(target_dev):
+        mod = _prepare_cached(cache_key)
+        _LOADED_MODULE = mod
+        if ordinal is not None:
+            if torch.cuda.is_current_stream_capturing():
+                raise RuntimeError("ergo_split_down per-device setup must run before graph capture")
+            mod.prepare_persistent_prefill(ordinal)
     return mod
 
 

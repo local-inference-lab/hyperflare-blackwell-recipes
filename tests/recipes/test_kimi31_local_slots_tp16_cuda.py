@@ -35,13 +35,15 @@ class ObservedIndexer:
         self.positions.copy_(positions)
         self.tables.copy_(tables)
 
-    def score_local(self, query, weights, positions, tables, *, shared_index):
-        result = self.selector.score_local(query, weights, positions, tables, shared_index=shared_index)
+    def score_local(self, query, weights, positions, tables, *, shared_index, raw_weights=False):
+        result = self.selector.score_local(query, weights, positions, tables,
+                                           shared_index=shared_index, raw_weights=raw_weights)
         self._record(result[0], result[1], positions, tables)
         return result
 
-    def prepare_local_result(self, query, weights, positions, tables, *, shared_index):
-        result = self.selector.prepare_local_result(query, weights, positions, tables, shared_index=shared_index)
+    def prepare_local_result(self, query, weights, positions, tables, *, shared_index, raw_weights=False):
+        result = self.selector.prepare_local_result(query, weights, positions, tables,
+                                                    shared_index=shared_index, raw_weights=raw_weights)
         self._record(result[1], result[2], positions, tables)
         return result
 

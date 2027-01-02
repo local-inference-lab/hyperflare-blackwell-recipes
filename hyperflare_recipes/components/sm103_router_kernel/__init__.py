@@ -7,14 +7,19 @@ from functools import cache
 import hashlib
 from pathlib import Path
 
+from hyperflare_recipes.components._cuda_device import (
+    cuda_device_context,
+    guard_sm103_extension_load,
+)
 
-def initialize(kernel_cache: Path):
+
+def initialize(kernel_cache: Path, device=None):
     """Build the SM103 router extension with Ignition's Torch ABI before capture."""
-    import torch
-    if torch.cuda.get_device_capability() != (10, 3):
-        raise ValueError("the SM103 BF16 router requires an SM103 device")
-    if torch.cuda.is_current_stream_capturing():
-        raise RuntimeError("the SM103 BF16 router must be prepared before CUDA graph capture")
+    guard_sm103_extension_load(
+        device,
+        capability_error="the SM103 BF16 router requires an SM103 device",
+        capture_error="the SM103 BF16 router must be prepared before CUDA graph capture",
+    )
     return _build(Path(kernel_cache).resolve())
 
 
@@ -43,8 +48,9 @@ def _build(kernel_cache: Path):
     )
 
 
-def prepare(kernel_cache: Path):
-    """Configure dynamic shared-memory limits on the active SM103 device before capture."""
-    module = initialize(kernel_cache)
-    module.sm103_router_prepare()
+def prepare(kernel_cache: Path, device=None):
+    """Configure dynamic shared-memory limits on the target SM103 device before capture."""
+    module = initialize(kernel_cache, device=device)
+    with cuda_device_context(device):
+        module.sm103_router_prepare()
     return module

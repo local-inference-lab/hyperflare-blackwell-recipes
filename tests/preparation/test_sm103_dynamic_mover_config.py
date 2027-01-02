@@ -125,3 +125,86 @@ def test_dynamic_mover_config_validation_rejects_invalid():
             placements=(("layers.0.ffn", ExpertPlacement(64, (), tuple(range(64)))),),
             dynamic_mover=DynamicExpertMoverConfig(spare_slots=2),
         )
+
+
+def test_dynamic_mover_shadow_lookahead_and_knapsack_deepseek_config(tmp_path):
+    from hyperflare_recipes.recipes.deepseek41.sm103 import plan_deepseek41_sm103_config
+
+    # Invalid shadow lookahead parameters are rejected.
+    for kwargs in (
+        {"shadow_lookahead_distance": -1},
+        {"shadow_lookahead_distance": 9},
+        {"shadow_lookahead_distance": True},
+        {"shadow_lookahead_max_prefetch": 0},
+        {"shadow_lookahead_max_prefetch": 5},
+        {"shadow_lookahead_max_rows": 0},
+        {"shadow_lookahead_max_rows": 65},
+    ):
+        with pytest.raises(ValueError):
+            DynamicExpertMoverConfig(**kwargs)
+
+    # Disabled shadow lookahead omits keys in to_dict() for legacy JSON compatibility.
+    default_d = DynamicExpertMoverConfig().to_dict()
+    assert "shadow_lookahead_distance" not in default_d
+
+    # Knapsack builder produces a valid 40-layer + 3-MTP SM103Config with inline_csf, host_embed, and lookahead.
+    route_counts = {
+        f"layers.{i}.ffn": (
+            [100] * 384 if i < 4 else [500] * 128 + [10] * 256
+        )
+        for i in range(40)
+    }
+    cfg = plan_deepseek41_sm103_config(
+        route_counts,
+        total_hbm_slots=12000,
+        min_slots_per_layer=128,
+        dspark=True,
+    )
+    assert cfg.host_lane_clusters == 8
+    assert cfg.inline_csf is True
+    assert cfg.host_embed_tokens is True
+    assert cfg.zero_trim_hbm_cache is True
+    assert cfg.dynamic_mover is not None
+    assert cfg.dynamic_mover.shadow_lookahead_distance == 2
+    assert cfg.dynamic_mover.interval_steps == 4
+    assert cfg.dynamic_mover.promote_threshold == 512
+    assert cfg.dynamic_mover.max_enqueues == 1
+
+    # High-entropy layers 0..3 must be promoted to full-HBM (host=()).
+    by_name = dict(cfg.placements)
+    for i in range(4):
+        assert by_name[f"layers.{i}.ffn"].host == ()
+        assert len(by_name[f"layers.{i}.ffn"].hbm) == 384
+    for i in range(3):
+        assert by_name[f"mtp.{i}.ffn"] == ExpertPlacement(128, (), tuple(range(128)))
+
+    physical_target_slots = sum(
+        p.experts if not p.host else len(p.hbm) + cfg.dynamic_mover.spare_slots
+        for name, p in cfg.placements
+        if name.startswith("layers.")
+    )
+    assert physical_target_slots <= 12000
+
+    # JSON roundtrip preserves shadow lookahead and zero_trim_hbm_cache fields.
+    path = tmp_path / "deepseek_knapsack.json"
+    path.write_text(json.dumps(cfg.to_dict()))
+    assert SM103Config.load(path) == cfg
+
+    # zero_trim_hbm_cache requires dynamic_mover.
+    with pytest.raises(ValueError, match="zero_trim_hbm_cache requires dynamic_mover"):
+        SM103Config(
+            placements=_sample_placements(layers=2, experts=256, hbm_count=128),
+            dynamic_mover=None,
+            zero_trim_hbm_cache=True,
+        )
+
+    # When total_hbm_slots covers every expert across all 40 layers, all layers are full-HBM and mover is None.
+    full_cfg = plan_deepseek41_sm103_config(
+        route_counts,
+        total_hbm_slots=40 * 384,
+        min_slots_per_layer=128,
+        dspark=False,
+    )
+    assert full_cfg.dynamic_mover is None
+    assert full_cfg.zero_trim_hbm_cache is False
+    assert all(p.host == () and len(p.hbm) == 384 for _, p in full_cfg.placements)

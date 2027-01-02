@@ -1597,14 +1597,34 @@ def _disambiguate_nondeterminism(
             p_snaps[pattern] = ss
         return da, sa, db, sb, p_digs, p_snaps, repro
 
-    dig_a, snap_a, dig_b, snap_b, probe_digests, probe_snaps, repro_diverged = (
-        _collect_repeat_and_probes(base_snap_names)
-    )
-    missing_snaps = sorted(name for name in repro_diverged if name not in snap_a)
-    if missing_snaps:
-        dig_a, snap_a, dig_b, snap_b, probe_digests, probe_snaps, repro_diverged = (
-            _collect_repeat_and_probes(list(base_snap_names) + missing_snaps)
+    snap_names_set: set[str] = set(base_snap_names)
+    (
+        dig_a,
+        snap_a,
+        dig_b,
+        snap_b,
+        probe_digests,
+        probe_snaps,
+        repro_diverged,
+    ) = _collect_repeat_and_probes(sorted(snap_names_set))
+    for _ in range(3):
+        missing_snaps = sorted(
+            name
+            for name in repro_diverged
+            if name not in snap_a and name not in snap_names_set
         )
+        if not missing_snaps:
+            break
+        snap_names_set.update(missing_snaps)
+        (
+            dig_a,
+            snap_a,
+            dig_b,
+            snap_b,
+            probe_digests,
+            probe_snaps,
+            repro_diverged,
+        ) = _collect_repeat_and_probes(sorted(snap_names_set))
 
     # Rare transient atomic-order flips (e.g. packed uint8 KV cache on Nemotron-H) may
     # diverge once on the fast pass yet match bitwise across all re-run sentinels including 0xFF.
@@ -1690,7 +1710,7 @@ def _disambiguate_nondeterminism(
                 for _ in range(4):
                     _, extra_snap = _run_pass(first_sentinel, sorted(repro_diverged))
                     if not torch.equal(ta, extra_snap[buf_name]):
-                        snap_b = extra_snap
+                        snap_b = {**snap_b, **extra_snap}
                         has_numeric_nondet = True
                         break
                 if has_numeric_nondet:
@@ -1707,8 +1727,33 @@ def _disambiguate_nondeterminism(
     max_sentinel_diff = 0.0
     nondet_names: list[str] = []
 
+    def _resolve_buffer_tensor(name: str) -> Any:
+        if name in buffers:
+            return buffers.get(name)
+        if name in private_state:
+            return private_state.get(name)
+        return disposable_private_outputs.get(name)
+
     for buf_name in sorted(repro_diverged):
-        if buf_name not in snap_a or buf_name not in snap_b:
+        if (
+            buf_name not in snap_a
+            or buf_name not in snap_b
+            or any(buf_name not in snaps for snaps in probe_snaps.values())
+        ):
+            tensor = _resolve_buffer_tensor(buf_name)
+            if (
+                isinstance(tensor, torch.Tensor)
+                and not tensor.is_floating_point()
+                and tensor.dtype != torch.uint8
+            ):
+                if not _has_bitwise_sentinel_overlap(buf_name):
+                    raise DisposableReplayError(
+                        f"graph {graph_name!r} buffer {buf_name!r}: non-float buffer "
+                        f"({tensor.dtype}) produced disjoint digests across sentinels "
+                        "(graph read uninitialized export-disposable scratch)"
+                    )
+                nondet_names.append(buf_name)
+                continue
             raise DisposableReplayError(
                 f"graph {graph_name!r} buffer {buf_name!r}: diverged across sentinels "
                 "without repeatability snapshot"
@@ -2269,8 +2314,8 @@ def _prepare_and_check_cli(
     from ignition.preparation.core_storage import CoreStorage
     from ignition.preparation.tuning_replicas import prepare_recipe
 
-    snapshot = (
-        str(model.directory)
+    snapshot = Path(
+        model.directory
         if model.directory is not None
         else fetch(model, configuration.directory("hub_cache"))
     )

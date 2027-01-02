@@ -9,10 +9,12 @@ import weakref
 
 import torch
 import torch.distributed as dist
-from torch._subclasses.fake_tensor import FakeTensor
-from torch.fx.experimental.proxy_tensor import get_proxy_mode
 
-from hyperflare_recipes.components._cuda_device import cuda_device_context
+from hyperflare_recipes.components._cuda_device import (
+    concrete_data_ptr,
+    cuda_device_context,
+    is_concrete_tensor as _is_concrete_tensor,
+)
 import triton
 import triton.language as tl
 from b12x.comm import pcie
@@ -67,16 +69,6 @@ _OWNED_ROW_ALLGATHER_CONTRACT = make_fixed_contract(
     query_type=_OwnedRowAllGatherQuery,
     backend="sm_p2p",
 )
-
-
-def _is_concrete_tensor(tensor: torch.Tensor) -> bool:
-    """Return True when ``tensor`` is concrete (not compiling, proxied, fake, or meta)."""
-    return (
-        not torch.compiler.is_compiling()
-        and get_proxy_mode() is None
-        and not isinstance(tensor, FakeTensor)
-        and not getattr(tensor, "is_meta", False)
-    )
 
 
 def _sm_p2p_allgather_cls():
@@ -227,11 +219,14 @@ def _owned_row_allgather_tensors_error(
         or not output.is_contiguous()
     ):
         return ("owned-row allgather requires contiguous matching row partitions", None)
-    if torch.device(source.device).type == "cuda" and _is_concrete_tensor(source):
-        if (int(source.data_ptr()) % 16) != 0:
-            return ("owned-row allgather requires 16-byte aligned CUDA source pointer", None)
-        if output is not None and _is_concrete_tensor(output) and (int(output.data_ptr()) % 16) != 0:
-            return ("owned-row allgather requires 16-byte aligned CUDA output pointer", None)
+    if torch.device(source.device).type == "cuda":
+        source_ptr = concrete_data_ptr(source)
+        if source_ptr is not None:
+            if (source_ptr % 16) != 0:
+                return ("owned-row allgather requires 16-byte aligned CUDA source pointer", None)
+            output_ptr = concrete_data_ptr(output) if output is not None else None
+            if output_ptr is not None and (output_ptr % 16) != 0:
+                return ("owned-row allgather requires 16-byte aligned CUDA output pointer", None)
     return (None, shard_cap)
 
 
@@ -312,9 +307,11 @@ def _owned_row_allgather_op(
     handle: int,
 ) -> None:
     del dependencies
-    if source.is_cuda and _is_concrete_tensor(source) and (int(source.data_ptr()) % 16) != 0:
+    source_ptr = concrete_data_ptr(source) if source.is_cuda else None
+    if source_ptr is not None and (source_ptr % 16) != 0:
         raise ValueError("owned-row allgather requires 16-byte aligned CUDA source pointer")
-    if out.is_cuda and _is_concrete_tensor(out) and (int(out.data_ptr()) % 16) != 0:
+    out_ptr = concrete_data_ptr(out) if out.is_cuda else None
+    if out_ptr is not None and (out_ptr % 16) != 0:
         raise ValueError("owned-row allgather requires 16-byte aligned CUDA output pointer")
     operation = _AG_OWNERS[handle]
     plan = operation.plan if getattr(operation, "_uses_owner_plan", False) else None
@@ -655,8 +652,10 @@ class PreparedOwnedRowAllGather:
                     f"dtype {owned.dtype}, and device {owned.device}"
                 )
         direct_aligned = True
-        if target is not None and target.is_cuda and _is_concrete_tensor(target):
-            direct_aligned = (int(target.data_ptr()) % 16) == 0
+        if target is not None and target.is_cuda:
+            target_ptr = concrete_data_ptr(target)
+            if target_ptr is not None:
+                direct_aligned = (target_ptr % 16) == 0
         if (
             target is not None
             and direct_aligned

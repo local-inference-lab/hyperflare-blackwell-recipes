@@ -585,8 +585,269 @@ def test_mistral5_weights_load_bf12_lm_head_and_draft_head_cuda(
         assert loaded.mtp.draft_head is not None
 
 
+def _assert_sorted_valid_csr(csr_row_ptr: torch.Tensor, csr_col_val: torch.Tensor, *, rows: int, cols: int) -> None:
+    rp = csr_row_ptr.detach().cpu().tolist()
+    cv = csr_col_val.detach().cpu().to(torch.int64).tolist()
+    assert len(rp) == rows + 1
+    assert rp[0] == 0
+    assert rp[-1] == len(cv)
+    for r in range(rows):
+        lo, hi = rp[r], rp[r + 1]
+        assert lo <= hi
+        row_cols = [entry & 0xFFFF for entry in cv[lo:hi]]
+        assert all(0 <= c < cols for c in row_cols)
+        assert row_cols == sorted(set(row_cols))
+
+
+@pytest.mark.parametrize("extra", [0, 1, 17, 64, 137])
+def test_promote_bf12_csr_to_nnz_cpu(extra: int) -> None:
+    """CPU unit test for _promote_bf12_csr_to_nnz across promotion counts and edge cases."""
+    import math
+    from hyperflare_recipes.components.bf12_csr import _promote_bf12_csr_to_nnz
+
+    n, k = 32, 128
+    gen = torch.Generator(device="cpu").manual_seed(123 + extra)
+    weight = (torch.randn((n, k), generator=gen, dtype=torch.float32) * 0.25).to(torch.bfloat16)
+
+    # Start with a valid packed_dense layout and 3 existing outliers across rows 0 and 5.
+    packed_dense = torch.full((n // 16, k // 128, 3072), 0x22, dtype=torch.uint8)
+    existing_coords = [(0, 0), (0, 7), (5, 31)]
+    csr_row_ptr = torch.zeros((n + 1,), dtype=torch.int32)
+    row_counts = [0] * n
+    col_vals: list[int] = []
+    for r, c in existing_coords:
+        row_counts[r] += 1
+        u16 = int(weight[r, c].view(torch.uint16).item())
+        col_vals.append((u16 << 16) | c)
+        tile, r_t = r // 16, r % 16
+        half, grp = r_t // 8, r_t % 8
+        chunk, c_c = c // 128, c % 128
+        quad, lane = c_c // 32, c_c % 32
+        packed_dense[tile, chunk, half * 1024 + grp * 128 + quad * 32 + lane] = 0
+        exp_off = 2048 + grp * 128 + quad * 32 + half * 16 + (lane // 2)
+        packed_dense[tile, chunk, exp_off] |= 0x0F if (lane & 1) == 0 else 0xF0
+    running = 0
+    for r in range(n):
+        running += row_counts[r]
+        csr_row_ptr[r + 1] = running
+    csr_col_val = torch.tensor(col_vals, dtype=torch.int64).to(torch.uint32)
+
+    local_nnz = len(existing_coords)
+    target_nnz = local_nnz + extra
+    new_dense, new_row_ptr, new_col_val = _promote_bf12_csr_to_nnz(
+        weight, packed_dense, csr_row_ptr, csr_col_val, target_nnz
+    )
+    if extra == 0:
+        assert new_dense is packed_dense
+        assert new_row_ptr is csr_row_ptr
+        assert new_col_val is csr_col_val
+        return
+
+    assert new_col_val.numel() == target_nnz
+    assert int(new_row_ptr[-1].item()) == target_nnz
+    _assert_sorted_valid_csr(new_row_ptr, new_col_val, rows=n, cols=k)
+
+    # Every row gains at most ceil(extra / n) + 1 entries (lightest-row-first balance).
+    new_counts = (new_row_ptr[1:] - new_row_ptr[:-1]).tolist()
+    gains = [new_counts[r] - row_counts[r] for r in range(n)]
+    assert sum(gains) == extra
+    assert max(gains) <= math.ceil(extra / n) + 1
+
+    # Verify every CSR entry stores the exact BF16 bits and clears its dense slot (sm=0, exp=0xF).
+    promoted_set: set[tuple[int, int]] = set()
+    rp = new_row_ptr.tolist()
+    cv = new_col_val.to(torch.int64).tolist()
+    for r in range(n):
+        for entry in cv[rp[r] : rp[r + 1]]:
+            c = entry & 0xFFFF
+            val_u16 = (entry >> 16) & 0xFFFF
+            assert val_u16 == int(weight[r, c].view(torch.uint16).item())
+            promoted_set.add((r, c))
+            tile, r_t = r // 16, r % 16
+            half, grp = r_t // 8, r_t % 8
+            chunk, c_c = c // 128, c % 128
+            quad, lane = c_c // 32, c_c % 32
+            assert int(new_dense[tile, chunk, half * 1024 + grp * 128 + quad * 32 + lane].item()) == 0
+            exp_byte = int(new_dense[tile, chunk, 2048 + grp * 128 + quad * 32 + half * 16 + (lane // 2)].item())
+            nibble = (exp_byte & 0x0F) if (lane & 1) == 0 else ((exp_byte >> 4) & 0x0F)
+            assert nibble == 0x0F
+    assert set(existing_coords).issubset(promoted_set)
+
+    # Non-promoted paired nibbles remain untouched (0x2).
+    for r in range(n):
+        for c in range(k):
+            if (r, c) in promoted_set:
+                continue
+            tile, r_t = r // 16, r % 16
+            half, grp = r_t // 8, r_t % 8
+            chunk, c_c = c // 128, c % 128
+            quad, lane = c_c // 32, c_c % 32
+            assert int(new_dense[tile, chunk, half * 1024 + grp * 128 + quad * 32 + lane].item()) == 0x22
+            exp_byte = int(new_dense[tile, chunk, 2048 + grp * 128 + quad * 32 + half * 16 + (lane // 2)].item())
+            nibble = (exp_byte & 0x0F) if (lane & 1) == 0 else ((exp_byte >> 4) & 0x0F)
+            assert nibble == 0x02
+
+    # Zero-initial-nnz promotion and overflow guard.
+    zero_dense, zero_rp, zero_cv = _promote_bf12_csr_to_nnz(
+        weight,
+        torch.full((n // 16, k // 128, 3072), 0x22, dtype=torch.uint8),
+        torch.zeros((n + 1,), dtype=torch.int32),
+        torch.empty((0,), dtype=torch.uint32),
+        extra,
+    )
+    assert int(zero_rp[-1].item()) == extra and zero_cv.numel() == extra
+    _assert_sorted_valid_csr(zero_rp, zero_cv, rows=n, cols=k)
+    with pytest.raises(ValueError, match="exceeds matrix size"):
+        _promote_bf12_csr_to_nnz(weight, packed_dense, csr_row_ptr, csr_col_val, n * k + 1)
+
+
+@pytest.mark.parametrize("extra", [0, 1, 17, 64, 137])
+def test_promote_bf12_csr_to_nnz_cuda(extra: int) -> None:
+    """SM12x CUDA round-trip bit-exactness, validate_csr, and GEMV parity for _promote_bf12_csr_to_nnz."""
+    from b12x.gemm.bf12_csr_gemv import BF12CSRWeight, pack_bf12_csr_weight, unpack_bf12_csr_weight
+    from hyperflare_recipes.components.bf12_csr import (
+        BF12CSRLinearWeight,
+        BF12CSRProjection,
+        _promote_bf12_csr_to_nnz,
+    )
+
+    device = _require_sm12x()
+    gen = torch.Generator(device=device).manual_seed(300 + extra)
+    w = (torch.randn((128, 512), generator=gen, device=device, dtype=torch.float32) * 0.05).to(torch.bfloat16)
+    w[0, 1] = torch.tensor(1024.0, dtype=torch.bfloat16, device=device)
+    w[19, 130] = torch.tensor(-2048.0, dtype=torch.bfloat16, device=device)
+
+    packed = pack_bf12_csr_weight(w)
+    local_nnz = int(packed.csr_col_val.numel())
+    target_nnz = local_nnz + extra
+    new_dense, new_row_ptr, new_col_val = _promote_bf12_csr_to_nnz(
+        w, packed.packed_dense, packed.csr_row_ptr, packed.csr_col_val, target_nnz
+    )
+    assert new_col_val.shape == (target_nnz,)
+    assert int(new_row_ptr[-1].item()) == target_nnz
+    _assert_sorted_valid_csr(new_row_ptr, new_col_val, rows=128, cols=512)
+
+    promoted_b12x = BF12CSRWeight(
+        packed_dense=new_dense,
+        csr_row_ptr=new_row_ptr,
+        csr_col_val=new_col_val,
+        exp_lut=packed.exp_lut,
+        out_features=packed.out_features,
+        in_features=packed.in_features,
+    )
+    promoted_b12x.validate_csr()
+    unpacked = unpack_bf12_csr_weight(promoted_b12x)
+    assert torch.equal(unpacked.view(torch.uint16), w.view(torch.uint16))
+
+    promoted = BF12CSRLinearWeight(
+        packed_dense=new_dense,
+        csr_row_ptr=new_row_ptr,
+        csr_col_val=new_col_val,
+        exp_lut=packed.exp_lut,
+        out_features=packed.out_features,
+        in_features=packed.in_features,
+    )
+    x = torch.randn((4, 512), generator=gen, device=device, dtype=torch.float32).to(torch.bfloat16)
+    out = torch.full((4, 128), float("nan"), device=device, dtype=torch.float32)
+    session = PreparationSession()
+    proj = BF12CSRProjection(x, promoted, out, session=session, name=f"test.bf12.promote.{extra}")
+    session.freeze()
+    proj(x)
+    ref = x.float() @ w.float().T
+    cos = torch.nn.functional.cosine_similarity(out.flatten(), ref.flatten(), dim=0).item()
+    max_abs = (out - ref).abs().max().item()
+    assert torch.isfinite(out).all()
+    assert cos > 0.99999 and max_abs < 2e-2
+
+
+@pytest.mark.parametrize("use_gloo", [False, True])
+def test_pack_bf12_csr_head_unify_exp_lut_across_tp_ranks(monkeypatch, use_gloo: bool) -> None:
+    """unify_exp_lut=True unifies exp_lut and compilation_variant across TP ranks with distinct scales."""
+    from b12x.gemm.bf12_csr_gemv import pack_bf12_csr_weight, unpack_bf12_csr_weight
+    from hyperflare_recipes.components.bf12_csr import (
+        BF12CSRProjection,
+        bf12_csr_compilation_variant,
+        pack_bf12_csr_head,
+    )
+
+    device = _require_sm12x()
+    gen = torch.Generator(device=device).manual_seed(911)
+    w0 = (torch.randn((256, 512), generator=gen, device=device, dtype=torch.float32) * 0.5).to(torch.bfloat16)
+    w1 = (torch.randn((256, 512), generator=gen, device=device, dtype=torch.float32) * 5e-5).to(torch.bfloat16)
+    w0[3, 9] = torch.tensor(2048.0, dtype=torch.bfloat16, device=device)
+    w1[11, 27] = torch.tensor(-4096.0, dtype=torch.bfloat16, device=device)
+
+    # Independently packed ranks pick distinct exponent tables and compilation variants.
+    indep0 = pack_bf12_csr_head(w0)
+    indep1 = pack_bf12_csr_head(w1)
+    assert indep0.exp_lut != indep1.exp_lut
+    assert bf12_csr_compilation_variant(indep0) != bf12_csr_compilation_variant(indep1)
+
+    def _exp_hist(w: torch.Tensor) -> torch.Tensor:
+        u16 = w.view(torch.uint16).to(torch.int32)
+        pos_zero = (u16 == 0).sum()
+        exps = (u16 >> 7) & 0xFF
+        h = torch.bincount(exps.reshape(-1), minlength=256).to(torch.int64)
+        h[0] = h[0] - pos_zero
+        return h
+
+    combined_hist = _exp_hist(w0) + _exp_hist(w1)
+    _, top_idx = torch.sort(combined_hist.cpu(), descending=True, stable=True)
+    expected_lut = (*[int(v) for v in torch.sort(top_idx[:15]).values.to(torch.uint8).tolist()], 0)
+    raw0 = pack_bf12_csr_weight(w0, exp_lut=expected_lut)
+    raw1 = pack_bf12_csr_weight(w1, exp_lut=expected_lut)
+    expected_max_nnz = max(int(raw0.csr_col_val.numel()), int(raw1.csr_col_val.numel())) + 17
+
+    fake_group = object()
+    sum_calls: list[str] = []
+    max_calls: list[str] = []
+
+    def _fake_all_reduce(tensor, op=None, group=None):
+        assert group is fake_group
+        if op == torch.distributed.ReduceOp.SUM:
+            sum_calls.append(tensor.device.type)
+            tensor.copy_(combined_hist.to(tensor.device))
+        elif op == torch.distributed.ReduceOp.MAX:
+            max_calls.append(tensor.device.type)
+            tensor.fill_(expected_max_nnz)
+        else:
+            raise AssertionError(f"unexpected ReduceOp: {op}")
+
+    monkeypatch.setattr(torch.distributed, "is_initialized", lambda: True)
+    monkeypatch.setattr(torch.distributed, "get_world_size", lambda g=None: 2 if g is fake_group else 1)
+    monkeypatch.setattr(torch.distributed, "get_backend", lambda g=None: "gloo" if use_gloo else "nccl")
+    monkeypatch.setattr(torch.distributed, "all_reduce", _fake_all_reduce)
+
+    unified0 = pack_bf12_csr_head(w0, group=fake_group, unify_exp_lut=True)
+    unified1 = pack_bf12_csr_head(w1, group=fake_group, unify_exp_lut=True)
+
+    expected_dev = "cpu" if use_gloo else "cuda"
+    assert sum_calls == [expected_dev, expected_dev]
+    assert max_calls == [expected_dev, expected_dev]
+    assert unified0.exp_lut == unified1.exp_lut == expected_lut
+    assert bf12_csr_compilation_variant(unified0) == bf12_csr_compilation_variant(unified1)
+    assert unified0.csr_col_val.shape == unified1.csr_col_val.shape == (expected_max_nnz,)
+    assert unified0.nnz == unified1.nnz == expected_max_nnz
+
+    x = torch.randn((4, 512), generator=gen, device=device, dtype=torch.float32).to(torch.bfloat16)
+    for idx, (packed_w, orig_w) in enumerate(((unified0, w0), (unified1, w1))):
+        _assert_sorted_valid_csr(packed_w.csr_row_ptr, packed_w.csr_col_val, rows=256, cols=512)
+        b12x_w = packed_w.as_b12x_weight()
+        b12x_w.validate_csr()
+        unpacked = unpack_bf12_csr_weight(b12x_w)
+        assert torch.equal(unpacked.view(torch.uint16), orig_w.view(torch.uint16))
+        out = torch.full((4, 256), float("nan"), device=device, dtype=torch.float32)
+        session = PreparationSession()
+        proj = BF12CSRProjection(x, packed_w, out, session=session, name=f"test.bf12.unified.{use_gloo}.{idx}")
+        session.freeze()
+        proj(x)
+        ref = x.float() @ orig_w.float().T
+        cos = torch.nn.functional.cosine_similarity(out.flatten(), ref.flatten(), dim=0).item()
+        assert torch.isfinite(out).all() and cos > 0.99999
+
+
 def test_pack_bf12_csr_head_pads_csr_col_val_across_tp_ranks(monkeypatch) -> None:
-    """TP>1 packing zero-pads csr_col_val to cross-rank max_nnz for AOT guard parity."""
+    """TP>1 packing bit-exact promotes dense entries to cross-rank max_nnz for AOT guard parity."""
     from b12x.gemm.bf12_csr_gemv import unpack_bf12_csr_weight
     from hyperflare_recipes.components.bf12_csr import (
         BF12CSRProjection,
@@ -625,21 +886,13 @@ def test_pack_bf12_csr_head_pads_csr_col_val_across_tp_ranks(monkeypatch) -> Non
     padded = pack_bf12_csr_head(w, group=fake_group)
     assert all_reduce_calls == [(local_nnz, torch.distributed.ReduceOp.MAX, fake_group)]
     assert padded.csr_col_val.shape == (peer_max_nnz,)
-    assert padded.nnz == local_nnz
-    assert int(padded.csr_row_ptr[-1].item()) == local_nnz
-    assert torch.all(padded.csr_col_val[local_nnz:] == 0)
+    assert padded.nnz == peer_max_nnz
+    assert int(padded.csr_row_ptr[-1].item()) == peer_max_nnz
+    _assert_sorted_valid_csr(padded.csr_row_ptr, padded.csr_col_val, rows=256, cols=512)
 
-    from b12x.gemm.bf12_csr_gemv import BF12CSRWeight
-    unpacked = unpack_bf12_csr_weight(
-        BF12CSRWeight(
-            packed_dense=padded.packed_dense,
-            csr_row_ptr=padded.csr_row_ptr,
-            csr_col_val=padded.csr_col_val[:local_nnz],
-            exp_lut=padded.exp_lut,
-            out_features=padded.out_features,
-            in_features=padded.in_features,
-        )
-    )
+    b12x_weight = padded.as_b12x_weight()
+    b12x_weight.validate_csr()
+    unpacked = unpack_bf12_csr_weight(b12x_weight)
     assert torch.equal(unpacked.view(torch.uint16), w.view(torch.uint16))
 
     x = torch.randn((8, 512), generator=gen, device=device, dtype=torch.float32).to(torch.bfloat16)
@@ -673,7 +926,9 @@ def test_pack_bf12_csr_head_pads_csr_col_val_across_tp_ranks(monkeypatch) -> Non
             with transient_storage_context(storage):
                 packed_in_transient = pack_bf12_csr_head(w, group=fake_group)
         assert packed_in_transient.csr_col_val.shape == (peer_max_nnz,)
-        assert packed_in_transient.nnz == local_nnz
+        assert packed_in_transient.nnz == peer_max_nnz
+        unpacked_transient = unpack_bf12_csr_weight(packed_in_transient.as_b12x_weight())
+        assert torch.equal(unpacked_transient.view(torch.uint16), w.view(torch.uint16))
     finally:
         storage.close()
 
@@ -1212,6 +1467,7 @@ def test_bf12_csr_aot_forward_exp_lut_guard_and_variant_cuda() -> None:
     from b12x.preparation import PreparationSession
     from hyperflare_recipes.components.bf12_csr import (
         BF12CSRLinearWeight,
+        _promote_bf12_csr_to_nnz,
         pack_bf12_csr_head,
     )
     from ignition.preparation.aot import BindingMismatch, aot_forward
@@ -1231,24 +1487,24 @@ def test_bf12_csr_aot_forward_exp_lut_guard_and_variant_cuda() -> None:
     assert p_r0.exp_lut == p_r1.exp_lut
     assert p_r0.exp_lut != p_r3.exp_lut
 
-    # Equalize csr_col_val shape across all three weights (mirroring TP all_reduce(MAX) padding)
+    # Equalize csr_col_val shape across all three weights (mirroring TP all_reduce(MAX) promotion)
     # so only exp_lut differs between rank0 and rank3.
     max_nnz = max(p_r0.csr_col_val.numel(), p_r1.csr_col_val.numel(), p_r3.csr_col_val.numel(), 16)
 
-    def _pad(pw: BF12CSRLinearWeight) -> BF12CSRLinearWeight:
-        col_val = torch.zeros((max_nnz,), dtype=pw.csr_col_val.dtype, device=device)
-        if pw.csr_col_val.numel() > 0:
-            col_val[: pw.csr_col_val.numel()].copy_(pw.csr_col_val)
+    def _promote(pw: BF12CSRLinearWeight, w_orig: torch.Tensor) -> BF12CSRLinearWeight:
+        packed_dense, row_ptr, col_val = _promote_bf12_csr_to_nnz(
+            w_orig, pw.packed_dense, pw.csr_row_ptr, pw.csr_col_val, max_nnz
+        )
         return BF12CSRLinearWeight(
-            packed_dense=pw.packed_dense,
-            csr_row_ptr=pw.csr_row_ptr,
+            packed_dense=packed_dense,
+            csr_row_ptr=row_ptr,
             csr_col_val=col_val,
             exp_lut=pw.exp_lut,
             out_features=pw.out_features,
             in_features=pw.in_features,
         )
 
-    p_r0, p_r1, p_r3 = _pad(p_r0), _pad(p_r1), _pad(p_r3)
+    p_r0, p_r1, p_r3 = _promote(p_r0, w_r0), _promote(p_r1, w_r1), _promote(p_r3, w_r3)
     assert p_r0.csr_col_val.shape == p_r1.csr_col_val.shape == p_r3.csr_col_val.shape
 
     session = PreparationSession()

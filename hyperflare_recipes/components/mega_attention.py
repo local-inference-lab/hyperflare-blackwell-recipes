@@ -16,6 +16,7 @@ from ignition.preparation.persistent import persistent_copy, persistent_zeros
 from ignition.preparation.tensor_metadata import record_numeric_tensor
 from ignition.preparation.tuning import declare, register_finalizer
 
+from ._cuda_device import cuda_device_context
 from .mega_attention_kernel import prepare
 from .native_operator import native_contract, native_plan
 
@@ -122,14 +123,15 @@ CONTRACT = native_contract(component_id="flare.mega_attention.decode",
 
 
 class _State:
-    def __init__(self, query, kernel_cache, *, prepare_num_sms: int = 0):
+    def __init__(self, query, kernel_cache, *, prepare_num_sms: int = 0, device=None):
         self.query = query
-        self.library = prepare(kernel_cache, num_sms=prepare_num_sms)
+        self.library = prepare(kernel_cache, num_sms=prepare_num_sms, device=device)
 
     def run(self, operands, output, scales, state, prefetch_t0=None, prefetch_t1=None):
         query, positions, cos_sin, sink, window, indices, lengths, compressed, ci, cl = operands
         q = self.query
-        max_ctas = min(q.max_ctas, int(self.library.get_num_sms())) if q.max_ctas > 0 else 0
+        with cuda_device_context(query.device):
+            max_ctas = min(q.max_ctas, int(self.library.get_num_sms())) if q.max_ctas > 0 else 0
         self.library.w1_attn_decode(query, positions, cos_sin, sink, q.scale_log2,
             window, indices, lengths, compressed, ci, cl, output, scales, *state,
             None, q.mode, q.nsub, True, max_ctas, None, q.token_interleaved,
@@ -201,7 +203,9 @@ class PreparedMegaAttention:
         self.plan = native_plan(
             contract=CONTRACT, query=q, device=workspace.device,
             scratch_bytes=lambda tactic: 0,
-            materialize=lambda tactic: _State(q, kernel_cache, prepare_num_sms=prepare_num_sms),
+            materialize=lambda tactic: _State(
+                q, kernel_cache, prepare_num_sms=prepare_num_sms, device=workspace.device
+            ),
         )
         examples = list(operands)
 
@@ -282,7 +286,9 @@ class MegaAttentionDecoder:
                 query=q,
                 device=device,
                 scratch_bytes=lambda tactic: 0,
-                materialize=lambda tactic, q=q: _State(q, kernel_cache, prepare_num_sms=prepare_num_sms),
+                materialize=lambda tactic, q=q: _State(
+                    q, kernel_cache, prepare_num_sms=prepare_num_sms, device=device
+                ),
             )
             self._plans[rows] = op_plan
             if compressed:

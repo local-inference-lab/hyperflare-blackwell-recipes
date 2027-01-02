@@ -216,6 +216,7 @@ class UngatedMLPScratch:
         buffers=None,
         allocate_w2_mx: bool = False,
         allocate_intermediate: bool | None = None,
+        output: torch.Tensor | None = None,
     ) -> UngatedMLPScratch:
         if any(type(value) is not int or value <= 0 for value in (tokens, hidden, intermediate)):
             raise ValueError("UngatedMLPScratch dimensions must be positive integers")
@@ -228,6 +229,19 @@ class UngatedMLPScratch:
         def make(width: int) -> torch.Tensor:
             return make_tensor((tokens, width), torch.bfloat16)
 
+        if output is not None:
+            target_dev = getattr(buffers, "device", None) if buffers is not None else None
+            expected_device = torch.empty(0, device=device if target_dev is None else target_dev).device
+            if (
+                output.shape != (tokens, hidden)
+                or output.dtype != torch.bfloat16
+                or output.device != expected_device
+                or not output.is_contiguous()
+            ):
+                raise ValueError(
+                    f"UngatedMLPScratch output override must be contiguous BF16 {(tokens, hidden)} on {expected_device}, "
+                    f"got {output.dtype} {tuple(output.shape)} on {output.device}"
+                )
         w2_mx = (
             allocate_mxfp8_activation(tokens, intermediate, device, allocator=make_tensor)
             if allocate_w2_mx and intermediate % 128 == 0
@@ -235,7 +249,7 @@ class UngatedMLPScratch:
         )
         need_inter = (w2_mx is None) if allocate_intermediate is None else bool(allocate_intermediate)
         inter = make(intermediate) if need_inter else None
-        return cls(make(intermediate), inter, make(hidden), w2_mx=w2_mx)
+        return cls(make(intermediate), inter, make(hidden) if output is None else output, w2_mx=w2_mx)
 
     def rows(self, tokens: int) -> UngatedMLPScratch:
         if type(tokens) is not int or not 0 < tokens <= self.output.shape[0]:
@@ -245,6 +259,15 @@ class UngatedMLPScratch:
             None if self.intermediate is None else self.intermediate[:tokens],
             self.output[:tokens],
             w2_mx=None if self.w2_mx is None else self.w2_mx.rows(tokens),
+        )
+
+    def slice_rows(self, start: int, end: int) -> UngatedMLPScratch:
+        """Return a contiguous ``[start, end)`` row slice."""
+        return UngatedMLPScratch(
+            self.projected[start:end],
+            None if self.intermediate is None else self.intermediate[start:end],
+            self.output[start:end],
+            w2_mx=None if self.w2_mx is None else self.w2_mx.slice_rows(start, end),
         )
 
 

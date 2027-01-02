@@ -12,13 +12,16 @@ layout.
 
 from __future__ import annotations
 
+from contextlib import nullcontext
 from dataclasses import dataclass
 
 import torch
+from torch.fx.experimental.proxy_tensor import get_proxy_mode
 import triton
 import triton.language as tl
 from triton.language.extra.cuda import libdevice
 
+from hyperflare_recipes.components._cuda_device import cuda_device_context
 from hyperflare_recipes.components.pdl_compile import supports_triton_pdl
 from ignition.preparation.triton import launch_triton, prepare_triton
 
@@ -60,6 +63,38 @@ class MXFP8Activation:
             values=self.values.view(-1)[:v_n].view(v_shape),
             scale_rows=self.scale_rows.view(-1)[:r_n].view(r_shape),
             scale_mma=self.scale_mma.view(-1)[:m_n].view(m_shape),
+        )
+
+    def slice_rows(self, start: int, end: int) -> MXFP8Activation:
+        """Return a contiguous ``[start, end)`` row slice (128-row aligned for MMA scale tiles)."""
+        if (
+            type(start) is not int
+            or type(end) is not int
+            or start < 0
+            or end <= start
+            or end > int(self.values.shape[0])
+            or start % 128 != 0
+            or (end - start) % 128 != 0
+        ):
+            raise ValueError(
+                f"MXFP8Activation.slice_rows requires 128-aligned [start, end) within [0, {self.values.shape[0]}], "
+                f"got [{start}, {end})"
+            )
+        from b12x.quantization import mxfp8
+
+        count = end - start
+        hidden = int(self.values.shape[1])
+        v_shape, r_shape, m_shape = mxfp8.dense_rows_storage_shapes(count, hidden)
+        r_row = hidden // 32
+        m_tile_elems = (hidden // 128) * 512
+        r0 = start * r_row
+        r1 = end * r_row
+        m0 = (start // 128) * m_tile_elems
+        m1 = (end // 128) * m_tile_elems
+        return MXFP8Activation(
+            values=self.values[start:end].view(v_shape),
+            scale_rows=self.scale_rows.view(-1)[r0:r1].view(r_shape),
+            scale_mma=self.scale_mma.view(-1)[m0:m1].view(m_shape),
         )
 
 
@@ -359,6 +394,7 @@ def _wide_write_read_rms_norm_kernel(
     EXTRA_UPDATE: tl.constexpr,
     WRITE_SCALE_ROWS: tl.constexpr = True,
     ENABLE_PDL: tl.constexpr = False,
+    STORE_STREAMS: tl.constexpr = True,
 ):
     row = tl.program_id(0).to(tl.int64)
     if row >= num_tokens:
@@ -422,7 +458,8 @@ def _wide_write_read_rms_norm_kernel(
                 write = tl.sigmoid(w_logit) * 2.0
                 retention = tl.fma(tl.sigmoid(-ret_logit), -max_forget, 1.0)
             x = tl.fma(update, write, x.to(tl.float32) * retention).to(x.dtype)
-            tl.store(out_base + s * new_streams_stream_stride + cols, x, mask=mask)
+            if STORE_STREAMS:
+                tl.store(out_base + s * new_streams_stream_stride + cols, x, mask=mask)
         if NUM_STREAMS == 3:
             factor1 = f1_0 if s == 0 else (f1_1 if s == 1 else f1_2)
         else:
@@ -529,10 +566,11 @@ def expand_embedding(
     if use_pdl:
         options["launch_pdl"] = True
     args = (x, out, x.stride(0), out.stride(0), out.stride(1))
-    if torch.compiler.is_compiling():
+    if torch.compiler.is_compiling() or get_proxy_mode() is not None:
         launch_triton(_expand_embedding_kernel, None, args, grid, **options)
     else:
-        _expand_embedding_kernel[grid](*args, **options)
+        with cuda_device_context(x.device, tensor=x):
+            _expand_embedding_kernel[grid](*args, **options)
     return out
 
 
@@ -595,10 +633,11 @@ def write_stream(
         out.stride(1),
         float(max_forget),
     )
-    if torch.compiler.is_compiling():
+    if torch.compiler.is_compiling() or get_proxy_mode() is not None:
         launch_triton(_write_stream_kernel, None, args, grid, **options)
     else:
-        _write_stream_kernel[grid](*args, **options)
+        with cuda_device_context(streams.device, tensor=streams):
+            _write_stream_kernel[grid](*args, **options)
     return out
 
 
@@ -626,6 +665,7 @@ def _launch_fused_wide(
     max_forget: float = 0.1,
     out_streams: torch.Tensor | None = None,
     write_scale_rows: bool = True,
+    store_streams: bool = True,
 ) -> tuple[
     torch.Tensor,
     torch.Tensor | None,
@@ -777,16 +817,18 @@ def _launch_fused_wide(
         EXTRA_UPDATE=extra_update is not None,
         WRITE_SCALE_ROWS=bool(write_scale_rows),
         ENABLE_PDL=use_pdl,
+        STORE_STREAMS=bool(store_streams),
         num_warps=_num_warps_for_block(block_size, tokens),
         enable_fp_fusion=False,
     )
     if use_pdl:
         options["launch_pdl"] = True
     grid = (num_rows, 1, 1)
-    if torch.compiler.is_compiling():
+    if torch.compiler.is_compiling() or get_proxy_mode() is not None:
         launch_triton(_wide_write_read_rms_norm_kernel, None, args, grid, **options)
     else:
-        _wide_write_read_rms_norm_kernel[grid](*args, **options)
+        with cuda_device_context(streams.device, tensor=streams):
+            _wide_write_read_rms_norm_kernel[grid](*args, **options)
     return new_streams, res_out_1, res_mx_1, res_out_2, res_mx_2
 
 
@@ -936,6 +978,7 @@ class PreparedWideWriteDualRead:
         store_normed_2: bool = True,
         emit_mxfp8_2: bool = False,
         write_scale_rows: bool = True,
+        store_streams: bool = True,
     ) -> None:
         tokens, num_streams, hidden, row_stride, stream_stride = _validate_streams(streams)
         self.tokens = tokens
@@ -943,6 +986,7 @@ class PreparedWideWriteDualRead:
         self.hidden = hidden
         self.write = update is not None
         self.extra_update = extra_update is not None
+        self.store_streams = bool(store_streams)
         self.read2 = read_logit_2 is not None
         self.max_forget = float(max_forget)
         self.eps_1 = float(eps_1)
@@ -979,6 +1023,7 @@ class PreparedWideWriteDualRead:
             EXTRA_UPDATE=self.extra_update,
             WRITE_SCALE_ROWS=self.write_scale_rows,
             ENABLE_PDL=use_pdl,
+            STORE_STREAMS=self.store_streams,
             num_warps=_num_warps_for_block(block_size, tokens),
             enable_fp_fusion=False,
         )
@@ -1026,7 +1071,8 @@ class PreparedWideWriteDualRead:
             self.eps_2,
             self.max_forget if self.write else 0.0,
         )
-        self.compiled = prepare_triton(_wide_write_read_rms_norm_kernel, warm_args, self.grid, **self.options).compiled
+        with cuda_device_context(streams.device, tensor=streams):
+            self.compiled = prepare_triton(_wide_write_read_rms_norm_kernel, warm_args, self.grid, **self.options).compiled
 
     def __call__(
         self,
@@ -1102,6 +1148,12 @@ class PreparedWideWriteDualRead:
             self.eps_2,
             self.max_forget if self.write else 0.0,
         )
-        launch_triton(_wide_write_read_rms_norm_kernel, self.compiled, args, self.grid, **self.options)
+        launch_ctx = (
+            nullcontext()
+            if (torch.compiler.is_compiling() or get_proxy_mode() is not None)
+            else cuda_device_context(streams.device, tensor=streams)
+        )
+        with launch_ctx:
+            launch_triton(_wide_write_read_rms_norm_kernel, self.compiled, args, self.grid, **self.options)
         second = (res_out_2, res_mx_2) if self.read2 else None
         return new_s, (res_out_1, res_mx_1), second

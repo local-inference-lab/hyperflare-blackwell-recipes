@@ -49,7 +49,7 @@ def prepared(monkeypatch):
 
 
 @pytest.mark.parametrize("abi,roce,drop,expected", [
-    (11, True, None, True), (10, True, None, False), (11, False, None, False),
+    (16, True, None, True), (11, True, None, True), (10, True, None, False), (11, False, None, False),
     (11, True, "should_reduce_scatter", False), (11, True, "should_gather_shards", False)])
 def test_row_shard_surfaces_require_abi_eleven_and_both_runtime_surfaces(monkeypatch, abi, roce, drop, expected):
     from hyperflare_recipes.components import collectives

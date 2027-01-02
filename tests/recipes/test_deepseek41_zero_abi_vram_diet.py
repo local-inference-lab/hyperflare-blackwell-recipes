@@ -849,3 +849,105 @@ def test_dormant_hibernation_lifecycle_discards_on_midcall_error_and_retries_aft
         layers, active_prefix=2, pending_requests=[named_req, unnamed_req]
     )
     assert {int(t[0]) for t in streams_mixed} == {4}
+
+
+def test_deepseek41_single_continuation_row_planning_and_contract() -> None:
+    """DeepSeek V4.1 plans and declares one continuation row per slot; DeepSeek V4 stays untouched."""
+    from dataclasses import replace
+
+    from ignition import planning
+    from ignition.components.state import StateLayout
+    from ignition.declaration import request_capacity
+    from ignition.preparation.execution import GraphSignature
+
+    from hyperflare_recipes.recipes.deepseek4.recipe import RECIPE as DS4_RECIPE
+    from hyperflare_recipes.recipes.deepseek41 import contract
+    from hyperflare_recipes.recipes.deepseek41.recipe import RECIPE as DS41_RECIPE
+
+    assert DS41_RECIPE.verification_rows == 0
+    default_spec = DS41_RECIPE.parameters.speculation
+    assert default_spec is not None and default_spec.draft_tokens == 7
+    dfly2_spec = replace(default_spec, method="dfly2")
+    for concurrency in (1, 4, 16, 32, 64):
+        expected = 1 + request_capacity(concurrency)
+        assert DS41_RECIPE.live_rows(concurrency, default_spec) == expected
+        assert DS41_RECIPE.live_rows(concurrency, dfly2_spec) == expected
+        assert DS41_RECIPE.live_rows(concurrency, None) == expected
+
+    gpus = tuple(planning.Gpu(i, "RTX PRO 6000", f"GPU-{i}", 96 << 30, 95 << 30, (12, 0)) for i in range(4))
+    plan_spec = planning.plan(
+        DS41_RECIPE,
+        DS41_RECIPE.checkpoints[0],
+        gpus,
+        selected=(0, 1, 2, 3),
+        parameters=replace(DS41_RECIPE.parameters, max_concurrency=32, reserve_bytes=0),
+    )
+    plan_plain = planning.plan(
+        DS41_RECIPE,
+        DS41_RECIPE.checkpoints[0],
+        gpus,
+        selected=(0, 1, 2, 3),
+        parameters=replace(DS41_RECIPE.parameters, max_concurrency=32, speculation=None, reserve_bytes=0),
+    )
+    slots = request_capacity(32)
+    assert plan_spec.fits and plan_plain.fits
+    assert plan_spec.live_rows == plan_plain.live_rows == 1 + slots
+    assert 1 + slots + plan_spec.snapshots == plan_spec.live_rows + plan_spec.cache_states
+
+    layout = StateLayout.from_specs((("consumed_tokens", (1,), torch.int64),))
+    page = torch.zeros((2, 128, 1, 288), dtype=torch.uint8)
+    pool = SimpleNamespace(
+        pages={"layer0.compressed_kv": page},
+        geometry=SimpleNamespace(layers=(SimpleNamespace(ratio=1),)),
+        layout=layout,
+    )
+    buffers = {"cache.layer0.compressed_kv": page}
+    signatures = {
+        "decode": GraphSignature("decode", 1, 1, ("request_state_rows",), speculation_enabled=False),
+        "prefill": GraphSignature("prefill", 1, 128, ("request_state_rows",), speculation_enabled=False),
+        "spec8": GraphSignature("speculative", 4, 8, ("request_state_rows",), speculation_enabled=True),
+        "mixed_spec8": GraphSignature(
+            "mixed",
+            4,
+            8,
+            ("request_state_rows", "prefill_row"),
+            speculation_enabled=True,
+            prefill_capacity=128,
+        ),
+    }
+    prepared = contract.prepare(signatures, buffers, pool, page_tokens=128, draft_lag=0)
+    assert {g["graph"]: g["state_rows_per_request"] for g in prepared["graphs"]} == {
+        "decode": 1,
+        "prefill": 1,
+        "spec8": 1,
+        "mixed_spec8": 1,
+    }
+
+    # DeepSeek V4 remains on multi-row verification reservations until checkpoint-backed GPU validation.
+    assert DS4_RECIPE.verification_rows is None
+    ds4_spec = DS4_RECIPE.parameters.speculation
+    assert ds4_spec is not None and ds4_spec.draft_tokens > 0
+    assert DS4_RECIPE.live_rows(16, ds4_spec) == 1 + request_capacity(16) * (1 + ds4_spec.draft_tokens)
+
+
+def test_continuation_backed_slots_single_row_execution_parity() -> None:
+    """With execution_rows == slots, default and tight VRAM exports back 1 + slots + min(slots, snapshots)."""
+    for slots, snapshots, expected in (
+        (16, 400, 33),
+        (32, 400, 65),
+        (16, 2, 19),
+    ):
+        state_rows = snapshots + slots
+        assert state_rows + 1 == 1 + slots + snapshots
+        assert (
+            bootstrap._continuation_backed_slots(
+                state_rows, slots=slots, execution_rows=slots, snapshots=snapshots, tight_vram_export=False
+            )
+            == expected
+        )
+        assert (
+            bootstrap._continuation_backed_slots(
+                state_rows, slots=slots, execution_rows=slots, snapshots=snapshots, tight_vram_export=True
+            )
+            == expected
+        )

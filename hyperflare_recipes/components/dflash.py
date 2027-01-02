@@ -283,6 +283,7 @@ class DFlashWeights:
         manifest = inspect_indexed_checkpoint(snapshot)
         validate_dflash_metadata(manifest, config)
         c, a = config.text, config.attention
+        fc_rows = shard.partition(c["hidden_size"], alignment=64)
         q_range = shard.partition(a.heads * a.key_dim, alignment=a.key_dim)
         first, last = shard.replicated_partition(a.kv_heads)
         kv_range = first * a.key_dim, last * a.key_dim
@@ -292,50 +293,99 @@ class DFlashWeights:
         def pack(weight):
             return quantize_bf16_linear_as_mxfp8(weight) if online_mxfp8 else weight
 
-        with DirectWeightLoader(manifest, device, progress=progress, progress_label="Load draft weights") as loader:
-            def matrix(prefix, rows=None, columns=None, *, temporary=None):
-                return loader.load_tensor(
-                    prefix + ".weight",
-                    extent=(slice(*(rows or (None, None))), slice(*(columns or (None, None)))),
-                    temporary=online_mxfp8 if temporary is None else temporary,
-                )
+        def matrix_extent(rows=None, columns=None):
+            return slice(*(rows or (None, None))), slice(*(columns or (None, None)))
 
-            projection = pack(matrix("fc", rows=shard.partition(c["hidden_size"], alignment=64)))
-            hidden_norm, norm = loader.load_tensors(("hidden_norm.weight", "norm.weight"))
-            for i in range(config.layers):
+        persistent_specs: list[tuple[str, object]] = [
+            ("hidden_norm.weight", None),
+            ("norm.weight", None),
+        ]
+        if not online_mxfp8:
+            persistent_specs.append(("fc.weight", matrix_extent(rows=fc_rows)))
+
+        layer_temp_plan: list[tuple[tuple[str, object], ...]] = []
+        for i in range(config.layers):
+            p = f"layers.{i}"
+            persistent_specs.extend((
+                (p + ".self_attn.q_norm.weight", None),
+                (p + ".self_attn.k_norm.weight", None),
+                (p + ".input_layernorm.weight", None),
+                (p + ".post_attention_layernorm.weight", None),
+            ))
+            temp_specs: list[tuple[str, object]] = [
+                (p + ".self_attn.q_proj.weight", matrix_extent(rows=q_range)),
+                (p + ".self_attn.k_proj.weight", matrix_extent(rows=kv_range)),
+                (p + ".self_attn.v_proj.weight", matrix_extent(rows=kv_range)),
+                (p + ".mlp.gate_proj.weight", matrix_extent(rows=intermediate)),
+                (p + ".mlp.up_proj.weight", matrix_extent(rows=intermediate)),
+            ]
+            o_spec = (p + ".self_attn.o_proj.weight", matrix_extent(columns=q_range))
+            down_spec = (p + ".mlp.down_proj.weight", matrix_extent(columns=intermediate))
+            if online_mxfp8:
+                temp_specs.extend((o_spec, down_spec))
+            else:
+                persistent_specs.extend((o_spec, down_spec))
+            layer_temp_plan.append(tuple(temp_specs))
+
+        concatenate = torch.cat if online_mxfp8 else persistent_cat
+        with DirectWeightLoader(manifest, device, progress=progress, progress_label="Load draft weights") as loader:
+            pers_names = tuple(name for name, _ in persistent_specs)
+            pers_extents = tuple(ext for _, ext in persistent_specs)
+            pers = dict(
+                zip(
+                    pers_names,
+                    loader.load_tensors(pers_names, extents=pers_extents, temporary=False),
+                    strict=True,
+                )
+            )
+            hidden_norm = pers.pop("hidden_norm.weight")
+            norm = pers.pop("norm.weight")
+            if online_mxfp8:
+                (fc_raw,) = loader.load_tensors(
+                    ("fc.weight",),
+                    extents=(matrix_extent(rows=fc_rows),),
+                    temporary=True,
+                )
+                projection = pack(fc_raw)
+                del fc_raw
+            else:
+                projection = pers.pop("fc.weight")
+
+            for i, temp_specs in enumerate(layer_temp_plan):
                 p = f"layers.{i}"
-                concatenate = torch.cat if online_mxfp8 else persistent_cat
-                qkv = concatenate([
-                    matrix(p + ".self_attn." + n + "_proj", rows=r, temporary=True)
-                    for n, r in zip(("q", "k", "v"), (q_range, kv_range, kv_range), strict=True)
-                ])
+                temp_names = tuple(name for name, _ in temp_specs)
+                temp_extents = tuple(ext for _, ext in temp_specs)
+                temps = dict(
+                    zip(
+                        temp_names,
+                        loader.load_tensors(temp_names, extents=temp_extents, temporary=True),
+                        strict=True,
+                    )
+                )
+                q_w = temps.pop(p + ".self_attn.q_proj.weight")
+                k_w = temps.pop(p + ".self_attn.k_proj.weight")
+                v_w = temps.pop(p + ".self_attn.v_proj.weight")
+                qkv = concatenate((q_w, k_w, v_w))
+                del q_w, k_w, v_w
                 context_kv = qkv[q_range[1] - q_range[0]:]
                 context_parts.append(context_kv.clone() if online_mxfp8 else context_kv)
                 del context_kv
                 qkv = pack(qkv)
-                output = pack(matrix(p + ".self_attn.o_proj", columns=q_range))
-                qn, kn, inn, post = loader.load_tensors(
-                    tuple(
-                        p + n + ".weight"
-                        for n in (
-                            ".self_attn.q_norm",
-                            ".self_attn.k_norm",
-                            ".input_layernorm",
-                            ".post_attention_layernorm",
-                        )
-                    )
-                )
-                mlp = MLPWeights(
-                    pack(
-                        concatenate([
-                            matrix(p + ".mlp." + n + "_proj", rows=intermediate, temporary=True)
-                            for n in ("gate", "up")
-                        ])
-                    ),
-                    pack(matrix(p + ".mlp.down_proj", columns=intermediate)),
-                )
-                layers.append(DFlashLayerWeights(qkv, output, qn, kn, inn, post, mlp))
-        context = pack((torch.cat if online_mxfp8 else persistent_cat)(context_parts))
+                o_name = p + ".self_attn.o_proj.weight"
+                output = pack(temps.pop(o_name)) if online_mxfp8 else pers.pop(o_name)
+                qn = pers.pop(p + ".self_attn.q_norm.weight")
+                kn = pers.pop(p + ".self_attn.k_norm.weight")
+                inn = pers.pop(p + ".input_layernorm.weight")
+                post = pers.pop(p + ".post_attention_layernorm.weight")
+                gate_w = temps.pop(p + ".mlp.gate_proj.weight")
+                up_w = temps.pop(p + ".mlp.up_proj.weight")
+                gate_up = pack(concatenate((gate_w, up_w)))
+                del gate_w, up_w
+                down_name = p + ".mlp.down_proj.weight"
+                down = pack(temps.pop(down_name)) if online_mxfp8 else pers.pop(down_name)
+                del temps
+                layers.append(DFlashLayerWeights(qkv, output, qn, kn, inn, post, MLPWeights(gate_up, down)))
+        context = pack(concatenate(context_parts))
         return cls(projection, hidden_norm, context, norm, tuple(layers))
 
 

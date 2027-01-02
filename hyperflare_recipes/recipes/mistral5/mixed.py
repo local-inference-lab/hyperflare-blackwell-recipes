@@ -508,8 +508,7 @@ def populate_mixed_metadata(
         if mixed_meta.sparse_mqa.local_positions is not None:
             mixed_meta.sparse_mqa.local_positions.copy_(global_pos)
     else:
-        local_pos = pos.clamp(min=0) // shards.world
-        page_col = (local_pos // PAGE_TOKENS).clamp(0, blocks - 1)
+        page_col = torch.div(pos.clamp(min=0), shards.page_tokens, rounding_mode="trunc").clamp(0, blocks - 1)
         phys_page = mixed_meta.sparse_mqa.token_page_table.gather(1, page_col.unsqueeze(1)).squeeze(1).to(torch.int64)
         valid_pos = live & (phys_page >= 0)
         global_pos = torch.where(valid_pos, pos, -1)
@@ -1530,6 +1529,7 @@ class PreparedMixedSpeculativeRound:
         self.conv_state.snapshot_history(
             self.decode_gdp.initial_state_indices,
             self.decode_gdp.num_seqs,
+            batch_limit=b,
         )
 
         # 6. Run unified packed decoder (partitioned GDP prefill + verify).
@@ -1597,10 +1597,11 @@ class PreparedMixedSpeculativeRound:
             final_state_indices=self.decode_gdp.final_state_indices,
         )
         self.conv_state.rollback_speculative_tail(
-            self.decode_gdp.initial_state_indices,
+            self.decode_gdp.state_slot_ids,
             emitted,
             self.decode_gdp.num_seqs,
             final_state_indices=self.decode_gdp.final_state_indices,
+            batch_limit=b,
         )
 
         hidden_bw = sel_hidden[: b * w].view(b, w, dim)

@@ -558,6 +558,8 @@ def _build_rank_weights(
     lm_head_mode: str = "bf16",
     draft_head_mode: str | None = "mxfp8",
     include_vision: bool = True,
+    k_shard_up_proj: bool = False,
+    include_steering: bool = True,
 ) -> tuple[Mistral5Weights, PixtralVisionWeights | None]:
     gdp = cfg.gdp
     h0, h1 = shard.partition(gdp.n_v_heads)
@@ -693,6 +695,11 @@ def _build_rank_weights(
             )
         else:
             raise ValueError(expert_mode)
+        if k_shard_up_proj and shard.world_size > 1:
+            u0, u1 = shard.partition(cfg.moe.expert_latent_dim, alignment=32)
+            up_proj = src["moe_up"][:, u0:u1].contiguous()
+        else:
+            up_proj = src["moe_up"].clone()
         return LatentMoEWeights(
             shortcut_read_logit=src["moe_sc_read"].clone(),
             shortcut_norm=src["moe_sc_norm"].clone(),
@@ -700,7 +707,7 @@ def _build_rank_weights(
             router_biases=src["moe_bias"].clone(),
             routed_expert_down_proj=src["moe_down"].clone(),
             routed_expert_norm=src["moe_norm"].clone(),
-            routed_expert_up_proj=src["moe_up"].clone(),
+            routed_expert_up_proj=up_proj,
             experts=experts,
             shared_experts=shared,
         )
@@ -800,15 +807,19 @@ def _build_rank_weights(
         ),
     )
 
-    steering = SteeringSidecarV2(
-        layers={
-            0: LayerSteeringV2(
-                basis=src["steer_basis"].clone(),
-                read_basis=src["steer_read_basis"].clone(),
-                strength=src["steer_strength"].clone(),
-            )
-        },
-        sha256=bytes([0xAB]) * 32,
+    steering = (
+        SteeringSidecarV2(
+            layers={
+                0: LayerSteeringV2(
+                    basis=src["steer_basis"].clone(),
+                    read_basis=src["steer_read_basis"].clone(),
+                    strength=src["steer_strength"].clone(),
+                )
+            },
+            sha256=bytes([0xAB]) * 32,
+        )
+        if include_steering
+        else None
     )
 
     weights = Mistral5Weights(
@@ -1475,6 +1486,13 @@ def test_mistral5_weights_load_real_safetensors_cpu(
     assert result["opaque_bytes"] == 0
     assert result["shared_bytes"] > 0
     assert result["shard_bytes"] > 0
+    # TP=1 and TP=2 must share K-sharded routed_expert_up_proj via Partitioned(2) atoms
+    # (preserving TP=2 K-sharding for SM120 persistent finish / dual-microbatch prefill).
+    assert result["schemas_by_view"]["weights.blocks[1].ffn.routed_expert_up_proj"] == ["partitioned(2)"]
+    assert keep_alive[0].blocks[1].ffn.routed_expert_up_proj.shape[1] == manifest.config.moe.expert_latent_dim
+    assert keep_alive[1].blocks[1].ffn.routed_expert_up_proj.shape[1] == manifest.config.moe.expert_latent_dim // 2
+
+
 @pytest.mark.parametrize("plane", ["scale_rows", "scale_mma"])
 def test_mistral5_lcm_detects_kv_tail_scale_divergence_on_tp2_rank1(plane: str) -> None:
     """Flipping one byte in the replicated KV tail on TP=2 rank 1 must trigger a divergence."""
@@ -1573,3 +1591,205 @@ def test_mistral5_lcm_keeps_csf_routed_experts_opaque_while_replicating_unit_sca
     for attr in ("a1_gscale", "w1_alphas", "a2_gscale", "w2_alphas"):
         assert res["schemas_by_view"][f"weights.blocks[1].ffn.experts._impl.{attr}"] == ["replicated"]
         assert res["schemas_by_view"][f"weights.mtp.ffn.experts._impl.{attr}"] == ["replicated"]
+
+
+@pytest.mark.parametrize("lcm_shards", [None, 1, 2, 4])
+def test_mistral5_weights_load_preserves_k_shard_up_proj_across_lcm_shards(
+    monkeypatch: pytest.MonkeyPatch,
+    lcm_shards: int | None,
+) -> None:
+    """TP>1 Mistral5Weights.load must keep k_shard_up_proj=True across lcm_shards (decoder + MTP) when unsteered."""
+    from types import SimpleNamespace
+    from hyperflare_recipes.recipes.mistral5 import weights as m5_weights
+
+    cfg = _compact_config()
+    fake_manifest = SimpleNamespace(config=cfg, shard_paths=())
+    seen_block_k_shard: list[bool] = []
+    seen_mtp_k_shard: list[bool] = []
+
+    class _FakeLoader:
+        mapped_host_bytes = 0
+
+        def __init__(self, *args, **kwargs):
+            pass
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *exc):
+            return False
+
+        def load_embeddings(self):
+            return torch.zeros((cfg.vocab_size, cfg.dim), dtype=torch.bfloat16)
+
+        def load_readout(self):
+            return torch.zeros((cfg.wide_residual.num_residuals,)), torch.zeros((cfg.dim,), dtype=torch.bfloat16)
+
+        def load_lm_head(self, temporary: bool = False):
+            return torch.zeros((cfg.vocab_size, cfg.dim), dtype=torch.bfloat16)
+
+        def load_block(self, block_idx: int, **kwargs):
+            if cfg.blocks[block_idx].is_moe:
+                seen_block_k_shard.append(bool(kwargs.get("k_shard_up_proj", False)))
+            return SimpleNamespace(block_idx=block_idx)
+
+        def load_mtp(self, layer_idx: int = 0, **kwargs):
+            seen_mtp_k_shard.append(bool(kwargs.get("k_shard_up_proj", False)))
+            return SimpleNamespace(layer_idx=layer_idx)
+
+    annotated_lcm: list[int | None] = []
+    monkeypatch.setattr(m5_weights, "Mistral5WeightLoader", _FakeLoader)
+    monkeypatch.setattr(
+        m5_weights,
+        "annotate_mistral5_weights",
+        lambda loaded, *, lcm_shards=None, **kw: annotated_lcm.append(lcm_shards),
+    )
+    m5_weights.Mistral5Weights.load(
+        fake_manifest,
+        torch.device("cpu"),
+        shard=TensorParallelShard(0, 2),
+        include_mtp=True,
+        prepare_b12x_moe=False,
+        lcm_shards=lcm_shards,
+    )
+    assert seen_block_k_shard and all(seen_block_k_shard)
+    assert seen_mtp_k_shard == [True]
+    assert annotated_lcm == ([] if lcm_shards is None else [lcm_shards])
+
+    with pytest.raises(ValueError, match="k_shard_up_proj=True is not supported with steering_sidecar"):
+        m5_weights.Mistral5Weights.load(
+            fake_manifest,
+            torch.device("cpu"),
+            shard=TensorParallelShard(0, 2),
+            include_mtp=False,
+            prepare_b12x_moe=False,
+            k_shard_up_proj=True,
+            steering_sidecar="dummy.safetensors",
+        )
+
+
+@pytest.mark.parametrize(
+    "expert_latent_dim,tp_set,lcm_shards,expected_schema",
+    [
+        # 128-aligned per LCM shard (512 / 2 = 256 -> % 128 == 0): bit-exact Partitioned(2) sharing.
+        (512, (1, 2), 2, "partitioned(2)"),
+        # K-padded MXFP8 at TP=4 (768 / 4 = 192 -> padded values.shape[1] == 256):
+        # all deployments must agree on Opaque() instead of falling through to Replicated().
+        (768, (1, 2, 4), 4, "opaque"),
+        (384, (1, 2, 4), 4, "opaque"),
+    ],
+)
+def test_mistral5_lcm_mxfp8_up_proj_uses_logical_in_features_for_partition_and_opaque_agreement(
+    expert_latent_dim: int,
+    tp_set: tuple[int, ...],
+    lcm_shards: int,
+    expected_schema: str,
+) -> None:
+    """MXFP8 routed_expert_up_proj must check logical in_features so K-padded shards agree on Opaque()."""
+    from dataclasses import replace
+
+    cfg = _compact_config(expert_latent_dim=expert_latent_dim)
+    vision_spec = _compact_vision_spec(cfg.dim)
+    src = _make_master_source(cfg, vision_spec)
+    gen = torch.Generator().manual_seed(955)
+    up_fp8 = torch.randint(0, 256, (cfg.dim, expert_latent_dim), generator=gen, dtype=torch.uint8).view(
+        torch.float8_e4m3fn
+    )
+    up_s = torch.randint(110, 136, (cfg.dim, expert_latent_dim // 32), generator=gen, dtype=torch.uint8)
+
+    rank_outputs = []
+    keep_alive = []
+    for tp in tp_set:
+        for rank in range(tp):
+            shard = TensorParallelShard(rank, tp)
+            w, _ = _build_rank_weights(
+                cfg,
+                vision_spec,
+                src,
+                shard,
+                expert_mode="logical",
+                include_vision=False,
+                k_shard_up_proj=True,
+                include_steering=False,
+            )
+            u0, u1 = shard.partition(expert_latent_dim, alignment=32)
+            mxfp8_up = _pack_mxfp8_cpu(
+                up_fp8[:, u0:u1].contiguous(),
+                up_s[:, u0 // 32 : u1 // 32].contiguous(),
+            )
+            new_blocks = list(w.blocks)
+            new_blocks[1] = replace(new_blocks[1], ffn=replace(new_blocks[1].ffn, routed_expert_up_proj=mxfp8_up))
+            new_mtp = replace(w.mtp, ffn=replace(w.mtp.ffn, routed_expert_up_proj=mxfp8_up))
+            w = replace(w, blocks=tuple(new_blocks), mtp=new_mtp)
+            annotate_mistral5_weights(w, vision=None, lcm_shards=lcm_shards)
+            atoms_by_view, _ = _collect_declared_atoms(w, None)
+            rank_outputs.append((tp, rank, atoms_by_view))
+            keep_alive.append(w)
+
+    res = _check_cross_deployment_atoms(rank_outputs)
+    assert not res["schema_divergences"], f"schema divergences: {res['schema_divergences']}"
+    assert not res["content_divergences"], f"content divergences: {res['content_divergences']}"
+    assert res["schemas_by_view"]["weights.blocks[1].ffn.routed_expert_up_proj.weight.values"] == [expected_schema]
+    assert res["schemas_by_view"]["weights.mtp.ffn.routed_expert_up_proj.weight.values"] == [expected_schema]
+
+
+def test_mistral5_lcm_partitions_k_sharded_up_proj_across_tp1_tp2_tp4_without_steering() -> None:
+    """Without steering, K-sharded routed_expert_up_proj shares Partitioned(lcm_shards) atoms across TP=1/2/4."""
+    cfg = _compact_config()
+    vision_spec = _compact_vision_spec(cfg.dim)
+    src = _make_master_source(cfg, vision_spec)
+
+    for tp_set, lcm_shards in (((1, 2), 2), ((1, 2, 4), 4), ((2, 4), 4)):
+        rank_outputs = []
+        keep_alive = []
+        for tp in tp_set:
+            for rank in range(tp):
+                w, _ = _build_rank_weights(
+                    cfg,
+                    vision_spec,
+                    src,
+                    TensorParallelShard(rank, tp),
+                    include_vision=False,
+                    k_shard_up_proj=True,
+                    include_steering=False,
+                )
+                annotate_mistral5_weights(w, vision=None, lcm_shards=lcm_shards)
+                atoms_by_view, _ = _collect_declared_atoms(w, None)
+                rank_outputs.append((tp, rank, atoms_by_view))
+                keep_alive.append(w)
+
+        res = _check_cross_deployment_atoms(rank_outputs)
+        assert not res["schema_divergences"], f"schema divergences: {res['schema_divergences']}"
+        assert not res["content_divergences"], f"content divergences: {res['content_divergences']}"
+        assert res["schemas_by_view"]["weights.blocks[1].ffn.routed_expert_up_proj"] == [f"partitioned({lcm_shards})"]
+        assert res["schemas_by_view"]["weights.mtp.ffn.routed_expert_up_proj"] == [f"partitioned({lcm_shards})"]
+
+
+def test_mistral5_lcm_replicates_up_proj_uniformly_when_steering_is_present() -> None:
+    """When steering is present, unsharded routed_expert_up_proj stays Replicated across TP=1 and TP=2."""
+    cfg = _compact_config()
+    vision_spec = _compact_vision_spec(cfg.dim)
+    src = _make_master_source(cfg, vision_spec)
+
+    rank_outputs = []
+    keep_alive = []
+    for tp in (1, 2):
+        for rank in range(tp):
+            w, _ = _build_rank_weights(
+                cfg,
+                vision_spec,
+                src,
+                TensorParallelShard(rank, tp),
+                include_vision=False,
+                k_shard_up_proj=False,
+                include_steering=True,
+            )
+            annotate_mistral5_weights(w, vision=None, lcm_shards=2)
+            atoms_by_view, _ = _collect_declared_atoms(w, None)
+            rank_outputs.append((tp, rank, atoms_by_view))
+            keep_alive.append(w)
+
+    res = _check_cross_deployment_atoms(rank_outputs)
+    assert not res["schema_divergences"], f"schema divergences: {res['schema_divergences']}"
+    assert not res["content_divergences"], f"content divergences: {res['content_divergences']}"
+    assert res["schemas_by_view"]["weights.blocks[1].ffn.routed_expert_up_proj"] == ["replicated"]

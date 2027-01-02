@@ -486,3 +486,156 @@ def test_loop_gate_eps_hygiene_overlap_device_and_fake_contracts_cpu(monkeypatch
             fgate.eps = orig_gate_eps
             fgate.beta_dtype = orig_gate_beta_dtype
         assert alloc_calls == []
+
+
+def test_loop_gate_aligned_kernels_sm120_ptx_v4_zero_spills_and_dispatch_predicate_cpu():
+    import pathlib
+    import shutil
+    import subprocess
+    import tempfile
+
+    import torch
+    import triton
+
+    # Alignment dispatch predicate must accept 16B-aligned / 16-elem-strided tensors and reject odd offsets/strides/hidden.
+    x_ok = torch.empty((4, 256), dtype=torch.bfloat16)
+    y_ok = torch.empty((4, 256), dtype=torch.bfloat16)
+    o_ok = torch.empty((4, 256), dtype=torch.bfloat16)
+    w_ok = torch.empty((256,), dtype=torch.bfloat16)
+    if x_ok.data_ptr() % 16 == 0 and y_ok.data_ptr() % 16 == 0 and o_ok.data_ptr() % 16 == 0 and w_ok.data_ptr() % 16 == 0:
+        assert lg._use_aligned_beta(x_ok, w_ok, 256)
+        assert lg._use_aligned_residual(x_ok, y_ok, o_ok, 256)
+
+    # Odd hidden size -> fallback
+    assert not lg._use_aligned_beta(torch.empty((4, 257), dtype=torch.bfloat16), torch.empty((257,), dtype=torch.bfloat16), 257)
+    assert not lg._use_aligned_residual(
+        torch.empty((4, 257), dtype=torch.bfloat16),
+        torch.empty((4, 257), dtype=torch.bfloat16),
+        torch.empty((4, 257), dtype=torch.bfloat16),
+        257,
+    )
+    # 2-byte offset pointer -> fallback
+    backing = torch.empty((4, 272), dtype=torch.bfloat16)
+    x_unaligned = backing[:, 1:257]
+    assert x_unaligned.data_ptr() % 16 != 0
+    assert not lg._use_aligned_beta(x_unaligned, w_ok, 256)
+    assert not lg._use_aligned_residual(x_unaligned, y_ok, o_ok, 256)
+    # Non-16-element row stride -> fallback
+    padded = torch.empty((4, 260), dtype=torch.bfloat16)
+    x_bad_stride = padded[:, :256]
+    assert x_bad_stride.stride(0) % 16 != 0
+    assert not lg._use_aligned_beta(x_bad_stride, w_ok, 256)
+    assert not lg._use_aligned_residual(x_ok, x_bad_stride, o_ok, 256)
+    assert not lg._use_aligned_residual(x_ok, y_ok, x_bad_stride, 256)
+    # Unaligned weight pointer -> fallback
+    w_unaligned = backing[0, 1:257]
+    assert not lg._use_aligned_beta(x_ok, w_unaligned, 256)
+
+    if os.environ.get("TRITON_INTERPRET") == "1":
+        pytest.skip("SM120 PTX compilation check requires Triton JIT compiler")
+
+    target = GPUTarget("cuda", 120, 32)
+    compile_opts = {
+        "enable_fp_fusion": False,
+        "num_warps": lg._LAUNCH_OPTIONS["num_warps"],
+        "num_ctas": lg._LAUNCH_OPTIONS["num_ctas"],
+        "num_stages": lg._LAUNCH_OPTIONS["num_stages"],
+    }
+    ptxas = shutil.which("ptxas-blackwell")
+    if ptxas is None:
+        candidate = (
+            pathlib.Path(triton.__file__).resolve().parent
+            / "backends"
+            / "nvidia"
+            / "bin"
+            / "ptxas-blackwell"
+        )
+        if candidate.is_file():
+            ptxas = str(candidate)
+    assert ptxas is not None, "ptxas-blackwell binary not found"
+
+    beta_attrs = {
+        (0,): [["tt.divisibility", 16]],
+        (1,): [["tt.divisibility", 16]],
+        (4,): [["tt.divisibility", 16]],
+        (6,): [["tt.divisibility", 16]],
+    }
+    damp_attrs = {
+        (0,): [["tt.divisibility", 16]],
+        (1,): [["tt.divisibility", 16]],
+        (3,): [["tt.divisibility", 16]],
+        (4,): [["tt.divisibility", 16]],
+        (5,): [["tt.divisibility", 16]],
+        (7,): [["tt.divisibility", 16]],
+        (8,): [["tt.divisibility", 16]],
+    }
+    for beta_ty in ("*fp32", "*bf16"):
+        specs = [
+            (
+                "beta",
+                lg._loop_gate_beta_aligned_kernel,
+                {
+                    "cycle_input_ptr": "*bf16",
+                    "weight_ptr": "*bf16",
+                    "bias_ptr": "*bf16",
+                    "out_beta_ptr": beta_ty,
+                    "stride_in_row": "i32",
+                    "stride_out_row": "i32",
+                    "hidden_size": "i32",
+                    "eps": "fp32",
+                },
+                beta_attrs,
+            ),
+            (
+                "damp",
+                lg._loop_damp_residual_aligned_kernel,
+                {
+                    "cycle_input_ptr": "*bf16",
+                    "cycle_output_ptr": "*bf16",
+                    "beta_ptr": beta_ty,
+                    "out_ptr": "*bf16",
+                    "stride_in_row": "i32",
+                    "stride_out_in_row": "i32",
+                    "stride_beta_row": "i32",
+                    "stride_dst_row": "i32",
+                    "hidden_size": "i32",
+                },
+                damp_attrs,
+            ),
+        ]
+        for kind, fn, sig, attrs in specs:
+            compiled = triton_compile(
+                ASTSource(fn=fn, signature=sig, constexprs={"BLOCK_D": lg._BLOCK_D}, attrs=attrs),
+                target=target,
+                options=compile_opts,
+            )
+            ptx = compiled.asm["ptx"]
+            lines = ptx.splitlines()
+            assert any(
+                "ld.global" in line and "v4." in line and ("evict_first" in line or "L2::cache_hint" in line)
+                for line in lines
+            ), f"{kind} ({beta_ty}): expected 128-bit streaming evict_first load"
+            assert not any("evict_first" in line and "st.global" in line for line in lines)
+            if kind == "damp":
+                assert any("st.global" in line and "v4." in line for line in lines), (
+                    f"damp ({beta_ty}): expected 128-bit write-back store"
+                )
+            with tempfile.TemporaryDirectory() as td:
+                ptx_path = pathlib.Path(td) / "kernel.ptx"
+                cubin_path = pathlib.Path(td) / "kernel.cubin"
+                ptx_path.write_text(ptx)
+                proc = subprocess.run(
+                    [
+                        ptxas,
+                        "--gpu-name=sm_120a",
+                        "--warn-on-spills",
+                        "--warning-as-error",
+                        str(ptx_path),
+                        "-o",
+                        str(cubin_path),
+                    ],
+                    capture_output=True,
+                    text=True,
+                    check=False,
+                )
+                assert proc.returncode == 0, f"{fn.__name__} ptxas failed: {proc.stderr}"

@@ -11,6 +11,10 @@ from torch.fx.experimental.proxy_tensor import get_proxy_mode
 import triton
 import triton.language as tl
 
+from hyperflare_recipes.components._cuda_device import (
+    is_fake_or_meta_tensor,
+    unwrap_functional_tensor,
+)
 from hyperflare_recipes.components.row_topk import PreparedRowTopK
 
 
@@ -180,12 +184,13 @@ def _check_disjoint(*operands):
         if tensor.numel() == 0:
             continue
         # Only concrete addresses identify aliases across separate storage wrappers.
-        if tensor.is_meta or isinstance(tensor, FakeTensor):
-            storage = tensor.untyped_storage()._cdata
+        inner = unwrap_functional_tensor(tensor)
+        if is_fake_or_meta_tensor(inner):
+            storage = inner.untyped_storage()._cdata
             begin = tensor.storage_offset() * tensor.element_size()
         else:
             storage = None
-            begin = tensor.data_ptr()
+            begin = inner.data_ptr()
         end = begin + tensor.nbytes
         if index >= 3 and any(storage == other and begin < hi and lo < end for other, lo, hi in spans):
             raise ValueError('ordered row top-k outputs and metadata must be disjoint from all live operands')
@@ -195,7 +200,10 @@ def _check_disjoint(*operands):
 def _check_fake_modes(*operands):
     if torch.compiler.is_compiling() or get_proxy_mode() is not None:
         return
-    fake_modes = {tensor.fake_mode if isinstance(tensor, FakeTensor) else None for tensor in operands}
+    fake_modes = {
+        inner.fake_mode if isinstance(inner := unwrap_functional_tensor(tensor), FakeTensor) else None
+        for tensor in operands
+    }
     if len(fake_modes) != 1:
         raise ValueError('ordered row top-k operands must not mix real and FakeTensor modes')
 

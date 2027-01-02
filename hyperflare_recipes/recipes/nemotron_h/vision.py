@@ -8,6 +8,8 @@ import json
 
 import torch
 from torch import nn
+import triton
+import triton.language as tl
 from transformers.models.radio.configuration_radio import RadioConfig
 from transformers.models.radio.modeling_radio import RadioLayer
 
@@ -29,6 +31,54 @@ PREFIX = "vision_model.radio_model.model."
 
 
 FINAL_NORM_PREFIX = "vision_projector.vision_final_layernorm."
+_FP8_DEQUANT_BLOCK_SIZE = 2048
+_FP8_BATCH_BUDGET_BYTES = 24 << 20
+
+
+@triton.jit(do_not_specialize=["numel", "scale"])
+def _dequant_fp8_e4m3_bf16_kernel(
+    Src,
+    Dst,
+    numel,
+    scale,
+    BLOCK_SIZE: tl.constexpr,
+):
+    """Single-pass streaming FP8 E4M3FN -> BF16 dequantizer (1 cubin across all shapes)."""
+    pid = tl.program_id(0).to(tl.int64)
+    offs = pid * BLOCK_SIZE + tl.arange(0, BLOCK_SIZE).to(tl.int64)
+    mask = offs < numel
+    x = tl.load(Src + offs, mask=mask, other=0.0, eviction_policy="evict_first")
+    y = (x.to(tl.float32) * scale.to(tl.float32)).to(tl.bfloat16)
+    tl.store(Dst + offs, y, mask=mask, eviction_policy="evict_first")
+
+
+def _dequantize_fp8_e4m3_to_bf16(src: torch.Tensor, scale_value: float, dst: torch.Tensor) -> None:
+    """Dequantize contiguous float8_e4m3fn tensor into matching contiguous bfloat16 storage."""
+    if (
+        src.dtype != torch.float8_e4m3fn
+        or dst.dtype != torch.bfloat16
+        or src.shape != dst.shape
+        or src.device != dst.device
+        or not src.is_contiguous()
+        or not dst.is_contiguous()
+    ):
+        raise ValueError("invalid contiguous FP8 E4M3FN -> BF16 dequantization operands")
+    numel = src.numel()
+    if numel == 0:
+        return
+    if dst.device.type == "cuda":
+        grid = (triton.cdiv(numel, _FP8_DEQUANT_BLOCK_SIZE),)
+        with torch.cuda.device(dst.device):
+            _dequant_fp8_e4m3_bf16_kernel[grid](
+                src.reshape(-1),
+                dst.reshape(-1),
+                numel,
+                float(scale_value),
+                BLOCK_SIZE=_FP8_DEQUANT_BLOCK_SIZE,
+                num_warps=4,
+            )
+        return
+    dst.copy_((src.to(torch.float32) * scale_value).to(torch.bfloat16))
 
 
 @dataclass(frozen=True)
@@ -95,26 +145,52 @@ class VisionWeights:
             consumed_scales = set(scale_names.values())
             plain_names = [name for name in names if name not in fp8_set and name not in consumed_scales]
             tensors = dict(zip(plain_names, loader.load_tensors(plain_names), strict=True))
+
+            # Batch FP8 weights within _FP8_BATCH_BUDGET_BYTES so a full RADIO block
+            # commits in one DirectWeightLoader flush while capping transient FP8 staging.
+            small_batches: list[list[str]] = []
+            current_batch: list[str] = []
+            current_bytes = 0
+            large_weights: list[str] = []
             for weight_name in fp8_weights:
+                source = loader._sources[weight_name]
+                weight_bytes = int(source.numel()) * int(source.element_size())
+                if source.ndim > 0 and weight_bytes > _FP8_BATCH_BUDGET_BYTES:
+                    large_weights.append(weight_name)
+                    continue
+                if current_batch and current_bytes + weight_bytes > _FP8_BATCH_BUDGET_BYTES:
+                    small_batches.append(current_batch)
+                    current_batch = []
+                    current_bytes = 0
+                current_batch.append(weight_name)
+                current_bytes += weight_bytes
+            if current_batch:
+                small_batches.append(current_batch)
+
+            for batch_names in small_batches:
+                loaded_fp8 = loader.load_tensors(tuple(batch_names), temporary=True)
+                for weight_name, weight_fp8 in zip(batch_names, loaded_fp8, strict=True):
+                    scale_value = float(loader._sources[scale_names[weight_name]].item())
+                    dequantized = persistent_empty(weight_fp8.shape, dtype=torch.bfloat16, device=device)
+                    _dequantize_fp8_e4m3_to_bf16(weight_fp8, scale_value, dequantized)
+                    record_numeric_tensor(dequantized)
+                    tensors[weight_name] = dequantized
+                del loaded_fp8
+
+            for weight_name in large_weights:
                 scale_value = float(loader._sources[scale_names[weight_name]].item())
                 source = loader._sources[weight_name]
                 dequantized = persistent_empty(source.shape, dtype=torch.bfloat16, device=device)
-                if source.ndim == 0 or source.shape[0] <= 2048:
-                    weight_fp8 = loader.load_tensor(weight_name, temporary=True)
-                    dequantized.copy_((weight_fp8.to(torch.float32) * scale_value).to(torch.bfloat16))
-                    del weight_fp8
-                else:
-                    chunk_rows = 2048
-                    chunk_buf = torch.empty((chunk_rows, *source.shape[1:]), dtype=torch.float8_e4m3fn, device=device)
-                    for start in range(0, source.shape[0], chunk_rows):
-                        rows = min(chunk_rows, source.shape[0] - start)
-                        chunk = chunk_buf[:rows]
-                        loader._copy(chunk, source[start:start + rows], numeric=False)
-                        loader._session.flush()
-                        dequantized[start:start + rows].copy_(
-                            (chunk.to(torch.float32) * scale_value).to(torch.bfloat16)
-                        )
-                    del chunk_buf
+                row_bytes = max(1, (int(source.numel()) // max(1, int(source.shape[0]))) * int(source.element_size()))
+                chunk_rows = max(1, min(int(source.shape[0]), _FP8_BATCH_BUDGET_BYTES // row_bytes))
+                chunk_buf = torch.empty((chunk_rows, *source.shape[1:]), dtype=torch.float8_e4m3fn, device=device)
+                for start in range(0, source.shape[0], chunk_rows):
+                    rows = min(chunk_rows, source.shape[0] - start)
+                    chunk = chunk_buf[:rows]
+                    loader._copy(chunk, source[start:start + rows], numeric=False)
+                    loader._session.flush()
+                    _dequantize_fp8_e4m3_to_bf16(chunk, scale_value, dequantized[start:start + rows])
+                del chunk_buf
                 record_numeric_tensor(dequantized)
                 tensors[weight_name] = dequantized
         stem = PREFIX + "patch_generator."

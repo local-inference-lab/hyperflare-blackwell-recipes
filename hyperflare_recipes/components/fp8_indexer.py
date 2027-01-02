@@ -110,8 +110,10 @@ def _quantize_queries_and_weights_kernel(
     scale_out,
     weights_out,
     rows,
+    w_row_stride,
     pre_scale,
     weight_norm,
+    HEADS: tl.constexpr,
     HEAD_DIM: tl.constexpr,
     FP8_MAX: tl.constexpr,
     BLOCK_R: tl.constexpr,
@@ -136,7 +138,9 @@ def _quantize_queries_and_weights_kernel(
         mask=row_mask[:, None],
     )
     tl.store(scale_out + row, scale, mask=row_mask)
-    w = tl.load(raw_weights + row, mask=row_mask, other=0.0).to(tl.float32)
+    w_tok = row // HEADS
+    w_head = row % HEADS
+    w = tl.load(raw_weights + w_tok * w_row_stride + w_head, mask=row_mask, other=0.0).to(tl.float32)
     if APPLY_PRE_SCALE:
         w = (w * pre_scale).to(tl.bfloat16).to(tl.float32)
     w = w * weight_norm
@@ -253,18 +257,21 @@ class PreparedFP8Indexer:
             quantized = torch.empty(self.query_layout, dtype=torch.float8_e4m3fn, device=query.device)
             scales = torch.empty((rows, heads), dtype=torch.float32, device=query.device)
             scaled_weights = torch.empty((rows, heads), dtype=torch.float32, device=query.device)
-            if (not self.hadamard and weights.dtype == torch.bfloat16 and weights.is_contiguous()
+            if (not self.hadamard and weights.dtype == torch.bfloat16 and weights.stride(-1) == 1
                     and query.is_contiguous() and query.dtype == torch.bfloat16):
                 total_rows = rows * heads
+                w_row_stride = heads if weights.ndim < 2 else weights.stride(0)
                 torch.library.wrap_triton(_quantize_queries_and_weights_kernel)[(triton.cdiv(total_rows, 4),)](
                     query.view(-1, 128),
-                    weights.view(-1),
+                    weights,
                     quantized.view(-1, 128),
                     scales.view(-1),
                     scaled_weights.view(-1),
                     total_rows,
+                    w_row_stride,
                     float(1.0 if raw_pre_scale is None else raw_pre_scale),
                     float(self.weight_normalization),
+                    HEADS=heads,
                     HEAD_DIM=128,
                     FP8_MAX=448.0,
                     BLOCK_R=4,

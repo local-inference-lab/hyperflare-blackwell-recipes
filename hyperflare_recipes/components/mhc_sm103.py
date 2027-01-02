@@ -25,6 +25,8 @@ import torch
 import triton
 import triton.language as tl
 
+from hyperflare_recipes.components._cuda_device import cuda_device_context, same_operand_device
+
 
 SPLITS = 4
 _BLOCK_T = 128
@@ -122,29 +124,39 @@ class ComposedMHC:
         self.operation, self.weights = operation, weights
         self.rows, self.hidden = rows, hidden
         self.eps = (float(rms_eps), float(hc_eps), int(sinkhorn_iters), float(norm_eps))
+        device, first_tensor = same_operand_device(
+            scratch.residual,
+            weights.fn,
+            weights.norm,
+            weights.scale,
+            weights.base,
+            op_name="ComposedMHC.__init__",
+            require_cuda=True,
+        )
+        assert device is not None
         self.fn = _split_weights(weights.fn)
-        device = scratch.residual.device
         self.norm_program = None
-        if weights.norm.dtype == torch.float32:
-            from flashinfer.triton.kernels.norm import rms_norm_kernel
-            from ignition.preparation.triton import prepare_triton
+        with cuda_device_context(device, tensor=first_tensor):
+            if weights.norm.dtype == torch.float32:
+                from flashinfer.triton.kernels.norm import rms_norm_kernel
+                from ignition.preparation.triton import prepare_triton
 
-            # FlashInfer's CUDA RMSNorm binds weight pointers with the activation dtype.
-            self.norm_program = prepare_triton(rms_norm_kernel,
-                (hidden, rows, torch.empty((rows, hidden), dtype=torch.bfloat16, device=device),
-                 hidden, None, None, 0, weights.norm,
-                 torch.empty((rows, hidden), dtype=torch.bfloat16, device=device), hidden, None), (rows, 1, 1),
-                EPS=norm_eps, BLOCK_SIZE=triton.next_power_of_2(hidden), HAS_IN_SCALE=False,
-                HAS_OUT_SCALE=False, HAS_OUTPUT=True, HAS_RESIDUAL=False, ROUND_BEFORE_WEIGHT=False,
-                num_warps=max(8, min(32, triton.next_power_of_2(hidden) // 256)))
-        flat = scratch.residual.view(rows, -1)
-        dot = torch.empty((SPLITS, rows, 24), dtype=torch.float32, device=device)
-        squares = torch.empty((SPLITS, rows), dtype=torch.float32, device=device)
-        self.args = (flat, self.fn, dot, squares, rows)
-        self.options = {"K": 4 * hidden, "SPLITS": SPLITS, "BLOCK_T": _BLOCK_T, "BLOCK_K": _BLOCK_K}
-        self.grid = (triton.cdiv(rows, _BLOCK_T), SPLITS, 1)
-        self.compiled = _project.fn.warmup(*self.args, grid=self.grid, num_warps=_CONFIG.num_warps,
-                                           num_stages=_CONFIG.num_stages, **self.options)
+                # FlashInfer's CUDA RMSNorm binds weight pointers with the activation dtype.
+                self.norm_program = prepare_triton(rms_norm_kernel,
+                    (hidden, rows, torch.empty((rows, hidden), dtype=torch.bfloat16, device=device),
+                     hidden, None, None, 0, weights.norm,
+                     torch.empty((rows, hidden), dtype=torch.bfloat16, device=device), hidden, None), (rows, 1, 1),
+                    EPS=norm_eps, BLOCK_SIZE=triton.next_power_of_2(hidden), HAS_IN_SCALE=False,
+                    HAS_OUT_SCALE=False, HAS_OUTPUT=True, HAS_RESIDUAL=False, ROUND_BEFORE_WEIGHT=False,
+                    num_warps=max(8, min(32, triton.next_power_of_2(hidden) // 256)))
+            flat = scratch.residual.view(rows, -1)
+            dot = torch.empty((SPLITS, rows, 24), dtype=torch.float32, device=device)
+            squares = torch.empty((SPLITS, rows), dtype=torch.float32, device=device)
+            self.args = (flat, self.fn, dot, squares, rows)
+            self.options = {"K": 4 * hidden, "SPLITS": SPLITS, "BLOCK_T": _BLOCK_T, "BLOCK_K": _BLOCK_K}
+            self.grid = (triton.cdiv(rows, _BLOCK_T), SPLITS, 1)
+            self.compiled = _project.fn.warmup(*self.args, grid=self.grid, num_warps=_CONFIG.num_warps,
+                                               num_stages=_CONFIG.num_stages, **self.options)
         self.handle = next(_HANDLES)
         _OWNERS[self.handle] = self
 
@@ -169,22 +181,39 @@ class ComposedMHC:
     def run(self, inputs, residual, post, comb, normalized, dot, squares, collapsed):
         w = self.weights
         rms_eps, hc_eps, iterations, norm_eps = self.eps
-        if self.operation == "post_pre":
-            source, source_residual, source_post, source_comb = inputs
-            self.mix(residual, source, source_residual, source_post, source_comb)
-        else:
-            residual.copy_(inputs[0])
-        flat = residual.view(self.rows, -1)
-        self.compiled[self.grid](flat, self.fn, dot, squares, self.rows)
-        self.fuse(post, comb, collapsed, dot, squares, residual, w.scale, w.base,
-                               residual.shape[1] * residual.shape[2], rms_eps, hc_eps, hc_eps, 2.0, iterations,
-                               SPLITS, 0)
-        if self.norm_program is None:
-            self.norm(collapsed, w.norm, norm_eps, out=normalized)
-        else:
-            from ignition.preparation.triton import launch_triton
+        device, first_tensor = same_operand_device(
+            *inputs,
+            residual,
+            post,
+            comb,
+            normalized,
+            dot,
+            squares,
+            collapsed,
+            self.fn,
+            w.scale,
+            w.base,
+            w.norm,
+            op_name="ComposedMHC.run",
+            require_cuda=True,
+        )
+        with cuda_device_context(device, tensor=first_tensor):
+            if self.operation == "post_pre":
+                source, source_residual, source_post, source_comb = inputs
+                self.mix(residual, source, source_residual, source_post, source_comb)
+            else:
+                residual.copy_(inputs[0])
+            flat = residual.view(self.rows, -1)
+            self.compiled[self.grid](flat, self.fn, dot, squares, self.rows)
+            self.fuse(post, comb, collapsed, dot, squares, residual, w.scale, w.base,
+                      residual.shape[1] * residual.shape[2], rms_eps, hc_eps, hc_eps, 2.0, iterations,
+                      SPLITS, 0)
+            if self.norm_program is None:
+                self.norm(collapsed, w.norm, norm_eps, out=normalized)
+            else:
+                from ignition.preparation.triton import launch_triton
 
-            args = (self.hidden, self.rows, collapsed, self.hidden, None, None, 0,
-                    w.norm, normalized, self.hidden, None)
-            launch_triton(self.norm_program.kernel, self.norm_program.compiled, args,
-                          self.norm_program.grid, **self.norm_program.options)
+                args = (self.hidden, self.rows, collapsed, self.hidden, None, None, 0,
+                        w.norm, normalized, self.hidden, None)
+                launch_triton(self.norm_program.kernel, self.norm_program.compiled, args,
+                              self.norm_program.grid, **self.norm_program.options)

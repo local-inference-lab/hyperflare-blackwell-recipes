@@ -834,3 +834,187 @@ def test_dflash_templates_share_zero_filled_tail_buffers():
     assert small.tail_value.untyped_storage().data_ptr() == large.tail_value.untyped_storage().data_ptr()
     assert torch.all(large.tail_key.view(torch.uint8) == 0)
     assert torch.all(large.tail_value.view(torch.uint8) == 0)
+
+
+@pytest.mark.parametrize(
+    ("world_size", "rank", "online_mxfp8", "expected_batches"),
+    [
+        # 5-layer DFlash BF16: 1 persistent (33 tensors) + 5 per-layer temp (5 each) = 6 flushes (down from 42)
+        (1, 0, False, [(False, 33), *((True, 5),) * 5]),
+        # 5-layer DFlash online_mxfp8: 1 persistent (22) + 1 top temp (1) + 5 per-layer temp (7 each) = 7 flushes
+        (1, 0, True, [(False, 22), (True, 1), *((True, 7),) * 5]),
+        # TP2 rank 0 & rank 1 (both BF16 and online_mxfp8) verify exact row/column extent slicing
+        (2, 0, False, [(False, 33), *((True, 5),) * 5]),
+        (2, 1, True, [(False, 22), (True, 1), *((True, 7),) * 5]),
+    ],
+    ids=["tp1_bf16", "tp1_mxfp8", "tp2_r0_bf16", "tp2_r1_mxfp8"],
+)
+def test_dflash_weights_load_batched_flushes_and_parity(
+    tmp_path,
+    monkeypatch,
+    world_size: int,
+    rank: int,
+    online_mxfp8: bool,
+    expected_batches: list[tuple[bool, int]],
+):
+    from dataclasses import dataclass, fields
+    from safetensors.torch import safe_open, save_file
+    from hyperflare_recipes.components import dflash as dflash_mod
+    from hyperflare_recipes.components.dflash import DFlashConfig, DFlashWeights
+    from hyperflare_recipes.components.parallel import TensorParallelShard
+
+    @dataclass(frozen=True)
+    class _Mxfp8Tag:
+        data: torch.Tensor
+
+    h, inter, q_heads, kv_heads, head_dim, layers = 128, 256, 4, 2, 32, 5
+    q_dim, kv_dim = q_heads * head_dim, kv_heads * head_dim
+    raw_cfg = dict(
+        model_type="qwen3",
+        architectures=["DFlashDraftModel"],
+        hidden_act="silu",
+        dtype="bfloat16",
+        attention_bias=False,
+        attention_dropout=0.0,
+        tie_word_embeddings=False,
+        is_causal=False,
+        hidden_size=h,
+        intermediate_size=inter,
+        num_hidden_layers=layers,
+        num_attention_heads=q_heads,
+        num_key_value_heads=kv_heads,
+        head_dim=head_dim,
+        vocab_size=256,
+        rms_norm_eps=1e-6,
+        layer_types=["full_attention"] * layers,
+        rope_parameters={"rope_type": "default", "rope_theta": 10_000_000.0},
+        block_size=8,
+        dflash_config=dict(
+            target_layer_ids=[1, 3, 5, 7, 9],
+            mask_token_id=255,
+        ),
+    )
+    cfg = DFlashConfig.from_dict(
+        raw_cfg,
+        target_hidden=h,
+        target_vocabulary=256,
+        target_layers=12,
+    )
+    shard = TensorParallelShard(rank, world_size)
+
+    g = torch.Generator().manual_seed(20261229 + rank + int(online_mxfp8))
+
+    def bf16(shape: tuple[int, ...]) -> torch.Tensor:
+        return (torch.randn(shape, generator=g, dtype=torch.float32) * 0.5).to(torch.bfloat16)
+
+    src: dict[str, torch.Tensor] = {
+        "fc.weight": bf16((h, h * len(cfg.target_layers))),
+        "hidden_norm.weight": bf16((h,)),
+        "norm.weight": bf16((h,)),
+    }
+    for i in range(layers):
+        p = f"layers.{i}."
+        src.update({
+            p + "self_attn.q_proj.weight": bf16((q_dim, h)),
+            p + "self_attn.k_proj.weight": bf16((kv_dim, h)),
+            p + "self_attn.v_proj.weight": bf16((kv_dim, h)),
+            p + "self_attn.o_proj.weight": bf16((h, q_dim)),
+            p + "self_attn.q_norm.weight": bf16((head_dim,)),
+            p + "self_attn.k_norm.weight": bf16((head_dim,)),
+            p + "input_layernorm.weight": bf16((h,)),
+            p + "post_attention_layernorm.weight": bf16((h,)),
+            p + "mlp.gate_proj.weight": bf16((inter, h)),
+            p + "mlp.up_proj.weight": bf16((inter, h)),
+            p + "mlp.down_proj.weight": bf16((h, inter)),
+        })
+    save_file(src, tmp_path / "model.safetensors")
+
+    batches: list[tuple[bool, int]] = []
+
+    class _CountingDirectLoader:
+        def __init__(self, manifest, device, *, progress=None, progress_label=None):
+            del device, progress, progress_label
+            self._manifest = manifest
+            self._handle = None
+
+        def __enter__(self):
+            self._handle = safe_open(tmp_path / "model.safetensors", framework="pt", device="cpu")
+            return self
+
+        def __exit__(self, exc_type, exc, tb):
+            self._handle = None
+            return False
+
+        def load_tensor(self, name: str, *args, **kwargs):
+            raise AssertionError(f"unbatched load_tensor({name!r}) must not be called")
+
+        def load_tensors(self, names, *, extents=None, temporary=False):
+            assert len(names) == len(set(names))
+            ext_seq = (None,) * len(names) if extents is None else extents
+            batches.append((bool(temporary), len(names)))
+            out = []
+            for name, ext in zip(names, ext_seq, strict=True):
+                assert name in self._manifest.tensors
+                tensor = self._handle.get_tensor(name)
+                if ext is not None:
+                    tensor = tensor[ext]
+                out.append(tensor.contiguous().clone())
+            return tuple(out)
+
+    monkeypatch.setattr(dflash_mod, "DirectWeightLoader", _CountingDirectLoader)
+    monkeypatch.setattr(dflash_mod, "persistent_cat", lambda parts, dim=0: torch.cat(list(parts), dim=dim))
+    if online_mxfp8:
+        monkeypatch.setattr(dflash_mod, "quantize_bf16_linear_as_mxfp8", lambda w: _Mxfp8Tag(w.clone()))
+
+    loaded = DFlashWeights.load(
+        tmp_path,
+        cfg,
+        torch.device("cpu"),
+        shard,
+        online_mxfp8=online_mxfp8,
+    )
+
+    assert batches == expected_batches
+    assert sum(n for _, n in batches) == len(src)
+    assert tuple(f.name for f in fields(DFlashWeights)) == (
+        "projection", "hidden_norm", "context_kv", "norm", "layers",
+    )
+
+    def _assert_mat(actual, expected: torch.Tensor):
+        if online_mxfp8:
+            assert isinstance(actual, _Mxfp8Tag)
+            assert torch.equal(actual.data, expected)
+        else:
+            assert isinstance(actual, torch.Tensor)
+            assert torch.equal(actual, expected)
+
+    fc0, fc1 = shard.partition(h, alignment=64)
+    q0, q1 = shard.partition(q_dim, alignment=head_dim)
+    kv_h0, kv_h1 = shard.replicated_partition(kv_heads)
+    kv0, kv1 = kv_h0 * head_dim, kv_h1 * head_dim
+    i0, i1 = shard.partition(inter, alignment=128)
+
+    _assert_mat(loaded.projection, src["fc.weight"][fc0:fc1, :])
+    assert torch.equal(loaded.hidden_norm, src["hidden_norm.weight"])
+    assert torch.equal(loaded.norm, src["norm.weight"])
+    assert len(loaded.layers) == layers
+
+    expected_ctx = []
+    for i, layer in enumerate(loaded.layers):
+        p = f"layers.{i}."
+        q_exp = src[p + "self_attn.q_proj.weight"][q0:q1, :]
+        k_exp = src[p + "self_attn.k_proj.weight"][kv0:kv1, :]
+        v_exp = src[p + "self_attn.v_proj.weight"][kv0:kv1, :]
+        _assert_mat(layer.qkv, torch.cat((q_exp, k_exp, v_exp), dim=0))
+        expected_ctx.append(torch.cat((k_exp, v_exp), dim=0))
+        _assert_mat(layer.output, src[p + "self_attn.o_proj.weight"][:, q0:q1])
+        assert torch.equal(layer.query_norm, src[p + "self_attn.q_norm.weight"])
+        assert torch.equal(layer.key_norm, src[p + "self_attn.k_norm.weight"])
+        assert torch.equal(layer.input_norm, src[p + "input_layernorm.weight"])
+        assert torch.equal(layer.post_attention_norm, src[p + "post_attention_layernorm.weight"])
+        g_exp = src[p + "mlp.gate_proj.weight"][i0:i1, :]
+        u_exp = src[p + "mlp.up_proj.weight"][i0:i1, :]
+        _assert_mat(layer.mlp.gate_up, torch.cat((g_exp, u_exp), dim=0))
+        _assert_mat(layer.mlp.down, src[p + "mlp.down_proj.weight"][:, i0:i1])
+
+    _assert_mat(loaded.context_kv, torch.cat(expected_ctx, dim=0))

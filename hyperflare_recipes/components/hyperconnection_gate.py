@@ -4,7 +4,7 @@
 
 """Prepared gate projection and stream mean with caller-owned outputs."""
 
-from dataclasses import dataclass, fields
+from dataclasses import dataclass, fields, replace
 from functools import partial
 
 import torch
@@ -13,17 +13,19 @@ import triton.language as tl
 from b12x.gemm import hyperconnection_gate
 from b12x.norm.hyperconnection import api as hc
 from b12x.preparation import (
-    get_active_sm_count,
+    AutotuneEffort,
     CompileJob,
     FrozenMapping,
     Knob,
     MemoryRequirements,
+    ParameterSpace,
     Plan,
     PreparedCall,
     TuningContract,
     attach_programs,
     compile_only_launches,
     custom_plan,
+    get_active_sm_count,
     launch_triton,
     load_programs,
     program_cache,
@@ -521,6 +523,32 @@ def supports_triton_gate(
     )
 
 
+def _session_autotune_effort(session) -> str:
+    if session is None:
+        return AutotuneEffort.OFF.value
+    autotune = getattr(session, "autotune", None)
+    if isinstance(autotune, bool) and not autotune:
+        return AutotuneEffort.OFF.value
+    for attr in ("autotune_effort", "_autotune_effort"):
+        effort = getattr(session, attr, None)
+        if effort is not None:
+            return AutotuneEffort(getattr(effort, "value", effort)).value
+    return AutotuneEffort.DEFAULT.value if autotune is True else AutotuneEffort.OFF.value
+
+
+def _unwrap_device_identity(device) -> DeviceIdentity | None:
+    if device is None:
+        return None
+    if isinstance(device, DeviceIdentity):
+        return device
+    identity = getattr(device, "identity", None)
+    if isinstance(identity, DeviceIdentity):
+        return identity
+    if hasattr(device, "compute_capability") and hasattr(device, "sm_count"):
+        return device
+    return None
+
+
 @dataclass(frozen=True)
 class HyperconnectionGateQuery:
     """Problem geometry for preparation-time hyperconnection gate backend selection."""
@@ -529,6 +557,7 @@ class HyperconnectionGateQuery:
     rank: int
     hidden: int
     streams: int = 4
+    autotune_effort: str = "default"
 
 
 def _validate_hyperconnection_gate_query(query, device) -> None:
@@ -545,6 +574,11 @@ def _validate_hyperconnection_gate_query(query, device) -> None:
         raise ValueError("flare.hyperconnection_gate requires rows >= 64")
     if query.rank % 32 != 0 or query.hidden % 32 != 0:
         raise ValueError("flare.hyperconnection_gate requires rank and hidden divisible by 32")
+    if type(query.autotune_effort) is not str or query.autotune_effort not in ("off", "default", "audit"):
+        raise ValueError(
+            "flare.hyperconnection_gate autotune_effort must be one of "
+            f"'off', 'default', 'audit', got {query.autotune_effort!r}"
+        )
 
 
 def _gate_legal_tactics(query: HyperconnectionGateQuery) -> tuple[tuple, ...]:
@@ -563,8 +597,9 @@ def _gate_legal_tactics(query: HyperconnectionGateQuery) -> tuple[tuple, ...]:
     return tuple(tactics)
 
 
-def _gate_default_tactic(query: HyperconnectionGateQuery, device: DeviceIdentity | None) -> tuple:
-    cap = None if device is None else device.compute_capability
+def _gate_default_tactic(query: HyperconnectionGateQuery, device) -> tuple:
+    identity = _unwrap_device_identity(device)
+    cap = None if identity is None else identity.compute_capability
     if cap == (12, 1):
         if query.rank <= _SM121_TRITON_GATE_MAX_RANK:
             return ("triton", 64, True)
@@ -576,10 +611,33 @@ def _gate_default_tactic(query: HyperconnectionGateQuery, device: DeviceIdentity
     return ("b12x", "default")
 
 
-def _gate_tactics(query: HyperconnectionGateQuery, device: DeviceIdentity | None) -> tuple[tuple, ...]:
+def _gate_tactics(query: HyperconnectionGateQuery, device) -> tuple[tuple, ...]:
     legal = _gate_legal_tactics(query)
     default = _gate_default_tactic(query, device)
     return (default, *(tactic for tactic in legal if tactic != default))
+
+
+def _gate_parameter_space(query: HyperconnectionGateQuery, device) -> ParameterSpace:
+    _validate_hyperconnection_gate_query(query, device)
+    identity = _unwrap_device_identity(device)
+    cap = None if identity is None else identity.compute_capability
+    default_tactic = _gate_default_tactic(query, identity)
+    if cap == (12, 1):
+        def _is_default_efficient(assignment) -> bool:
+            tactic = assignment["tactic"]
+            if tactic == default_tactic or tactic == ("b12x", "default"):
+                return True
+            return tactic[0] == "triton" and bool(tactic[2])
+
+        predicates = (_is_default_efficient,)
+    else:
+        predicates = ()
+    return ParameterSpace.create(
+        _HYPERCONNECTION_GATE_KNOBS,
+        values={"tactic": _gate_tactics(query, identity)},
+        efficiency_predicates=predicates,
+        autotune_effort=query.autotune_effort,
+    )
 
 
 def _validate_hyperconnection_gate_config(query, config, device) -> None:
@@ -590,11 +648,12 @@ def _validate_hyperconnection_gate_config(query, config, device) -> None:
         raise ValueError(f"{config.tactic!r} is not a legal flare.hyperconnection_gate tactic")
 
 
+_HYPERCONNECTION_GATE_KNOBS = (Knob(name="tactic", values=None),)
 _HYPERCONNECTION_GATE_QUERY_FIELDS = frozenset(field.name for field in fields(HyperconnectionGateQuery))
 
 HYPERCONNECTION_GATE_CONTRACT = TuningContract(
     component_id="flare.hyperconnection_gate",
-    query_schema_version=1,
+    query_schema_version=2,
     config_schema_version=1,
     query_fields=_HYPERCONNECTION_GATE_QUERY_FIELDS,
     config_fields=frozenset({"tactic"}),
@@ -604,10 +663,39 @@ HYPERCONNECTION_GATE_CONTRACT = TuningContract(
     validate_query=_validate_hyperconnection_gate_query,
     validate_config=_validate_hyperconnection_gate_config,
     default_config=lambda query, device: NativeConfig(_gate_default_tactic(query, device)),
-    knobs=(Knob(name="tactic", values=None),),
-    parameters=lambda query, device: {"tactic": _gate_tactics(query, device)},
+    knobs=_HYPERCONNECTION_GATE_KNOBS,
+    parameters=_gate_parameter_space,
+    candidate_contract_version=2,
     semantic_version=1,
 )
+
+
+def _triton_compile_payload(query: HyperconnectionGateQuery, bm: int) -> FrozenMapping:
+    """Canonicalize runtime-only ``rows`` and ``autotune_effort`` for Triton cubin reuse.
+
+    ``_hc_gate_bptr_4acc`` marks ``ROWS`` in ``do_not_specialize`` and specializes
+    only on ``CHECK_M = (rows % bm != 0)``. Canonicalizing ``rows`` to ``bm``
+    (aligned) or ``bm + 1`` (unaligned) shares one compiled cubin across all
+    prefill buckets with the same ``(rank, hidden, streams, bm, evict_norm, CHECK_M)``.
+    """
+    bm_i = int(bm)
+    canonical_rows = bm_i if (query.rows % bm_i == 0) else (bm_i + 1)
+    canonical_query = replace(
+        query,
+        rows=canonical_rows,
+        autotune_effort=AutotuneEffort.DEFAULT.value,
+    )
+    return FrozenMapping(HYPERCONNECTION_GATE_CONTRACT.encode_query(canonical_query))
+
+
+def _b12x_gate_compile_query(b12x_query, b12x_config):
+    """Canonicalize ``max_rows`` and effort for row-capacity-invariant b12x gate implementations."""
+    compile_query = b12x_query
+    if hasattr(compile_query, "autotune_effort"):
+        compile_query = replace(compile_query, autotune_effort=AutotuneEffort.DEFAULT.value)
+    if b12x_config.implementation in ("fused", "simt", "mma", "torch"):
+        compile_query = replace(compile_query, max_rows=1)
+    return compile_query
 
 
 def _triton_gate_launch_spec(
@@ -631,6 +719,7 @@ def _triton_gate_launch_spec(
 @program_cache(scope="preparation")
 def compile_hyperconnection_gate_triton(payload, tactic, ordinal):
     query = HyperconnectionGateQuery(**dict(payload))
+    _validate_hyperconnection_gate_query(query, None)
     _, bm, evict_norm = tactic
     grid, options = _triton_gate_launch_spec(
         query.rows, query.rank, query.hidden, query.streams, bm=int(bm), evict_norm=bool(evict_norm)
@@ -655,11 +744,12 @@ def compile_hyperconnection_gate_triton(payload, tactic, ordinal):
     return {"gate": prog}
 
 
-def _b12x_gate_query_and_config(query: HyperconnectionGateQuery, mode: str, device: DeviceIdentity | None):
+def _b12x_gate_query_and_config(query: HyperconnectionGateQuery, mode: str, device):
     from b12x.gemm.hyperconnection_gate._tuning import Config as B12XGateConfig
     from b12x.gemm.hyperconnection_gate._tuning import Query as B12XGateQuery
     from b12x.gemm.hyperconnection_gate._tuning import TUNING as B12X_GATE_TUNING
 
+    identity = _unwrap_device_identity(device)
     b12x_query = B12XGateQuery(
         max_rows=query.rows,
         rank=query.rank,
@@ -669,7 +759,7 @@ def _b12x_gate_query_and_config(query: HyperconnectionGateQuery, mode: str, devi
     if mode == "torch":
         b12x_config = B12XGateConfig(implementation="torch", gate_block=256)
     elif mode == "default":
-        b12x_config = B12X_GATE_TUNING.default_config(b12x_query, device)
+        b12x_config = B12X_GATE_TUNING.default_config(b12x_query, identity)
     else:
         raise ValueError(f"unsupported b12x hyperconnection gate mode {mode!r}")
     return B12X_GATE_TUNING, b12x_query, b12x_config
@@ -700,7 +790,6 @@ class HyperconnectionGateState:
 
 def plan_hyperconnection_gate(query: HyperconnectionGateQuery, *, device: torch.device) -> Plan:
     _validate_hyperconnection_gate_query(query, None)
-    payload = HYPERCONNECTION_GATE_CONTRACT.encode_query(query)
     device = torch.device(device)
 
     def compile_jobs(config, detected):
@@ -709,17 +798,18 @@ def plan_hyperconnection_gate(query: HyperconnectionGateQuery, *, device: torch.
             return (
                 CompileJob.create(
                     f"{__name__}:compile_hyperconnection_gate_triton",
-                    payload,
+                    _triton_compile_payload(query, int(tactic[1])),
                     tactic,
                     CompileJob.DEVICE_ORDINAL,
                 ),
             )
         b12x_tuning, b12x_query, b12x_config = _b12x_gate_query_and_config(query, tactic[1], detected.identity)
+        compile_query = _b12x_gate_compile_query(b12x_query, b12x_config)
         return (
             CompileJob.create(
                 "b12x.gemm.hyperconnection_gate._preparation:compile_gate",
-                b12x_tuning.encode_query(b12x_query),
-                b12x_tuning.encode_config(b12x_config),
+                FrozenMapping(b12x_tuning.encode_query(compile_query)),
+                FrozenMapping(b12x_tuning.encode_config(b12x_config)),
                 CompileJob.DEVICE_ORDINAL,
             ),
         )
@@ -732,7 +822,9 @@ def plan_hyperconnection_gate(query: HyperconnectionGateQuery, *, device: torch.
             grid, _ = _triton_gate_launch_spec(
                 query.rows, query.rank, query.hidden, query.streams, bm=int(bm), evict_norm=bool(evict_norm)
             )
-            programs = compile_hyperconnection_gate_triton(payload, tactic, detected.ordinal)
+            programs = compile_hyperconnection_gate_triton(
+                _triton_compile_payload(query, int(bm)), tactic, detected.ordinal
+            )
             load_programs(programs)
             state = HyperconnectionGateState(
                 query=query,
@@ -746,9 +838,10 @@ def plan_hyperconnection_gate(query: HyperconnectionGateQuery, *, device: torch.
         from b12x.gemm.hyperconnection_gate._preparation import compile_gate
 
         b12x_tuning, b12x_query, b12x_config = _b12x_gate_query_and_config(query, tactic[1], detected.identity)
+        compile_query = _b12x_gate_compile_query(b12x_query, b12x_config)
         programs = compile_gate(
-            b12x_tuning.encode_query(b12x_query),
-            b12x_tuning.encode_config(b12x_config),
+            FrozenMapping(b12x_tuning.encode_query(compile_query)),
+            FrozenMapping(b12x_tuning.encode_config(b12x_config)),
             detected.ordinal,
         )
         load_programs(programs)
@@ -867,7 +960,13 @@ class PreparedHyperconnectionGate:
             return
 
         if allow_triton_gate and rows >= 64 and tunable_triton_base:
-            query = HyperconnectionGateQuery(rows=rows, rank=rank, hidden=hidden, streams=streams)
+            query = HyperconnectionGateQuery(
+                rows=rows,
+                rank=rank,
+                hidden=hidden,
+                streams=streams,
+                autotune_effort=_session_autotune_effort(session),
+            )
             default_tactic = _gate_default_tactic(query, _device_identity_for_gate(source.device))
             if session is None:
                 if default_tactic[0] == "triton":

@@ -337,6 +337,11 @@ def test_roce_sm121_resident_tp3_and_tp4_policies():
     assert m4.engram_single_chunk_decode is True
     assert m4.scratch_pool_split == 8
     assert m4.examples_pool_flush_bytes == (16 << 20)
+    assert m4.tight_vram_export is False
+    assert m4.indexer_bench_mib == 96
+    assert m4.tuning_growth_mib is None
+    assert m4.compiler_worker_device_bytes is None
+    assert m4.unmap_dynamic_during_compile is False
     assert pol_tp4.has_non_legacy_target_weight_layout() is False
     assert pol_tp4.has_non_legacy_draft_weight_layout() is False
 
@@ -351,6 +356,13 @@ def test_roce_sm121_resident_tp3_and_tp4_policies():
     assert p4.async_csf_decode is True
     assert p4.wo_micro_chunk is True
     assert p4.roce_asym_half_attn is False
+    assert p4.packed_prefill_candidates == (
+        (8, 128, 256),
+        (4, 128, 512),
+        (8, 128, 1024),
+        (16, 128, 1024),
+        (16, 128, 2048),
+    )
 
     assert d4.spec_graph_budget == 64
     assert d4.fuse_decode_prologue is True
@@ -393,6 +405,11 @@ def test_roce_sm121_resident_tp3_and_tp4_policies():
     assert pol_tp3.decode.hoist_decode_l1_engram is False
     assert pol_tp3.decode.draft_head_auto_act is True
     assert pol_tp3.decode.roce_l2_prefetch is True
+    assert pol_tp3.memory.tight_vram_export is True
+    assert pol_tp3.memory.indexer_bench_mib == 32
+    assert pol_tp3.memory.tuning_growth_mib is None
+    assert pol_tp3.memory.compiler_worker_device_bytes is None
+    assert pol_tp3.memory.unmap_dynamic_during_compile is True
     assert pol_tp3.has_non_legacy_target_weight_layout() is False
     assert pol_tp3.has_non_legacy_draft_weight_layout() is False
 
@@ -2533,3 +2550,59 @@ def test_trellismx_duo_layout_lcm2_unified_compatibility_and_validation(tmp_path
     assert local.filter_world_sizes((1, 2, 3, 4, 6), ctx4) == (2,)
     offload = replace(local, tiered_moe_offload=replace(local.tiered_moe_offload, enabled=True))
     assert offload.filter_world_sizes((1, 2, 3, 4, 6), ctx4) == (1, 2)
+
+
+def test_packed_prefill_shapes_uses_policy_candidates_for_roce_terminal_prefill():
+    from hyperflare_recipes.recipes.deepseek41.bootstrap import PreparationConfig
+
+    roce_policy = DeepSeek41TP3Policy.resolve(
+        world_size=3,
+        prefill_chunk_size=6144,
+        row_shard_prefill=True,
+        row_shard_attention=True,
+        packed_prefill=True,
+        is_sm121=True,
+        is_roce=True,
+    )
+    cfg = SimpleNamespace(
+        packed_prefill=True,
+        max_active=32,
+        request_capacity=32,
+        prefill_chunk_size=6144,
+        policy=roce_policy,
+    )
+    shapes = PreparationConfig.packed_prefill_shapes_for(cfg, all_reduce_capable=True)
+    assert shapes == (
+        (8, 128, 256),
+        (4, 128, 512),
+        (8, 128, 1024),
+        (16, 128, 1024),
+        (16, 128, 2048),
+    )
+
+    cfg_default = SimpleNamespace(
+        packed_prefill=True,
+        max_active=32,
+        request_capacity=32,
+        prefill_chunk_size=6144,
+        policy=None,
+    )
+    default_shapes = PreparationConfig.packed_prefill_shapes_for(cfg_default, all_reduce_capable=True)
+    assert (8, 128, 256) not in default_shapes
+
+    # Boundary checks: disabled flag returns empty, small max_active uses small-batch candidates,
+    # and non-all-reduce mode caps packed tokens by non_ar_packed_prefill_max_tokens.
+    cfg_disabled = SimpleNamespace(
+        packed_prefill=False, max_active=32, request_capacity=32, prefill_chunk_size=6144, policy=roce_policy
+    )
+    assert PreparationConfig.packed_prefill_shapes_for(cfg_disabled, all_reduce_capable=True) == ()
+
+    cfg_small = SimpleNamespace(
+        packed_prefill=True, max_active=2, request_capacity=2, prefill_chunk_size=6144, policy=roce_policy
+    )
+    small_shapes = PreparationConfig.packed_prefill_shapes_for(cfg_small, all_reduce_capable=True)
+    assert all(batch <= 2 for batch, _, _ in small_shapes)
+
+    non_ar_shapes = PreparationConfig.packed_prefill_shapes_for(cfg, all_reduce_capable=False)
+    assert all(packed <= roce_policy.prefill.non_ar_packed_prefill_max_tokens for _, _, packed in non_ar_shapes)
+    assert (8, 128, 256) in non_ar_shapes

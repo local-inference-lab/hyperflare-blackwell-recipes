@@ -32,9 +32,8 @@ class ReferenceParameters:
         with torch.device("meta"):
             self.model = V41Builder(self.config).build_model(vision_device="meta")
         params = model_params(self.model)
-        logical_map = {name: checkpoint.source.tensors[
-            name + ".mxfp4_csf_fixed" if name in checkpoint.compressed_scales else name].shard
-            for name in checkpoint.tensors}
+        logical_map = {name: checkpoint.source.tensors[checkpoint.physical_name(name)].shard
+                       for name in checkpoint.tensors}
         coverage = build_coverage(logical_map, gpt_cfg=self.config.gpt)
         self.coverage = cover_tied_parameters(coverage, set(params), n_layer=self.config.gpt.num_hidden_layers)
         if missing := set(params) - self.coverage.model_names():

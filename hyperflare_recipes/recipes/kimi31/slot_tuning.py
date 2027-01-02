@@ -10,6 +10,7 @@ import json
 import torch
 from b12x.preparation import PreparedCall
 
+from hyperflare_recipes.components._cuda_device import cuda_device_context
 from hyperflare_recipes.components.candidate_selection import PreparedCandidateSelection
 from hyperflare_recipes.components.pdl_compile import pdl_compile_options
 from ignition.preparation.capture import capture_forwards, reset_captured_graphs
@@ -190,8 +191,10 @@ def _measure_batch(fixtures, session, namespace):
     graphs, compiled = {}, {}
     results = []
     try:
+        with cuda_device_context(device):
+            pool = torch.cuda.graph_pool_handle()
         graphs, compiled = capture_forwards(forwards, signatures, session=session, device=device,
-            stream=torch.cuda.Stream(device=device), pool=torch.cuda.graph_pool_handle(), coordinator=coordinator,
+            stream=torch.cuda.Stream(device=device), pool=pool, coordinator=coordinator,
             report_catalog=False, cache_root=namespace, retain_forwards=True,
             compile_options=pdl_compile_options(device))
         with (
@@ -248,7 +251,8 @@ def _measure_batch(fixtures, session, namespace):
             trial.values.clear()
         prepared.clear()
         gc.collect()
-        torch.cuda.empty_cache()
+        with cuda_device_context(device):
+            torch.cuda.empty_cache()
 
 
 def _run_local_slots(registry, session, device, coordinator):
@@ -278,5 +282,6 @@ def tune_local_slots(registry, session, *, transient=None):
     with scope():
         results = _run_local_slots(registry, session, device, coordinator)
         gc.collect()
-        torch.cuda.empty_cache()
+        with cuda_device_context(device):
+            torch.cuda.empty_cache()
     return results

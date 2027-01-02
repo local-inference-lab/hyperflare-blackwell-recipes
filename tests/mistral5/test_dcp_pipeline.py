@@ -24,6 +24,7 @@ from hyperflare_recipes.recipes.mistral5.attention import (
 )
 from hyperflare_recipes.recipes.mistral5.config import DSAConfig
 from hyperflare_recipes.recipes.mistral5.dcp import (
+    GROUP_TOKENS,
     ContextShards,
     compute_merge_gate,
     merge_owned_topk,
@@ -273,7 +274,7 @@ def _check_merge_kernels_interpreter() -> None:
                     got = [x for x in vals if x >= 0]
                     pad = vals[len(got) :]
                     assert all(x == -1 for x in pad), f"world={world} topk={topk} rank={r} row={row} non--1 padding"
-                    assert got == expected[r][row], (
+                    assert len(got) == len(expected[r][row]) and sorted(got) == sorted(expected[r][row]), (
                         f"world={world} topk={topk} rank={r} row={row} mismatch: got {got[:8]} (len={len(got)}) "
                         f"vs expected {expected[r][row][:8]} (len={len(expected[r][row])})"
                     )
@@ -340,7 +341,7 @@ def test_dcp_context_shards_and_merge_validation_accepts_supported_worlds_cpu(
         lengths = torch.where(positions >= 0, positions + 1, 0).to(torch.int32)
         local_lens = shards.local_tokens(lengths).tolist()
         for pos, ll in zip(positions.tolist(), local_lens):
-            expected_ll = 0 if pos < 0 else sum(1 for t in range(pos + 1) if t % world == r)
+            expected_ll = 0 if pos < 0 else sum(1 for t in range(pos + 1) if (t // GROUP_TOKENS) % world == r)
             assert ll == expected_ll
 
     for i, pos in enumerate(positions.tolist()):
@@ -348,10 +349,12 @@ def test_dcp_context_shards_and_merge_validation_accepts_supported_worlds_cpu(
         if pos < 0:
             assert owners == []
         else:
-            assert owners == [pos % world]
-            local = pos // world
+            group = pos // GROUP_TOKENS
+            owner = group % world
+            assert owners == [owner]
+            local = (group // world) * GROUP_TOKENS + (pos % GROUP_TOKENS)
             expected_slot = int(tables[0, local // PAGE_TOKENS].item()) * PAGE_TOKENS + (local % PAGE_TOKENS)
-            assert all_slots[pos % world][i] == expected_slot
+            assert all_slots[owner][i] == expected_slot
 
     launched: list[dict] = []
     prepared: list[dict] = []

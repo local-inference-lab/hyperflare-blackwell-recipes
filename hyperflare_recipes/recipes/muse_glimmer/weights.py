@@ -10,14 +10,27 @@ from pathlib import Path
 
 import torch
 
+from hyperflare_recipes.components.lcm_partitions import (
+    annotate_tree as _annotate_tree,
+    partition_2d as _partition_2d,
+    partition_segments_contiguous_bytes as _partition_segments_dim0,
+)
 from hyperflare_recipes.components.steering import SteeringSidecarV2
 from hyperflare_recipes.components.weights import (
     DirectWeightLoader,
+    GroupedLinearWeights,
     quantize_bf16_linear_as_mxfp8,
     transient_storage_context,
 )
 from ignition.preparation.persistent import allocated_tensor_bytes, persistent_copy, persistent_empty
-from ignition.preparation.rebuild_manifest import weight_container
+from ignition.preparation.rebuild_manifest import (
+    Opaque,
+    Replicated,
+    annotate_partition,
+    partition_dim0,
+    partition_dim1,
+    weight_container,
+)
 from ignition.preparation.tensor_metadata import record_numeric_tensor
 
 from .config import ModelConfig, PREFIX, glimmer_quantized_layers
@@ -324,3 +337,410 @@ class GlimmerLoader(DirectWeightLoader):
         )
         down = self.load_linear(base + ".mlp.down_proj", columns=intermediate)
         return LayerWeights(qkv, output, *norms, gate_up, down, k_scale=k_scale, v_scale=v_scale)
+
+
+def _unwrap_packed_tensor_fp8(linear):
+    """Unwrap TensorFP8Weight's ``packed`` payload and annotate its scalar ``input_scale``."""
+    packed = getattr(linear, "packed", None)
+    if packed is None:
+        return None
+    input_scale = getattr(linear, "input_scale", None)
+    if isinstance(input_scale, torch.Tensor):
+        annotate_partition(input_scale, Replicated() if input_scale.numel() == 1 else Opaque())
+    return packed
+
+
+def _annotate_linear_segments_dim0(
+    linear,
+    lcm_shards: int,
+    shard_indices: tuple[int, ...],
+    *,
+    segment_rows: tuple[int, ...],
+) -> None:
+    """Annotate a row-sharded BF16, TensorFP8, MXFP8, or NVFP4 linear projection."""
+    count = len(shard_indices)
+    opaque = Opaque()
+    replicated = Replicated()
+    total_rows = sum(segment_rows)
+
+    if isinstance(linear, GroupedLinearWeights):
+        _annotate_tree(linear, opaque)
+        return
+
+    if isinstance(linear, torch.Tensor):
+        if (
+            linear.ndim == 2
+            and linear.is_contiguous()
+            and int(linear.shape[0]) == total_rows
+            and all(rows > 0 and rows % count == 0 for rows in segment_rows)
+        ):
+            annotate_partition(
+                linear, _partition_segments_dim0(linear, lcm_shards, shard_indices, segment_units=segment_rows)
+            )
+        else:
+            annotate_partition(linear, opaque)
+        return
+
+    packed = _unwrap_packed_tensor_fp8(linear)
+    if packed is not None:
+        _annotate_linear_segments_dim0(packed, lcm_shards, shard_indices, segment_rows=segment_rows)
+        return
+
+    inner = getattr(linear, "weight", linear)
+    values = getattr(inner, "values", None)
+    scale_mma = getattr(inner, "scale_mma", None)
+    scale_rows = getattr(inner, "scale_rows", None)
+    values_tiled = getattr(inner, "values_tiled", None)
+    block_scale = getattr(inner, "block_scale", None)
+    if values is None or scale_mma is None:
+        _annotate_tree(linear, opaque)
+        return
+
+    out_features = int(getattr(linear, "out_features", total_rows))
+    unpadded = (
+        int(values.shape[0]) == total_rows
+        and out_features == total_rows
+        and all(rows > 0 and rows % count == 0 for rows in segment_rows)
+    )
+    if unpadded and values.is_contiguous():
+        annotate_partition(
+            values, _partition_segments_dim0(values, lcm_shards, shard_indices, segment_units=segment_rows)
+        )
+    else:
+        annotate_partition(values, opaque)
+
+    if scale_rows is not None:
+        if (
+            unpadded
+            and scale_rows.is_contiguous()
+            and (scale_rows.numel() * scale_rows.element_size()) % total_rows == 0
+        ):
+            annotate_partition(
+                scale_rows, _partition_segments_dim0(scale_rows, lcm_shards, shard_indices, segment_units=segment_rows)
+            )
+        else:
+            annotate_partition(scale_rows, opaque)
+
+    # Physical scale_mma storage is [1, m_tiles, k_tiles, 32, 4, 4] viewed as [32, 4, m_tiles, 4, k_tiles, 1].
+    m_tiles = int(scale_mma.shape[2])
+    tile_segments = tuple(rows // 128 for rows in segment_rows)
+    tile_aligned = (
+        unpadded
+        and all(rows % (128 * count) == 0 for rows in segment_rows)
+        and sum(tile_segments) == m_tiles
+    )
+    if (
+        tile_aligned
+        and (scale_mma.numel() * scale_mma.element_size()) % m_tiles == 0
+    ):
+        annotate_partition(
+            scale_mma, _partition_segments_dim0(scale_mma, lcm_shards, shard_indices, segment_units=tile_segments)
+        )
+    else:
+        annotate_partition(scale_mma, opaque)
+
+    # TensorFP8LinearWeight.block_scale is a contiguous 2D (m_tiles, k_tiles) float32 plane.
+    if isinstance(block_scale, torch.Tensor):
+        if (
+            tile_aligned
+            and block_scale.ndim == 2
+            and block_scale.is_contiguous()
+            and int(block_scale.shape[0]) == m_tiles
+        ):
+            annotate_partition(
+                block_scale,
+                _partition_segments_dim0(block_scale, lcm_shards, shard_indices, segment_units=tile_segments),
+            )
+        else:
+            annotate_partition(block_scale, opaque)
+
+    if values_tiled is not None:
+        annotate_partition(values_tiled, opaque)
+    for attr in ("global_scale", "activation_global_scale", "output_scale"):
+        scalar = getattr(linear, attr, None)
+        if isinstance(scalar, torch.Tensor):
+            annotate_partition(scalar, replicated if scalar.numel() == 1 else opaque)
+
+
+def _annotate_linear_dim1(
+    linear,
+    lcm_shards: int,
+    shard_indices: tuple[int, ...],
+    *,
+    expected_k: int,
+    full_k: int | None = None,
+) -> None:
+    """Annotate a column-sharded BF16, TensorFP8, MXFP8, or NVFP4 linear projection."""
+    count = len(shard_indices)
+    opaque = Opaque()
+    replicated = Replicated()
+
+    if isinstance(linear, GroupedLinearWeights):
+        _annotate_tree(linear, opaque)
+        return
+
+    if isinstance(linear, torch.Tensor):
+        global_k_ok = full_k is None or full_k % lcm_shards == 0
+        if (
+            linear.ndim == 2
+            and linear.is_contiguous()
+            and int(linear.shape[1]) == expected_k
+            and expected_k % count == 0
+            and global_k_ok
+        ):
+            annotate_partition(linear, partition_dim1(linear, lcm_shards, shard_indices))
+        else:
+            annotate_partition(linear, opaque)
+        return
+
+    packed = _unwrap_packed_tensor_fp8(linear)
+    if packed is not None:
+        _annotate_linear_dim1(packed, lcm_shards, shard_indices, expected_k=expected_k, full_k=full_k)
+        return
+
+    inner = getattr(linear, "weight", linear)
+    values = getattr(inner, "values", None)
+    scale_mma = getattr(inner, "scale_mma", None)
+    scale_rows = getattr(inner, "scale_rows", None)
+    values_tiled = getattr(inner, "values_tiled", None)
+    block_scale = getattr(inner, "block_scale", None)
+    if values is None or scale_mma is None:
+        _annotate_tree(linear, opaque)
+        return
+
+    is_nvfp4 = hasattr(linear, "global_scale")
+    m_rows = int(values.shape[0])
+    k_storage = int(values.shape[1])
+    k_local = k_storage * 2 if is_nvfp4 else k_storage
+    in_features = int(getattr(linear, "in_features", k_local))
+    padded_in_features = int(getattr(linear, "padded_in_features", k_local))
+    # One swizzled MMA k_tile spans 4 scale groups: 64 elements for NVFP4 (group 16) or 128 for MXFP8/TensorFP8.
+    k_tile_elems = 64 if is_nvfp4 else 128
+    global_k_ok = full_k is None or full_k % (lcm_shards * k_tile_elems) == 0
+    is_unpadded = (
+        padded_in_features == in_features
+        and k_local == in_features
+        and k_local == expected_k
+        and global_k_ok
+    )
+    if is_unpadded and values.is_contiguous() and k_storage % count == 0:
+        annotate_partition(values, partition_dim1(values, lcm_shards, shard_indices))
+    else:
+        annotate_partition(values, opaque)
+
+    if scale_rows is not None:
+        if (
+            is_unpadded
+            and scale_rows.is_contiguous()
+            and (scale_rows.numel() * scale_rows.element_size()) % (m_rows * count) == 0
+        ):
+            annotate_partition(
+                scale_rows, _partition_2d(scale_rows, lcm_shards, shard_indices, outer_rows=m_rows)
+            )
+        else:
+            annotate_partition(scale_rows, opaque)
+
+    m_tiles = int(scale_mma.shape[2])
+    if (
+        is_unpadded
+        and k_local % (k_tile_elems * count) == 0
+        and (scale_mma.numel() * scale_mma.element_size()) % (m_tiles * count) == 0
+    ):
+        annotate_partition(
+            scale_mma, _partition_2d(scale_mma, lcm_shards, shard_indices, outer_rows=m_tiles)
+        )
+    else:
+        annotate_partition(scale_mma, opaque)
+
+    if isinstance(block_scale, torch.Tensor):
+        if (
+            is_unpadded
+            and block_scale.ndim == 2
+            and block_scale.is_contiguous()
+            and int(block_scale.shape[0]) == m_tiles
+            and int(block_scale.shape[1]) * 128 == k_local
+            and int(block_scale.shape[1]) % count == 0
+        ):
+            annotate_partition(block_scale, partition_dim1(block_scale, lcm_shards, shard_indices))
+        else:
+            annotate_partition(block_scale, opaque)
+
+    if values_tiled is not None:
+        annotate_partition(values_tiled, opaque)
+    for attr in ("global_scale", "activation_global_scale", "output_scale"):
+        scalar = getattr(linear, attr, None)
+        if isinstance(scalar, torch.Tensor):
+            annotate_partition(scalar, replicated if scalar.numel() == 1 else opaque)
+
+
+def annotate_muse_glimmer_weights(weights: ModelWeights, *, lcm_shards: int | None) -> None:
+    """Attach canonical LCM shard partition descriptors to every declared Muse-Glimmer weight tensor."""
+    if lcm_shards is None or lcm_shards <= 1 or lcm_shards % weights.shard.world_size != 0:
+        return
+    shard = weights.shard
+    config = weights.config
+    atoms_per_rank = lcm_shards // shard.world_size
+    my_shards = tuple(range(shard.rank * atoms_per_rank, (shard.rank + 1) * atoms_per_rank))
+    replicated = Replicated()
+    opaque = Opaque()
+
+    # Embedding is column-sharded across hidden dimension [vocab, hidden // world].
+    if (
+        weights.embedding.is_contiguous()
+        and weights.embedding.shape[1] * shard.world_size == config.hidden
+        and weights.embedding.shape[1] % len(my_shards) == 0
+    ):
+        annotate_partition(weights.embedding, partition_dim1(weights.embedding, lcm_shards, my_shards))
+    else:
+        annotate_partition(weights.embedding, opaque)
+    annotate_partition(weights.norm, replicated)
+
+    # Head is row-sharded across vocabulary (opaque when tail-padded across ranks).
+    vocab = config.vocabulary
+    if isinstance(weights.head, torch.Tensor):
+        head_out = int(weights.head.shape[0])
+    elif hasattr(weights.head, "packed"):
+        head_out = int(getattr(weights.head.packed, "out_features", 0))
+    else:
+        head_out = getattr(weights.head, "out_features", None)
+    if (
+        head_out is not None
+        and vocab % (lcm_shards * 128) == 0
+        and head_out * shard.world_size == vocab
+    ):
+        _annotate_linear_segments_dim0(weights.head, lcm_shards, my_shards, segment_rows=(int(head_out),))
+    else:
+        _annotate_tree(weights.head, opaque)
+    if weights.draft_head is not None:
+        # Online draft_head quantization computes per-rank global scales, so keep it opaque.
+        _annotate_tree(weights.draft_head, opaque)
+
+    # Text decoder layers.
+    inter_first, inter_last = shard.partition(config.intermediate, alignment=128)
+    inter_local = inter_last - inter_first
+    for i, layer in enumerate(weights.layers):
+        attn = config.attention(i)
+        q_first, q_last = shard.partition(attn.heads * attn.key_dim, alignment=attn.key_dim)
+        kv_first, kv_last = shard.partition(attn.kv_heads * attn.key_dim, alignment=attn.key_dim)
+        q_local = q_last - q_first
+        kv_local = kv_last - kv_first
+        _annotate_linear_segments_dim0(
+            layer.qkv, lcm_shards, my_shards, segment_rows=(q_local, kv_local, kv_local, q_local)
+        )
+        _annotate_linear_dim1(
+            layer.output, lcm_shards, my_shards, expected_k=q_local, full_k=attn.heads * attn.key_dim
+        )
+        annotate_partition(layer.input_norm, replicated)
+        annotate_partition(layer.post_attention_norm, replicated)
+        annotate_partition(layer.pre_feedforward_norm, replicated)
+        annotate_partition(layer.post_feedforward_norm, replicated)
+        _annotate_linear_segments_dim0(
+            layer.mlp_gate_up, lcm_shards, my_shards, segment_rows=(inter_local, inter_local)
+        )
+        _annotate_linear_dim1(
+            layer.mlp_down, lcm_shards, my_shards, expected_k=inter_local, full_k=config.intermediate
+        )
+        if layer.k_scale is not None:
+            annotate_partition(layer.k_scale, replicated)
+        if layer.v_scale is not None:
+            annotate_partition(layer.v_scale, replicated)
+
+    # DFlash-2 draft weights.
+    if weights.draft is not None and config.draft is not None:
+        draft = weights.draft
+        dc = config.draft.text
+        h_first, h_last = shard.partition(int(dc["hidden_size"]), alignment=128)
+        h_local = h_last - h_first
+        dq_first, dq_last = shard.partition(
+            int(dc["num_attention_heads"]) * int(dc["head_dim"]), alignment=int(dc["head_dim"])
+        )
+        dq_local = dq_last - dq_first
+        dkv_first, dkv_last = shard.partition(
+            int(dc["num_key_value_heads"]) * int(dc["head_dim"]), alignment=int(dc["head_dim"])
+        )
+        dkv_local = dkv_last - dkv_first
+        di_first, di_last = shard.partition(int(dc["intermediate_size"]), alignment=128)
+        di_local = di_last - di_first
+
+        annotate_partition(draft.hidden_norm, replicated)
+        annotate_partition(draft.norm, replicated)
+        _annotate_tree(draft.selector, replicated)
+
+        def _draft_shareable(linear) -> bool:
+            return bool(getattr(config.draft, "is_nvfp4", True)) or isinstance(linear, torch.Tensor)
+
+        if _draft_shareable(draft.projection):
+            _annotate_linear_segments_dim0(draft.projection, lcm_shards, my_shards, segment_rows=(h_local,))
+        else:
+            _annotate_tree(draft.projection, opaque)
+
+        if isinstance(draft.context_kv, torch.Tensor):
+            _annotate_linear_segments_dim0(
+                draft.context_kv,
+                lcm_shards,
+                my_shards,
+                segment_rows=(dkv_local, dkv_local) * len(draft.layers),
+            )
+        elif hasattr(draft.context_kv, "parts") and all(_draft_shareable(p) for p in draft.context_kv.parts):
+            for part in draft.context_kv.parts:
+                _annotate_linear_segments_dim0(part, lcm_shards, my_shards, segment_rows=(dkv_local, dkv_local))
+        else:
+            _annotate_tree(draft.context_kv, opaque)
+
+        d = dc["dflash_config"]
+        full_conv_rows = 2 * int(d["conv_kernel_size"]) * (int(dc["hidden_size"]) // int(d["conv_group_size"]))
+        dq_full = int(dc["num_attention_heads"]) * int(dc["head_dim"])
+        di_full = int(dc["intermediate_size"])
+        for dlayer in draft.layers:
+            if _draft_shareable(dlayer.qkv):
+                _annotate_linear_segments_dim0(
+                    dlayer.qkv, lcm_shards, my_shards, segment_rows=(dq_local, dkv_local, dkv_local)
+                )
+            else:
+                _annotate_tree(dlayer.qkv, opaque)
+            if _draft_shareable(dlayer.output):
+                _annotate_linear_dim1(
+                    dlayer.output, lcm_shards, my_shards, expected_k=dq_local, full_k=dq_full
+                )
+            else:
+                _annotate_tree(dlayer.output, opaque)
+            if _draft_shareable(dlayer.mlp.gate_up):
+                _annotate_linear_segments_dim0(
+                    dlayer.mlp.gate_up, lcm_shards, my_shards, segment_rows=(di_local, di_local)
+                )
+            else:
+                _annotate_tree(dlayer.mlp.gate_up, opaque)
+            if _draft_shareable(dlayer.mlp.down):
+                _annotate_linear_dim1(
+                    dlayer.mlp.down, lcm_shards, my_shards, expected_k=di_local, full_k=di_full
+                )
+            else:
+                _annotate_tree(dlayer.mlp.down, opaque)
+            annotate_partition(dlayer.query_norm, replicated)
+            annotate_partition(dlayer.key_norm, replicated)
+            annotate_partition(dlayer.input_norm, replicated)
+            annotate_partition(dlayer.post_attention_norm, replicated)
+            for conv_dict in (dlayer.attention_conv, dlayer.mlp_conv):
+                annotate_partition(conv_dict["base"], replicated)
+                proj = conv_dict["projection"]
+                if isinstance(proj, torch.Tensor):
+                    if (
+                        proj.is_contiguous()
+                        and int(proj.shape[0]) * shard.world_size == full_conv_rows
+                        and int(proj.shape[0]) % len(my_shards) == 0
+                    ):
+                        annotate_partition(proj, partition_dim0(proj, lcm_shards, my_shards))
+                    else:
+                        annotate_partition(proj, opaque)
+                else:
+                    proj_rows = getattr(proj, "out_features", None)
+                    if proj_rows == full_conv_rows:
+                        _annotate_tree(proj, replicated)
+                    else:
+                        _annotate_tree(proj, opaque)
+
+    # Vision tower and steering sidecar are replicated across all TP ranks.
+    if weights.vision is not None:
+        _annotate_tree(weights.vision, replicated)
+    if weights.steering is not None:
+        _annotate_tree(weights.steering, replicated)

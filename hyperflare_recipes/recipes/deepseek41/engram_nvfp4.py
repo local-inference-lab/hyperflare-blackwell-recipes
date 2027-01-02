@@ -596,23 +596,66 @@ def _compact_nvfp4_lookup_kernel(
     T: tl.constexpr,
     HEADS: tl.constexpr,
     ROWS: tl.constexpr,
+    FUSED_ALL_HEADS: tl.constexpr = False,
 ):
     """Dequantize staged ``NVFP4_E4M3_GLOBAL`` Engram rows ``[T*HEADS, 128]`` + ``[T*HEADS, 16]`` to BF16."""
     t = tl.program_id(0).to(tl.int64)
-    head = tl.program_id(1).to(tl.int64)
-    col = tl.arange(0, 256).to(tl.int64)
     nt = tl.load(num_tokens).to(tl.int64)
     live = (t < nt) & (t < prepared_tokens) & (nt >= 0) & (nt <= T)
-    local_row = t * HEADS + head
-    row = tl.load(hashes + local_row, mask=live, other=-1).to(tl.int64)
-    local = live & (row >= 0) & (row < ROWS)
-    packed = tl.load(weight + local_row * 128 + (col >> 1), mask=local, other=0).to(tl.int32)
-    shift = ((col & 1) << 2).to(tl.int32)
-    nibble = (packed >> shift) & 0x0F
-    val = _decode_e2m1_triton(nibble)
-    block_scale = tl.load(scales + local_row * 16 + (col >> 4), mask=local, other=0.0).to(tl.float32)
-    result = (val * block_scale * global_scale).to(tl.bfloat16)
-    tl.store(out + local_row * 256 + col, tl.where(local, result, 0))
+    if FUSED_ALL_HEADS:
+        hidx = tl.arange(0, HEADS).to(tl.int64)
+        sidx = tl.arange(0, HEADS * 16).to(tl.int64)
+        bidx = tl.arange(0, HEADS * 128).to(tl.int64)
+        col_all = tl.arange(0, HEADS * 256).to(tl.int64)
+        row_h = tl.load(hashes + t * HEADS + hidx, mask=live, other=-1).to(tl.int64)
+        local_h = live & (row_h >= 0) & (row_h < ROWS)
+        local_s = tl.reshape(tl.broadcast_to(local_h[:, None], (HEADS, 16)), (HEADS * 16,))
+        block_scale = tl.load(
+            scales + t * (HEADS * 16) + sidx,
+            mask=local_s,
+            other=0.0,
+            eviction_policy="evict_first",
+        ).to(tl.float32)
+        scale_w = tl.reshape(tl.broadcast_to(block_scale[:, None], (HEADS * 16, 16)), (HEADS * 256,))
+        local_b = tl.reshape(tl.broadcast_to(local_h[:, None], (HEADS, 128)), (HEADS * 128,))
+        packed = tl.load(
+            weight + t * (HEADS * 128) + bidx,
+            mask=local_b,
+            other=0,
+            eviction_policy="evict_first",
+        ).to(tl.int32)
+        lo = _decode_e2m1_triton(packed & 0x0F)
+        hi = _decode_e2m1_triton((packed >> 4) & 0x0F)
+        val = tl.reshape(tl.join(lo, hi), (HEADS * 256,))
+        local_w = tl.reshape(tl.broadcast_to(local_h[:, None], (HEADS, 256)), (HEADS * 256,))
+        result = tl.where(local_w, (val * scale_w * global_scale).to(tl.bfloat16), 0)
+        tl.store(out + t * (HEADS * 256) + col_all, result)
+    else:
+        head = tl.program_id(1).to(tl.int64)
+        sidx = tl.arange(0, 16).to(tl.int64)
+        bidx = tl.arange(0, 128).to(tl.int64)
+        col = tl.arange(0, 256).to(tl.int64)
+        local_row = t * HEADS + head
+        row = tl.load(hashes + local_row, mask=live, other=-1).to(tl.int64)
+        local = live & (row >= 0) & (row < ROWS)
+        block_scale = tl.load(
+            scales + local_row * 16 + sidx,
+            mask=local,
+            other=0.0,
+            eviction_policy="evict_first",
+        ).to(tl.float32)
+        scale_w = tl.reshape(tl.broadcast_to(block_scale[:, None], (16, 16)), (256,))
+        packed = tl.load(
+            weight + local_row * 128 + bidx,
+            mask=local,
+            other=0,
+            eviction_policy="evict_first",
+        ).to(tl.int32)
+        lo = _decode_e2m1_triton(packed & 0x0F)
+        hi = _decode_e2m1_triton((packed >> 4) & 0x0F)
+        val = tl.reshape(tl.join(lo, hi), (256,))
+        result = (val * scale_w * global_scale).to(tl.bfloat16)
+        tl.store(out + local_row * 256 + col, tl.where(local, result, 0))
 
 
 def _lookup_nvfp4_cpu(
@@ -660,7 +703,9 @@ def _lookup_nvfp4(
     if tokens == 0:
         return
     if out.is_cuda:
-        _compact_nvfp4_lookup_kernel[(tokens, heads, 1)](
+        fused_all = heads in (1, 2, 4, 8)
+        grid = (tokens,) if fused_all else (tokens, heads, 1)
+        _compact_nvfp4_lookup_kernel[grid](
             weight,
             scales.view(torch.float8_e4m3fn),
             hashes,
@@ -671,6 +716,7 @@ def _lookup_nvfp4(
             T=tokens,
             HEADS=heads,
             ROWS=rows,
+            FUSED_ALL_HEADS=fused_all,
             num_warps=4,
         )
         return
@@ -878,10 +924,9 @@ def _lookup_a2a_chunk_vec4_nvfp4_kernel(
             else:
                 tl.store(out + out_row * (LOCAL_HEADS * 256) + col_all, out_vec)
     else:
+        sidx16 = tl.arange(0, 16).to(tl.int64)
+        bidx128 = tl.arange(0, 128).to(tl.int64)
         col256 = tl.arange(0, 256).to(tl.int64)
-        byte_off = col256 >> 1
-        shift = ((col256 & 1) << 2).to(tl.int32)
-        scale_off = col256 >> 4
         for row_off in tl.static_range(ROWS_PER_CTA):
             out_row = base_row + row_off
             row_valid = (out_row < total_out_rows) if HAS_ROW_TAIL else True
@@ -904,11 +949,23 @@ def _lookup_a2a_chunk_vec4_nvfp4_kernel(
                 local_row = t * STAGED_HEADS + head
                 row_h = tl.load(hashes + local_row, mask=live, other=-1).to(tl.int64)
                 local = live & (row_h >= 0) & (row_h < ROWS)
-                packed = tl.load(weight + local_row * 128 + byte_off, mask=local, other=0).to(tl.int32)
-                nibble = (packed >> shift) & 0x0F
-                val = _decode_e2m1_triton(nibble)
-                block_scale = tl.load(scales + local_row * 16 + scale_off, mask=local, other=0.0).to(tl.float32)
-                out_vec = tl.where(local, (val * block_scale * global_scale).to(tl.bfloat16), 0)
+                block_scale = tl.load(
+                    scales + local_row * 16 + sidx16,
+                    mask=local,
+                    other=0.0,
+                    eviction_policy="evict_first",
+                ).to(tl.float32)
+                scale_w = tl.reshape(tl.broadcast_to(block_scale[:, None], (16, 16)), (256,))
+                packed = tl.load(
+                    weight + local_row * 128 + bidx128,
+                    mask=local,
+                    other=0,
+                    eviction_policy="evict_first",
+                ).to(tl.int32)
+                lo = _decode_e2m1_triton(packed & 0x0F)
+                hi = _decode_e2m1_triton((packed >> 4) & 0x0F)
+                val = tl.reshape(tl.join(lo, hi), (256,))
+                out_vec = tl.where(local, (val * scale_w * global_scale).to(tl.bfloat16), 0)
                 if HAS_ROW_TAIL:
                     tl.store(out + out_row * (LOCAL_HEADS * 256) + lh * 256 + col256, out_vec, mask=row_valid)
                 else:

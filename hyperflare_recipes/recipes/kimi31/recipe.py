@@ -5,8 +5,9 @@
 
 from __future__ import annotations
 
-from dataclasses import dataclass, replace
+from dataclasses import dataclass, field, replace
 from functools import partial
+from pathlib import Path
 from types import MappingProxyType
 
 from ignition.declaration import Checkpoint, RankCosts, Recipe, SamplingDefaults, SpeculativeMethod
@@ -33,11 +34,23 @@ from hyperflare_recipes.recipes.kimi3.recipe import (
     usage,
 )
 from .dspark_config import DSPARK_REPOSITORY, DSPARK_REVISION, WINDOW_REPOSITORY, WINDOW_REVISION
+from .steering import (
+    KIMI31_DEFAULT_HIDDEN_SIZE,
+    KIMI31_DEFAULT_LAYERS,
+    inspect_kimi31_sidecar_path,
+)
 
 # Three replicated BF16 projection matrices and two LayerNorm vectors per DSA layer.
 _REPLICATED_INDEXER_BYTES = 24 * 2 * (4096 * 1536 + 128 * 7168 + 32 * 7168 + 2 * 128)
 # Each full-context draft page has five layers of 128 unit-scale E4M3 latent records.
 _DRAFT_PAGE_BYTES = 5 * 128 * 576
+
+
+@dataclass(frozen=True)
+class _SteeringPlan:
+    path: str
+    sha256: str
+    weight_bytes: int
 
 
 @dataclass(frozen=True)
@@ -68,6 +81,48 @@ class Kimi31Parameters(Kimi3Parameters):
         help="store accepted full-context MLA draft records in unit-scale E4M3 or BF16",
     )
 
+    steering_sidecar: str | None = param(
+        None, flag="--steering-sidecar", metavar="PATH", value_type=str,
+        group="advanced options", scope=ParameterScope.TARGET_WEIGHT, in_dict=False,
+        help="safetensors directions for the post-MLP AttnRes mixture or running block sum; "
+             "set core_parameters.calibration_scale per request in [0, 2.5] (default 0)",
+        status_label=lambda path: f"steering sidecar ({Path(path).name})" if path else None,
+    )
+
+    # Parameter copies for TP sizing, compilation and manifest serialization share one file identity.
+    _steering_plan: _SteeringPlan | None = field(default=None, kw_only=True, repr=False)
+
+    def __post_init__(self):
+        super().__post_init__()
+        path = self.steering_sidecar
+        if path is None:
+            object.__setattr__(self, "_steering_plan", None)
+        elif self._steering_plan is None or self._steering_plan.path != path:
+            if not isinstance(path, str) or not path.strip():
+                raise UsageError("--steering-sidecar requires a non-empty path string")
+            try:
+                digest, weight_bytes = inspect_kimi31_sidecar_path(
+                    path, layer_count=KIMI31_DEFAULT_LAYERS, hidden_size=KIMI31_DEFAULT_HIDDEN_SIZE)
+            except (OSError, ValueError) as exc:
+                raise UsageError(f"--steering-sidecar: {exc}") from exc
+            object.__setattr__(self, "_steering_plan", _SteeringPlan(path, digest, weight_bytes))
+
+    @property
+    def expected_steering_sha256(self) -> str | None:
+        return None if self._steering_plan is None else self._steering_plan.sha256
+
+    def manifest_parameters(self, context: ParameterContext):
+        entries = super().manifest_parameters(context)
+        if self._steering_plan is not None:
+            entries.append(("kimi31.steering_sidecar_sha256", ParameterScope.TARGET_WEIGHT, self.expected_steering_sha256))
+        return entries
+
+    def to_dict(self, context: ParameterContext | None = None) -> dict:
+        result = super().to_dict(context)
+        if self.steering_sidecar is not None:
+            result["steering_sidecar"] = self.steering_sidecar
+        return result
+
     def adjust_rank_costs(self, costs: RankCosts, context: ParameterContext) -> RankCosts:
         if self.speculation is not None and self.speculation.method is None and self.draft_kv_dtype == "fp8":
             # Unit-scale E4M3 halves each full-context draft page and its continuation partial-page copy.
@@ -77,6 +132,8 @@ class Kimi31Parameters(Kimi3Parameters):
 
     def adjust_weights_bytes(self, weights_bytes: int, context: ParameterContext) -> int:
         weights_bytes = super().adjust_weights_bytes(weights_bytes, context)
+        if self._steering_plan is not None:
+            weights_bytes += self._steering_plan.weight_bytes
         if context.world_size is not None and context.world_size > 1:
             # Every K3.1 checkpoint stores one BF16 indexer, but each rank loads a full copy.
             weights_bytes += ((context.world_size - 1) * _REPLICATED_INDEXER_BYTES) // context.world_size
@@ -84,6 +141,8 @@ class Kimi31Parameters(Kimi3Parameters):
 
     def validate(self, context: ParameterContext) -> None:
         super().validate(context)
+        if self.steering_sidecar is not None and not Path(self.steering_sidecar).expanduser().is_file():
+            raise UsageError(f"--steering-sidecar is not a file: {self.steering_sidecar}")
         if self.draft_kv_dtype is not None and (self.speculation is None or self.speculation.method is not None):
             raise UsageError("--draft-kv-dtype requires the full-context MLA draft")
         if self.speculation is not None:

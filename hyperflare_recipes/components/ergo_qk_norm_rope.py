@@ -8,6 +8,8 @@ import triton
 import triton.language as tl
 from triton.language.extra.cuda import libdevice
 
+from hyperflare_recipes.components._cuda_device import cuda_device_context, same_operand_device
+
 
 def precompute_ergo_inv_freq(
     head_dim: int = 128,
@@ -446,8 +448,21 @@ def ergo_qk_norm_rope(
             raise ValueError("k_cache and v_cache must share dtype float8_e4m3fn or bfloat16")
         if cache_slots.ndim != 1 or cache_slots.shape[0] < qkv.shape[0] or cache_slots.dtype not in (torch.int64, torch.int32):
             raise ValueError("cache_slots must be 1D int64/int32 with length >= num_tokens")
-        if k_cache.device != qkv.device or v_cache.device != qkv.device or cache_slots.device != qkv.device:
-            raise ValueError("k_cache, v_cache, and cache_slots must be on the same device as qkv")
+
+    target_device, first_tensor = same_operand_device(
+        qkv,
+        q_weight,
+        k_weight,
+        positions if apply_rope else None,
+        cos_sin_cache,
+        q_out,
+        k_out,
+        v_out,
+        k_cache,
+        v_cache,
+        cache_slots,
+        op_name="ergo_qk_norm_rope",
+    )
 
     num_tokens = qkv.shape[0]
     if q_out is None:
@@ -469,7 +484,46 @@ def ergo_qk_norm_rope(
         page_size = int(k_cache.shape[1])
         cache_capacity = int(k_cache.shape[0]) * page_size
         if k_out is None and v_out is None:
-            torch.library.wrap_triton(_ergo_qk_norm_rope_scatter_kernel)[grid](
+            with cuda_device_context(target_device, tensor=first_tensor):
+                torch.library.wrap_triton(_ergo_qk_norm_rope_scatter_kernel)[grid](
+                    qkv,
+                    qkv.stride(0),
+                    positions if apply_rope else qkv,
+                    q_weight,
+                    k_weight,
+                    cos_sin_cache if apply_rope else q_weight,
+                    cos_sin_cache.stride(0) if (apply_rope and not use_inv_freq) else 0,
+                    q_flat,
+                    q_flat.stride(0),
+                    k_cache,
+                    k_cache.stride(0),
+                    k_cache.stride(1),
+                    k_cache.stride(2),
+                    v_cache,
+                    v_cache.stride(0),
+                    v_cache.stride(1),
+                    v_cache.stride(2),
+                    cache_slots,
+                    cache_capacity,
+                    num_tokens,
+                    eps=float(eps),
+                    NUM_Q_HEADS=num_q_heads,
+                    NUM_KV_HEADS=num_kv_heads,
+                    HEAD_DIM=head_dim,
+                    APPLY_ROPE=apply_rope,
+                    USE_INV_FREQ=use_inv_freq,
+                    CACHE_PAGE_SIZE=page_size,
+                    BLOCK_T=block_t,
+                    num_warps=4,
+                    enable_fp_fusion=False,
+                )
+            return q_out, None, None
+        write_k = k_out is not None
+        write_v = v_out is not None
+        k_flat = k_out.view(num_tokens, kv_size) if write_k else torch.empty((1,), dtype=qkv.dtype, device=qkv.device)
+        v_flat = v_out.view(num_tokens, kv_size) if write_v else torch.empty((1,), dtype=qkv.dtype, device=qkv.device)
+        with cuda_device_context(target_device, tensor=first_tensor):
+            torch.library.wrap_triton(_ergo_qk_norm_rope_scatter_out_kernel)[grid](
                 qkv,
                 qkv.stride(0),
                 positions if apply_rope else qkv,
@@ -479,6 +533,10 @@ def ergo_qk_norm_rope(
                 cos_sin_cache.stride(0) if (apply_rope and not use_inv_freq) else 0,
                 q_flat,
                 q_flat.stride(0),
+                k_flat,
+                k_flat.stride(0) if write_k else 0,
+                v_flat,
+                v_flat.stride(0) if write_v else 0,
                 k_cache,
                 k_cache.stride(0),
                 k_cache.stride(1),
@@ -497,16 +555,18 @@ def ergo_qk_norm_rope(
                 APPLY_ROPE=apply_rope,
                 USE_INV_FREQ=use_inv_freq,
                 CACHE_PAGE_SIZE=page_size,
+                WRITE_K_OUT=write_k,
+                WRITE_V_OUT=write_v,
                 BLOCK_T=block_t,
                 num_warps=4,
                 enable_fp_fusion=False,
             )
-            return q_out, None, None
-        write_k = k_out is not None
-        write_v = v_out is not None
-        k_flat = k_out.view(num_tokens, kv_size) if write_k else torch.empty((1,), dtype=qkv.dtype, device=qkv.device)
-        v_flat = v_out.view(num_tokens, kv_size) if write_v else torch.empty((1,), dtype=qkv.dtype, device=qkv.device)
-        torch.library.wrap_triton(_ergo_qk_norm_rope_scatter_out_kernel)[grid](
+        return q_out, k_out, v_out
+
+    k_flat = k_out.view(num_tokens, kv_size)
+    v_flat = v_out.view(num_tokens, kv_size)
+    with cuda_device_context(target_device, tensor=first_tensor):
+        torch.library.wrap_triton(_ergo_qk_norm_rope_kernel)[grid](
             qkv,
             qkv.stride(0),
             positions if apply_rope else qkv,
@@ -517,19 +577,9 @@ def ergo_qk_norm_rope(
             q_flat,
             q_flat.stride(0),
             k_flat,
-            k_flat.stride(0) if write_k else 0,
+            k_flat.stride(0),
             v_flat,
-            v_flat.stride(0) if write_v else 0,
-            k_cache,
-            k_cache.stride(0),
-            k_cache.stride(1),
-            k_cache.stride(2),
-            v_cache,
-            v_cache.stride(0),
-            v_cache.stride(1),
-            v_cache.stride(2),
-            cache_slots,
-            cache_capacity,
+            v_flat.stride(0),
             num_tokens,
             eps=float(eps),
             NUM_Q_HEADS=num_q_heads,
@@ -537,42 +587,10 @@ def ergo_qk_norm_rope(
             HEAD_DIM=head_dim,
             APPLY_ROPE=apply_rope,
             USE_INV_FREQ=use_inv_freq,
-            CACHE_PAGE_SIZE=page_size,
-            WRITE_K_OUT=write_k,
-            WRITE_V_OUT=write_v,
             BLOCK_T=block_t,
             num_warps=4,
             enable_fp_fusion=False,
         )
-        return q_out, k_out, v_out
-
-    k_flat = k_out.view(num_tokens, kv_size)
-    v_flat = v_out.view(num_tokens, kv_size)
-    torch.library.wrap_triton(_ergo_qk_norm_rope_kernel)[grid](
-        qkv,
-        qkv.stride(0),
-        positions if apply_rope else qkv,
-        q_weight,
-        k_weight,
-        cos_sin_cache if apply_rope else q_weight,
-        cos_sin_cache.stride(0) if (apply_rope and not use_inv_freq) else 0,
-        q_flat,
-        q_flat.stride(0),
-        k_flat,
-        k_flat.stride(0),
-        v_flat,
-        v_flat.stride(0),
-        num_tokens,
-        eps=float(eps),
-        NUM_Q_HEADS=num_q_heads,
-        NUM_KV_HEADS=num_kv_heads,
-        HEAD_DIM=head_dim,
-        APPLY_ROPE=apply_rope,
-        USE_INV_FREQ=use_inv_freq,
-        BLOCK_T=block_t,
-        num_warps=4,
-        enable_fp_fusion=False,
-    )
     return q_out, k_out, v_out
 
 
@@ -609,23 +627,25 @@ def _dspark_rms_norm_kernel(
 
 def dspark_rms_norm(x: torch.Tensor, weight: torch.Tensor, eps: float) -> torch.Tensor:
     """Fused FP32-accumulated RMSNorm for 2-D BF16 DSpark hidden states."""
+    target_device, first_tensor = same_operand_device(x, weight, op_name="dspark_rms_norm")
     rows, hidden = x.shape
     out = torch.empty_like(x)
     if rows == 0:
         return out
     block_h = min(2048, triton.next_power_of_2(hidden))
-    torch.library.wrap_triton(_dspark_rms_norm_kernel)[(rows,)](
-        x,
-        x.stride(0),
-        weight,
-        out,
-        out.stride(0),
-        rows,
-        eps=float(eps),
-        HIDDEN=hidden,
-        BLOCK_H=block_h,
-        num_warps=8,
-    )
+    with cuda_device_context(target_device, tensor=first_tensor):
+        torch.library.wrap_triton(_dspark_rms_norm_kernel)[(rows,)](
+            x,
+            x.stride(0),
+            weight,
+            out,
+            out.stride(0),
+            rows,
+            eps=float(eps),
+            HIDDEN=hidden,
+            BLOCK_H=block_h,
+            num_warps=8,
+        )
     return out
 
 
@@ -711,6 +731,9 @@ def dspark_qk_norm_neox_rope(
     eps: float,
 ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
     """Fused Qwen3/NeoX half-split per-head QK-RMSNorm, RoPE, and contiguous V copy for DSpark."""
+    target_device, first_tensor = same_operand_device(
+        qkv, q_weight, k_weight, inv_freq, positions, op_name="dspark_qk_norm_neox_rope"
+    )
     num_tokens = qkv.shape[0]
     head_dim = int(q_weight.shape[0])
     q_out = torch.empty((num_tokens, num_q_heads, head_dim), dtype=qkv.dtype, device=qkv.device)
@@ -724,28 +747,29 @@ def dspark_qk_norm_neox_rope(
     v_flat = v_out.view(num_tokens, num_kv_heads * head_dim)
     block_t = 16 if num_tokens >= 16 else max(1, triton.next_power_of_2(num_tokens))
     grid = (triton.cdiv(num_tokens, block_t), num_q_heads + 2 * num_kv_heads)
-    torch.library.wrap_triton(_dspark_qk_norm_neox_rope_kernel)[grid](
-        qkv,
-        qkv.stride(0),
-        positions,
-        q_weight,
-        k_weight,
-        inv_freq,
-        q_flat,
-        q_flat.stride(0),
-        k_flat,
-        k_flat.stride(0),
-        v_flat,
-        v_flat.stride(0),
-        num_tokens,
-        eps=float(eps),
-        NUM_Q_HEADS=num_q_heads,
-        NUM_KV_HEADS=num_kv_heads,
-        HEAD_DIM=head_dim,
-        BLOCK_T=block_t,
-        num_warps=4,
-        enable_fp_fusion=False,
-    )
+    with cuda_device_context(target_device, tensor=first_tensor):
+        torch.library.wrap_triton(_dspark_qk_norm_neox_rope_kernel)[grid](
+            qkv,
+            qkv.stride(0),
+            positions,
+            q_weight,
+            k_weight,
+            inv_freq,
+            q_flat,
+            q_flat.stride(0),
+            k_flat,
+            k_flat.stride(0),
+            v_flat,
+            v_flat.stride(0),
+            num_tokens,
+            eps=float(eps),
+            NUM_Q_HEADS=num_q_heads,
+            NUM_KV_HEADS=num_kv_heads,
+            HEAD_DIM=head_dim,
+            BLOCK_T=block_t,
+            num_warps=4,
+            enable_fp_fusion=False,
+        )
     return q_out, k_out, v_out
 
 
@@ -865,6 +889,16 @@ def dspark_context_kv_norm_rope_write_5l(
     """Fuse 5-layer DSpark context key RMSNorm, NeoX RoPE, and paged BF16 KV cache write into one kernel."""
     if len(k_caches) != 5 or len(v_caches) != 5:
         raise ValueError("5-layer fused DSpark context writer requires exactly 5 key and value caches")
+    target_device, first_tensor = same_operand_device(
+        kv,
+        key_norms,
+        inv_freq,
+        positions,
+        slots,
+        *k_caches,
+        *v_caches,
+        op_name="dspark_context_kv_norm_rope_write_5l",
+    )
     num_tokens = kv.shape[0]
     if num_tokens == 0:
         return
@@ -875,27 +909,28 @@ def dspark_context_kv_norm_rope_write_5l(
     cache_capacity = min(c.shape[0] for c in (*k_flat, *v_flat))
     block_t = 16 if num_tokens >= 16 else max(1, triton.next_power_of_2(num_tokens))
     grid = (triton.cdiv(num_tokens, block_t), 5 * 2 * num_kv_heads)
-    torch.library.wrap_triton(_dspark_context_kv_norm_rope_write_5l_kernel)[grid](
-        kv_3d,
-        kv_3d.stride(0),
-        kv_3d.stride(1),
-        key_norms,
-        key_norms.stride(0),
-        inv_freq,
-        positions,
-        slots,
-        k_flat[0], v_flat[0],
-        k_flat[1], v_flat[1],
-        k_flat[2], v_flat[2],
-        k_flat[3], v_flat[3],
-        k_flat[4], v_flat[4],
-        k_flat[0].stride(0),
-        cache_capacity,
-        num_tokens,
-        eps=float(eps),
-        NUM_KV_HEADS=num_kv_heads,
-        HEAD_DIM=head_dim,
-        BLOCK_T=block_t,
-        num_warps=4,
-        enable_fp_fusion=False,
-    )
+    with cuda_device_context(target_device, tensor=first_tensor):
+        torch.library.wrap_triton(_dspark_context_kv_norm_rope_write_5l_kernel)[grid](
+            kv_3d,
+            kv_3d.stride(0),
+            kv_3d.stride(1),
+            key_norms,
+            key_norms.stride(0),
+            inv_freq,
+            positions,
+            slots,
+            k_flat[0], v_flat[0],
+            k_flat[1], v_flat[1],
+            k_flat[2], v_flat[2],
+            k_flat[3], v_flat[3],
+            k_flat[4], v_flat[4],
+            k_flat[0].stride(0),
+            cache_capacity,
+            num_tokens,
+            eps=float(eps),
+            NUM_KV_HEADS=num_kv_heads,
+            HEAD_DIM=head_dim,
+            BLOCK_T=block_t,
+            num_warps=4,
+            enable_fp_fusion=False,
+        )

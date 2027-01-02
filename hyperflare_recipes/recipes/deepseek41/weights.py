@@ -536,6 +536,8 @@ class ModelWeights:
 
 
 class DeepSeekWeightLoader(BlockFP8WeightLoader):
+    _bvt_source = None
+
     def __init__(self, manifest, device, *, shard, progress=None, prefixes=None, dspark=False,
                  expert_scale_compression=None, engram_full_projection=None, tiered_packer=None,
                  share_expert_slabs=False, lcm_shards=None, trellismx_source=_UNSET,
@@ -547,7 +549,15 @@ class DeepSeekWeightLoader(BlockFP8WeightLoader):
         self.config = ModelConfig.load(manifest.metadata_path)
         self.dspark = dspark
         self.expert_scale_compression = expert_scale_compression
-        if self.config.is_exl3:
+        from hyperflare_recipes.components.bvt_moe import detect_bvt_checkpoint
+
+        self._bvt_source = detect_bvt_checkpoint(
+            manifest.snapshot,
+            expected_layers=range(self.config.layers),
+            expected_ranks=(int(shard.rank),),
+            world_size=shard.world_size,
+        )
+        if self.config.is_exl3 or self._bvt_source is not None:
             self.trellismx_source = None
         elif trellismx_source is _UNSET:
             from .trellismx import resolve_trellismx_source
@@ -640,7 +650,7 @@ class DeepSeekWeightLoader(BlockFP8WeightLoader):
             group, peer_storage = self.peers
             c = self.config.text
             tight_tmx = (
-                self.trellismx_source is not None
+                (self.trellismx_source is not None or self._bvt_source is not None)
                 and self.policy is not None
                 and self.policy.memory.tight_vram_export
             )
@@ -661,6 +671,14 @@ class DeepSeekWeightLoader(BlockFP8WeightLoader):
     @property
     def block_size(self):
         if getattr(self.config, "is_exl3", False):
+            return 32
+        if (
+            self.config.quantization.get("weight_block_size") is None
+            and (
+                self._bvt_source is not None
+                or self.config.quantization.get("quant_method") == "bvt"
+            )
+        ):
             return 32
         return super().block_size
 
@@ -921,6 +939,26 @@ class DeepSeekWeightLoader(BlockFP8WeightLoader):
                 layer=layer,
                 draft=draft,
             )
+        if not draft and self._bvt_source is not None:
+            if layer is None:
+                raise ValueError(
+                    "load_experts requires layer index when loading standalone BVT checkpoints"
+                )
+            from hyperflare_recipes.components.bvt_moe import load_bvt_pair8k_layer
+
+            return load_bvt_pair8k_layer(
+                self._bvt_source,
+                layer=layer,
+                tp_rank=self.shard.rank,
+                world_size=self.shard.world_size,
+                device=self.device,
+                num_experts=text["n_routed_experts"],
+                top_k=text["num_experts_per_tok"],
+                hidden_size=text["hidden_size"],
+                local_intermediate_size=interval[1] - interval[0],
+                global_intermediate_size=text["moe_intermediate_size"],
+                default_swiglu_limit=float(text["swiglu_limit"]),
+            )
         if not draft and self.trellismx_source is not None:
             if layer is None:
                 raise ValueError("load_experts requires layer index when loading TrellisMX sidecars")
@@ -944,7 +982,7 @@ class DeepSeekWeightLoader(BlockFP8WeightLoader):
         # experts at TP=2) so load_fp4_experts does not exceed the 32 MiB staging cap.
         bypass_shared = bool(
             draft
-            and self.trellismx_source is not None
+            and (self.trellismx_source is not None or self._bvt_source is not None)
             and self.policy is not None
             and self.policy.memory.tight_vram_export
         )
@@ -972,7 +1010,7 @@ class DeepSeekWeightLoader(BlockFP8WeightLoader):
                     or name in ("embed.weight", "norm.weight", "head.weight",
                                 "head.trellis", "head.suh", "head.svh", "head.mul1"))
                 and ".engram.embed." not in name
-                and not (self.trellismx_source is not None
+                and not ((self.trellismx_source is not None or self._bvt_source is not None)
                          and name.startswith("layers.") and ".ffn.experts." in name)}
 
     def load_replicated_attention_sinks(self, layer):
@@ -1081,6 +1119,10 @@ class DeepSeekWeightLoader(BlockFP8WeightLoader):
         ffn = prefix + ".ffn"
         interval = shard.partition(text["moe_intermediate_size"], alignment=32)
         if not draft and self.tiered_packer is not None:
+            if self._bvt_source is not None:
+                raise ValueError(
+                    "DeepSeek V4.1 standalone BVT checkpoints do not support tiered MoE offload or shared extents"
+                )
             if self.trellismx_source is not None:
                 from .trellismx import (
                     ds41_inline_csf_options,
@@ -1124,7 +1166,7 @@ class DeepSeekWeightLoader(BlockFP8WeightLoader):
             bypass_scale_compression = not draft and bypasses_backbone_scale_compression(
                 share_expert_slabs=self.share_expert_slabs,
                 lcm_shards=self.lcm_shards,
-                trellismx=self.trellismx_source is not None,
+                trellismx=(self.trellismx_source is not None or self._bvt_source is not None),
             )
             experts = self.load_experts(
                 [f"{ffn}.experts.{i}" for i in range(self.config.draft.experts if draft else text["n_routed_experts"])],

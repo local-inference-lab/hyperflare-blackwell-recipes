@@ -6,13 +6,13 @@ fixtures, numerical references, qualification drivers, and model test suites for
 [Hyperflare](https://github.com/NVIDIA/hyperflare-inference) (Flare / Helios).
 Repository layout:
 
-- `hyperflare_recipes/recipes/`: 29 official model recipes across 24 packages
+- `hyperflare_recipes/recipes/`: 30 official model recipes across 25 packages
   (`deepseek4`, `deepseek41`, `dots_ocr`, `ergo`, `ergo_parallax`, `gemma4`,
   `glm53`, `glm54`, `inkling2` including `inkling2_mini`, `inkling2_parallax`,
   `kimi3`, `kimi31`, `ling33`, `mimo_v2`, `minimax_m3`, `mistral5`,
   `muse_glimmer`, `muse_spark`, `nemotron_h`, `nemotron_parse`, `ovis_ocr3`,
   `qwen38` including `qwen4_35b`, `qwen38_dense` including `qwen35_dense`,
-  `qwen35_9b`, and `qwen35_08b`, `step5`).
+  `qwen35_9b`, and `qwen35_08b`, `step5`, `voxtral`).
 - `hyperflare_recipes/components/`: reusable b12x, Triton, and CUDA model blocks
   and collective wrappers (independent of any rigid model framework).
 - `hyperflare_recipes/parameters.py`, `hyperflare_recipes/cli.py`: shared

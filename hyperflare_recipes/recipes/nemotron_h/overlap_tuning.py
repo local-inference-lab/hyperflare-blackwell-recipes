@@ -17,6 +17,7 @@ import json
 import torch
 from b12x.preparation import PreparedCall, get_active_sm_count, is_composite_plan
 
+from hyperflare_recipes.components._cuda_device import cuda_device_context
 from hyperflare_recipes.components.pdl_compile import pdl_compile_options
 from ignition.preparation.capture import capture_forwards, reset_captured_graphs
 from ignition.preparation.composition_tuning import (
@@ -568,7 +569,11 @@ def select_projection_overlap(
                 if is_cuda:
                     torch.cuda.synchronize(device)
                 trial_stream = torch.cuda.Stream(device=device) if is_cuda else None
-                trial_pool = torch.cuda.graph_pool_handle() if is_cuda else None
+                if is_cuda:
+                    with cuda_device_context(device):
+                        trial_pool = torch.cuda.graph_pool_handle()
+                else:
+                    trial_pool = None
                 graphs, compiled = capture_forwards(
                     forwards,
                     signatures,
@@ -1309,7 +1314,11 @@ class ProjectionOverlapTuning:
             for device, dev_forwards in by_device_forwards.items():
                 is_cuda = device.type == "cuda"
                 trial_stream = torch.cuda.Stream(device=device) if is_cuda else None
-                trial_pool = torch.cuda.graph_pool_handle() if is_cuda else None
+                if is_cuda:
+                    with cuda_device_context(device):
+                        trial_pool = torch.cuda.graph_pool_handle()
+                else:
+                    trial_pool = None
                 captured_by_device[device] = capture_forwards(
                     dev_forwards,
                     by_device_signatures[device],

@@ -7,14 +7,31 @@ from functools import cache
 import hashlib
 from pathlib import Path
 
+from hyperflare_recipes.components._cuda_device import guard_sm103_extension_load
+
+_LOADED_MODULES: dict[Path, object] = {}
+
+
+def prepare(kernel_cache: Path, device=None):
+    resolved = Path(kernel_cache).resolve()
+    loaded = _LOADED_MODULES.get(resolved)
+    if loaded is not None:
+        return loaded
+    guard_sm103_extension_load(
+        device,
+        capability_error="SM103 expert mover kernels require an SM103 device",
+        capture_error="SM103 expert mover kernels must be compiled before capture",
+    )
+    module = _build(resolved)
+    _LOADED_MODULES[resolved] = module
+    return module
+
 
 @cache
-def prepare(kernel_cache: Path):
+def _build(kernel_cache: Path):
     import torch
     from torch.utils.cpp_extension import load
 
-    if torch.cuda.is_current_stream_capturing():
-        raise RuntimeError("SM103 expert mover kernels must be compiled before capture")
     root = Path(__file__).parent
     source = root / "mover_kernels.cu"
     digest = hashlib.sha256()

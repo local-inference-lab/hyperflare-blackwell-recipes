@@ -121,3 +121,58 @@ def test_changed_tensor_header_is_rejected(tmp_path):
     write_checkpoint(tmp_path, tensors)
     with pytest.raises(CheckpointError, match="changed after inspection"):
         reader.read(NAME + ".weight")
+
+
+def test_csf32_scales_decode_bit_exact_and_reject_incomplete(tmp_path):
+    import numpy as np
+    from b12x.loader._csf_blocks import export_csf_blocks
+
+    legacy_tensors, expected = source_tensors()
+    rows, columns = expected.shape
+    plane = export_csf_blocks(
+        legacy_tensors[NAME + ".scale" + FIXED].numpy().reshape(rows // 16, -1),
+        legacy_tensors[NAME + ".scale" + EXCEPTIONS].numpy(),
+        rows=rows,
+        columns=columns,
+        quantization="mxfp4",
+    )
+    csf32_tensors = {
+        NAME + ".weight": legacy_tensors[NAME + ".weight"],
+        NAME + ".scale.csf32_bases": torch.from_numpy(plane.bases.copy()),
+        NAME + ".scale.csf32_codes": torch.from_numpy(plane.codes.copy()),
+        NAME + ".scale.csf32_page_bases": torch.from_numpy(plane.page_bases.copy()),
+        NAME + ".scale.csf32_offsets": torch.from_numpy(plane.offsets.copy()),
+        NAME + ".scale.csf32_exceptions": torch.from_numpy(plane.exceptions.copy()),
+        "layers.0.hc_attn_fn": legacy_tensors["layers.0.hc_attn_fn"],
+    }
+    good = tmp_path / "good"
+    good.mkdir()
+    write_checkpoint(good, csf32_tensors)
+    reader = ReferenceCheckpoint(good)
+    scale = NAME + ".scale"
+    assert reader.tensors[scale].shape == expected.shape
+    assert reader.tensors[scale].dtype == "F8_E8M0"
+    assert reader.compressed_scale_encodings[scale] == "csf_32x2_v1"
+    assert reader.physical_name(scale) == scale + ".csf32_bases"
+    assert torch.equal(reader.read(scale).view(torch.uint8), expected)
+
+    # Reject missing companion csf32 tensor.
+    broken = tmp_path / "broken"
+    broken.mkdir()
+    bad_tensors = dict(csf32_tensors)
+    del bad_tensors[NAME + ".scale.csf32_offsets"]
+    write_checkpoint(broken, bad_tensors)
+    with pytest.raises(CheckpointError, match="MXFP4-CSF32"):
+        ReferenceCheckpoint(broken)
+
+    # Reject base overflow (base=255 for 1-bit MXFP4).
+    overflow = tmp_path / "overflow"
+    overflow.mkdir()
+    ov_tensors = dict(csf32_tensors)
+    ov_bases = plane.bases.copy()
+    ov_bases[0] = np.uint8(255)
+    ov_tensors[NAME + ".scale.csf32_bases"] = torch.from_numpy(ov_bases)
+    write_checkpoint(overflow, ov_tensors)
+    ov_reader = ReferenceCheckpoint(overflow)
+    with pytest.raises(CheckpointError, match="MXFP4-CSF32"):
+        ov_reader.read(scale)

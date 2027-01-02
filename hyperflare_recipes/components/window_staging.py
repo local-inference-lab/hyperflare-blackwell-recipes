@@ -35,9 +35,14 @@ CONTRACT = native_contract(
 def _load_history_u8(ptrs, mask, HIST_IS_FP8: tl.constexpr):
     if HIST_IS_FP8:
         # Canonicalize negative FP8 E4M3 NaN (0xFF) to positive NaN (0x7F) to match window_attention.stage_windows.
-        raw = tl.load(ptrs, mask=mask, other=0.0).to(tl.uint8, bitcast=True)
+        raw = tl.load(ptrs, mask=mask, other=0.0, eviction_policy="evict_first").to(tl.uint8, bitcast=True)
         return tl.where(raw == 255, 127, raw)
-    return tl.load(ptrs, mask=mask, other=0.0).to(tl.float32).to(tl.float8e4nv).to(tl.uint8, bitcast=True)
+    return (
+        tl.load(ptrs, mask=mask, other=0.0, eviction_policy="evict_first")
+        .to(tl.float32)
+        .to(tl.float8e4nv)
+        .to(tl.uint8, bitcast=True)
+    )
 
 
 @triton.jit
@@ -122,7 +127,12 @@ def _window_stage_kernel(
 
     if p0 >= live_len:
         zero_dtype = tl.float8e4nv if OUT_IS_FP8 else tl.bfloat16
-        tl.store(out_ptrs, tl.zeros((BLOCK_P, DIM_BLOCK), dtype=zero_dtype), mask=tile_mask)
+        tl.store(
+            out_ptrs,
+            tl.zeros((BLOCK_P, DIM_BLOCK), dtype=zero_dtype),
+            mask=tile_mask,
+            eviction_policy="evict_first",
+        )
         return
 
     state = tl.load(States + row).to(tl.int64)
@@ -144,7 +154,9 @@ def _window_stage_kernel(
             h_u8 = _load_history_u8(hist_ptrs, tile_mask & state_valid, HIST_IS_FP8)
             tl.store(out_ptrs, h_u8.to(tl.float8e4nv, bitcast=True), mask=tile_mask)
         else:
-            h_bf16 = tl.load(hist_ptrs, mask=tile_mask & state_valid, other=0.0).to(tl.bfloat16)
+            h_bf16 = tl.load(
+                hist_ptrs, mask=tile_mask & state_valid, other=0.0, eviction_policy="evict_first"
+            ).to(tl.bfloat16)
             tl.store(out_ptrs, h_bf16, mask=tile_mask)
         return
 
@@ -166,12 +178,22 @@ def _window_stage_kernel(
 
     if OUT_IS_FP8:
         h_u8 = _load_history_u8(hist_ptrs, is_hist[:, None] & col_valid[None, :] & state_valid, HIST_IS_FP8)
-        c_u8 = tl.load(cand_ptrs, mask=cand_mask, other=0.0).to(tl.float32).to(tl.float8e4nv).to(tl.uint8, bitcast=True)
+        c_u8 = (
+            tl.load(cand_ptrs, mask=cand_mask, other=0.0, eviction_policy="evict_first")
+            .to(tl.float32)
+            .to(tl.float8e4nv)
+            .to(tl.uint8, bitcast=True)
+        )
         out_u8 = tl.where(is_hist[:, None], h_u8, tl.where(is_cand[:, None], c_u8, 0))
         tl.store(out_ptrs, out_u8.to(tl.float8e4nv, bitcast=True), mask=store_mask)
     else:
-        h_bf16 = tl.load(hist_ptrs, mask=is_hist[:, None] & col_valid[None, :] & state_valid, other=0.0).to(tl.bfloat16)
-        c_bf16 = tl.load(cand_ptrs, mask=cand_mask, other=0.0).to(tl.bfloat16)
+        h_bf16 = tl.load(
+            hist_ptrs,
+            mask=is_hist[:, None] & col_valid[None, :] & state_valid,
+            other=0.0,
+            eviction_policy="evict_first",
+        ).to(tl.bfloat16)
+        c_bf16 = tl.load(cand_ptrs, mask=cand_mask, other=0.0, eviction_policy="evict_first").to(tl.bfloat16)
         out_bf16 = tl.where(
             is_hist[:, None],
             h_bf16,

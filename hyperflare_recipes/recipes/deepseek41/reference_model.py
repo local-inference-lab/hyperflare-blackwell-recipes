@@ -52,12 +52,16 @@ class ReferenceDeclaredWeights:
     draft_heads: tuple
     model: object
     scales: tuple
+    steering: object | None = None
 
 
-def declare_reference_weights(model):
+def declare_reference_weights(model, *, zero_trim_layers=()):
     """Build the prepared-weight declaration matching target expert row bindings."""
+    from hyperflare_recipes.components.megamoe_tiers import MegaMoeZeroTrimmedLayerWeights
+
     target_count = len(model.model.layers)
     draft_count = 0 if model.draft is None else len(model.draft.layers)
+    trimmed = frozenset(zero_trim_layers)
     scales, seen_scales = [], set()
     for parameter in model.parameters():
         for extra in (getattr(parameter, "sf", None), *getattr(parameter, "ue8m0_sf", ())):
@@ -74,18 +78,37 @@ def declare_reference_weights(model):
             seen_heads.add(id(head))
             derived_heads.append(head)
     derived_heads = tuple(derived_heads)
+    declared_layers = []
+    for i in range(target_count):
+        key = f"layers.{i}.ffn"
+        w = model.experts.weights[key]
+        if key in trimmed:
+            declared_layers.append(
+                MegaMoeZeroTrimmedLayerWeights(
+                    shared=w.shared,
+                    host_tier=w.host_tier,
+                    csf_scales=w.csf_scales,
+                    split_down=w.split_down,
+                )
+            )
+        else:
+            declared_layers.append(w)
+    steering = getattr(model, "steering", None)
     roots = ReferenceDeclaredWeights(
-        layers=tuple(model.experts.weights[f"layers.{i}.ffn"] for i in range(target_count)),
+        layers=tuple(declared_layers),
         draft_experts=tuple(model.experts.weights[f"mtp.{i}.ffn"] for i in range(draft_count)),
         draft_heads=derived_heads,
         model=model,
         scales=tuple(scales),
+        steering=steering,
     )
     components = ["model", "scales"]
     if draft_count:
         components.insert(0, "draft_experts")
     if derived_heads:
         components.insert(0, "draft_heads")
+    if steering is not None:
+        components.append("steering")
     aliases = ()
     if draft_count:
         alias_list = [("weights.model.draft.embed_tokens.weight", "weights.model.model.embed_tokens.weight")]
@@ -105,7 +128,8 @@ class ReferenceExpertPreparation:
     @classmethod
     def load(cls, checkpoint, placements, *, target_rows, draft_rows=(), storage,
              kernel_cache, session, host_lane_clusters=4, dspark=True,
-             dynamic_mover=None, compute_sm_count=0, inline_csf=False):
+             dynamic_mover=None, compute_sm_count=0, inline_csf=False,
+             tiled_weights=False):
         """Load all target/draft experts into explicit tiers using bounded batches.
 
         The caller owns the native storage context and retains this preparation
@@ -136,6 +160,7 @@ class ReferenceExpertPreparation:
         device = torch.device("cuda", storage.device)
         workspaces, modules, owners = {}, {}, {}
         dynamic_layers = []
+        dynamic_warm_orders = []
         for name in required:
             draft = name.startswith("mtp.")
             rows = tuple(draft_rows if draft else target_rows)
@@ -152,14 +177,14 @@ class ReferenceExpertPreparation:
                 workspaces[geometry] = MegaMoeWorkspace(geometry, device=device, kernel_cache=kernel_cache)
             ws = workspaces[geometry]
             with DirectWeightLoader(checkpoint.source, device, prefixes=(name + ".",)) as loader:
-                layer_use_csf = (
-                    bool(inline_csf)
-                    and not draft
-                    and has_mxfp4_csf_scales(
-                        loader, (f"{name}.experts.{e}" for e in range(experts)),
-                        projection_names=("w1", "w3", "w2"), scale_name="scale",
+                layer_use_csf = bool(inline_csf) and not draft
+                if layer_use_csf and not has_mxfp4_csf_scales(
+                    loader, (f"{name}.experts.{e}" for e in range(experts)),
+                    projection_names=("w1", "w3", "w2"), scale_name="scale",
+                ):
+                    raise ValueError(
+                        f"{name}: inline_csf=True requires a uniform MXFP4 scale encoding across all {experts} experts"
                     )
-                )
                 if use_dynamic:
                     from hyperflare_recipes.components.megamoe_weights import MegaMoeWeights
 
@@ -200,6 +225,7 @@ class ReferenceExpertPreparation:
                             tier.cpu_weights,
                             hidden_size=ws.geometry.hidden, intermediate_size=ws.geometry.intermediate,
                             projection_names=("w1", "w3", "w2"),
+                            tiled_weights=tiled_weights,
                         )
                         routed = allocate_mxfp4_weights_csf(
                             hbm_slots, ws.geometry.hidden, ws.geometry.intermediate, device=device,
@@ -211,6 +237,7 @@ class ReferenceExpertPreparation:
                             tier.cpu_weights,
                             hidden_size=ws.geometry.hidden, intermediate_size=ws.geometry.intermediate,
                             projection_names=("w1", "w3", "w2"), scale_name="scale",
+                            tiled_weights=tiled_weights,
                         )
                         routed = allocate_mxfp4_weights(hbm_slots, ws.geometry.hidden, ws.geometry.intermediate, device=device)
                     n_pinned = len(pinned_experts)
@@ -226,6 +253,7 @@ class ReferenceExpertPreparation:
                                 pinned_view,
                                 hidden_size=ws.geometry.hidden, intermediate_size=ws.geometry.intermediate,
                                 projection_names=("w1", "w3", "w2"),
+                                tiled_weights=tiled_weights,
                             )
                         else:
                             load_mxfp4_weights_into(
@@ -234,6 +262,7 @@ class ReferenceExpertPreparation:
                                 pinned_view,
                                 hidden_size=ws.geometry.hidden, intermediate_size=ws.geometry.intermediate,
                                 projection_names=("w1", "w3", "w2"), scale_name="scale",
+                                tiled_weights=tiled_weights,
                             )
                     for dst, src_cpu in zip((*routed.gate_up, *routed.down), tier.host_views):
                         if dst.numel() == 0:
@@ -255,6 +284,14 @@ class ReferenceExpertPreparation:
                         csf_scales=csf_scales, csf_handle=csf_handle,
                     )
                     dynamic_layers.append((tier, routed))
+                    # Calibrated warm-fill order over movable internal IDs 0..len(host_experts)-1:
+                    # initially resident movable experts first, followed by remaining cold host experts.
+                    warm_hot = [canonical_to_internal[e] for e in overlapped_hbm]
+                    warm_hot_set = set(warm_hot)
+                    warm_seq = warm_hot + [i for i in range(len(host_experts)) if i not in warm_hot_set]
+                    warm_tensor = persistent_copy(torch.tensor(warm_seq, dtype=torch.int32, device=device))
+                    record_numeric_tensor(warm_tensor)
+                    dynamic_warm_orders.append(warm_tensor)
                 elif layer_use_csf and not placement.host:
                     # All-HBM target layer (e.g. L0) with inline 1-bit CSF scales.
                     csf_scales, csf_desc = load_mxfp4_csf_scales(
@@ -272,6 +309,7 @@ class ReferenceExpertPreparation:
                         routed,
                         hidden_size=ws.geometry.hidden, intermediate_size=ws.geometry.intermediate,
                         projection_names=("w1", "w3", "w2"),
+                        tiled_weights=tiled_weights,
                     )
                     shared = pack_shared_fp8_planes(load_shared_fp8_planes(
                         loader, name + ".shared_experts",
@@ -295,7 +333,7 @@ class ReferenceExpertPreparation:
                                                 storage, host_lane_clusters)
                     weights = layout.load(loader, (f"{name}.experts.{i}" for i in range(experts)),
                         shared_prefix=name + ".shared_experts", block_size=tuple(model.quantization["weight_block_size"]),
-                        projection_names=("w1", "w3", "w2"), name=name)
+                        projection_names=("w1", "w3", "w2"), name=name, tiled_weights=tiled_weights)
                 weight = loader.load_tensor(name + ".gate.weight")
                 bias = loader.load_tensor(name + ".gate.bias")
                 image_bias = loader.load_tensor(name + ".gate.bias_vl") if model.vision is not None else None
@@ -303,7 +341,7 @@ class ReferenceExpertPreparation:
             modules[name] = ReferenceExperts.prepare(weights, rows, weight=weight, bias=bias, image_bias=image_bias,
                 scaling=model.text["routed_scaling_factor"], scoring_func=model.text["scoring_func"],
                 clamp=model.text["swiglu_limit"], session=session, name=name,
-                compute_sm_count=compute_sm_count)
+                compute_sm_count=compute_sm_count, tiled_weights=tiled_weights)
             if modules[name].placement.data_ptr() != weights.expert_map.data_ptr():
                 raise RuntimeError(f"reference router placement lost its tier mapping alias: {name}")
         mover = None
@@ -314,6 +352,8 @@ class ReferenceExpertPreparation:
                 kernel_cache=kernel_cache,
                 worker_sm_count=dynamic_mover.worker_sm_count,
                 queue_capacity=dynamic_mover.queue_capacity,
+                warm_orders=dynamic_warm_orders,
+                elastic_reserved_spares=dynamic_mover.spare_slots,
             )
             mover.attach_predictors(dynamic_mover.predictor_config())
         return cls(modules, owners, mover=mover, extra_host_regions=[])
@@ -519,6 +559,8 @@ class ReferenceModel(nn.Module):
         self.draft_head = None
         self.target_head = None
         self.markov_head = None
+        self.steering = None
+        self._active_steering_scales = None
         cfg = AttrDict(parameters.config.gpt, runtime_max_model_len=context,
             max_num_seqs=request_capacity, max_num_batched_tokens=max(prefill_tokens, verification_tokens),
             max_num_decoding_tokens=verification_tokens, max_num_prefilling_tokens=prefill_tokens,
@@ -599,6 +641,43 @@ class ReferenceModel(nn.Module):
         if target_head is not None and getattr(self.lm_head, "weight", None) is not None:
             # Release the BF16 checkpoint weight once the quantized target head replaces it.
             self.lm_head.register_parameter("weight", None)
+
+    def bind_steering(self, steering) -> None:
+        """Attach runtime per-layer steering to target attention and combined FFN outputs."""
+        from hyperflare_recipes.components.sm103_mhc_overlap import (
+            _OverlappedAttnNorm,
+            _OverlappedFFNNorm,
+        )
+
+        if steering is None:
+            return
+        self.steering = steering
+        layers = self.model.layers
+        yoco_boundary = getattr(self.model, "yoco_boundary_layer_idx", None)
+        for index, layer_steering in steering.layers.items():
+            layer = layers[index]
+            attn_fused_norm = None
+            ffn_norm = getattr(layer, "ffn_norm_forward", None)
+            if isinstance(ffn_norm, _OverlappedFFNNorm) and ffn_norm.attach_steering(layer_steering):
+                attn_fused_norm = ffn_norm
+            if not isinstance(layer.self_attn.forward, _SteeredReferenceAttentionForward):
+                layer.self_attn.forward = _SteeredReferenceAttentionForward(
+                    layer.self_attn, layer_steering, self, fused_norm=attn_fused_norm,
+                )
+            mlp_fused_norm = None
+            next_is_yoco = yoco_boundary is not None and (index + 1) == yoco_boundary
+            if index + 1 < len(layers):
+                next_layer = layers[index + 1]
+                next_attn_norm = getattr(next_layer, "attn_norm_forward", None)
+                if (getattr(next_layer, "engram", None) is None
+                        and isinstance(next_attn_norm, _OverlappedAttnNorm)
+                        and next_attn_norm.attach_steering(layer_steering)):
+                    mlp_fused_norm = next_attn_norm
+            if not isinstance(layer.mlp.forward, _SteeredReferenceMlpForward):
+                layer.mlp.forward = _SteeredReferenceMlpForward(
+                    layer.mlp, layer_steering, self,
+                    fused_norm=mlp_fused_norm, next_is_yoco_boundary=next_is_yoco,
+                )
 
     def bind_prefill_staging(self, expert_stagers, *, min_rows=1024):
         """Attach prepared double-buffered cold-expert stagers for prompt execution."""
@@ -730,7 +809,8 @@ class ReferenceModel(nn.Module):
                     )
 
     def bind_sm103_decode_optimizations(self, *, target_rows, draft_rows=(), kernel_cache,
-                                        session, stream_overlap: bool = True, compute_sm_count: int = 0):
+                                        session, stream_overlap: bool = True, compute_sm_count: int = 0,
+                                        dynamic_mover=None, shadow_weights=None):
         """Bind SM103 direct F8_128x4 norms, fused decode attention, and overlapped mHC seams.
 
         Returns non-picklable lifetime owners (auxiliary CUDA streams and shared workspaces)
@@ -742,7 +822,8 @@ class ReferenceModel(nn.Module):
         )
         from hyperflare_recipes.components.sm103_mhc_overlap import (
             MHC_SEAM_MAX_ROWS, FastRMSNormF8, bind_engram_mhc_fusion,
-            bind_indexer_kv_overlap, bind_mhc_overlap_layer, bind_swa_kv_overlap,
+            bind_indexer_kv_overlap, bind_mhc_overlap_layer,
+            bind_sm103_prefill_optimizations, bind_swa_kv_overlap,
         )
         from hyperflare_recipes.components.sm103_projection import is_sm103
         from hyperflare_recipes.components.sm103_router import SM103RouterWorkspace, supports_sm103_router
@@ -894,6 +975,7 @@ class ReferenceModel(nn.Module):
                 )
                 bind_swa_kv_overlap(layer.self_attn, small_target, aux_stream=aux_swa_stream, is_draft=False)
                 bind_indexer_kv_overlap(layer.self_attn, small_target, aux_kv_stream=aux_kv_stream)
+                bind_sm103_prefill_optimizations(layer.self_attn, aux_swa_stream=aux_swa_stream)
                 if hasattr(layer.mlp, "bind_sm103_aux_stream"):
                     layer.mlp.bind_sm103_aux_stream(aux_stream.cuda_stream)
             if small_target:
@@ -913,7 +995,166 @@ class ReferenceModel(nn.Module):
                     bind_swa_kv_overlap(layer.self_attn, small_draft, aux_stream=aux_swa_stream, is_draft=True)
                     if hasattr(layer.mlp, "bind_sm103_aux_stream"):
                         layer.mlp.bind_sm103_aux_stream(aux_stream.cuda_stream)
+        if (
+            dynamic_mover is not None
+            and getattr(dynamic_mover, "shadow_lookahead_distance", 0) > 0
+            and kernel_cache is not None
+            and small_target
+        ):
+            resources.extend(
+                self.bind_sm103_shadow_lookahead(
+                    distance=dynamic_mover.shadow_lookahead_distance,
+                    max_prefetch=dynamic_mover.shadow_lookahead_max_prefetch,
+                    max_rows=min(max(small_target), dynamic_mover.shadow_lookahead_max_rows),
+                    kernel_cache=kernel_cache,
+                    shadow_weights=shadow_weights,
+                )
+            )
         return tuple(resources)
+
+    def bind_sm103_shadow_lookahead(
+        self,
+        *,
+        distance: int,
+        max_prefetch: int = 2,
+        max_rows: int = 64,
+        kernel_cache,
+        shadow_weights=None,
+    ):
+        """Bind sqrtsoftplus cross-layer shadow lookahead publishers targeting dynamic MoE layers.
+
+        Target router weights and biases are permuted into the target tier's internal expert
+        ordering (``host_experts + pinned_experts``) at preparation time so published cold IDs
+        address ``target_live_slot_map`` directly without runtime indirection. When a layer's
+        internal order is identity and no calibrated override is supplied, the target router's
+        existing weight and bias buffers are aliased with zero additional HBM allocation.
+        """
+        from pathlib import Path
+        from hyperflare_recipes.components.sm103_shadow_lookahead import (
+            ShadowLookaheadConfig,
+            ShadowLookaheadWorkspace,
+        )
+        from ignition.preparation.persistent import persistent_copy
+
+        if type(distance) is not int or distance < 1:
+            raise ValueError("shadow lookahead distance must be a positive integer")
+        if self.experts is None or self.experts.mover is None:
+            return ()
+
+        mover = self.experts.mover
+        mover_layer_indices = {id(tier): idx for idx, (tier, _) in enumerate(mover.layers)}
+        num_layers = len(self.model.layers)
+        pairs = []
+        for src_idx in range(num_layers - distance):
+            dst_idx = src_idx + distance
+            src_mlp = self.model.layers[src_idx].mlp
+            dst_mlp = self.model.layers[dst_idx].mlp
+            dst_weights = self.experts.weights.get(f"layers.{dst_idx}.ffn")
+            if (
+                dst_weights is None
+                or dst_weights.host_tier is None
+                or id(dst_weights.host_tier) not in mover_layer_indices
+                or not hasattr(src_mlp, "bind_sm103_shadow_lookahead")
+            ):
+                continue
+            pairs.append((src_idx, dst_idx, src_mlp, dst_mlp, dst_weights))
+        if not pairs:
+            return ()
+
+        device = self.model.embed_tokens.weight.device
+        max_experts = max(int(dst_mlp.weight.shape[0]) for _, _, _, dst_mlp, _ in pairs)
+        ws = ShadowLookaheadWorkspace(max_rows=max_rows, max_experts=max_experts, device=device)
+        cache_path = Path(kernel_cache).resolve()
+        override_map = {} if shadow_weights is None else dict(shadow_weights)
+        warm_weight = None
+
+        for src_idx, dst_idx, src_mlp, dst_mlp, dst_weights in pairs:
+            dst_tier = dst_weights.host_tier
+            experts = int(dst_mlp.weight.shape[0])
+            host_experts = tuple(dst_weights.host_experts)
+            host_set = set(host_experts)
+            pinned_experts = tuple(e for e in dst_weights.hbm_experts if e not in host_set)
+            internal_order = host_experts + pinned_experts
+            if len(internal_order) != experts:
+                raise ValueError(
+                    f"layers.{dst_idx}.ffn internal order length {len(internal_order)} != {experts}"
+                )
+            is_identity = internal_order == tuple(range(experts))
+            override = override_map.get(src_idx)
+
+            if override is not None:
+                raw_w, raw_b = override
+                raw_w = raw_w.to(device=device, dtype=torch.bfloat16)
+                raw_b = None if raw_b is None else raw_b.to(device=device, dtype=torch.bfloat16)
+                if not is_identity:
+                    perm = torch.tensor(internal_order, dtype=torch.long, device=device)
+                    w_eff = persistent_copy(raw_w.index_select(0, perm).contiguous())
+                    b_eff = None if raw_b is None else persistent_copy(raw_b.index_select(0, perm).contiguous())
+                else:
+                    w_eff = persistent_copy(raw_w.contiguous())
+                    b_eff = None if raw_b is None else persistent_copy(raw_b.contiguous())
+                record_numeric_tensor(w_eff)
+                if b_eff is not None:
+                    record_numeric_tensor(b_eff)
+            elif is_identity:
+                w_eff = dst_mlp.weight
+                b_eff = None
+            else:
+                perm = torch.tensor(internal_order, dtype=torch.long, device=device)
+                w_eff = persistent_copy(dst_mlp.weight.index_select(0, perm).contiguous())
+                record_numeric_tensor(w_eff)
+                b_eff = None
+
+            if is_identity:
+                corr_bias = dst_mlp.bias
+            else:
+                perm = torch.tensor(internal_order, dtype=torch.long, device=device)
+                corr_bias = persistent_copy(dst_mlp.bias.index_select(0, perm).contiguous())
+                record_numeric_tensor(corr_bias)
+
+            dst_first_op = next(iter(dst_mlp.operations.values()))
+            cfg = ShadowLookaheadConfig(
+                target_layer_idx=mover_layer_indices[id(dst_tier)],
+                num_host_experts=int(dst_tier.rows),
+                top_k=int(dst_first_op.workspace.geometry.top_k),
+                max_prefetch=int(max_prefetch),
+                router_kind="sqrtsoftplus",
+                shadow_admit=True,
+            )
+            src_mlp.bind_sm103_shadow_lookahead(
+                config=cfg,
+                weight=w_eff,
+                logit_bias=b_eff,
+                correction_bias=corr_bias,
+                target_live_slot_map=dst_tier.live_slot_map,
+                queue_header=mover.queue_header,
+                out_logits=ws.out_logits,
+                workspace_buffer=ws.workspace_buffer,
+                kernel_cache=cache_path,
+                max_rows=max_rows,
+            )
+            if warm_weight is None:
+                warm_weight = w_eff
+
+        # Seed cuBLASLt BF16 GEMM on aux_stream (or default stream) before CUDA graph capture.
+        if warm_weight is not None and warm_weight.is_cuda and not torch.cuda.is_current_stream_capturing():
+            from flashinfer.gemm import mm_bf16
+
+            seed_stream = getattr(self, "_sm103_aux_stream", None)
+            seed_ctx = torch.cuda.stream(seed_stream) if seed_stream is not None else torch.cuda.stream(torch.cuda.current_stream(device))
+            with seed_ctx:
+                x_warm = torch.zeros((1, int(warm_weight.shape[1])), dtype=torch.bfloat16, device=device)
+                mm_bf16(
+                    x_warm,
+                    warm_weight.T,
+                    out=ws.out_logits[:1, :int(warm_weight.shape[0])],
+                    out_dtype=torch.bfloat16,
+                    backend="cublaslt",
+                    workspace_buffer=ws.workspace_buffer,
+                )
+            if seed_stream is not None:
+                seed_stream.synchronize()
+        return (ws,)
 
     def __setstate__(self, state):
         super().__setstate__(state)
@@ -927,9 +1168,23 @@ class ReferenceModel(nn.Module):
         if hidden_states is None and metadata.is_prompt:
             hidden_states = DeepseekVLForCausalLM.get_input_embeddings(self, metadata)
         dflash = self.draft if (speculation_enabled and terminal) else None
-        return self.model(caches, metadata, hidden_states=hidden_states, dflash=dflash,
-                          terminal=terminal, expert_stagers=self.expert_stagers,
-                          stage_min_rows=self.stage_min_rows)
+        if self.steering is not None:
+            self._active_steering_scales = (
+                getattr(metadata, "steering_scale", None),
+                getattr(metadata, "compact_steering_scale", None),
+            )
+        try:
+            return self.model(caches, metadata, hidden_states=hidden_states, dflash=dflash,
+                              terminal=terminal, expert_stagers=self.expert_stagers,
+                              stage_min_rows=self.stage_min_rows)
+        finally:
+            self._active_steering_scales = None
+            if self.steering is not None:
+                for layer in self.model.layers:
+                    for attr in ("attn_norm_forward", "ffn_norm_forward"):
+                        norm = getattr(layer, attr, None)
+                        if getattr(norm, "_pending_token_scale", None) is not None:
+                            norm._pending_token_scale = None
 
 
 class _YocoSwaBankHolder:
@@ -1048,3 +1303,78 @@ class _BoundMegaDecodeAttention:
                     prefetch_t0=attn.wv_weight, prefetch_t1=attn.out_proj.weight,
                 )
         return type(attn)._decode_attention(attn, q_b, kv_ca_index, kv_swa_index, kv_cache, input_metadata)
+
+
+def _resolve_reference_token_scale(input_metadata, rows: int, owner=None) -> torch.Tensor:
+    token_scale = getattr(input_metadata, "steering_scale", None)
+    compact = getattr(input_metadata, "compact_steering_scale", None)
+    if token_scale is None and owner is not None:
+        active = getattr(owner, "_active_steering_scales", None)
+        if active is not None:
+            token_scale, compact = active
+    if token_scale is None:
+        raise ValueError("steering-enabled SM103 decoder layer requires per-token scale")
+    if token_scale.shape[0] == rows:
+        return token_scale
+    if compact is not None and compact.shape[0] == rows:
+        return compact
+    raise ValueError(
+        f"steering scale rows ({token_scale.shape[0]}) do not match layer rows ({rows})"
+    )
+
+
+class _SteeredReferenceAttentionForward:
+    """Picklable forward hook applying per-token steering to V4Attention outputs while preserving SM103 overlap wrappers."""
+
+    def __init__(self, attn, steering, owner=None, *, fused_norm=None):
+        self.attn = attn
+        self.inner = attn.__dict__.get("forward")
+        self.steering = steering
+        self.owner = owner
+        self.fused_norm = fused_norm
+
+    def __call__(self, *args, **kwargs):
+        from .steering import steer_attention
+
+        if self.inner is not None:
+            out = self.inner(*args, **kwargs)
+        else:
+            out = type(self.attn).forward(self.attn, *args, **kwargs)
+        input_metadata = kwargs.get("input_metadata")
+        if input_metadata is None and len(args) >= 3:
+            input_metadata = args[2]
+        token_scale = _resolve_reference_token_scale(input_metadata, out.shape[0], self.owner)
+        if self.fused_norm is not None:
+            if self.fused_norm.can_fuse_steering(out.shape[0], out):
+                self.fused_norm._pending_token_scale = token_scale
+                return out
+            self.fused_norm._pending_token_scale = None
+        return steer_attention(out, self.steering, token_scale)
+
+
+class _SteeredReferenceMlpForward:
+    """Picklable forward hook applying per-token steering to combined routed-and-shared FFN outputs."""
+
+    def __init__(self, mlp, steering, owner=None, *, fused_norm=None, next_is_yoco_boundary: bool = False):
+        self.mlp = mlp
+        self.inner = mlp.__dict__.get("forward")
+        self.steering = steering
+        self.owner = owner
+        self.fused_norm = fused_norm
+        self.next_is_yoco_boundary = bool(next_is_yoco_boundary)
+
+    def __call__(self, hidden_states, hidden_states_bf16, input_metadata, *args, **kwargs):
+        from .steering import steer_ffn
+
+        if self.inner is not None:
+            out = self.inner(hidden_states, hidden_states_bf16, input_metadata, *args, **kwargs)
+        else:
+            out = type(self.mlp).forward(self.mlp, hidden_states, hidden_states_bf16, input_metadata, *args, **kwargs)
+        token_scale = _resolve_reference_token_scale(input_metadata, out.shape[0], self.owner)
+        if self.fused_norm is not None:
+            if (not (getattr(input_metadata, "is_prompt", False) and self.next_is_yoco_boundary)
+                    and self.fused_norm.can_fuse_steering(out.shape[0], out)):
+                self.fused_norm._pending_token_scale = token_scale
+                return out
+            self.fused_norm._pending_token_scale = None
+        return steer_ffn(out, self.steering, token_scale)

@@ -5,6 +5,7 @@
 
 from __future__ import annotations
 
+from dataclasses import replace
 import json
 import pickle
 from types import SimpleNamespace
@@ -12,7 +13,7 @@ from types import SimpleNamespace
 import pytest
 import torch
 
-from b12x.preparation import AutotuneEffort
+from b12x.preparation import AutotuneEffort, DetectedDevice, autotune_effort
 from b12x.preparation.types import DeviceIdentity
 from hyperflare_recipes.components import linear
 from hyperflare_recipes.components.decode_gemv import (
@@ -255,6 +256,7 @@ def test_decode_gemv_supported_alignment_and_route_enabled_matrix(monkeypatch):
 
 
 def test_decode_gemv_plan_compile_jobs_materialize_ordinal_and_distinct_cache_keys(monkeypatch):
+    from b12x._lib.compile_pool import CompileJob
     from hyperflare_recipes.components import decode_gemv as dg_mod
 
     query = DecodeGemvQuery(rows=1, in_features=512, out_features=201024, has_bias=True)
@@ -275,7 +277,7 @@ def test_decode_gemv_plan_compile_jobs_materialize_ordinal_and_distinct_cache_ke
             assert len(jobs) == 1
             job = jobs[0]
             assert job.factory == "hyperflare_recipes.components.decode_gemv:compile_decode_gemv"
-            assert job.args[-1] == 3
+            assert job.args[-1] is CompileJob.DEVICE_ORDINAL
             assert job not in seen_jobs
             seen_jobs.add(job)
     assert len(seen_jobs) == len(DECODE_GEMV_TACTICS) - 1
@@ -484,3 +486,116 @@ def test_decode_gemv_torch_backend_alignment_and_capture_guard_on_cpu(monkeypatc
     with pytest.raises(RuntimeError, match="cannot lazily compile during CUDA graph capture"):
         proj.run_into(fake_src, fake_out)
     assert prepare_called == []
+
+
+@pytest.mark.parametrize(
+    ("inner", "out_features", "expected_default", "expected_audit"),
+    [
+        (256, 16384, 4, 11),
+        (256, 201024, 4, 11),
+        (512, 16384, 4, 13),
+        (512, 201024, 4, 13),
+        # Unmeasured K=384 and N > 201024 stay unpruned at effort="default".
+        (384, 201024, 8, 8),
+        (256, 262144, 11, 11),
+        (512, 1 << 20, 13, 13),
+    ],
+)
+def test_decode_gemv_autotune_effort_sm121_pruning_and_isolation(
+    inner: int, out_features: int, expected_default: int, expected_audit: int
+):
+    sm121 = DeviceIdentity(vendor="nvidia", compute_capability=(12, 1), sm_count=48, product_name="GB10")
+    sm121_detected = DetectedDevice(ordinal=0, identity=sm121)
+    sm120 = DeviceIdentity(vendor="nvidia", compute_capability=(12, 0), sm_count=170, product_name="SM120-170")
+    sm103 = DeviceIdentity(vendor="nvidia", compute_capability=(10, 3), sm_count=148, product_name="SM103-148")
+    unknown_detected = DetectedDevice(ordinal=None, identity=None)
+
+    assert DECODE_GEMV_CONTRACT.query_schema_version == 2
+    assert DECODE_GEMV_CONTRACT.candidate_contract_version == 2
+
+    q_off = DecodeGemvQuery(rows=1, in_features=inner, out_features=out_features, has_bias=True, autotune_effort="off")
+    q_def = DecodeGemvQuery(
+        rows=1, in_features=inner, out_features=out_features, has_bias=True, autotune_effort="default"
+    )
+    q_aud = DecodeGemvQuery(
+        rows=1, in_features=inner, out_features=out_features, has_bias=True, autotune_effort="audit"
+    )
+
+    for dev in (sm121, sm121_detected):
+        off_choices = [cfg for _, cfg in DECODE_GEMV_CONTRACT.choices(q_off, dev)]
+        def_choices = [cfg for _, cfg in DECODE_GEMV_CONTRACT.choices(q_def, dev)]
+        aud_choices = [cfg for _, cfg in DECODE_GEMV_CONTRACT.choices(q_aud, dev)]
+        assert off_choices == [NativeConfig(DEFAULT_TRITON_TACTIC)]
+        assert len(def_choices) == expected_default
+        assert sum(1 for c in def_choices if c.tactic[0] != "torch") == expected_default - 1
+        assert len(aud_choices) == expected_audit
+        assert set(off_choices) <= set(def_choices) <= set(aud_choices)
+        assert DECODE_GEMV_CONTRACT.default_config(q_def, dev) in def_choices
+        assert NativeConfig(TORCH_TACTIC) in def_choices
+        # ParameterSpace knob domains stay invariant across efforts so effort
+        # rewriting and ledger admission classification remain consistent.
+        space_off = DECODE_GEMV_CONTRACT.parameter_space(q_off, dev)
+        space_def = DECODE_GEMV_CONTRACT.parameter_space(q_def, dev)
+        space_aud = DECODE_GEMV_CONTRACT.parameter_space(q_aud, dev)
+        assert space_off.knobs == space_def.knobs == space_aud.knobs
+        assert list(replace(space_def, autotune_effort="audit").configurations()) == list(
+            space_aud.configurations()
+        )
+        assert list(replace(space_aud, autotune_effort="default").configurations()) == list(
+            space_def.configurations()
+        )
+        # Explicit overrides outside the default Pareto subset stay valid at all efforts.
+        override = NativeConfig(("triton", 128, 64, 8, 3))
+        for q in (q_off, q_def, q_aud):
+            DECODE_GEMV_CONTRACT.validate_config(q, override, dev)
+
+    # Non-SM121 devices and device=None keep the full legal space unchanged at effort="default".
+    for dev in (None, unknown_detected, sm120, sm103):
+        off_choices = [cfg for _, cfg in DECODE_GEMV_CONTRACT.choices(q_off, dev)]
+        def_choices = [cfg for _, cfg in DECODE_GEMV_CONTRACT.choices(q_def, dev)]
+        aud_choices = [cfg for _, cfg in DECODE_GEMV_CONTRACT.choices(q_aud, dev)]
+        assert off_choices == [NativeConfig(DEFAULT_TRITON_TACTIC)]
+        assert len(def_choices) == expected_audit
+        assert len(aud_choices) == expected_audit
+
+
+def test_decode_gemv_effort_context_capture_validation_and_compile_job_dedup():
+    with autotune_effort("audit"):
+        q_aud = DecodeGemvQuery(rows=1, in_features=256, out_features=201024, has_bias=True)
+    with autotune_effort("off"):
+        q_off = DecodeGemvQuery(rows=1, in_features=256, out_features=201024, has_bias=True)
+    q_def = DecodeGemvQuery(rows=1, in_features=256, out_features=201024, has_bias=True)
+    q_enum = DecodeGemvQuery(
+        rows=1, in_features=256, out_features=201024, has_bias=True, autotune_effort=AutotuneEffort.AUDIT
+    )
+    assert q_aud.autotune_effort == "audit"
+    assert q_off.autotune_effort == "off"
+    assert q_def.autotune_effort == "default"
+    assert q_enum.autotune_effort == "audit"
+    assert type(q_enum.autotune_effort) is str
+
+    # CompileJob payloads strip autotune_effort so off/default/audit share identical cubins.
+    detected = SimpleNamespace(ordinal=0)
+    cfg = NativeConfig(DEFAULT_TRITON_TACTIC)
+    job_off = decode_gemv_plan(q_off, torch.device("cuda"))._compile_jobs(cfg, detected)
+    job_def = decode_gemv_plan(q_def, torch.device("cuda"))._compile_jobs(cfg, detected)
+    job_aud = decode_gemv_plan(q_aud, torch.device("cuda"))._compile_jobs(cfg, detected)
+    assert job_off == job_def == job_aud
+    assert "autotune_effort" not in job_def[0].args[0]
+
+    for bad_effort in ("fast", "", 123, True, None):
+        bad_q = DecodeGemvQuery(
+            rows=1, in_features=256, out_features=201024, has_bias=True, autotune_effort=bad_effort
+        )
+        with pytest.raises(ValueError, match="autotune_effort"):
+            DECODE_GEMV_CONTRACT.validate_query(bad_q, None)
+
+
+def test_decode_gemv_default_autotune_effort_lazy_fallback(monkeypatch):
+    import hyperflare_recipes.components.decode_gemv as dg
+
+    monkeypatch.setenv("B12X_AUTOTUNE_EFFORT", "off")
+    monkeypatch.setattr(dg, "load_b12x_symbol", lambda _mod, _sym=None: None)
+    assert dg._default_autotune_effort() == "default"
+    q = DecodeGemvQuery(rows=1, in_features=256, out_features=201024, has_bias=True)
+    assert q.autotune_effort == "default"
