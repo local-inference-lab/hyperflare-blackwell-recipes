@@ -84,7 +84,7 @@ class MTPWeightLoader(QwenWeightLoader):
                 expert_ids=ids,
             )
         fmt, mode = expert_format(self.quantization, prefix)
-        if fmt == "nvfp4_csf":
+        if fmt not in ("nvfp4", "mxfp4"):
             raise ValueError("Qwen MTP experts require ordinary NVFP4 or MXFP4 storage")
         compressed = self.quantization.get(prefix, {}).get("storage") == "compressed_tensors"
         if compressed and mode == "a16":
@@ -233,6 +233,7 @@ class MTPWeights:
                 del values
             for mixer in (module.layers[0].attn_hyper_connection, module.layers[0].mlp_hyper_connection):
                 packed_down_projection(mixer)
+            mtp_kv_scales = loader.load_qsa_kv_scales("mtp.layers.0.self_attn")
             shared = loader.load_shared()
             moe = QwenMoeWeights(loader.load_tensor("mtp.layers.0.mlp.gate.weight"),
                                 loader.load_experts(), shared)
@@ -245,7 +246,7 @@ class MTPWeights:
             attention_module.get_submodule(name).weight = torch.nn.Parameter(value, requires_grad=False)
         attention_module.register_buffer("packed_qkv", qkv, persistent=False)
         attention = {"qkv_proj": qkv, **{name: attention_module.get_submodule(name).weight
-                     for name in ("o_proj", "indexer.index_qk_proj")}}
+                     for name in ("o_proj", "indexer.index_qk_proj")}, **mtp_kv_scales}
         # BF16 checkpoints build an NVFP4 proposal copy while keeping BF16 verification;
         # native MXFP8 heads are shared directly without double quantization.
         draft_head = nvfp4_draft_head(lm_head_weight) if isinstance(lm_head_weight, torch.Tensor) else None
