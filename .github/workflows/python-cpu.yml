@@ -398,6 +398,7 @@ jobs:
             tests/recipes/test_step5_minimax_muse_weights_batch.py \
             tests/recipes/test_step5_shared_expert_schedule.py \
             tests/recipes/test_nemotron_parse.py \
+            tests/recipes/test_muse_glimmer.py \
             tests/recipes/test_deepseek4_replicated_markov.py \
             tests/recipes/test_step5_compiler_owned_temporaries.py \
             tests/recipes/test_direct_expert_sum_writes.py \

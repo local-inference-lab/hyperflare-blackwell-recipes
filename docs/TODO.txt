@@ -1428,6 +1428,12 @@
     and draft serving pass deadlock, numerical parity, and A/B throughput
     checks on target topologies.
 
+[ ] Qualify remaining `muse_glimmer` paths: two-host TP2 (`ignition export --ranks 2`
+    and `ignition join`), `--kv-cache-dtype bf16`, the GPU-resident quantized
+    vision path at TP2, and `--native-dense-activations` / `--language-model-only`
+    through exported-core `flare run` (their current checks are live preparation
+    and CPU planning). Close once exported-core serving and parity pass on SM120
+    and discrete SM121 hosts.
 [ ] Qualify multi-rank TP (`TP2`/`TP4`) and multi-host RoCE exported-core
     serving (`ignition export` and live `flare run CORE`, requiring Helios at
     or after `NVIDIA/hyperflare-inference#1364`, commit `e3fd1a29`) with

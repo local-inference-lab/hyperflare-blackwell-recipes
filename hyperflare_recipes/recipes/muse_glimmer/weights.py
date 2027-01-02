@@ -33,12 +33,7 @@ from ignition.preparation.rebuild_manifest import (
 )
 from ignition.preparation.tensor_metadata import record_numeric_tensor
 
-from .config import ModelConfig, PREFIX, glimmer_quantized_layers
-
-_FP4_E2M1_TABLE = (
-    0.0, 0.5, 1.0, 1.5, 2.0, 3.0, 4.0, 6.0,
-    -0.0, -0.5, -1.0, -1.5, -2.0, -3.0, -4.0, -6.0,
-)
+from .config import FP4_E2M1_TABLE as _FP4_E2M1_TABLE, ModelConfig, PREFIX, glimmer_quantized_layers
 
 
 @weight_container(("qkv", "output", "input_norm", "post_attention_norm", "pre_feedforward_norm",
@@ -85,6 +80,7 @@ class ModelWeights:
         draft_head_quantization: str | None = None,
         draft_body_quantization: str | None = None,
         vision: bool = False,
+        host_allocator=None,
         steering_sidecar: str | Path | None = None,
         expected_steering_sha256: str | None = None,
         online_mxfp8: bool = False,
@@ -141,7 +137,9 @@ class ModelWeights:
             from .vision import VisionWeights
 
             with transient_storage_context(core_storage):
-                vision_weights = VisionWeights.load(manifest, config, device, progress=progress)
+                vision_weights = VisionWeights.load(
+                    manifest, config, device, progress=progress, host_allocator=host_allocator,
+                )
         return cls(
             config,
             shard,

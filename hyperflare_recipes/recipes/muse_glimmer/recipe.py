@@ -115,6 +115,13 @@ _FP8_TO_BF16_COSTS = {
 }
 
 
+def _has_integrated_gpu(context: ParameterContext) -> bool:
+    return any(
+        bool(getattr(gpu, "integrated", False))
+        for gpu in (getattr(context, "gpus", ()) or ())
+    )
+
+
 def _glimmer_bf16_rank_costs(costs: Any, context: ParameterContext) -> tuple[int, int]:
     """Map declared FP8 rank costs to BF16 target KV costs while keeping draft KV FP8."""
     mapped = _FP8_TO_BF16_COSTS.get((costs.state_row_bytes, costs.page_bytes))
@@ -151,6 +158,19 @@ class MuseGlimmerParameters(RecipeParameters):
     )
     native_dense_activations: NativeDenseActivationsParameters = NativeDenseActivationsParameters()
     vision: VisionParameters = VisionParameters(separable_encoder=True)
+    host_vision: bool = param(
+        False,
+        flag="--host-vision",
+        group="advanced options",
+        manifest_key="host_vision",
+        dict_key="host_vision",
+        scope=ParameterScope.DEPLOYMENT,
+        default_label="GPU vision weights",
+        help="keep the BF16 vision tower, adapter, and projection in mapped host memory"
+             " (~3.6 GiB) and stage each layer into transient VRAM during execution to free"
+             " VRAM for KV cache; the default keeps native quantized vision weights on the GPU",
+        status_label=lambda v: "host-mapped vision" if v else None,
+    )
     steering_sidecar: str | None = param(
         None,
         flag="--steering-sidecar",
@@ -173,6 +193,9 @@ class MuseGlimmerParameters(RecipeParameters):
         hash=False,
     )
 
+    def _host_maps_vision(self) -> bool:
+        return self.host_vision and self.vision is not None and not self.vision.language_model_only
+
     def __post_init__(self) -> None:
         if self.steering_sidecar is None:
             object.__setattr__(self, "_pinned_steering_digests", None)
@@ -184,6 +207,13 @@ class MuseGlimmerParameters(RecipeParameters):
 
     def validate(self, context: ParameterContext) -> None:
         super().validate(context)
+        if self.host_vision and (self.vision is None or self.vision.language_model_only):
+            raise UsageError("--host-vision requires the vision encoder and cannot be combined with --language-model-only")
+        if self._host_maps_vision() and _has_integrated_gpu(context):
+            raise UsageError(
+                "--host-vision requires discrete GPU memory; unified-memory GPUs do not gain capacity "
+                "when vision weights expand to host-mapped BF16"
+            )
         if self.online_mxfp8.enabled and not getattr(context.checkpoint, "bf16_lm_head", False):
             raise UsageError(
                 "--online-mxfp8 requires a Muse-Glimmer checkpoint with an unquantized BF16 lm_head"
@@ -212,6 +242,17 @@ class MuseGlimmerParameters(RecipeParameters):
             sidecar_path = Path(self.steering_sidecar).expanduser()
             if not sidecar_path.is_file():
                 raise UsageError(f"--steering-sidecar file does not exist: {sidecar_path}")
+
+    def adjust_rank_costs(self, costs: Any, context: ParameterContext) -> Any:
+        if self._host_maps_vision():
+            if _has_integrated_gpu(context):
+                raise UsageError(
+                    "--host-vision requires discrete GPU memory; unified-memory GPUs do not gain capacity "
+                    "when vision weights expand to host-mapped BF16"
+                )
+            if getattr(costs, "vision_bytes", 0) > 0:
+                costs = replace(costs, vision_bytes=_VISION_UPLOAD_BYTES)
+        return super().adjust_rank_costs(costs, context)
 
     def adjust_weights_bytes(self, weights_bytes: int, context: ParameterContext) -> int:
         weights_bytes = super().adjust_weights_bytes(weights_bytes, context)
@@ -348,8 +389,11 @@ def prepare(
     from ignition.preparation.rank_group import prepare_group
     from .bootstrap import PreparationConfig, prepare as prepare_single, prepare_rank
 
-    if plan.world_size != (1 if ranks is None else 2):
-        raise ValueError("Glimmer requires one GPU per host on one or two hosts")
+    if ranks is None:
+        if plan.world_size not in (1, 2):
+            raise ValueError("Glimmer requires one or two GPUs on one host")
+    elif plan.world_size != 2:
+        raise ValueError("Glimmer requires two hosts with one GPU each")
     draft_snapshot = None
     draft_is_embedded = False
     if plan.speculation is not None:
@@ -379,7 +423,7 @@ def prepare(
     config = PreparationConfig(
         draft_snapshot=draft_snapshot,
         draft_is_embedded=draft_is_embedded,
-        devices=(0,) * plan.world_size,
+        devices=tuple(range(plan.world_size)) if ranks is None else (0,) * plan.world_size,
         hosts=None if ranks is None else ranks.hosts,
         **common_preparation_kwargs(
             plan,
@@ -388,7 +432,7 @@ def prepare(
             retain_graphs=retain_graphs,
         ),
     )
-    if ranks is None:
+    if plan.world_size == 1:
         return prepare_single(snapshot, config, progress=progress, core_storage=core_storage)
     return prepare_group(
         snapshot,

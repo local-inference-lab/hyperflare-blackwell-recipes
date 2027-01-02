@@ -500,6 +500,45 @@ def test_create_all_reduce_runtime_uses_static_pcie_channel(monkeypatch):
             )
 
 
+def test_create_all_reduce_runtime_fails_closed_without_untagged_storage(monkeypatch):
+    from b12x.comm.pcie import AllReduce
+    from hyperflare_recipes.components.collectives import create_all_reduce_runtime
+
+    calls = []
+    result = object()
+
+    def legacy(
+        *,
+        exchange_group,
+        device,
+        single_channel=False,
+        max_size=0,
+        eager_buffer_bytes=0,
+        ipc=None,
+        algorithm_override=None,
+        hierarchical_deferred_consumption=None,
+        hierarchical_threads=None,
+    ):
+        calls.append(dict(
+            exchange_group=exchange_group, device=device, single_channel=single_channel,
+            max_size=max_size, eager_buffer_bytes=eager_buffer_bytes, ipc=ipc,
+            algorithm_override=algorithm_override,
+            hierarchical_deferred_consumption=hierarchical_deferred_consumption,
+            hierarchical_threads=hierarchical_threads,
+        ))
+        return result
+
+    monkeypatch.setattr(AllReduce, "from_exchange_group", legacy)
+    group, device = object(), object()
+    with pytest.raises(RuntimeError, match="cannot honor include_tagged_storage=False"):
+        create_all_reduce_runtime(group, device, max_tokens=32, hidden_size=2560)
+    assert calls == []
+    assert create_all_reduce_runtime(
+        group, device, max_tokens=32, hidden_size=2560, include_tagged_storage=True
+    ) is result
+    assert len(calls) == 1 and "include_tagged_storage" not in calls[0]
+
+
 @pytest.mark.parametrize("configured,widened", [(20_000_000, 600_000_000), (900_000_000, 900_000_000)])
 def test_compiled_warmup_widens_the_roce_wait_across_hosts_and_restores_it(monkeypatch, configured, widened):
     from ignition.preparation.collectives import warmup_wait
