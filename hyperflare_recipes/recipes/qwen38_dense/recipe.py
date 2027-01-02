@@ -12,7 +12,7 @@ from pathlib import Path
 from types import MappingProxyType
 from typing import Any
 
-from ignition.declaration import Checkpoint, RankCosts, RankUsage, Recipe, SamplingDefaults, SamplingRange
+from ignition.declaration import Checkpoint, RankCosts, RankUsage, Recipe, SamplingDefaults, SamplingRange, SpeculativeMethod
 from ignition.errors import UsageError
 from ignition.parameters import (
     MixedPrefillParameters,
@@ -45,6 +45,7 @@ from .draft_config import (
     MMFLASH_9B_PROFILE,
     PROFILE,
 )
+from . import solospec_config
 
 _CHECKPOINT_SUPPORTS_ONLINE_QUANTIZED_BYTES = any(
     item.name == "online_quantized_device_bytes" for item in fields(Checkpoint)
@@ -462,6 +463,26 @@ class Qwen38DenseParameters(RecipeParameters):
             )
         return self
 
+    @property
+    def solospec(self) -> bool:
+        return self.speculation is not None and self.speculation.method == "solospec"
+
+    def validate_solospec_parameters(self) -> None:
+        if self.max_concurrency != 1 or (self.vision is not None and not self.vision.language_model_only):
+            raise UsageError("SoloSpec requires --max-concurrency 1 --language-model-only")
+        if self.online_mxfp8.enabled or self.draft_quantization.draft_head_quantization is not None:
+            raise UsageError("SoloSpec shares the checkpoint-native target projections and vocabulary head")
+        if not self.speculation.draft_tokens or self.speculation.draft_prefix_selection != "cpu":
+            raise UsageError("SoloSpec requires positive draft depth and host-selected verification widths")
+
+    def validate_solospec(self, checkpoint) -> None:
+        if checkpoint is None:
+            raise UsageError("SoloSpec requires the pinned qwen3.8-27b NVFP4 target revision")
+        target = RECIPE.checkpoints[0]
+        if (checkpoint.repository, checkpoint.revision) != (target.repository, target.revision):
+            raise UsageError("SoloSpec requires the pinned qwen3.8-27b NVFP4 target revision")
+        self.validate_solospec_parameters()
+
     def _for_context(self, context: ParameterContext | None) -> Qwen38DenseParameters:
         current = self
         if current.speculation is not None and not _speculation_supported(context):
@@ -550,6 +571,10 @@ class Qwen38DenseParameters(RecipeParameters):
                 )
             if context.gpus and any(gpu.capability not in ((12, 0), (12, 1)) for gpu in context.gpus):
                 raise UsageError("Qwen dense --kv-cache-dtype nvfp4 requires SM120 or SM121")
+        if self.solospec:
+            if self.kv_cache_dtype is not None and self.kv_cache_dtype.dtype == "nvfp4":
+                raise UsageError("SoloSpec does not support --kv-cache-dtype nvfp4")
+            self.validate_solospec(context.checkpoint)
         if self.speculation is not None and not _speculation_supported(context):
             raise UsageError(
                 f"{context.alias}: DFlash/DFlash2 speculation requires a Qwen3.8-27B or Qwen3.5-9B compatible checkpoint;"
@@ -562,7 +587,7 @@ class Qwen38DenseParameters(RecipeParameters):
         )
         super().validate(validation_context)
         expected_method = _expected_speculation_method(context)
-        if self.speculation is not None:
+        if self.speculation is not None and not self.solospec:
             if (
                 expected_method is not None
                 and self.speculation.method is not None
@@ -618,7 +643,10 @@ class Qwen38DenseParameters(RecipeParameters):
 
     def manifest_parameters(self, context: ParameterContext) -> list[tuple[str, ParameterScope, Any]]:
         effective, normalized = self._normalize_context(context)
-        return super(Qwen38DenseParameters, effective).manifest_parameters(normalized)
+        entries = super(Qwen38DenseParameters, effective).manifest_parameters(normalized)
+        if self.solospec:
+            entries.append(("solospec.manifest_sha256", ParameterScope.DRAFT_WEIGHT, solospec_config.MANIFEST_SHA256))
+        return entries
 
     def reproduction_args(self, context: ParameterContext) -> list[str]:
         effective, normalized = self._normalize_context(context)
@@ -648,7 +676,20 @@ def prepare(snapshot, plan, *, compile_forwards, kernel_cache, progress, retain_
     draft_snapshot = None
     if speculation is not None:
         explicit_draft = getattr(plan.parameters, "draft_checkpoint", None)
-        if explicit_draft:
+        if plan.parameters.solospec:
+            plan.parameters.validate_solospec(plan.checkpoint)
+            if explicit_draft:
+                draft_snapshot = Path(explicit_draft).expanduser().resolve()
+            else:
+                from huggingface_hub import snapshot_download
+
+                draft_snapshot = Path(snapshot_download(
+                    solospec_config.REPOSITORY,
+                    revision=solospec_config.REVISION,
+                    cache_dir=plan.hub_cache,
+                    allow_patterns=["manifest.json", *solospec_config.FILES],
+                ))
+        elif explicit_draft:
             draft_snapshot = Path(explicit_draft).expanduser().resolve()
         else:
             from huggingface_hub import snapshot_download
@@ -831,12 +872,19 @@ RECIPE = Recipe(
             packed_verification=True,
             graph_budget=64,
             method="dflash2",
-            supported_methods=("dflash2",),
+            supported_methods=("dflash2", "solospec"),
         ),
         vision=VisionParameters(separable_encoder=True),
         prompt_logprobs=PromptLogprobsParameters(),
         mixed_prefill=MixedPrefillParameters(),
     ),
+    speculative_methods=MappingProxyType({
+        "solospec": SpeculativeMethod(
+            # One target continuation with fifteen extra BF16 convolution columns, no draft KV rings.
+            ranks=MappingProxyType({1: RankCosts(158_148_864 + 48 * 10240 * 15 * 2, 4_194_304, 4 << 30)}),
+            draft_bytes=solospec_config.WEIGHT_BYTES, label="SoloSpec", mixed_prefill=False,
+        ),
+    }),
     verification_rows=0,
     benchmark_world_sizes=(1,),
     speculation_study=True,

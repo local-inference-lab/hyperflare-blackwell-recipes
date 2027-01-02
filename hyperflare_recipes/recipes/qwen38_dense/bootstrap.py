@@ -66,7 +66,6 @@ from ignition.preparation.model import PreparedModel
 from ignition.preparation.scratch import ScratchArena
 from ignition.preparation.selection import BenchmarkSelection
 from ignition.preparation.tuning import RecordedPreparationSession, with_autotune_effort
-from ignition.preparation.tuning_replicas import TuningReplica
 from ignition.progress import phase
 
 from ignition.components.vision_state import PrefillVisionInputs, VisionState
@@ -221,7 +220,13 @@ class PreparationConfig(BasePreparationConfig):
             raise ValueError("draft head quantization must be mxfp8 or nvfp4")
         if self.draft_head_quantization is not None and not self.mtp:
             raise ValueError("draft head quantization requires DFlash or DFlash2")
-        if self.mtp and self.draft_snapshot is None:
+        if self.parameters.solospec:
+            self.parameters.validate_solospec_parameters()
+            if selection is not None and selection.speculation_study:
+                raise ValueError("SoloSpec does not use the DFlash2 speculation study")
+            if self.draft_snapshot is None:
+                raise ValueError("SoloSpec requires a paired checkpoint")
+        elif self.mtp and self.draft_snapshot is None:
             raise ValueError("Qwen DFlash/DFlash2 preparation requires a draft checkpoint")
         parallel_speculative_shapes(self.max_active, self.speculative_widths, self.speculative_token_capacity,
             self.speculative_graph_budget or 64, fixed_width=self.speculative_fixed_width)
@@ -248,6 +253,7 @@ class PreparationConfig(BasePreparationConfig):
 
     @property
     def decode_tokens(self):
+        """Physical target rows in the selected graphs, which can be fewer than the draft block width."""
         if self.benchmark_selection is not None and self.benchmark_selection.speculation_study:
             return self.benchmark_selection.width
         return max((p for _, _, p in self.speculative_round_shapes), default=request_capacity(self.max_active))
@@ -403,17 +409,23 @@ def prepare(snapshot, config, *, progress=None, core_storage):
     with phase(progress, "Inspect checkpoint"):
         manifest = inspect_indexed_checkpoint(snapshot)
         validate_max_position_embeddings(snapshot, config.context, recipe="Qwen3.8 Dense")
-        if config.mtp:
+        solo = config.parameters.solospec
+        draft_headers = []
+        if solo:
+            from .solospec_config import MANIFEST_SHA256
+
+            draft_headers = [MANIFEST_SHA256]
+        elif config.mtp:
             validate_max_position_embeddings(draft_snapshot, config.context, recipe="Qwen Dense Draft")
-        draft_headers = ([s.header_sha256 for s in inspect_indexed_checkpoint(draft_snapshot).shards]
-                         if config.mtp else [])
+            draft_headers = [s.header_sha256 for s in inspect_indexed_checkpoint(draft_snapshot).shards]
     with core_storage.transient():
         weights = ModelWeights.load(manifest, device, progress=progress, mtp=config.mtp,
             draft_snapshot=draft_snapshot, online_mxfp8=config.online_mxfp8,
             draft_head_quantization=config.draft_head_quantization,
-            vision=config.image_concurrency > 0, config=model_config)
+            vision=config.image_concurrency > 0, config=model_config, solospec=solo)
     release_unused()
-    verification_width = max((config.verification_width, *study_widths))
+    draft_block_size = config.verification_width
+    verification_width = max((draft_block_size, *study_widths))
     bytes_per_page = page_bytes(weights.config, mtp=config.mtp)
     patches = PATCH_CAPACITIES if config.image_concurrency else ()
     layout = continuation_layout(weights.config, mtp=config.mtp,
@@ -452,7 +464,7 @@ def prepare(snapshot, config, *, progress=None, core_storage):
             headers=[s.header_sha256 for s in manifest.shards],
             draft=None if weights.config.draft is None else weights.config.draft.text,
             draft_headers=draft_headers,
-            draft_block_size=config.verification_width if config.mtp else None,
+            draft_block_size=draft_block_size if config.mtp else None,
             study_widths=study_widths, online_mxfp8=config.online_mxfp8,
             kv_cache_dtype=config.kv_cache_dtype,
             draft_head_quantization=config.draft_head_quantization,
@@ -491,9 +503,14 @@ def prepare(snapshot, config, *, progress=None, core_storage):
             **({} if not patches else {**vision_inputs.buffers(), **vision_prefill.buffers()}))
         speculation = None
         if config.mtp and config.speculative_round_shapes:
-            speculation = SpeculativePreparation(weights, pool, requests, inputs, decode_storage,
+            preparation = SpeculativePreparation
+            if solo:
+                from .solospec import SoloSpecPreparation
+
+                preparation = SoloSpecPreparation
+            speculation = preparation(weights, pool, requests, inputs, scratch=decode_storage,
                 completion=completion, frame=frame, sequence=sequence, session=session, workspace=arena,
-                verification_width=config.verification_width)
+                verification_width=draft_block_size)
         study_owners = {}
         for study_width in study_widths:
             study_owners[study_width] = SpeculativePreparation(weights, pool, requests, inputs, decode_storage,
@@ -531,7 +548,7 @@ def prepare(snapshot, config, *, progress=None, core_storage):
         mixed_inputs = mixed_forward_inputs(inputs)
         for enabled in modes:
             suffix = "-no-mtp" if config.mtp and not enabled else ""
-            mode_weights = weights if enabled else replace(weights, draft=None)
+            mode_weights = weights if enabled and not solo else replace(weights, draft=None)
             for kind, mode, sizes in prefill_modes(prefill_sizes, () if enabled or prefill_only else reversed(batch_sizes), scoring):
                 for capacity in sizes:
                     variants = (
@@ -552,7 +569,7 @@ def prepare(snapshot, config, *, progress=None, core_storage):
                         batch = prepare_batch(inputs, requests, m, mode=mode, shard=weights.shard, pool=pool,
                             validate_prefill=None if prefill_vision is None else prefill_vision.validate_prefill)
                         context = (context_factory(mode_weights, compact_prefill=mode == "prefill")
-                            if enabled else None)
+                            if enabled and not solo else None)
                         # Retain DFlash2 prefill absorption on non-terminal chunks so draft KV rings
                         # remain complete at any dynamically selected prefix checkpoint cut.
                         forward = PreparedGeneration(decoder, batch, completion, frame, sequence, runtime=None,
@@ -723,7 +740,7 @@ def prepare(snapshot, config, *, progress=None, core_storage):
         row_inputs = ("request_state_rows", "row_slot_ids", "row_generations", "live_rows")
         for enabled in modes:
             suffix = "-no-mtp" if config.mtp and not enabled else ""
-            mode_weights = weights if enabled else replace(weights, draft=None)
+            mode_weights = weights if enabled and not solo else replace(weights, draft=None)
             for capacity in reversed(batch_sizes):
                 if not prefill_only:
                     name = f"resume{capacity}" + suffix
@@ -864,6 +881,7 @@ def prepare(snapshot, config, *, progress=None, core_storage):
                            *storage_ranges([arena.tensor,
                                             [f.scratch_tensors() for f in forwards.values() if hasattr(f, "scratch_tensors")],
                                             *(() if vision_state is None else (vision_state.arena,))]),
+                           *(() if not solo or speculation is None else storage_ranges([speculation.convolution])),
                            *completion.zero_ranges()),
         resources=(scoring, weights, pool, requests, inputs, admission, commands, arena, forwards, compiled, stream, graph_pool, session, coordinator,
                    speculation, studies, observers, vision_state, vision_inputs, vision_prefill, vision_owners))
