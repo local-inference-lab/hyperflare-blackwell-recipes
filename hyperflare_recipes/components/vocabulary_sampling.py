@@ -37,7 +37,7 @@ DEFAULT_MARKOV_BATCHED_OPT = 3
 DEFAULT_VERIFY_SCORE_BLOCK = 2048
 ALLOWED_VERIFY_SCORE_BLOCKS = (256, 512, 1024, 2048)
 DEFAULT_VERIFY_CORRECTION_BLOCK = 1024
-ALLOWED_VERIFY_CORRECTION_BLOCKS = (256, 512, 1024)
+ALLOWED_VERIFY_CORRECTION_BLOCKS = (256, 512, 1024, 2048)
 
 _TARGET_DOMAIN = tl.constexpr(TARGET_RNG_DOMAIN)
 _GUMBEL_COUNTER_DOMAIN = tl.constexpr(0x47554D42)
@@ -3727,6 +3727,97 @@ def _verify_stage2_prefix_ratios_kernel(
 
 
 @triton.jit
+def _store_verify_stage2_summary(
+    ResidualSummary,
+    row,
+    pos,
+    m_sum,
+    z_best,
+    tok_best,
+    bad_any,
+    WIDTH: tl.constexpr,
+    WORDS: tl.constexpr,
+    PLANE: tl.constexpr,
+):
+    """Store one (row, pos) 4-plane residual summary entry and clear unused tail slots."""
+    s_base = row.to(tl.int64) * WORDS
+    tl.store(ResidualSummary + s_base + 0 * PLANE + pos, m_sum)
+    tl.store(ResidualSummary + s_base + 1 * PLANE + pos, z_best)
+    tl.store(ResidualSummary + s_base + 2 * PLANE + pos, tok_best.to(tl.float32, bitcast=True))
+    tl.store(ResidualSummary + s_base + 3 * PLANE + pos, bad_any)
+
+    if WIDTH < PLANE:
+        if pos == 0:
+            tail = tl.arange(0, PLANE)
+            t_mask = (tail >= WIDTH) & (tail < PLANE)
+            tl.store(ResidualSummary + s_base + 0 * PLANE + tail, 0.0, mask=t_mask)
+            tl.store(ResidualSummary + s_base + 1 * PLANE + tail, -float("inf"), mask=t_mask)
+            tl.store(ResidualSummary + s_base + 2 * PLANE + tail, 0.0, mask=t_mask)
+            tl.store(ResidualSummary + s_base + 3 * PLANE + tail, 0.0, mask=t_mask)
+
+
+@triton.jit
+def _reduce_verify_stage2_partials(
+    ResPartials,
+    ResidualSummary,
+    pid1,
+    WIDTH: tl.constexpr,
+    WORDS: tl.constexpr,
+    PLANE: tl.constexpr,
+    BLOCKS: tl.constexpr,
+    RED_CHUNK: tl.constexpr,
+    COHERENT: tl.constexpr = False,
+):
+    """Reduce Stage-2 tile partials into compact (B, words) 4-plane summary [m_res, z_max, c_tok, bad_pq]."""
+    row = pid1 // WIDTH
+    pos = pid1 % WIDTH
+    p_base = pid1.to(tl.int64) * 4 * BLOCKS
+
+    m_sum = tl.full((), 0.0, tl.float32)
+    z_best = tl.full((), -float("inf"), tl.float32)
+    tok_best = tl.full((), 0, tl.int32)
+    bad_any = tl.full((), 0.0, tl.float32)
+
+    c_off = tl.arange(0, RED_CHUNK)
+    for t_base in range(0, BLOCKS, RED_CHUNK):
+        t = t_base + c_off
+        tm = t < BLOCKS
+        if COHERENT:
+            m_c = tl.load(ResPartials + p_base + 0 * BLOCKS + t, mask=tm, other=0.0, cache_modifier=".cg")
+            z_c = tl.load(ResPartials + p_base + 1 * BLOCKS + t, mask=tm, other=-float("inf"), cache_modifier=".cg")
+            tk_c = tl.load(ResPartials + p_base + 2 * BLOCKS + t, mask=tm, other=0.0, cache_modifier=".cg").to(
+                tl.int32, bitcast=True
+            )
+            b_c = tl.load(ResPartials + p_base + 3 * BLOCKS + t, mask=tm, other=0.0, cache_modifier=".cg")
+        else:
+            m_c = tl.load(ResPartials + p_base + 0 * BLOCKS + t, mask=tm, other=0.0)
+            z_c = tl.load(ResPartials + p_base + 1 * BLOCKS + t, mask=tm, other=-float("inf"))
+            tk_c = tl.load(ResPartials + p_base + 2 * BLOCKS + t, mask=tm, other=0.0).to(tl.int32, bitcast=True)
+            b_c = tl.load(ResPartials + p_base + 3 * BLOCKS + t, mask=tm, other=0.0)
+        m_sum += tl.sum(m_c, axis=0)
+        bad_any = tl.where(tl.sum(b_c, axis=0) > 0.0, 1.0, bad_any)
+        z_cm, z_idx = tl.max(z_c, axis=0, return_indices=True, return_indices_tie_break_left=True)
+        tk_cm = tl.sum(tl.where(c_off == z_idx, tk_c, 0), axis=0)
+        take = z_cm > z_best
+        tok_best = tl.where(take, tk_cm, tok_best)
+        z_best = tl.where(take, z_cm, z_best)
+
+    tok_best = tl.where(z_best > -float("inf"), tok_best, 0)
+    _store_verify_stage2_summary(
+        ResidualSummary,
+        row,
+        pos,
+        m_sum,
+        z_best,
+        tok_best,
+        bad_any,
+        WIDTH=WIDTH,
+        WORDS=WORDS,
+        PLANE=PLANE,
+    )
+
+
+@triton.jit
 def _verify_stage2_residual_tiles_kernel(
     Offset,
     TargetProbs,
@@ -3746,26 +3837,31 @@ def _verify_stage2_residual_tiles_kernel(
     TokenLimits,
     SampleIndices,
     SampleLimits,
-    LOCAL: tl.constexpr,
-    VOCAB: tl.constexpr,
-    BATCH: tl.constexpr,
-    WIDTH: tl.constexpr,
-    WORLD: tl.constexpr,
-    RANK_PAD: tl.constexpr,
-    CAPACITY: tl.constexpr,
-    WORDS: tl.constexpr,
-    PLANE: tl.constexpr,
-    BLOCKS: tl.constexpr,
-    BLOCK: tl.constexpr,
-    HAS_LIMITS: tl.constexpr,
-    HAS_INDICES: tl.constexpr,
-    TARGET_DEFERRED: tl.constexpr,
-    DRAFT_DEFERRED: tl.constexpr,
-    POINT_MASS: tl.constexpr,
-    USE_PRE_RHO: tl.constexpr,
+    ResidualSummary=None,
+    ArrivalCounts=None,
+    LOCAL: tl.constexpr = 256,
+    VOCAB: tl.constexpr = 256,
+    BATCH: tl.constexpr = 1,
+    WIDTH: tl.constexpr = 1,
+    WORLD: tl.constexpr = 1,
+    RANK_PAD: tl.constexpr = 1,
+    CAPACITY: tl.constexpr = 1,
+    WORDS: tl.constexpr = 32,
+    PLANE: tl.constexpr = 8,
+    BLOCKS: tl.constexpr = 1,
+    BLOCK: tl.constexpr = 256,
+    HAS_LIMITS: tl.constexpr = False,
+    HAS_INDICES: tl.constexpr = False,
+    TARGET_DEFERRED: tl.constexpr = False,
+    DRAFT_DEFERRED: tl.constexpr = False,
+    POINT_MASS: tl.constexpr = False,
+    USE_PRE_RHO: tl.constexpr = False,
     PACKED_ROWS: tl.constexpr = 0,
+    FUSE_SUMMARY: tl.constexpr = False,
+    RED_CHUNK: tl.constexpr = 128,
+    EMIT_GPU_FENCE: tl.constexpr = True,
 ):
-    """Stage 2: SM120-roofline residual sweep, Philox Gumbel-Max, and combined bad_pq_flag."""
+    """Stage 2: 1D residual sweep with O(1) greedy fast path, Philox Gumbel-Max, and optional fused summary reduction."""
     tile = tl.program_id(0)
     pid1 = tl.program_id(1)
     row = pid1 // WIDTH
@@ -3774,6 +3870,21 @@ def _verify_stage2_residual_tiles_kernel(
     out_base = pid1.to(tl.int64) * 4 * BLOCKS + tile
     live_rows = tl.load(LiveRows)
     if (live_rows < 0) | (live_rows > BATCH) | (row >= live_rows):
+        if FUSE_SUMMARY:
+            if tile == 0:
+                _store_verify_stage2_summary(
+                    ResidualSummary,
+                    row,
+                    pos,
+                    tl.full((), 0.0, tl.float32),
+                    tl.full((), -float("inf"), tl.float32),
+                    tl.full((), 0, tl.int32),
+                    tl.full((), 0.0, tl.float32),
+                    WIDTH=WIDTH,
+                    WORDS=WORDS,
+                    PLANE=PLANE,
+                )
+            return
         tl.store(ResPartials + out_base + 0 * BLOCKS, 0.0)
         tl.store(ResPartials + out_base + 1 * BLOCKS, -float("inf"))
         tl.store(ResPartials + out_base + 2 * BLOCKS, tl.full((), 0, tl.int32).to(tl.float32, bitcast=True))
@@ -3788,6 +3899,21 @@ def _verify_stage2_residual_tiles_kernel(
     eff_K = tl.maximum(eff_L - 1, 0)
 
     if pos >= eff_L:
+        if FUSE_SUMMARY:
+            if tile == 0:
+                _store_verify_stage2_summary(
+                    ResidualSummary,
+                    row,
+                    pos,
+                    tl.full((), 0.0, tl.float32),
+                    tl.full((), -float("inf"), tl.float32),
+                    tl.full((), 0, tl.int32),
+                    tl.full((), 0.0, tl.float32),
+                    WIDTH=WIDTH,
+                    WORDS=WORDS,
+                    PLANE=PLANE,
+                )
+            return
         tl.store(ResPartials + out_base + 0 * BLOCKS, 0.0)
         tl.store(ResPartials + out_base + 1 * BLOCKS, -float("inf"))
         tl.store(ResPartials + out_base + 2 * BLOCKS, tl.full((), 0, tl.int32).to(tl.float32, bitcast=True))
@@ -3801,6 +3927,21 @@ def _verify_stage2_residual_tiles_kernel(
         if PACKED_ROWS > 0:
             bad_phys = bad_phys | (raw_phys >= PACKED_ROWS)
         if bad_phys:
+            if FUSE_SUMMARY:
+                if tile == 0:
+                    _store_verify_stage2_summary(
+                        ResidualSummary,
+                        row,
+                        pos,
+                        tl.full((), 0.0, tl.float32),
+                        tl.full((), -float("inf"), tl.float32),
+                        tl.full((), 0, tl.int32),
+                        tl.full((), 1.0, tl.float32),
+                        WIDTH=WIDTH,
+                        WORDS=WORDS,
+                        PLANE=PLANE,
+                    )
+                return
             tl.store(ResPartials + out_base + 0 * BLOCKS, 0.0)
             tl.store(ResPartials + out_base + 1 * BLOCKS, -float("inf"))
             tl.store(ResPartials + out_base + 2 * BLOCKS, tl.full((), 0, tl.int32).to(tl.float32, bitcast=True))
@@ -3836,109 +3977,233 @@ def _verify_stage2_residual_tiles_kernel(
                 rho = tl.where(log_rho == -float("inf"), 0.0, tl.exp(log_rho))
 
     vocab_offset = tl.load(Offset).to(tl.int32)
-    local_id = tile * BLOCK + tl.arange(0, BLOCK)
-    global_id = vocab_offset + local_id
-    in_vocab = (local_id < LOCAL) & (global_id < VOCAB)
 
     p_m = tl.full((), 0.0, tl.float32)
+    p_Z = tl.full((), 1.0, tl.float32)
     p_arg = tl.full((), -1.0, tl.float32)
-    log_p_Z = tl.full((), 0.0, tl.float32)
-    sc_p = tl.zeros((BLOCK,), dtype=tl.float32)
+    q_m = tl.full((), 0.0, tl.float32)
+    q_Z = tl.full((), 1.0, tl.float32)
+    q_arg = tl.full((), -1.0, tl.float32)
+    d_tok = tl.full((), 0, tl.int32)
     if TARGET_DEFERRED:
         ns_p_base = pid1.to(tl.int64) * 4
         p_m = tl.load(TargetNormStats + ns_p_base + 0)
         p_Z = tl.load(TargetNormStats + ns_p_base + 1)
         p_arg = tl.load(TargetNormStats + ns_p_base + 3)
-        if p_arg >= 0.0:
-            p_v = tl.where(in_vocab & (global_id == p_arg.to(tl.int32)), 1.0, 0.0)
-            bad_p_scalar = p_m != p_m
-            bad_vec = tl.zeros((BLOCK,), dtype=tl.int32) != 0
-        else:
-            sc_p = tl.load(TargetProbs + phys_row * LOCAL + local_id, mask=in_vocab, other=-float("inf")).to(tl.float32)
-            p_Z_safe = tl.where(p_Z > 0.0, p_Z, 1.0)
-            inv_p_Z = tl.math.div_rn(1.0, p_Z_safe)
-            log_p_Z = tl.log(p_Z_safe)
-            p_v = tl.where(in_vocab & (sc_p > -float("inf")), tl.exp(sc_p - p_m) * inv_p_Z, 0.0)
-            bad_p_scalar = (
-                (p_m != p_m) | (tl.abs(p_m) == float("inf")) | (p_Z != p_Z) | (p_Z <= 0.0) | (p_Z == float("inf"))
-            )
-            bad_vec = in_vocab & ((sc_p != sc_p) | (p_v != p_v) | (p_v == float("inf")))
-    else:
-        p_v = tl.load(TargetProbs + phys_row * LOCAL + local_id, mask=in_vocab, other=0.0).to(tl.float32)
-        bad_p_scalar = False
-        bad_vec = in_vocab & ((p_v != p_v) | (p_v < 0.0) | (p_v == float("inf")))
-
     if WIDTH > 1:
         if pos < eff_K:
             draft_pos = row.to(tl.int64) * (WIDTH - 1) + pos
             if POINT_MASS:
                 d_tok = tl.load(Drafts + draft_pos).to(tl.int32)
-                q_v = tl.where(in_vocab & (global_id == d_tok), 1.0, 0.0)
-                bad_q_scalar = False
             elif DRAFT_DEFERRED:
                 ns_q_base = draft_pos * 4
                 q_m = tl.load(DraftNormStats + ns_q_base + 0)
                 q_Z = tl.load(DraftNormStats + ns_q_base + 1)
                 q_arg = tl.load(DraftNormStats + ns_q_base + 3)
-                if q_arg >= 0.0:
-                    q_v = tl.where(in_vocab & (global_id == q_arg.to(tl.int32)), 1.0, 0.0)
-                    bad_q_scalar = q_m != q_m
+
+    if TARGET_DEFERRED:
+        if POINT_MASS:
+            q_is_scalar = tl.full((), 1, tl.int1)
+        elif DRAFT_DEFERRED:
+            q_is_scalar = q_arg >= 0.0
+        else:
+            q_is_scalar = tl.full((), 0, tl.int1)
+        use_greedy_fastpath = (p_arg >= 0.0) & ((~is_draft_pos) | q_is_scalar)
+    else:
+        use_greedy_fastpath = tl.full((), 0, tl.int1)
+
+    m_tile = tl.full((), 0.0, tl.float32)
+    z_tile = tl.full((), -float("inf"), tl.float32)
+    tok_tile = tl.full((), 0, tl.int32)
+    bad_tile = tl.full((), 0, tl.int1)
+
+    if use_greedy_fastpath:
+        p_tok = p_arg.to(tl.int32)
+        bad_p_scalar = p_m != p_m
+        if WIDTH > 1:
+            if pos < eff_K:
+                if POINT_MASS:
+                    q_tok_fast = d_tok
+                    bad_q_scalar = tl.full((), 0, tl.int1)
                 else:
-                    sc_q = tl.load(DraftProbs + draft_pos * LOCAL + local_id, mask=in_vocab, other=-float("inf")).to(tl.float32)
-                    q_Z_safe = tl.where(q_Z > 0.0, q_Z, 1.0)
-                    inv_q_Z = tl.math.div_rn(1.0, q_Z_safe)
-                    q_v = tl.where(in_vocab & (sc_q > -float("inf")), tl.exp(sc_q - q_m) * inv_q_Z, 0.0)
-                    bad_q_scalar = (
-                        (q_m != q_m) | (tl.abs(q_m) == float("inf")) | (q_Z != q_Z) | (q_Z <= 0.0) | (q_Z == float("inf"))
-                    )
-                    bad_vec = bad_vec | (in_vocab & ((sc_q != sc_q) | (q_v != q_v) | (q_v == float("inf"))))
+                    q_tok_fast = q_arg.to(tl.int32)
+                    bad_q_scalar = q_m != q_m
+                res_scalar = tl.maximum(rho - tl.where(p_tok == q_tok_fast, 1.0, 0.0), 0.0)
+                bad_tile = bad_p_scalar | bad_q_scalar
             else:
-                q_v = tl.load(DraftProbs + draft_pos * LOCAL + local_id, mask=in_vocab, other=0.0).to(tl.float32)
-                bad_q_scalar = False
-                bad_vec = bad_vec | (in_vocab & ((q_v != q_v) | (q_v < 0.0) | (q_v == float("inf"))))
-            res_raw = tl.maximum(rho * p_v - q_v, 0.0)
-            bad_tile = bad_p_scalar | bad_q_scalar | (tl.max(bad_vec.to(tl.int32), axis=0) != 0)
+                res_scalar = tl.full((), 1.0, tl.float32)
+                bad_tile = bad_p_scalar
+        else:
+            res_scalar = tl.full((), 1.0, tl.float32)
+            bad_tile = bad_p_scalar
+
+        tile_start = vocab_offset + tile * BLOCK
+        tile_end = tl.minimum(vocab_offset + tl.minimum((tile + 1) * BLOCK, LOCAL), VOCAB)
+        has_res = (p_tok >= tile_start) & (p_tok < tile_end) & (res_scalar > 0.0) & (res_scalar < float("inf"))
+        if has_res:
+            m_tile = res_scalar
+            slot = tl.load(Slots + row).to(tl.int64)
+            safe = tl.minimum(tl.maximum(slot, 0), CAPACITY - 1)
+            seed = tl.load(Seeds + safe).to(tl.int64) ^ tl.full((), _TARGET_DOMAIN, tl.int64)
+            base_off = tl.where(tl.load(RngGen + safe) == tl.load(Generations + row), tl.load(RngOff + safe), 0).to(
+                tl.uint64
+            )
+            draw = base_off + pos
+            g_scalar = _philox_gumbel_f32(
+                seed,
+                draw.to(tl.uint32),
+                (draw >> 32).to(tl.uint32),
+                p_tok.to(tl.uint32),
+                tl.full((), 1, tl.uint32),
+            )
+            z_tile = tl.log(res_scalar) + g_scalar
+            tok_tile = tl.where(z_tile > -float("inf"), p_tok, 0)
+    else:
+        local_id = tile * BLOCK + tl.arange(0, BLOCK)
+        global_id = vocab_offset + local_id
+        in_vocab = (local_id < LOCAL) & (global_id < VOCAB)
+
+        log_p_Z = tl.full((), 0.0, tl.float32)
+        sc_p = tl.zeros((BLOCK,), dtype=tl.float32)
+        if TARGET_DEFERRED:
+            if p_arg >= 0.0:
+                p_v = tl.where(in_vocab & (global_id == p_arg.to(tl.int32)), 1.0, 0.0)
+                bad_p_scalar = p_m != p_m
+                bad_vec = tl.zeros((BLOCK,), dtype=tl.int32) != 0
+            else:
+                sc_p = tl.load(TargetProbs + phys_row * LOCAL + local_id, mask=in_vocab, other=-float("inf")).to(
+                    tl.float32
+                )
+                p_Z_safe = tl.where(p_Z > 0.0, p_Z, 1.0)
+                inv_p_Z = tl.math.div_rn(1.0, p_Z_safe)
+                log_p_Z = tl.log(p_Z_safe)
+                p_v = tl.where(in_vocab & (sc_p > -float("inf")), tl.exp(sc_p - p_m) * inv_p_Z, 0.0)
+                bad_p_scalar = (
+                    (p_m != p_m)
+                    | (tl.abs(p_m) == float("inf"))
+                    | (p_Z != p_Z)
+                    | (p_Z <= 0.0)
+                    | (p_Z == float("inf"))
+                )
+                bad_vec = in_vocab & ((sc_p != sc_p) | (p_v != p_v) | (p_v == float("inf")))
+        else:
+            p_v = tl.load(TargetProbs + phys_row * LOCAL + local_id, mask=in_vocab, other=0.0).to(tl.float32)
+            bad_p_scalar = tl.full((), 0, tl.int1)
+            bad_vec = in_vocab & ((p_v != p_v) | (p_v < 0.0) | (p_v == float("inf")))
+
+        if WIDTH > 1:
+            if pos < eff_K:
+                draft_pos = row.to(tl.int64) * (WIDTH - 1) + pos
+                if POINT_MASS:
+                    q_v = tl.where(in_vocab & (global_id == d_tok), 1.0, 0.0)
+                    bad_q_scalar = tl.full((), 0, tl.int1)
+                elif DRAFT_DEFERRED:
+                    if q_arg >= 0.0:
+                        q_v = tl.where(in_vocab & (global_id == q_arg.to(tl.int32)), 1.0, 0.0)
+                        bad_q_scalar = q_m != q_m
+                    else:
+                        sc_q = tl.load(
+                            DraftProbs + draft_pos * LOCAL + local_id, mask=in_vocab, other=-float("inf")
+                        ).to(tl.float32)
+                        q_Z_safe = tl.where(q_Z > 0.0, q_Z, 1.0)
+                        inv_q_Z = tl.math.div_rn(1.0, q_Z_safe)
+                        q_v = tl.where(in_vocab & (sc_q > -float("inf")), tl.exp(sc_q - q_m) * inv_q_Z, 0.0)
+                        bad_q_scalar = (
+                            (q_m != q_m)
+                            | (tl.abs(q_m) == float("inf"))
+                            | (q_Z != q_Z)
+                            | (q_Z <= 0.0)
+                            | (q_Z == float("inf"))
+                        )
+                        bad_vec = bad_vec | (in_vocab & ((sc_q != sc_q) | (q_v != q_v) | (q_v == float("inf"))))
+                else:
+                    q_v = tl.load(DraftProbs + draft_pos * LOCAL + local_id, mask=in_vocab, other=0.0).to(tl.float32)
+                    bad_q_scalar = tl.full((), 0, tl.int1)
+                    bad_vec = bad_vec | (in_vocab & ((q_v != q_v) | (q_v < 0.0) | (q_v == float("inf"))))
+                res_raw = tl.maximum(rho * p_v - q_v, 0.0)
+                bad_tile = bad_p_scalar | bad_q_scalar | (tl.max(bad_vec.to(tl.int32), axis=0) != 0)
+            else:
+                res_raw = p_v
+                bad_tile = bad_p_scalar | (tl.max(bad_vec.to(tl.int32), axis=0) != 0)
         else:
             res_raw = p_v
             bad_tile = bad_p_scalar | (tl.max(bad_vec.to(tl.int32), axis=0) != 0)
-    else:
-        res_raw = p_v
-        bad_tile = bad_p_scalar | (tl.max(bad_vec.to(tl.int32), axis=0) != 0)
 
-    res_w = tl.where(in_vocab & (res_raw > 0.0) & (res_raw < float("inf")), res_raw, 0.0)
-    m_tile = tl.sum(res_w, axis=0)
+        res_w = tl.where(in_vocab & (res_raw > 0.0) & (res_raw < float("inf")), res_raw, 0.0)
+        m_tile = tl.sum(res_w, axis=0)
 
-    z_tile = tl.full((), -float("inf"), tl.float32)
-    tok_tile = tl.full((), 0, tl.int32)
-    if m_tile > 0.0:
-        slot = tl.load(Slots + row).to(tl.int64)
-        safe = tl.minimum(tl.maximum(slot, 0), CAPACITY - 1)
-        seed = tl.load(Seeds + safe).to(tl.int64) ^ tl.full((), _TARGET_DOMAIN, tl.int64)
-        base_off = tl.where(tl.load(RngGen + safe) == tl.load(Generations + row), tl.load(RngOff + safe), 0).to(tl.uint64)
-        draw = base_off + pos
-        g = _philox_gumbel_f32(
-            seed,
-            draw.to(tl.uint32),
-            (draw >> 32).to(tl.uint32),
-            global_id.to(tl.uint32),
-            tl.full((), 1, tl.uint32),
-        )
-        pos_mask = in_vocab & (res_w > 0.0)
-        if TARGET_DEFERRED:
-            if (not is_draft_pos) & (p_arg < 0.0):
-                log_res = (sc_p - p_m) - log_p_Z
+        if m_tile > 0.0:
+            slot = tl.load(Slots + row).to(tl.int64)
+            safe = tl.minimum(tl.maximum(slot, 0), CAPACITY - 1)
+            seed = tl.load(Seeds + safe).to(tl.int64) ^ tl.full((), _TARGET_DOMAIN, tl.int64)
+            base_off = tl.where(tl.load(RngGen + safe) == tl.load(Generations + row), tl.load(RngOff + safe), 0).to(
+                tl.uint64
+            )
+            draw = base_off + pos
+            g = _philox_gumbel_f32(
+                seed,
+                draw.to(tl.uint32),
+                (draw >> 32).to(tl.uint32),
+                global_id.to(tl.uint32),
+                tl.full((), 1, tl.uint32),
+            )
+            pos_mask = in_vocab & (res_w > 0.0)
+            if TARGET_DEFERRED:
+                if (not is_draft_pos) & (p_arg < 0.0):
+                    log_res = (sc_p - p_m) - log_p_Z
+                else:
+                    log_res = tl.log(tl.where(pos_mask, res_w, 1.0))
             else:
                 log_res = tl.log(tl.where(pos_mask, res_w, 1.0))
-        else:
-            log_res = tl.log(tl.where(pos_mask, res_w, 1.0))
-        z_vec = tl.where(pos_mask, log_res + g, -float("inf"))
-        z_tile, z_idx = tl.max(z_vec, axis=0, return_indices=True, return_indices_tie_break_left=True)
-        tok_tile = tl.where(z_tile > -float("inf"), vocab_offset + tile * BLOCK + z_idx, 0)
+            z_vec = tl.where(pos_mask, log_res + g, -float("inf"))
+            z_tile, z_idx = tl.max(z_vec, axis=0, return_indices=True, return_indices_tie_break_left=True)
+            tok_tile = tl.where(z_tile > -float("inf"), vocab_offset + tile * BLOCK + z_idx, 0)
+
+    bad_f = tl.where(bad_tile, 1.0, 0.0)
+    if FUSE_SUMMARY and BLOCKS == 1:
+        _store_verify_stage2_summary(
+            ResidualSummary,
+            row,
+            pos,
+            m_tile,
+            z_tile,
+            tl.where(z_tile > -float("inf"), tok_tile, 0),
+            bad_f,
+            WIDTH=WIDTH,
+            WORDS=WORDS,
+            PLANE=PLANE,
+        )
+        return
 
     tl.store(ResPartials + out_base + 0 * BLOCKS, m_tile)
     tl.store(ResPartials + out_base + 1 * BLOCKS, z_tile)
     tl.store(ResPartials + out_base + 2 * BLOCKS, tok_tile.to(tl.float32, bitcast=True))
-    tl.store(ResPartials + out_base + 3 * BLOCKS, tl.where(bad_tile, 1.0, 0.0))
+    tl.store(ResPartials + out_base + 3 * BLOCKS, bad_f)
+
+    if FUSE_SUMMARY:
+        _gpu_release_fence(EMIT_GPU_FENCE)
+        if EMIT_GPU_FENCE:
+            arrived = tl.atomic_add(ArrivalCounts + pid1, 1, sem="acq_rel", scope="gpu") + 1
+        else:
+            arrived = tl.atomic_add(ArrivalCounts + pid1, 1) + 1
+        if arrived == BLOCKS:
+            _gpu_acquire_fence(EMIT_GPU_FENCE)
+            _reduce_verify_stage2_partials(
+                ResPartials,
+                ResidualSummary,
+                pid1,
+                WIDTH=WIDTH,
+                WORDS=WORDS,
+                PLANE=PLANE,
+                BLOCKS=BLOCKS,
+                RED_CHUNK=RED_CHUNK,
+                COHERENT=EMIT_GPU_FENCE,
+            )
+            if EMIT_GPU_FENCE:
+                tl.debug_barrier()
+                tl.atomic_xchg(ArrivalCounts + pid1, 0, sem="release", scope="gpu")
+            else:
+                tl.store(ArrivalCounts + pid1, 0)
 
 
 @triton.jit
@@ -3953,45 +4218,17 @@ def _verify_stage2_reduce_kernel(
 ):
     """Reduce Stage-2 tile partials into compact (B, words) 4-plane summary [m_res, z_max, c_tok, bad_pq]."""
     pid1 = tl.program_id(0)
-    row = pid1 // WIDTH
-    pos = pid1 % WIDTH
-    p_base = pid1.to(tl.int64) * 4 * BLOCKS
-
-    m_sum = tl.full((), 0.0, tl.float32)
-    z_best = tl.full((), -float("inf"), tl.float32)
-    tok_best = tl.full((), 0, tl.int32)
-    bad_any = tl.full((), 0.0, tl.float32)
-
-    c_off = tl.arange(0, RED_CHUNK)
-    for t_base in range(0, BLOCKS, RED_CHUNK):
-        t = t_base + c_off
-        tm = t < BLOCKS
-        m_c = tl.load(ResPartials + p_base + 0 * BLOCKS + t, mask=tm, other=0.0)
-        z_c = tl.load(ResPartials + p_base + 1 * BLOCKS + t, mask=tm, other=-float("inf"))
-        tk_c = tl.load(ResPartials + p_base + 2 * BLOCKS + t, mask=tm, other=0.0).to(tl.int32, bitcast=True)
-        b_c = tl.load(ResPartials + p_base + 3 * BLOCKS + t, mask=tm, other=0.0)
-        m_sum += tl.sum(m_c, axis=0)
-        bad_any = tl.where(tl.sum(b_c, axis=0) > 0.0, 1.0, bad_any)
-        z_cm, z_idx = tl.max(z_c, axis=0, return_indices=True, return_indices_tie_break_left=True)
-        tk_cm = tl.sum(tl.where(c_off == z_idx, tk_c, 0), axis=0)
-        take = z_cm > z_best
-        tok_best = tl.where(take, tk_cm, tok_best)
-        z_best = tl.where(take, z_cm, z_best)
-
-    tok_best = tl.where(z_best > -float("inf"), tok_best, 0)
-    s_base = row.to(tl.int64) * WORDS
-    tl.store(ResidualSummary + s_base + 0 * PLANE + pos, m_sum)
-    tl.store(ResidualSummary + s_base + 1 * PLANE + pos, z_best)
-    tl.store(ResidualSummary + s_base + 2 * PLANE + pos, tok_best.to(tl.float32, bitcast=True))
-    tl.store(ResidualSummary + s_base + 3 * PLANE + pos, bad_any)
-
-    if pos == 0 and WIDTH < PLANE:
-        tail = tl.arange(0, PLANE)
-        t_mask = (tail >= WIDTH) & (tail < PLANE)
-        tl.store(ResidualSummary + s_base + 0 * PLANE + tail, 0.0, mask=t_mask)
-        tl.store(ResidualSummary + s_base + 1 * PLANE + tail, -float("inf"), mask=t_mask)
-        tl.store(ResidualSummary + s_base + 2 * PLANE + tail, 0.0, mask=t_mask)
-        tl.store(ResidualSummary + s_base + 3 * PLANE + tail, 0.0, mask=t_mask)
+    _reduce_verify_stage2_partials(
+        ResPartials,
+        ResidualSummary,
+        pid1,
+        WIDTH=WIDTH,
+        WORDS=WORDS,
+        PLANE=PLANE,
+        BLOCKS=BLOCKS,
+        RED_CHUNK=RED_CHUNK,
+        COHERENT=False,
+    )
 
 
 @triton.jit
@@ -5479,11 +5716,14 @@ class PreparedVocabularyBlockVerification:
         sample_limits: torch.Tensor | None = None,
         point_mass_proposal: bool = False,
         correction_block: int = DEFAULT_VERIFY_CORRECTION_BLOCK,
+        fused_summary: bool = False,
     ):
         if type(correction_block) is not int or correction_block not in ALLOWED_VERIFY_CORRECTION_BLOCKS:
             raise ValueError(
                 f"correction_block must be one of {ALLOWED_VERIFY_CORRECTION_BLOCKS}, got {correction_block!r}"
             )
+        if type(fused_summary) is not bool:
+            raise TypeError(f"fused_summary must be a bool, got {type(fused_summary).__name__}")
 
         self.name = name
         self.state = state
@@ -5557,6 +5797,7 @@ class PreparedVocabularyBlockVerification:
         self._stage2_block = min(correction_block, _pad_pow2(self.local, 64))
         self._corr_blocks = triton.cdiv(self.local, self._stage2_block)
         self._use_pre_rho = bool(self.width > 1 and self.batch >= 8)
+        self.fused_summary = bool(fused_summary)
 
         self.summary_words = verification_summary_words(self.width)
         self._plane = self.summary_words // 4
@@ -5565,6 +5806,15 @@ class PreparedVocabularyBlockVerification:
         device = target_probabilities.device
         offset_src = torch.tensor([self.start], dtype=torch.int32, device=device)
         self.offset_tensor = persistent_copy(offset_src) if device.type == "cuda" else offset_src
+        if self.fused_summary:
+            ctr_shape = (self.batch * self.width,)
+            self.arrival_counts = (
+                persistent_zeros(ctr_shape, torch.int32, device=device)
+                if device.type == "cuda"
+                else torch.zeros(ctr_shape, dtype=torch.int32, device=device)
+            )
+        else:
+            self.arrival_counts = None
 
         self.output = SpeculativeAcceptance.allocate(self.batch, self.width, device)
 
@@ -5720,6 +5970,8 @@ class PreparedVocabularyBlockVerification:
                 self.token_limits,
                 self.sample_indices,
                 self.sample_limits,
+                self.scratch["residual_summary"],
+                self.arrival_counts,
             ),
             (self._corr_blocks, self.batch * self.width, 1),
             LOCAL=self.local,
@@ -5740,21 +5992,28 @@ class PreparedVocabularyBlockVerification:
             POINT_MASS=self.point_mass_proposal,
             USE_PRE_RHO=self._use_pre_rho,
             PACKED_ROWS=self.packed_rows if self.has_indices else 0,
-            num_warps=4,
+            FUSE_SUMMARY=self.fused_summary,
+            RED_CHUNK=red_chunk,
+            EMIT_GPU_FENCE=True,
+            num_warps=8 if self._stage2_block >= 2048 else 4,
             enable_fp_fusion=False,
         )
 
-        self._corr_rec_op = prepare_triton(
-            _verify_stage2_reduce_kernel,
-            (self.scratch["res_partials"], self.scratch["residual_summary"]),
-            (self.batch * self.width, 1, 1),
-            WIDTH=self.width,
-            WORDS=self.summary_words,
-            PLANE=self._plane,
-            BLOCKS=self._corr_blocks,
-            RED_CHUNK=red_chunk,
-            num_warps=1 if self._corr_blocks <= 32 else 4,
-            enable_fp_fusion=False,
+        self._corr_rec_op = (
+            None
+            if self.fused_summary
+            else prepare_triton(
+                _verify_stage2_reduce_kernel,
+                (self.scratch["res_partials"], self.scratch["residual_summary"]),
+                (self.batch * self.width, 1, 1),
+                WIDTH=self.width,
+                WORDS=self.summary_words,
+                PLANE=self._plane,
+                BLOCKS=self._corr_blocks,
+                RED_CHUNK=red_chunk,
+                num_warps=1 if self._corr_blocks <= 32 else 4,
+                enable_fp_fusion=False,
+            )
         )
 
         survival_cols = int(self.output.survival.shape[1])
@@ -5920,10 +6179,13 @@ class PreparedVocabularyBlockVerification:
                 token_limits,
                 sample_indices,
                 sample_limits,
+                residual_summary,
+                self.arrival_counts,
             ),
         )
 
-        _launch_op(self._corr_rec_op, (res_partials, residual_summary))
+        if self._corr_rec_op is not None:
+            _launch_op(self._corr_rec_op, (res_partials, residual_summary))
 
         residual = _call_exchange(self.selected_exchange, residual_summary, output=residual_buf)
 

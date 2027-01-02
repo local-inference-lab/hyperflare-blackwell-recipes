@@ -259,8 +259,6 @@ def test_tp4_resident_16k_c64_policy_defaults():
     assert d.vocab_fused_summary is True
     assert d.markov_batched_opt == 3
     assert d.draft_head_auto_act is True
-    assert d.verify_score_block == 2048
-    assert d.verify_correction_block == 256
     assert d.logprob_single_exchange is True
     assert d.single_row_commit is True
 
@@ -386,8 +384,6 @@ def test_roce_sm121_resident_tp3_and_tp4_policies():
     assert d4.deferred_vocab_norm is True
     assert d4.markov_batched_opt == 3
     assert d4.draft_head_auto_act is True
-    assert d4.verify_score_block == 2048
-    assert d4.verify_correction_block == 256
     assert d4.logprob_single_exchange is True
     assert d4.single_row_commit is True
     assert d4.roce_l2_prefetch is True

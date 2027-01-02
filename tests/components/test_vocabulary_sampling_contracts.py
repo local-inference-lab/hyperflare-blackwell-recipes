@@ -728,7 +728,7 @@ def test_vocabulary_sampling_sm120_ptx_compilation_and_div_rn(monkeypatch):
         torch.uint32: "*u32",
         torch.uint64: "*u64",
     }
-    compiled: dict[str, list[tuple[bool, bool]]] = {}
+    compiled: dict[str, list[tuple[bool, bool, bool]]] = {}
 
     def _compile_offline(kernel, args, grid, **options):
         meta_keys = {"num_warps", "num_stages", "num_ctas", "enable_fp_fusion"}
@@ -759,8 +759,9 @@ def test_vocabulary_sampling_sm120_ptx_compilation_and_div_rn(monkeypatch):
         ptx = res.asm["ptx"]
         has_div_rn = "div.rn.f32" in ptx
         has_div_approx = ("div.full.f32" in ptx) or ("div.approx.f32" in ptx)
+        has_gpu_fence = "fence.acq_rel.gpu" in ptx
         assert not has_div_approx, f"{kernel.__name__} emitted approximate FP32 division in SM120 PTX"
-        compiled.setdefault(kernel.__name__, []).append((has_div_rn, has_div_approx))
+        compiled.setdefault(kernel.__name__, []).append((has_div_rn, has_div_approx, has_gpu_fence))
         return SimpleNamespace(kernel=kernel, compiled=res, args=args, grid=grid, options=options)
 
     monkeypatch.setattr(vs, "prepare_triton", _compile_offline)
@@ -907,23 +908,49 @@ def test_vocabulary_sampling_sm120_ptx_compilation_and_div_rn(monkeypatch):
         )
         v.prepare()
 
-    # Compile Stage-2 verification for each validated correction_block on a full >=1024 shard.
-    large_local = 1024
+    # Compile Stage-2 verification for each validated correction_block on a full >=2048 shard
+    # across unfused and fused_summary (BLOCKS == 1 and BLOCKS > 1, deferred and eager).
+    large_local = 2048
     large_state = _fake_request_state(batch, large_local)
     large_tp = torch.zeros((batch, 3, large_local), dtype=torch.float32)
     large_dp = torch.zeros((batch, 2, large_local), dtype=torch.float32)
     large_d = torch.zeros((batch, 2), dtype=torch.int64)
     large_dv = torch.ones((batch, 2), dtype=torch.bool)
     large_tv = torch.ones((batch, 3), dtype=torch.bool)
+    large_tns = torch.zeros((batch, 3, vs.NORM_STATS_WORDS), dtype=torch.float32)
+    large_dns = torch.zeros((batch, 2, vs.NORM_STATS_WORDS), dtype=torch.float32)
     for cb in vs.ALLOWED_VERIFY_CORRECTION_BLOCKS:
-        v_cb = vs.PreparedVocabularyBlockVerification(
-            large_dp, large_d, large_tp, large_state, slots, gens, live,
-            start=0, runtime=None, session=None, coordinator=None, name=f"ptx.v.cb{cb}",
-            rng=rng, draft_valid=large_dv, target_valid=large_tv,
-            correction_block=cb,
-        )
-        assert v_cb._stage2_block == cb
-        v_cb.prepare()
+        for fused in (False, True):
+            v_cb = vs.PreparedVocabularyBlockVerification(
+                large_dp, large_d, large_tp, large_state, slots, gens, live,
+                start=0, runtime=None, session=None, coordinator=None,
+                name=f"ptx.v.cb{cb}.f{int(fused)}",
+                rng=rng, draft_valid=large_dv, target_valid=large_tv,
+                target_norm_stats=large_tns, draft_norm_stats=large_dns,
+                correction_block=cb, fused_summary=fused,
+            )
+            assert v_cb._stage2_block == cb
+            v_cb.prepare()
+
+    # Also compile multi-chunk fused_summary (BLOCKS > RED_CHUNK = 128) with BLOCK=256 on 33024-token shard.
+    chunk_local = 33024
+    chunk_state = _fake_request_state(batch, chunk_local)
+    chunk_tp = torch.zeros((batch, 2, chunk_local), dtype=torch.float32)
+    chunk_dp = torch.zeros((batch, 1, chunk_local), dtype=torch.float32)
+    chunk_d = torch.zeros((batch, 1), dtype=torch.int64)
+    chunk_dv = torch.ones((batch, 1), dtype=torch.bool)
+    chunk_tv = torch.ones((batch, 2), dtype=torch.bool)
+    chunk_tns = torch.zeros((batch, 2, vs.NORM_STATS_WORDS), dtype=torch.float32)
+    chunk_dns = torch.zeros((batch, 1, vs.NORM_STATS_WORDS), dtype=torch.float32)
+    v_chunk = vs.PreparedVocabularyBlockVerification(
+        chunk_dp, chunk_d, chunk_tp, chunk_state, slots, gens, live,
+        start=0, runtime=None, session=None, coordinator=None, name="ptx.v.chunk_fused",
+        rng=rng, draft_valid=chunk_dv, target_valid=chunk_tv,
+        target_norm_stats=chunk_tns, draft_norm_stats=chunk_dns,
+        correction_block=256, fused_summary=True,
+    )
+    assert v_chunk._corr_blocks == 129
+    v_chunk.prepare()
 
     expected_div_rn_kernels = {
         "_score_tiles",
@@ -939,7 +966,10 @@ def test_vocabulary_sampling_sm120_ptx_compilation_and_div_rn(monkeypatch):
     }
     for kname in expected_div_rn_kernels:
         assert kname in compiled, f"Missing SM120 PTX compilation for {kname}"
-        assert any(rn for rn, _ in compiled[kname]), f"{kname} did not emit div.rn.f32 in SM120 PTX"
+        assert any(rn for rn, _, _ in compiled[kname]), f"{kname} did not emit div.rn.f32 in SM120 PTX"
+    assert any(
+        fence for _, _, fence in compiled["_verify_stage2_residual_tiles_kernel"]
+    ), "_verify_stage2_residual_tiles_kernel with FUSE_SUMMARY=True did not emit fence.acq_rel.gpu in SM120 PTX"
 
 
 def test_vocabulary_sampling_interpreter_contracts():
@@ -994,6 +1024,8 @@ def _run_interpreter_checks():
     vs._TARGET_DOMAIN = TARGET_RNG_DOMAIN
 
     def _fake_prepare(kernel, args, grid, **options):
+        if "EMIT_GPU_FENCE" in options:
+            options = dict(options, EMIT_GPU_FENCE=False)
         op = SimpleNamespace(kernel=kernel, compiled=None, args=args, grid=grid, options=options)
         op.compiled = _InterpreterLaunch(op)
         return op
@@ -1015,6 +1047,7 @@ def _run_interpreter_checks():
         _check_batched_markov_explicit_grammar_delivery(vs, DRAFT_RNG_DOMAIN)
         _check_mixed_verification_functional_run_and_residual_layout(vs, SpeculativeRngState)
         _check_non_tc_batched_markov_tp1_fused_deferred(vs, DRAFT_RNG_DOMAIN)
+        _check_block_verification_fused_summary_and_greedy_fastpath(vs, DRAFT_RNG_DOMAIN, SpeculativeRngState)
     finally:
         vs.prepare_triton = orig_prepare
 
@@ -2154,6 +2187,194 @@ def _check_non_tc_batched_markov_tp1_fused_deferred(vs, draft_domain):
         assert torch.equal(results[True][1], results[False][1]), f"{label}: tokens mismatch"
         torch.testing.assert_close(results[True][2], results[False][2], rtol=1e-6, atol=1e-6)
         torch.testing.assert_close(results[True][3], results[False][3], rtol=1e-6, atol=1e-6)
+
+
+def _check_block_verification_fused_summary_and_greedy_fastpath(vs, draft_domain, SpeculativeRngState):
+    """Verify bit-exact parity of fused Stage-2 summary and O(1) greedy fast path across multi-tile & single-tile."""
+    from hyperflare_recipes.components.speculation import SpeculativeAcceptance
+
+    batch, width, vocab = 6, 4, 600
+    depth = width - 1
+    gen = torch.Generator().manual_seed(4242)
+    state = _fake_request_state(batch, vocab)
+    # Row 0: greedy match then mismatch then bonus; Row 1: greedy limit=2; Row 2: stochastic;
+    # Row 3: stochastic with compact bad_phys or limit=1; Row 4: greedy inactive via live_rows; Row 5: stochastic inactive.
+    state.parameters[:batch, 0] = torch.tensor([0.0, 0.0, 0.8, 0.7, 0.0, 0.9])
+    slots = torch.arange(batch, dtype=torch.int32)
+    gens = torch.full((batch,), 7, dtype=torch.int64)
+    live = torch.tensor([batch], dtype=torch.int32)
+    token_limits = torch.tensor([4, 2, 3, 4, 4, 3], dtype=torch.int32)
+
+    draft_logits = torch.randn((batch, depth, vocab), generator=gen) * 0.5
+    draft_logits[0, 0].fill_(-5.0)
+    draft_logits[0, 0, 17] = 5.0
+    draft_logits[0, 1].fill_(-5.0)
+    draft_logits[0, 1, 300] = 5.0
+    draft_logits[0, 2].fill_(-5.0)
+    draft_logits[0, 2, 580] = 5.0
+    draft_logits[1, 0].fill_(-5.0)
+    draft_logits[1, 0, 400] = 5.0
+
+    expanded_target_logits = torch.randn((batch, width, vocab), generator=gen) * 0.5
+    expanded_target_logits[0, 0].fill_(-5.0)
+    expanded_target_logits[0, 0, 17] = 5.0
+    expanded_target_logits[0, 1].fill_(-5.0)
+    expanded_target_logits[0, 1, 590] = 5.0
+    expanded_target_logits[0, 2].fill_(-5.0)
+    expanded_target_logits[0, 2, 260] = 5.0
+    expanded_target_logits[0, 3].fill_(-5.0)
+    expanded_target_logits[0, 3, vocab - 1] = 5.0
+    expanded_target_logits[1, 0].fill_(-5.0)
+    expanded_target_logits[1, 0, 400] = 5.0
+    expanded_target_logits[1, 1].fill_(-5.0)
+    expanded_target_logits[1, 1, 513] = 5.0
+
+    seeds = state.seed[:batch] ^ draft_domain
+    offsets = torch.full((batch,), 32, dtype=torch.int64)
+    draft_tokens = torch.zeros((batch, depth), dtype=torch.int64)
+    draft_probs_def = torch.empty((batch, depth, vocab), dtype=torch.float32)
+    draft_valid = torch.empty((batch, depth), dtype=torch.bool)
+    draft_ns = torch.empty((batch, depth, vs.NORM_STATS_WORDS), dtype=torch.float32)
+    prop = vs.PreparedVocabularySoftmax(
+        draft_logits, draft_probs_def, draft_valid, state, slots, gens, live, draft_tokens,
+        start=0, runtime=None, session=None, coordinator=None, name="verify_fused.prop",
+        seeds=seeds, offsets=offsets, tokens=draft_tokens, norm_stats=draft_ns,
+    )
+    prop.prepare()
+    prop()
+
+    # Also compute eager normalized probabilities for non-deferred fused_summary parity.
+    draft_probs_eager = torch.empty((batch, depth, vocab), dtype=torch.float32)
+    draft_valid_eager = torch.empty((batch, depth), dtype=torch.bool)
+    draft_tm_eager = torch.empty((batch, depth, 3), dtype=torch.float32)
+    prop_e = vs.PreparedVocabularySoftmax(
+        draft_logits, draft_probs_eager, draft_valid_eager, state, slots, gens, live, draft_tokens.clone(),
+        start=0, runtime=None, session=None, coordinator=None, name="verify_fused.prop_e",
+        seeds=seeds, offsets=offsets, tokens=draft_tokens.clone(), tile_masses=draft_tm_eager,
+    )
+    prop_e.prepare()
+    prop_e()
+
+    def _assert_bit_exact(actual, expected):
+        for field_name in SpeculativeAcceptance.__dataclass_fields__:
+            lhs = getattr(actual, field_name)
+            rhs = getattr(expected, field_name)
+            if lhs.is_floating_point():
+                assert torch.equal(lhs.view(torch.int32), rhs.view(torch.int32)), field_name
+            else:
+                assert torch.equal(lhs, rhs), field_name
+
+    # Test cases: (deferred, correction_block, point_mass, compact, inject_bad_phys)
+    cases = (
+        (True, 256, False, False, False),   # BLOCKS=3 > 1, deferred, greedy + stochastic
+        (True, 1024, False, False, False),  # BLOCKS=1 direct store, deferred, greedy + stochastic
+        (True, 256, True, True, True),      # BLOCKS=3 > 1, point_mass + compact + OOB bad_phys on row 3
+        (False, 256, False, False, False),  # BLOCKS=3 > 1, eager non-deferred
+    )
+    for deferred, cb, point_mass, compact, inject_bad_phys in cases:
+        live.fill_(batch)
+        if compact:
+            sample_limits = torch.tensor([4, 2, 3, 4, 4, 3], dtype=torch.int32)
+            total_tokens = int(sample_limits.sum().item())
+            sample_indices = torch.full((batch * width,), -1, dtype=torch.int64)
+            compact_logits = torch.empty((total_tokens, vocab), dtype=torch.float32)
+            cursor = total_tokens - 1
+            for r in range(batch):
+                for p in range(int(sample_limits[r].item())):
+                    sample_indices[r * width + p] = cursor
+                    compact_logits[cursor].copy_(expanded_target_logits[r, p])
+                    cursor -= 1
+            t_logits = compact_logits
+        else:
+            sample_indices = None
+            sample_limits = None
+            t_logits = expanded_target_logits
+
+        t_probs = torch.empty_like(t_logits, dtype=torch.float32)
+        t_valid = torch.empty((batch, width), dtype=torch.bool)
+        t_ns = torch.empty((batch, width, vs.NORM_STATS_WORDS), dtype=torch.float32) if deferred else None
+        t_tm = None if deferred else torch.empty((batch, width, 3), dtype=torch.float32)
+        t_op = vs.PreparedVocabularySoftmax(
+            t_logits, t_probs, t_valid, state, slots, gens, live, draft_tokens,
+            start=0, runtime=None, session=None, coordinator=None, name=f"vf.t.{int(deferred)}.{cb}",
+            norm_stats=t_ns, tile_masses=t_tm, token_limits=token_limits,
+            sample_indices=sample_indices, sample_limits=sample_limits,
+        )
+        t_op.prepare()
+        t_op()
+
+        if compact and inject_bad_phys:
+            # Corrupt row 3 pos 1 sample_index to out-of-bounds so Stage-2 bad_phys early exit is exercised.
+            sample_indices[3 * width + 1] = int(t_logits.shape[0])
+
+        live.fill_(4)  # Rows 4 and 5 inactive.
+        rng = SpeculativeRngState.allocate("cpu", capacity=batch)
+        rng.generation.fill_(7)
+        rng.target_offset.fill_(64)
+
+        dp_arg = None if point_mass else (draft_probs_def if deferred else draft_probs_eager)
+        dns_arg = draft_ns if (deferred and not point_mass) else None
+        dtm_arg = draft_tm_eager if (not deferred and not point_mass) else None
+
+        ops = {}
+        for fused in (False, True):
+            v = vs.PreparedVocabularyBlockVerification(
+                dp_arg, draft_tokens, t_probs, state, slots, gens, live,
+                start=0, runtime=None, session=None, coordinator=None,
+                name=f"vf.v.{int(deferred)}.{cb}.{int(fused)}",
+                rng=rng, draft_valid=draft_valid, target_valid=t_valid,
+                token_limits=token_limits,
+                draft_norm_stats=dns_arg, target_norm_stats=t_ns,
+                draft_tile_masses=dtm_arg, target_tile_masses=t_tm,
+                sample_indices=sample_indices, sample_limits=sample_limits,
+                point_mass_proposal=point_mass, correction_block=cb, fused_summary=fused,
+            )
+            v.prepare()
+            for buf in v.scratch.values():
+                buf.fill_(float("nan"))
+            ops[fused] = v
+
+        out_ref = ops[False]()
+        out_fused = ops[True]()
+        assert torch.equal(
+            ops[True].scratch["residual_summary"].view(torch.int32),
+            ops[False].scratch["residual_summary"].view(torch.int32),
+        )
+        assert (ops[True].arrival_counts == 0).all()
+        _assert_bit_exact(out_fused, out_ref)
+        # Verify expected greedy acceptance & bonus/correction tokens on rows 0 and 1.
+        assert bool(out_fused.valid[0].item()) is True
+        assert int(out_fused.accepted_drafts[0].item()) == 1
+        assert out_fused.token_ids[0, :2].tolist() == [17, 590]
+        assert bool(out_fused.valid[1].item()) is True
+        assert int(out_fused.accepted_drafts[1].item()) == 1
+        assert out_fused.token_ids[1, :2].tolist() == [400, 513]
+        assert bool(out_fused.valid[2].item()) is True
+        if compact and inject_bad_phys:
+            assert bool(out_fused.valid[3].item()) is False
+        assert not out_fused.valid[4:].any()
+
+        # Verify functional() replay across live_rows change keeps arrival_counts == 0 and bit-exact parity.
+        ops[False].functional()
+        ops[True].functional()
+        live.fill_(5)
+        rng.target_offset.fill_(64 + ops[False].draw_reservation)
+        f_ref = ops[False].run(
+            dp_arg, draft_tokens, t_probs, draft_valid, t_valid,
+            token_limits=token_limits, draft_norm_stats=dns_arg, target_norm_stats=t_ns,
+            draft_tile_masses=dtm_arg, target_tile_masses=t_tm,
+            sample_indices=sample_indices, sample_limits=sample_limits,
+        )
+        f_fused = ops[True].run(
+            dp_arg, draft_tokens, t_probs, draft_valid, t_valid,
+            token_limits=token_limits, draft_norm_stats=dns_arg, target_norm_stats=t_ns,
+            draft_tile_masses=dtm_arg, target_tile_masses=t_tm,
+            sample_indices=sample_indices, sample_limits=sample_limits,
+        )
+        assert (ops[True].arrival_counts == 0).all()
+        _assert_bit_exact(f_fused, f_ref)
+        assert bool(f_fused.valid[4].item()) is True
+        assert bool(f_fused.valid[5].item()) is False
 
 
 def test_triton_kernels_hygiene_and_cuda_compile_coherence():
