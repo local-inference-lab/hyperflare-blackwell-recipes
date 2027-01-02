@@ -1796,3 +1796,92 @@ def test_decode_pdl_equal_queries_preserve_distinct_eps_per_plan(monkeypatch):
     state_b = plan_b._materialize(selection, detected)
     assert state_a.spec.eps == pytest.approx(1e-6)
     assert state_b.spec.eps == pytest.approx(1e-5)
+
+
+def test_decode_pdl_compile_specs_exclude_device_ordinal(monkeypatch):
+    """KernelCompileSpec keys stay invariant across CUDA ordinals while per-ordinal cache keys remain distinct."""
+    from contextlib import nullcontext
+
+    seen_devices: list[int] = []
+    seen_streams: list[int] = []
+    seen_specs: list[object] = []
+
+    monkeypatch.setattr(
+        torch.cuda, "device", lambda idx: (seen_devices.append(int(idx)), nullcontext())[1]
+    )
+    monkeypatch.setattr(pdl, "current_cuda_stream", lambda idx=0: int(idx))
+
+    def _capture_compile(*args, compile_spec, **_kwargs):
+        seen_streams.append(int(args[-1]))
+        seen_specs.append(compile_spec)
+        return compile_spec
+
+    monkeypatch.setattr(pdl, "b12x_compile", _capture_compile)
+
+    compile_cases = (
+        (
+            "combine_norm",
+            lambda ordinal: pdl.compile_decode_combine_norm_pdl(2560, False, True, 8, ordinal),
+            lambda ordinal: pdl._cn_cache_key(ordinal, 2560, False, True, 8),
+        ),
+        (
+            "combine_norm_steered",
+            lambda ordinal: pdl.compile_decode_combine_norm_pdl(
+                2048, False, True, 8, ordinal, steer_rank=2, steer_oblique=True
+            ),
+            lambda ordinal: pdl._cn_cache_key(ordinal, 2048, False, True, 8, steer_rank=2, steer_oblique=True),
+        ),
+        (
+            "down_m1",
+            lambda ordinal: pdl.compile_decode_down_pdl(10240, 320, True, "m1", 1, 1, 5, True, ordinal),
+            lambda ordinal: pdl._dn_cache_key(ordinal, 10240, 320, True, "m1", 1, 1, 5, True),
+        ),
+        (
+            "down_dsmem16",
+            lambda ordinal: pdl.compile_decode_down_pdl(10240, 320, True, "dsmem16", 16, 4, 8, True, ordinal),
+            lambda ordinal: pdl._dn_cache_key(ordinal, 10240, 320, True, "dsmem16", 16, 4, 8, True),
+        ),
+        (
+            "down_dsmem8",
+            lambda ordinal: pdl.compile_decode_down_pdl(10240, 320, True, "dsmem8", 16, 4, 8, True, ordinal),
+            lambda ordinal: pdl._dn_cache_key(ordinal, 10240, 320, True, "dsmem8", 16, 4, 8, True),
+        ),
+        (
+            "gate",
+            lambda ordinal: pdl.compile_decode_gate_pdl(2560, 320, 16, 4, True, ordinal),
+            lambda ordinal: pdl._gt_cache_key(ordinal, 2560, 320, 16, 4, True),
+        ),
+    )
+
+    compile_fns = (
+        pdl.compile_decode_combine_norm_pdl,
+        pdl.compile_decode_down_pdl,
+        pdl.compile_decode_gate_pdl,
+    )
+    for fn in compile_fns:
+        fn.cache_clear()
+    try:
+        canonical_specs: dict[str, object] = {}
+        for label, compile_fn, cache_key_fn in compile_cases:
+            spec_dev0 = compile_fn(0)
+            spec_dev1 = compile_fn(1)
+            assert spec_dev0 == spec_dev1, f"{label} KernelCompileSpec diverged across ordinals"
+            assert cache_key_fn(0) != cache_key_fn(1), f"{label} process cache key must remain per-ordinal"
+            canonical_specs[label] = spec_dev0
+
+        assert len({spec.json_key for spec in canonical_specs.values()}) == len(compile_cases)
+        assert seen_devices == [0, 1] * len(compile_cases)
+        assert seen_streams == [0, 1] * len(compile_cases)
+
+        # Same-device specialization changes still produce distinct compile specs.
+        assert pdl.compile_decode_combine_norm_pdl(2048, False, True, 8, 0, steer_rank=1, steer_oblique=True) != (
+            canonical_specs["combine_norm_steered"]
+        )
+        assert pdl.compile_decode_down_pdl(10240, 320, True, "dsmem16", 16, 2, 8, True, 0) != (
+            canonical_specs["down_dsmem16"]
+        )
+        assert pdl.compile_decode_gate_pdl(2560, 320, 16, 8, True, 0) != canonical_specs["gate"]
+        assert len(seen_specs) == 2 * len(compile_cases) + 3
+    finally:
+        for fn in compile_fns:
+            fn.cache_clear()

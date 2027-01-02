@@ -1515,6 +1515,19 @@ _CACHE: dict[tuple[object, ...], object] = {}
 register_program_cache(_CACHE)
 
 
+def _cn_spec_key(
+    hidden_size: int,
+    fuse_mlp: bool,
+    use_pdl: bool,
+    cn_warps: int,
+    steer_rank: int = 0,
+    steer_oblique: bool = False,
+) -> tuple[object, ...]:
+    if steer_rank > 0:
+        return ("cn", int(hidden_size), int(steer_rank), bool(steer_oblique), bool(use_pdl), int(cn_warps))
+    return ("cn", int(hidden_size), bool(fuse_mlp), bool(use_pdl), int(cn_warps))
+
+
 def _cn_cache_key(
     ordinal: int,
     hidden_size: int,
@@ -1524,9 +1537,31 @@ def _cn_cache_key(
     steer_rank: int = 0,
     steer_oblique: bool = False,
 ) -> tuple[object, ...]:
-    if steer_rank > 0:
-        return ("cn", int(ordinal), int(hidden_size), int(steer_rank), bool(steer_oblique), bool(use_pdl), int(cn_warps))
-    return ("cn", int(ordinal), int(hidden_size), bool(fuse_mlp), bool(use_pdl), int(cn_warps))
+    spec = _cn_spec_key(hidden_size, fuse_mlp, use_pdl, cn_warps, steer_rank, steer_oblique)
+    return (spec[0], int(ordinal), *spec[1:])
+
+
+def _dn_spec_key(
+    k: int,
+    lowrank: int,
+    has_next_injection: bool,
+    down_variant: str,
+    max_rows: int,
+    down_split_k: int,
+    down_warps: int,
+    use_pdl: bool,
+) -> tuple[object, ...]:
+    return (
+        "dn",
+        int(k),
+        int(lowrank),
+        bool(has_next_injection),
+        str(down_variant),
+        int(max_rows),
+        int(down_split_k),
+        int(down_warps),
+        bool(use_pdl),
+    )
 
 
 def _dn_cache_key(
@@ -1540,18 +1575,20 @@ def _dn_cache_key(
     down_warps: int,
     use_pdl: bool,
 ) -> tuple[object, ...]:
-    return (
-        "dn",
-        int(ordinal),
-        int(k),
-        int(lowrank),
-        bool(has_next_injection),
-        str(down_variant),
-        int(max_rows),
-        int(down_split_k),
-        int(down_warps),
-        bool(use_pdl),
+    spec = _dn_spec_key(
+        k, lowrank, has_next_injection, down_variant, max_rows, down_split_k, down_warps, use_pdl
     )
+    return (spec[0], int(ordinal), *spec[1:])
+
+
+def _gt_spec_key(
+    hidden_size: int,
+    lowrank: int,
+    max_rows: int,
+    gate_warps: int,
+    use_pdl: bool,
+) -> tuple[object, ...]:
+    return ("gt", int(hidden_size), int(lowrank), int(max_rows), int(gate_warps), bool(use_pdl))
 
 
 def _gt_cache_key(
@@ -1562,7 +1599,8 @@ def _gt_cache_key(
     gate_warps: int,
     use_pdl: bool,
 ) -> tuple[object, ...]:
-    return ("gt", int(ordinal), int(hidden_size), int(lowrank), int(max_rows), int(gate_warps), bool(use_pdl))
+    spec = _gt_spec_key(hidden_size, lowrank, max_rows, gate_warps, use_pdl)
+    return (spec[0], int(ordinal), *spec[1:])
 
 
 @program_cache(scope="preparation")
@@ -1577,7 +1615,7 @@ def compile_decode_combine_norm_pdl(
 ):
     """Compile or load Stage 1 (``CombineNormMlpPdl``) without allocating tensors."""
     dev_idx = int(ordinal)
-    key_cn = _cn_cache_key(dev_idx, hidden_size, fuse_mlp, use_pdl, cn_warps, steer_rank, steer_oblique)
+    spec_cn = _cn_spec_key(hidden_size, fuse_mlp, use_pdl, cn_warps, steer_rank, steer_oblique)
     G = cute.AddressSpace.gmem
     p_bf = make_ptr(BFloat16, 16, G, assumed_align=16)
     p_bf_2 = make_ptr(BFloat16, 2, G, assumed_align=2)
@@ -1591,7 +1629,7 @@ def compile_decode_combine_norm_pdl(
             ),
             p_bf, p_bf, p_bf, p_bf_2, p_bf_2, p_f32, p_f32, p_f32, p_f32_4, p_f32_4, p_bf, p_bf,
             Float32(1e-6), Int32(1), Int64(4), Int64(1), current_cuda_stream(dev_idx),
-            compile_spec=KernelCompileSpec.from_key("recipes.mhc_pdl.combine_norm", 5, key_cn),
+            compile_spec=KernelCompileSpec.from_key("recipes.mhc_pdl.combine_norm", 5, spec_cn),
         )
 
 
@@ -1609,8 +1647,8 @@ def compile_decode_down_pdl(
 ):
     """Compile or load Stage 2 (``DownM1Pdl`` / ``DownDsmemPdl`` / ``DownDsmem16Pdl``)."""
     dev_idx = int(ordinal)
-    key_dn = _dn_cache_key(
-        dev_idx, k, lowrank, has_next_injection, down_variant, max_rows, down_split_k, down_warps, use_pdl
+    spec_dn = _dn_spec_key(
+        k, lowrank, has_next_injection, down_variant, max_rows, down_split_k, down_warps, use_pdl
     )
     G = cute.AddressSpace.gmem
     p_bf = make_ptr(BFloat16, 16, G, assumed_align=16)
@@ -1619,7 +1657,7 @@ def compile_decode_down_pdl(
             return b12x_compile(
                 DownM1Pdl(k, lowrank, has_next_injection, use_pdl, warps=down_warps),
                 p_bf, p_bf, p_bf, p_bf, Int64(k), current_cuda_stream(dev_idx),
-                compile_spec=KernelCompileSpec.from_key("recipes.mhc_pdl.down_m1", 3, key_dn),
+                compile_spec=KernelCompileSpec.from_key("recipes.mhc_pdl.down_m1", 3, spec_dn),
             )
         if down_variant == "dsmem16":
             return b12x_compile(
@@ -1628,7 +1666,7 @@ def compile_decode_down_pdl(
                     max_rows=max_rows, split_k=down_split_k, warps=down_warps, use_pdl=use_pdl,
                 ),
                 p_bf, p_bf, p_bf, p_bf, Int32(max_rows), Int64(k), current_cuda_stream(dev_idx),
-                compile_spec=KernelCompileSpec.from_key("recipes.mhc_pdl.down_dsmem_n16", 2, key_dn),
+                compile_spec=KernelCompileSpec.from_key("recipes.mhc_pdl.down_dsmem_n16", 2, spec_dn),
             )
         if down_variant == "dsmem8":
             return b12x_compile(
@@ -1637,7 +1675,7 @@ def compile_decode_down_pdl(
                     max_rows=max_rows, split_k=down_split_k, warps=down_warps, use_pdl=use_pdl,
                 ),
                 p_bf, p_bf, p_bf, p_bf, Int32(max_rows), Int64(k), current_cuda_stream(dev_idx),
-                compile_spec=KernelCompileSpec.from_key("recipes.mhc_pdl.down_dsmem", 3, key_dn),
+                compile_spec=KernelCompileSpec.from_key("recipes.mhc_pdl.down_dsmem", 3, spec_dn),
             )
         raise ValueError(f"unknown decode PDL down_variant {down_variant!r}")
 
@@ -1653,14 +1691,14 @@ def compile_decode_gate_pdl(
 ):
     """Compile or load Stage 3 (``GateNoSyncPdl``) without allocating tensors."""
     dev_idx = int(ordinal)
-    key_gt = _gt_cache_key(dev_idx, hidden_size, lowrank, max_rows, gate_warps, use_pdl)
+    spec_gt = _gt_spec_key(hidden_size, lowrank, max_rows, gate_warps, use_pdl)
     G = cute.AddressSpace.gmem
     p_bf = make_ptr(BFloat16, 16, G, assumed_align=16)
     with torch.cuda.device(dev_idx):
         return b12x_compile(
             GateNoSyncPdl(hidden_size, 4, lowrank, max_rows=max_rows, warps=gate_warps, use_pdl=use_pdl),
             p_bf, p_bf, p_bf, p_bf, Int32(max_rows), current_cuda_stream(dev_idx),
-            compile_spec=KernelCompileSpec.from_key("recipes.mhc_pdl.gate", 3, key_gt),
+            compile_spec=KernelCompileSpec.from_key("recipes.mhc_pdl.gate", 3, spec_gt),
         )
 
 
