@@ -80,14 +80,16 @@ struct Group {
     Word start;
 };
 
-__device__ __forceinline__ Group read_group(const Weights &w, int token, unsigned group) {
-    const auto *row = w.residual + token * RowBytes;
-    const auto *delta = reinterpret_cast<const uint4 *>(row) + group * 2;
-    const auto *codes = reinterpret_cast<const uint4 *>(w.codes) + token * Groups + group;
+__device__ __forceinline__ Group read_group(const Weights &w, unsigned token, unsigned group,
+                                             uint64_t policy) {
+    // Even the last vocabulary row fits in a 32-bit byte offset. Form
+    // the group offset before widening it for the global load.
+    const unsigned row = token * RowBytes;
+    const auto *delta = reinterpret_cast<const uint4 *>(w.residual + (row + group * 32));
+    const auto *codes = reinterpret_cast<const uint4 *>(w.codes + (token * (Hidden / 2) + group * 16));
     // The physical scale view is [N/128, K/64, 32, 4, 4].
-    const int tile = (token / 128) * (Hidden / 64) + group / 2;
-    const int lane = (token % 32) * 4 + (token / 32) % 4;
-    const auto policy = streaming_policy();
+    const unsigned tile = (token / 128) * (Hidden / 64) + group / 2;
+    const unsigned lane = (token % 32) * 4 + (token / 32) % 4;
     Group data;
     // A naturally aligned group occupies one sector. Sliced tensors can
     // have only the 16-byte alignment required by the storage contract.
@@ -104,13 +106,13 @@ __device__ __forceinline__ Group read_group(const Weights &w, int token, unsigne
     }
     data.codes = stream_vector(codes, policy);
     // The two groups sharing a scale word can read their halves directly.
-    // This keeps the next tile's loads independent of the current decode.
-    const auto *scale = reinterpret_cast<const uint16_t *>(w.scales + tile * 128 + lane);
+    const unsigned offset = tile * 512 + lane * 4 + (group % 2) * 2;
+    const auto *scale = reinterpret_cast<const uint8_t *>(w.scales) + offset;
     asm("ld.global.L1::no_allocate.L2::cache_hint.u16 %0, [%1], %2;"
-        : "=r"(data.scales) : "l"(scale + group % 2), "l"(policy));
+        : "=r"(data.scales) : "l"(scale), "l"(policy));
     // Adjacent K tiles reuse the same sector of exception offsets in L1.
     asm("ld.global.L2::cache_hint.u8 %0, [%1], %2;"
-        : "=r"(data.start) : "l"(row + Hidden + group), "l"(policy));
+        : "=r"(data.start) : "l"(w.residual + (row + Hidden + group)), "l"(policy));
     return data;
 }
 
@@ -118,22 +120,27 @@ __device__ __forceinline__ Group read_group(const Weights &w, int token, unsigne
 // nibble supplies the sign. Predictor + delta cannot carry into a peer
 // half-word, even for a byte that selects a verbatim exception.
 __device__ __forceinline__ uint2 decode(Word d, Word codes, uint4 table,
-                                         const uint16_t *extra, Word start) {
+                                         const uint8_t *row, Word start) {
+    // Fold the group's start into the base once. Byte 240 selects the
+    // first exception of this group. Clamp to the last word of the row.
+    const Word last = Escape + Exceptions - 1 - start;
+    const auto *exceptions = reinterpret_cast<const uint16_t *>(
+        row + (Hidden + Groups - 2 * Escape + 2 * start));
     const Word index = codes & 0x7777u;
     const Word lo = __byte_perm(table.x, table.y, index);
     const Word signs = __byte_perm(codes << 4, codes, 0x5140) & 0x80808080u;
     const Word hi = __byte_perm(table.z, table.w, index) | signs;
     uint2 pair = {__byte_perm(lo, hi, 0x5140) + __byte_perm(d, 0, 0x4140),
                   __byte_perm(lo, hi, 0x7362) + __byte_perm(d, 0, 0x4342)};
-    // Each byte >= 240 directly addresses a verbatim BF16 word. Fixed
-    // selectors replace just its half of the MMA register.
+    // Load only escaped words. Nearby groups reuse the same 32-byte
+    // sector in L1. Replace just the selected half of the MMA register.
 #pragma unroll
     for (int i = 0; i < 4; ++i) {
         // PRMT extracts a middle byte without a separate shift and mask.
         const Word byte = (i == 1 || i == 2) ? __byte_perm(d, 0, 0x4440 + i)
                                              : (d >> (i * 8)) & 255u;
         if (byte >= Escape) {
-            const Word raw = extra[min(start + byte - Escape, Word(Exceptions - 1))];
+            const Word raw = exceptions[min(byte, last)];
             auto &dst = i < 2 ? pair.x : pair.y;
             dst = __byte_perm(dst, raw, (i & 1) ? 0x5410 : 0x3254);
         }
@@ -150,15 +157,15 @@ __device__ __forceinline__ Word part(uint4 v, int i) {
 __global__ void check_words(Weights w, const Word *target, bool *bad) {
     const int token = blockIdx.x;
     const int group = threadIdx.x;
-    const auto *tail = w.residual + token * RowBytes + Hidden;
-    const Group packed = read_group(w, token, group);
+    const auto *row = w.residual + token * RowBytes;
+    const Group packed = read_group(w, token, group, streaming_policy());
     bool mismatch = false;
 #pragma unroll
     for (int i = 0; i < 8; ++i) {
         const Word scale = (packed.scales >> (8 * (i / 4))) & 127u;
         const Word codes = part(packed.codes, i / 2) >> (16 * (i % 2));
         const uint2 v = decode(part(packed.bytes[i / 4], i % 4), codes, w.predictors[scale],
-                               reinterpret_cast<const uint16_t *>(tail + Groups), packed.start);
+                               row, packed.start);
         const Word *ref = target + token * (Hidden / 2) + group * 16 + 2 * i;
         mismatch |= v.x != ref[0] || v.y != ref[1];
     }
@@ -187,11 +194,15 @@ __device__ __forceinline__ void copy_vector(uint4 *dst, const void *src, uint64_
                  :: "r"(unsigned(__cvta_generic_to_shared(dst))), "l"(src), "l"(policy) : "memory");
 }
 
-// Each eight-lane transaction addresses all eight 16-byte bank groups,
-// both for row-major copies and for MMA reads with fixed u.
+// Each MMA read uses consecutive 16-byte vectors. During a row-major
+// copy, four lanes visit the even bank groups and four visit the odd
+// ones because the plane pitch is 2 mod 8.
+template <int Rows>
+constexpr int ActivationPitch = Rows * 4 + 2;
+
 template <int Rows>
 __device__ __forceinline__ int activation_index(int row, int group, int u) {
-    return (u * Rows + (row ^ (group & 1))) * 4 + (group ^ u);
+    return u * ActivationPitch<Rows> + row * 4 + group;
 }
 
 template <int Rows, int Threads>
@@ -201,8 +212,8 @@ __device__ __forceinline__ void stage_input(uint4 *x, const uint16_t *input, int
     for (int i = 0; i < Rows * 16; i += Threads) {
         const int v = threadIdx.x + i;
         if (v < Rows * 16) {
-            const int row = v / 16;
-            const auto *src = input + min(row, rows - 1) * stride + k * Tile;
+            const unsigned row = v / 16;
+            const auto *src = input + min(row, unsigned(rows - 1)) * stride + k * Tile;
             copy_vector(x + activation_index<Rows>(row, (v / 4) % 4, v % 4),
                         src + (v % 16) * 8, policy);
         }
@@ -211,15 +222,15 @@ __device__ __forceinline__ void stage_input(uint4 *x, const uint16_t *input, int
 }
 
 template <int Rows, int Tokens, class Output>
-__global__ __launch_bounds__(Tokens * 4, 2) void logits(Weights w, const uint16_t *input,
-                                                      int64_t stride, int rows, Output *output) {
+__global__ __launch_bounds__(Tokens * 4, Rows <= 16 ? 4 : 2)
+void logits(Weights w, const uint16_t *input, int64_t stride, int rows, Output *output) {
     constexpr int Threads = Tokens * 4;
     constexpr int Stages = Rows <= 16 ? 2 : 1;
     constexpr int Bands = (Rows + 15) / 16;
     static_assert(Tokens % 8 == 0 && (Rows == 8 || Rows % 16 == 0));
+    static_assert(Stages == 2 || Vocab % Tokens == 0);
     __shared__ uint4 bases[128];
-    __shared__ uint4 exceptions[Tokens][Exceptions / 8];
-    __shared__ uint4 x[Stages][Rows * 16];
+    __shared__ uint4 x[Stages][4 * ActivationPitch<Rows>];
     const int t = threadIdx.x;
     const int group = t & 3;
     const int m = (t / 4) % 8;
@@ -227,39 +238,36 @@ __global__ __launch_bounds__(Tokens * 4, 2) void logits(Weights w, const uint16_
     // only their last warp. The other warps own all input copies.
     const int base = (blockIdx.x + gridDim.x * (t / 32)) * 8;
     const bool active = base < Vocab;
-    const int token = active ? token_id(base + m) : 0;
+    const unsigned token = active ? token_id(base + m) : 0;
+    const uint64_t stream = streaming_policy();
     const uint64_t reuse = reuse_policy();
+    // The first input commit covers the predictor copies as well.
     if (t < 128)
         copy_vector(bases + t, w.predictors + t, reuse);
-    // Rows are 480 bytes apart. Exchange the low two row bits so the
-    // two 64-byte copies in an eight-lane transaction use disjoint banks.
-    const int slot = (t / 16) * 4 + ((t / 4) % 2) * 2 + (t / 8) % 2;
-    if (active) {
-        const auto *tail = w.residual + token * RowBytes + Hidden + Groups;
-#pragma unroll
-        for (int i = group; i < Exceptions / 8; i += 4)
-            copy_vector(&exceptions[slot][i], tail + i * 16, streaming_policy());
-    }
-    asm volatile("cp.async.commit_group;" ::: "memory");
-    const auto *extra = reinterpret_cast<const uint16_t *>(exceptions[slot]);
+    const auto *row = w.residual + token * RowBytes;
     stage_input<Rows, Threads>(x[0], input, stride, rows, 0, reuse);
     float4 total[Bands] = {};
-    Group data = active ? read_group(w, token, group) : Group{};
+    Group data;
+    if constexpr (Stages == 1)
+        data = read_group(w, token, group, stream);
 #pragma unroll 1
     for (int k = 0; k < Hidden / Tile; ++k) {
+        // Four 288-thread CTAs leave 56 registers per decode thread.
+        // Issue the weights before the input wait, keeping one group live.
+        // The smaller prefill CTAs can prefetch a second group below.
+        if constexpr (Stages == 2)
+            data = active ? read_group(w, token, k * 4 + group, stream) : Group{};
         // This barrier publishes tile k and retires every read of k - 1.
         // The two-stage path can immediately reuse that slot for k + 1.
         // The inactive tail warp must also reach every block barrier.
         asm volatile("cp.async.wait_group 0;" ::: "memory");
         __syncthreads();
-        // Keep the last group live on the final iteration. An unconditional
-        // register update lets the next loads overlap all four subtiles.
         Group following = data;
         if (k + 1 < Hidden / Tile) {
             if constexpr (Stages == 2)
                 stage_input<Rows, Threads>(x[(k + 1) % 2], input, stride, rows, k + 1, reuse);
-            if (active)
-                following = read_group(w, token, (k + 1) * 4 + group);
+            else
+                following = read_group(w, token, (k + 1) * 4 + group, stream);
         }
         if (active) {
             const auto *current = x[k % Stages];
@@ -269,14 +277,16 @@ __global__ __launch_bounds__(Tokens * 4, 2) void logits(Weights w, const uint16_
                 const uint4 table = bases[(data.scales >> (8 * (u / 2))) & 127u];
                 const Word codes = part(data.codes, u);
                 const uint4 deltas = data.bytes[u / 2];
-                const uint2 left = decode(part(deltas, 2 * (u % 2)), codes, table, extra, data.start);
-                const uint2 right = decode(part(deltas, 2 * (u % 2) + 1), codes >> 16, table, extra, data.start);
+                const uint2 left = decode(part(deltas, 2 * (u % 2)), codes, table, row, data.start);
+                const uint2 right = decode(part(deltas, 2 * (u % 2) + 1), codes >> 16,
+                                           table, row, data.start);
 #pragma unroll
                 for (int j = 0; j < Bands; ++j) {
-                    const uint4 a = current[activation_index<Rows>(16 * j + m, group, u)];
+                    const auto *v = current + activation_index<Rows>(16 * j + m, group, u);
+                    const uint4 a = v[0];
                     uint4 b = {};
                     if constexpr (Rows > 8)
-                        b = current[activation_index<Rows>(16 * j + m + 8, group, u)];
+                        b = v[8 * 4];
                     mma(partial[j], a.x, b.x, a.y, b.y, left);
                     mma(partial[j], a.z, b.z, a.w, b.w, right);
                 }
@@ -292,12 +302,12 @@ __global__ __launch_bounds__(Tokens * 4, 2) void logits(Weights w, const uint16_
             }
         }
         if constexpr (Stages == 1) {
+            data = following;
             if (k + 1 < Hidden / Tile) {
                 __syncthreads();
                 stage_input<Rows, Threads>(x[0], input, stride, rows, k + 1, reuse);
             }
         }
-        data = following;
     }
     if (!active)
         return;

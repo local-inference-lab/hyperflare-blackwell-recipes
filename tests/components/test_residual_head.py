@@ -105,14 +105,17 @@ def test_projection_resources(tmp_path, arch):
     assert len(decode) == 4
     for body in decode:
         assert "LDG.E.NA.EFL2.256" in body and "LDG.E.NA.128" in body
+        # The 32 exception sites must skip ordinary deltas and admit L1 hits.
+        assert len(re.findall(r"@!?P\d+\s+LDG\.E\.U16\b", body)) == h.GROUP
         assert "LDGSTS.E.128" in body and body.count("BAR.SYNC") == 1
         assert body.count("HMMA.16816.F32.BF16") == 8
     usage = subprocess.check_output([dump, "--dump-resource-usage", cubin], text=True)
     for body in decode:
-        # Two nine-warp blocks fit at 96 registers per thread on SM12x.
+        # SM12x allocates 256-register units per warp. Four nine-warp
+        # blocks fit at 56 registers per thread, while 57 rounds to 64.
         entry = usage.split(body.splitlines()[0] + ":", 1)[1].splitlines()[1]
-        assert int(re.search(r"REG:(\d+)", entry)[1]) <= 96
-        assert int(re.search(r"SHARED:(\d+)", entry)[1]) <= 48 * 1024
+        assert int(re.search(r"REG:(\d+)", entry)[1]) <= 56
+        assert int(re.search(r"SHARED:(\d+)", entry)[1]) <= 16 * 1024
         assert "STACK:0 " in entry and "LOCAL:0 " in entry
 
 
