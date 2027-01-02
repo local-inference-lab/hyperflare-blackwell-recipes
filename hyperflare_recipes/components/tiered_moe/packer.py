@@ -1229,6 +1229,24 @@ class TrellisSlabLayout:
     atom_rate_bytes: tuple[int, ...] = ()
 
 
+def _persist_once(tensor: torch.Tensor) -> torch.Tensor:
+    """Return a tensor in the core's persistent storage, copying only when it lies elsewhere.
+
+    During preparation b12x allocates kernel constants directly in persistent storage.
+    Another copy would leave the first one in every exported core without a reader.
+    """
+    from ignition.preparation.persistent import active_core_storage
+
+    regions = getattr(active_core_storage(), "persistent_regions", ())
+    if regions and tensor.numel():
+        start = tensor.data_ptr()
+        last = sum((size - 1) * step for size, step in zip(tensor.shape, tensor.stride(), strict=True))
+        end = start + (last + 1) * tensor.element_size()
+        if any(region.address <= start and end <= region.address + region.nbytes for region in regions):
+            return tensor
+    return persistent_copy(tensor)
+
+
 _P8_RUNTIME_PERSISTENT_ATTRS = (
     "scale_component_packed",
     "ones",
@@ -1313,7 +1331,7 @@ def persist_p8_runtime_fields(
             if base is not None:
                 copied = _view_persisted_storage(base, tensor)
             if copied is None:
-                copied = persistent_copy(tensor)
+                copied = _persist_once(tensor)
                 if (
                     tensor.storage_offset() == 0
                     and tensor.is_contiguous()
