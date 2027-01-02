@@ -5,7 +5,6 @@
 
 from __future__ import annotations
 
-import inspect
 import os
 
 import pytest
@@ -22,7 +21,6 @@ from ignition.components.sampling import (
 )
 from hyperflare_recipes.components.causal_prefix import PreparedCausalPrefixAllocation
 from hyperflare_recipes.components.packed_speculation import (
-    PreparedPackedSpeculativeRound,
     _packed_round_prologue_kernel,
 )
 from hyperflare_recipes.components.speculation import (
@@ -261,19 +259,6 @@ def test_pipelined_frame_n_error1_does_not_cascade_error6_to_peers_in_frame_n1()
     assert bool((requests.generated_tokens[:LIVE][peer_mask] == 4).all().item())
 
 
-def test_eager_and_staged_packed_prologues_exclude_error_status():
-    """Verify eager fallbacks in packed_speculation, staged, and reference_speculation also exclude status==3."""
-    from hyperflare_recipes.recipes.deepseek41 import reference_speculation, staged
-
-    for obj, label in (
-        (PreparedPackedSpeculativeRound.__call__, "packed_speculation"),
-        (staged._PackedProposalStage.__call__, "deepseek41.staged"),
-        (reference_speculation.ReferenceSpeculation._run, "deepseek41.reference_speculation"),
-    ):
-        src = inspect.getsource(obj)
-        assert "== 3" in src, f"{label} missing status == 3 check in packed-round finished mask"
-
-
 def test_verify_stage3_and_complete_block_zero_residual_fp32_rounding():
     """Zero-residual positions with rho==1 and FP32 tolerance drift must never fail with OutValid=0."""
     dev = torch.device("cuda")
@@ -409,6 +394,64 @@ def test_verify_stage3_and_complete_block_zero_residual_fp32_rounding():
     assert bool(out_val.all().item())
     assert bool((out_acc == 1).all().item())
     assert bool((out_toks[:, 1] == 42).all().item())
+
+    # Tiny non-empty residual at rho_1 == 1.0 (0 < m_1 <= 2^-24 and 0.625 * 2^-23):
+    # (m_next + 1.0) - rho_next would cancel to 0.0 (or distort to 0.625), whereas
+    # cancellation-free denom preserves exact h_0 == 1.0, OutValid == True, OutAccepted == 1.
+    out_surv2 = torch.empty((B, 2), dtype=torch.float32, device=dev)
+    for m_tiny in (2.0**-25, 0.625 * 2.0**-23):
+        sel_tiny = torch.zeros((B, WORLD, WORDS), dtype=torch.float32, device=dev)
+        res_tiny = torch.zeros((B, WORLD, WORDS), dtype=torch.float32, device=dev)
+        sel_tiny[:, 0, 0 * PLANE + 0] = 0.5
+        sel_tiny[:, 0, 1 * PLANE + 0] = 0.5
+        sel_tiny[:, 0, 2 * PLANE + 0] = 1.0
+        sel_tiny[:, 0, 3 * PLANE + 0] = 1.0
+        sel_tiny[:, 0, 0 * PLANE + 1] = 0.0
+        sel_tiny[:, 0, 1 * PLANE + 1] = m_tiny
+        sel_tiny[:, 0, 2 * PLANE + 1] = 1.0
+        sel_tiny[:, 0, 3 * PLANE + 1] = 1.0
+        sel_tiny[:, 0, 2 * PLANE + 2] = 1.0
+        res_tiny[:, 0, 1 * PLANE : 2 * PLANE] = -float("inf")
+        res_tiny[:, 0, 0 * PLANE + 1] = m_tiny
+        res_tiny[:, 0, 1 * PLANE + 1] = 0.5
+        res_tiny[:, 0, 2 * PLANE + 1] = torch.tensor(37, dtype=torch.int32, device=dev).view(torch.float32)
+        res_tiny[:, 0, 0 * PLANE + 2] = 1.0
+        res_tiny[:, 0, 1 * PLANE + 2] = 0.5
+        res_tiny[:, 0, 2 * PLANE + 2] = torch.tensor(42, dtype=torch.int32, device=dev).view(torch.float32)
+
+        _verify_stage3_complete_kernel[(B,)](
+            sel_tiny, res_tiny, drafts, dvalid, tvalid, tlim_a, dummy, dummy,
+            slots, gens, live, gens, stat, seeds, rng_gen, rng_off,
+            out_toks, out_prop, out_acc, out_off, out_val, out_inc, out_surv2,
+            VOCAB=1000, WIDTH=WIDTH, WORLD=WORLD, RANK_PAD=1, CAPACITY=B, BATCH=B,
+            RUNNING_STATE=1, WORDS=WORDS, PLANE=PLANE, POS_PAD=8, RESERVATION=8,
+            SURVIVAL=2, HAS_LIMITS=True, HAS_INDICES=False, PACKED_ROWS=0, num_warps=1,
+        )
+        assert bool(out_val.all().item()), f"tiny residual m_1={m_tiny} must stay valid"
+        assert bool((out_acc == 1).all().item()), f"tiny residual m_1={m_tiny} must accept 1 draft"
+        assert bool((out_toks[:, 1] == 37).all().item())
+        assert bool((out_surv2[:, 0] == 1.0).all().item()), f"tiny residual m_1={m_tiny} must keep exact survival 1.0"
+
+        res_leg_tiny = torch.zeros((B, WIDTH, WORLD, WORDS), dtype=torch.float32, device=dev)
+        res_leg_tiny[:, :, 0, 1] = -float("inf")
+        res_leg_tiny[:, 1, 0, 0] = m_tiny
+        res_leg_tiny[:, 1, 0, 1] = 0.5
+        res_leg_tiny[:, 1, 0, 2] = 37.0
+        res_leg_tiny[:, 2, 0, 0] = 1.0
+        res_leg_tiny[:, 2, 0, 1] = 0.5
+        res_leg_tiny[:, 2, 0, 2] = 42.0
+        _complete_block[(B,)](
+            sel_tiny, res_leg_tiny, drafts, dvalid, tvalid, tlim_a,
+            slots, gens, live, gens, stat, seeds, rng_gen, rng_off,
+            out_toks, out_prop, out_acc, out_off, out_val, out_inc, out_surv2,
+            VOCAB=1000, WIDTH=WIDTH, WORLD=WORLD, CAPACITY=B, BATCH=B, RUNNING=1,
+            RANK_PAD=1, POSITIONS=8, WORDS=WORDS, RESERVATION=8,
+            SURVIVAL=2, HAS_LIMITS=True, num_warps=1,
+        )
+        assert bool(out_val.all().item()), f"legacy _complete_block tiny residual m_1={m_tiny} must stay valid"
+        assert bool((out_acc == 1).all().item())
+        assert bool((out_toks[:, 1] == 37).all().item())
+        assert bool((out_surv2[:, 0] == 1.0).all().item())
 
 
 def test_vocabulary_sampling_clamps_fp32_confidence_to_unit_interval():

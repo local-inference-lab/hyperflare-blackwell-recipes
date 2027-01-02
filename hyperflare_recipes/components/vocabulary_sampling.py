@@ -3458,8 +3458,8 @@ def _complete_block(
             next_log = tl.minimum(log_prefix + tl.log(safe_p) - tl.log(safe_q), 0.0)
             # When rho_s == 1 and residual mass m_cur == 0, p_s <= q_s everywhere up to FP32
             # normalization rounding (empty residual at s_fwd); keep log_prefix = 0 so rounding
-            # drift cannot reject into an empty residual.
-            zero_res_unit_rho = (log_prefix == 0.0) & (m_cur <= 0.0) & (p_s > 0.0)
+            # drift cannot reject into an empty residual (stay_neg_inf already rejects p_s <= 0).
+            zero_res_unit_rho = (log_prefix == 0.0) & (m_cur <= 0.0)
             log_prefix = tl.where(
                 stay_neg_inf,
                 -float("inf"),
@@ -3482,8 +3482,13 @@ def _complete_block(
             if s_rev < offered - 1:
                 res_next_base = ((row.to(tl.int64) * WIDTH + (s_rev + 1)) * WORLD + ranks) * WORDS
                 weight = tl.sum(tl.load(Residual + res_next_base + 0, mask=in_r, other=0.0), axis=0)
-                denom = weight + 1.0 - pref_s
-                h_s = tl.where((weight > 0.0) & (denom > 0.0), tl.math.div_rn(weight, tl.where(denom > 0.0, denom, 1.0)), 0.0)
+                one_minus_pref = 1.0 - pref_s
+                denom = tl.where(pref_s == 1.0, weight, weight + one_minus_pref)
+                h_s = tl.where(
+                    (weight > 0.0) & (denom > 0.0),
+                    tl.math.div_rn(weight, tl.where(denom > 0.0, denom, 1.0)),
+                    0.0,
+                )
             else:
                 h_s = pref_s
             h_s = tl.minimum(tl.maximum(h_s, 0.0), 1.0)
@@ -4119,8 +4124,8 @@ def _verify_stage3_complete_kernel(
                 next_log = tl.minimum(log_rho + tl.log(safe_p) - tl.log(safe_q), 0.0)
                 # When rho_s == 1 and residual mass m_cur == 0, p_s <= q_s everywhere up to FP32
                 # normalization rounding (empty residual at s_fwd); keep log_rho = 0 so rounding
-                # drift cannot reject into an empty residual.
-                zero_res_unit_rho = (log_rho == 0.0) & (m_cur <= 0.0) & (p_s > 0.0)
+                # drift cannot reject into an empty residual (stay_neg_inf already rejects p_s <= 0).
+                zero_res_unit_rho = (log_rho == 0.0) & (m_cur <= 0.0)
                 log_rho = tl.where(
                     stay_neg_inf,
                     -float("inf"),
@@ -4128,7 +4133,8 @@ def _verify_stage3_complete_kernel(
                 )
                 rho_next = tl.where(log_rho == -float("inf"), 0.0, tl.exp(log_rho))
                 m_next = tl.sum(tl.load(ResidualGathered + res_rbase + 0 * PLANE + (s_fwd + 1), mask=in_w, other=0.0), axis=0)
-                denom = m_next + 1.0 - rho_next
+                one_minus_rho = 1.0 - rho_next
+                denom = tl.where(rho_next == 1.0, m_next, m_next + one_minus_rho)
                 h_mid = tl.where(
                     (m_next > 0.0) & (denom > 0.0),
                     tl.math.div_rn(m_next, tl.where(denom > 0.0, denom, 1.0)),

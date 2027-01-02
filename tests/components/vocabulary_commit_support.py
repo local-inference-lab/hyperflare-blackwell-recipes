@@ -17,7 +17,7 @@ from hyperflare_recipes.components.causal_prefix import PreparedCausalPrefixAllo
 from ignition.components.completion import CompletionOutputs
 from hyperflare_recipes.components.parallel_draft import DraftProposalState, PreparedParallelDraftRound
 from ignition.components.sampling import (
-    AdmissionBuffers, DeviceRequestState, FINISHED, PreparedAdmission, PreparedSampling, RequestAdmission,
+    AdmissionBuffers, DeviceRequestState, ERROR, FINISHED, PreparedAdmission, PreparedSampling, RequestAdmission,
 )
 from hyperflare_recipes.components.speculation import DRAFT_RNG_DOMAIN, PreparedSpeculativeCommit, SpeculativeRngState
 from hyperflare_recipes.components.token_state import PreparedTokenState
@@ -155,8 +155,10 @@ class ToyCommittedModel:
         candidates = torch.cat((pending[:, None], drafts), 1)
         proposal = DraftProposalState(before, active, candidates, drafts, valid, base_offset, None)
         self.commit_draft_rng(proposal=proposal)
-        finished = ((self.epochs == self.requests.generation[safe])
-                    & (self.requests.status[safe] == FINISHED))
+        finished = (
+            (self.epochs == self.requests.generation[safe])
+            & ((self.requests.status[safe] == FINISHED) | (self.requests.status[safe] == ERROR))
+        )
         submitted = (torch.arange(self.batch, device=pending.device) < self.live_rows) & ~finished
         source_valid = active & valid.all(-1)
         limits = torch.empty_like(self.prefix_limits)

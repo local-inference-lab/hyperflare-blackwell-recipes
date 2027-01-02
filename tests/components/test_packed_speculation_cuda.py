@@ -323,7 +323,9 @@ def test_captured_packed_round_matches_prefix_oracle_state_rng_and_poison(depth,
                 restore(case, poison)
                 inputs.query_lengths.copy_(f.prefix_limits)
                 safe = inputs.row_slot_ids.long().clamp(0, 3)
-                finished = (inputs.row_generations == state.generation[safe]) & (state.status[safe] == 2)
+                finished = (inputs.row_generations == state.generation[safe]) & (
+                    (state.status[safe] == 2) | (state.status[safe] == 3)
+                )
                 submitted = ((f.source.rows < inputs.live_rows) & ~finished).tolist()
                 f.source.propose(True, probabilities=f.source.probabilities)
                 f.confidence()
