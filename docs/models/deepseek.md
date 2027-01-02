@@ -69,11 +69,24 @@ defaulting to thinking enabled with `high` effort (`low`, `high`, `xhigh`,
 - **Speculation (`dspark` / `dfly2`):** Defaults to DSpark (7 drafts, 128-row
   packed target cap, 64-graph budget; `--speculative-method dfly2` selects
   DFLY2, max 5 drafts, required for `--draft-body-quantization`). Independent
-  draft head overrides: `--draft-head-quantization nvfp4|mxfp8` (retains target
-  BF16 head; extra quantized copy not in initial weight estimate) and
+  draft head overrides: `--draft-head-quantization nvfp4|mxfp8` (keeps a
+  separate BF16 target head by default and adds a draft copy outside the
+  initial weight estimate) and
   `--markov-head-quantization nvfp4|fp8` (row-scaled E4M3 with FP32 scales).
   Re-export fresh weights when first changing head quantization.
 - **Recipe-specific options (`DeepSeek41Parameters`):**
+  - `--pack-vocabulary-head` shares the NVFP4 DSpark codes and scales with the
+    BF16 target on SM120 and SM121. It requires `--tp 1`, `--enable-offload`,
+    `--offload-only` and `--draft-head-quantization nvfp4`. Re-export weights
+    when changing layouts. Each vocabulary row stores 5,120 byte deltas, 160
+    group offsets and space for 240 verbatim BF16 words. If a row needs more
+    than 240 exceptions or a group of 32 needs more than 16, preparation keeps
+    the full BF16 head. Otherwise it checks every reconstructed word against
+    the checkpoint before capture. The memory report records the selected
+    layout in `vocabulary_head_storage`. Decode, resume and prompt scoring
+    reconstruct weights in registers. FP32 accumulation over 128-column
+    tiles can round logits differently from the dense projection. GPU replay
+    and serving qualification are tracked in [docs/TODO.txt](../TODO.txt).
   - `--engram-quantization {fp8,nvfp4}`: selects the Engram embedding table
     encoding prepared into the core (default `fp8`, 188.8 GiB). Passing `nvfp4`
     re-quantizes Engram tables during preparation to `NVFP4_E4M3_GLOBAL`

@@ -109,8 +109,9 @@ from hyperflare_recipes.components.packed_prefill import (
     packed_prefill_shapes as _packed_prefill_shapes,
 )
 from hyperflare_recipes.components.paged_batch import BatchInputs, Metadata, PreparedBatch
+from hyperflare_recipes.components.residual_head import ResidualHead
 from hyperflare_recipes.components.vocabulary_sampling import sampling_policy_uses_filters
-from .recipe import DeepSeek41Parameters, RECIPE
+from .recipe import DeepSeek41Parameters, RECIPE, RESIDUAL_HEAD_LAYOUT
 from .tp3_policy import (
     DeepSeek41TP3Policy,
     compute_row_shard_splits,
@@ -185,6 +186,8 @@ def build_forward_namespace(
 ) -> dict[str, object]:
     """Return forward-only compilation namespace keys isolated from b12x kernel tuning."""
     ns: dict[str, object] = {}
+    if isinstance(getattr(weights, "head", None), ResidualHead):
+        ns["residual_vocabulary"] = RESIDUAL_HEAD_LAYOUT
     steering = getattr(weights, "steering", None)
     if steering is not None:
         ns["steering"] = (tuple(sorted(steering.layers)), steering.sha256.hex())
@@ -895,6 +898,12 @@ class PreparationConfig(BasePreparationConfig):
         if (self.draft_head_quantization is not None or self.markov_head_quantization is not None
                 or self.draft_body_quantization is not None) and (not self.dspark or self.draft_tokens < 1):
             raise ValueError("draft precision overrides require positive learned draft depth")
+        if self.parameters.pack_vocabulary_head and (
+            len(self.devices) != 1 or self.sm103 is not None or self.lcm_shards not in (None, 1)
+            or not self.tiered_moe_offload.enabled or not self.tiered_moe_offload.offload_only
+            or self.is_dfly2 or self.draft_head_quantization != "nvfp4"
+        ):
+            raise ValueError("vocabulary packing requires TP1 offload with the NVFP4 DSpark head on SM120 or SM121")
         if self.is_dfly2:
             if not self.draft_tokens:
                 raise ValueError("DeepSeek V4.1 DFly2 requires positive draft depth")
@@ -3730,6 +3739,7 @@ def _prepare_rank_impl(
             )
             weights = ModelWeights.load(manifest, device, shard=shard, progress=progress,
                                         dspark=config.dspark and not config.is_dfly2,
+                                        pack_vocabulary_head=config.parameters.pack_vocabulary_head,
                                         confidence=config.draft_tokens > 0 and not config.is_dfly2,
                                         expert_scale_compression=config.expert_scale_compression,
                                         draft_head_quantization=None if config.is_dfly2 else config.draft_head_quantization,
@@ -5016,6 +5026,8 @@ def _prepare_rank_impl(
     if scoring is not None:
         memory.update(scoring.memory_report())
     memory["draft_prefix_selection"] = config.draft_prefix_selection
+    if config.parameters.pack_vocabulary_head:
+        memory["vocabulary_head_storage"] = RESIDUAL_HEAD_LAYOUT if isinstance(weights.head, ResidualHead) else "bf16"
     if config.dspark:
         server_config.update(speculative_widths=config.speculative_widths,
             speculative_token_capacity=speculative_token_capacity(

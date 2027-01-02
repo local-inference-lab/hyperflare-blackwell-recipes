@@ -20,6 +20,7 @@ from hyperflare_recipes.components.weights import (
 from hyperflare_recipes.components.block_fp8_weights import BlockFP8WeightLoader
 from hyperflare_recipes.components.dense_epilogues import should_pack_unpadded_k64
 from hyperflare_recipes.components.embedding_partition import EmbeddingHeadPartition
+from hyperflare_recipes.components.residual_head import ResidualHead, persist_head
 from hyperflare_recipes.components.vocabulary import mxfp8_draft_head, nvfp4_draft_head
 from hyperflare_recipes.components.markov_sampling import fp8_markov_head
 from ignition.preparation.persistent import (
@@ -403,7 +404,7 @@ class ModelWeights:
     shard: object
     embedding: torch.Tensor
     norm: torch.Tensor
-    head: torch.Tensor
+    head: torch.Tensor | ResidualHead
     layers: tuple[LayerWeights, ...]
     draft: DSparkWeights | None
     allocated_bytes: int
@@ -424,7 +425,11 @@ class ModelWeights:
              row_shard_attention=False, zero_rep_attention=False, shard_embed_tokens=False,
              tiered_packer=None, share_expert_slabs=False,
              steering_sidecar=None, lcm_shards=None, trellismx_source=_UNSET,
-             host_allocator=None, policy=None, peers=None):
+             host_allocator=None, policy=None, peers=None, pack_vocabulary_head=False):
+        if pack_vocabulary_head and (
+            not dspark or draft_head_quantization != "nvfp4" or shard.world_size != 1 or lcm_shards not in (None, 1)
+        ):
+            raise ValueError("vocabulary packing requires an unsharded NVFP4 DSpark head")
         config = ModelConfig.load(manifest.metadata_path)
         if row_shard_attention and shard.world_size > 1:
             config.require_planned_attention_schedule()
@@ -472,7 +477,14 @@ class ModelWeights:
                 vision = None
             if (park_embedding or park_vision) and torch.device(device).type == "cuda":
                 torch.cuda.empty_cache()
-            head = loader.load_padded_tensor("head.weight", rows=shard.padded_partition(129280, alignment=64))
+            head = loader.load_padded_tensor(
+                "head.weight", rows=shard.padded_partition(129280, alignment=64), temporary=pack_vocabulary_head,
+            )
+            paired_draft = None
+            if pack_vocabulary_head:
+                # Release the BF16 conversion input before loading the transformer layers.
+                paired_draft = nvfp4_draft_head(head)
+                head = persist_head(head, paired_draft)
             auto_zero_rep_attention = bool(mem is not None and mem.zero_rep_attention)
             replicated_attention = None
             if (
@@ -496,7 +508,9 @@ class ModelWeights:
                 markov_head_quantization=markov_head_quantization,
                 park_markov_embedding=park_markov) if dspark else None
             if draft is not None:
-                if draft_head_quantization == "nvfp4":
+                if paired_draft is not None:
+                    draft = replace(draft, draft_head=paired_draft)
+                elif draft_head_quantization == "nvfp4":
                     draft = replace(draft, draft_head=nvfp4_draft_head(head))
                 elif draft_head_quantization == "mxfp8":
                     draft = replace(draft, draft_head=mxfp8_draft_head(head))

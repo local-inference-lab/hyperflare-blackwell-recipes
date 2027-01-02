@@ -73,13 +73,15 @@ class PreparedVocabularyProjection:
                 or output.shape[0] < rows):
             raise ValueError("vocabulary row indices require one device int64 index per expanded output row")
         from .bf12_csr import BF12CSRProjection, is_bf12_csr_weight
+        from .residual_head import ResidualHead, ResidualProjection
         from .tensor_fp8 import TensorFP8Projection, TensorFP8Weight
 
         self.row_indices = row_indices
-        if isinstance(weight, torch.Tensor):
+        if isinstance(weight, (torch.Tensor, ResidualHead)):
             if plan_override is not None:
                 raise ValueError("vocabulary projection plan_override requires a quantized head weight")
-            self.projection = UnquantizedProjection(source, weight, local_output,
+            projection = ResidualProjection if isinstance(weight, ResidualHead) else UnquantizedProjection
+            self.projection = projection(source, weight, local_output,
                 session=session, name=f"{name}.projection")
         elif is_bf12_csr_weight(weight):
             self.projection = BF12CSRProjection(source, weight, local_output,
