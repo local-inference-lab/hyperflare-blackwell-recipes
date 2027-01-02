@@ -452,6 +452,9 @@ def test_prepared_gdn_commit_wave_policy_by_capability(monkeypatch, capability, 
         def view(self, dtype):
             return _FakeCudaView(self._t.view(dtype))
 
+        def __getitem__(self, item):
+            return _FakeCudaView(self._t[item])
+
         def __getattr__(self, name):
             return getattr(self._t, name)
 
@@ -469,7 +472,22 @@ def test_prepared_gdn_commit_wave_policy_by_capability(monkeypatch, capability, 
     monkeypatch.setattr(gdn_recovery, "warmup_triton", lambda *a, **kw: SimpleNamespace(n_regs=32, metadata=SimpleNamespace(shared=0)))
 
     commit = gdn_recovery.PreparedGDNCommit(
-        _FakeCudaView(backing), states, records, metadata, counts, key_heads=key_heads, value_heads=value_heads
+        _FakeCudaView(backing),
+        {layer: _FakeCudaView(tensor) for layer, tensor in states.items()},
+        gdn_recovery.GDNLayerRecords(
+            layers,
+            _FakeCudaView(records.delta),
+            _FakeCudaView(records.keys),
+            _FakeCudaView(records.decay),
+        ),
+        SimpleNamespace(
+            query_start_loc=_FakeCudaView(metadata.query_start_loc),
+            state_indices=_FakeCudaView(metadata.state_indices),
+            num_seqs=_FakeCudaView(metadata.num_seqs),
+        ),
+        _FakeCudaView(counts),
+        key_heads=key_heads,
+        value_heads=value_heads,
     )
     tiles = 128 // gdn_recovery._COMMIT_ROWS
     if expect_waves:

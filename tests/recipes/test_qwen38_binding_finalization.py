@@ -9,7 +9,7 @@ import pytest
 import torch
 
 from hyperflare_recipes.fixtures import varlen_attention as attention_fixtures
-from hyperflare_recipes.components import varlen_attention
+from hyperflare_recipes.components import recurrent, varlen_attention
 from hyperflare_recipes.recipes.qwen38 import attention, ple, vision
 from ignition.preparation.scratch import ScratchArena
 
@@ -58,14 +58,19 @@ class Materialized:
 
 class Session:
     def __init__(self):
-        self.requests, self.finalizers, self.arenas = {}, [], []
+        self.requests, self.finalizers, self.arenas, self.resources = {}, [], [], {}
 
     def declare(self, requests, *, coordinator=None):
         for request in requests:
             self.requests[request.name] = request
 
+    def benchmark_resource(self, key, factory):
+        if key not in self.resources:
+            self.resources[key] = factory()
+        return self.resources[key]
+
     def release_benchmark_cache(self):
-        pass
+        self.resources.clear()
 
     def finalize(self):
         for arena in self.arenas:
@@ -88,7 +93,7 @@ def session(monkeypatch):
         else:
             session.finalizers.append(callback)
 
-    for module in (attention, vision, ple, varlen_attention):
+    for module in (attention, vision, ple, recurrent, varlen_attention):
         monkeypatch.setattr(module, "register_finalizer", finalizer)
     for module in (attention, vision):
         monkeypatch.setattr(module, "QuantizedProjection", lambda *args, **kwargs: None)
@@ -296,37 +301,98 @@ def test_vision_private_producer_preserves_padded_operand_strides():
     assert inputs.nbytes == 6 * span + inputs.cu_seqlens_q.nbytes
 
 
-@pytest.mark.parametrize(
-    "attribute,bind_plan", [("embedding_binding", False), ("convolution_binding", True)]
-)
-def test_ple_singleton_binding_refreshes_without_reinvoking_prepare_factory(
-    session, attribute, bind_plan
+@pytest.mark.parametrize("mode", ["prefill", "decode"])
+def test_ple_unpartitioned_convolution_registers_benchmark_and_refreshes_binding(
+    monkeypatch, session, mode
 ):
-    operator = object.__new__(ple.PreparedPLE)
-    arena = ScratchArena("cpu")
+    from ignition.components import ngram_delivery
+
     plan = Plan()
-    output = torch.zeros((2, 2560), dtype=torch.bfloat16)
-    bound = operator._prepare_binding(
-        plan,
-        {"out": output},
-        session,
-        "ple." + attribute,
-        lambda plan, **kwargs: SimpleNamespace(version=plan.version, **kwargs),
-        attribute=attribute,
-        bind_plan=bind_plan,
-        workspace=arena,
+    fake_cuda = SimpleNamespace(type="cuda", index=0)
+
+    class _CudaView:
+        def __init__(self, backing: torch.Tensor):
+            self._backing, self.device = backing, fake_cuda
+
+        def __getattr__(self, name):
+            return getattr(self._backing, name)
+
+        def squeeze(self, dim):
+            return _CudaView(self._backing.squeeze(dim))
+
+    for target, attr, fn in (
+        (ple, "_validate_geometry", lambda *a, **kw: None),
+        (ple, "_caps", lambda *a, **kw: SimpleNamespace()),
+        (ple, "UnquantizedProjection", lambda *a, **kw: SimpleNamespace()),
+        (ple, "_supports_fused_ple_triton", lambda *a, **kw: False),
+        (ngram_delivery, "PreparedPLELookup", lambda *a, **kw: SimpleNamespace()),
+        (ple.short_conv, "Caps", lambda **kw: SimpleNamespace(**kw)),
+        (ple.short_conv, "invocation_from_tensors", lambda *a, **kw: kw),
+        (ple.short_conv, "plan", lambda *a, **kw: plan),
+        (ple.short_conv, "bind", lambda p, **kw: SimpleNamespace(version=p.version, **kw)),
+    ):
+        monkeypatch.setattr(target, attr, fn)
+    monkeypatch.setattr("hyperflare_recipes.components.collectives.readiness_barrier", lambda *a, **kw: None)
+    orig_arange, orig_prepare = torch.arange, ple.prepare_sequence_binding
+    monkeypatch.setattr(
+        torch, "arange",
+        lambda *a, device=None, **kw: orig_arange(*a, device="cpu" if device is fake_cuda else device, **kw),
     )
-    assert getattr(operator, attribute) is bound is None
-    assert arena.nbytes == 0
+    monkeypatch.setattr(
+        ple, "prepare_sequence_binding",
+        lambda p, args, **kw: orig_prepare(
+            p, {k: v._backing if isinstance(v, _CudaView) else v for k, v in args.items()}, **kw
+        ),
+    )
+
+    h, r, tokens, seqs = 16, 64, 4, 2
+    z = lambda shape, dtype=torch.bfloat16: _CudaView(torch.zeros(shape, dtype=dtype))
+    scratch = ple.PLEScratch(*(z((tokens, w)) for w in (h, r, h, r, r, r, r)))
+    conv_state = z((4, r, 9))
+    raw_meta = ple.PLEMetadata.allocate(tokens, seqs, torch.device("cpu"))
+    meta = ple.PLEMetadata(**{k: _CudaView(getattr(raw_meta, k)) for k in raw_meta.__dataclass_fields__})
+    norm = lambda: SimpleNamespace(weight=z((r,), torch.float32), eps=1e-6)
+    module = SimpleNamespace(
+        hidden_size=h, conv1d=SimpleNamespace(weight=z((r, 1, 4))),
+        norm_key=norm(), norm_query=norm(), norm_conv=norm(),
+    )
+    table = SimpleNamespace(
+        config=SimpleNamespace(), prefetch_mailbox=None, allow_bf16_norms=False,
+        layout=SimpleNamespace(caps=SimpleNamespace(device=fake_cuda, tp_rank=0, tp_size=1, quant_mode="fp8", head_count=1)),
+    )
+    arena = ScratchArena("cpu")
+    operator = ple.PreparedPLE(
+        module, {"key_proj": object(), "value_proj": object()}, z((tokens, r)), scratch,
+        conv_state, meta, table, mode=mode, session=session, name=f"ple_{mode}", workspace=arena,
+    )
+
+    request = session.requests[f"ple_{mode}.convolution"]
+    assert operator.convolution_binding is None and arena.nbytes == 0
+
+    # Exercise the unpartitioned benchmark callback (bind_plan=True uses plan.scratch_specs() = 8 bytes).
+    candidate = Materialized(plan, nbytes=64)
+    call = request.benchmark_call(candidate)
+    bound = candidate.bindings[-1]
+    assert bound.plan is plan and bound.scratch.numel() == plan.nbytes == 8
+    assert bound.scratch.untyped_storage().data_ptr() == arena.tensor.data_ptr()
+    assert bound.x.data_ptr() != scratch.normalized._backing.data_ptr()
+    assert bound.conv_state.data_ptr() != conv_state._backing.data_ptr()
+    expected_fresh = [False, True] if mode == "prefill" else [False]
+    assert len(call.benchmark_producers) == len(expected_fresh)
+    for producer, want_fresh in zip(call.benchmark_producers, expected_fresh, strict=True):
+        producer()
+        assert bound.state_is_fresh.tolist() == [want_fresh, want_fresh] and bound.x.count_nonzero() > 0
+    call.run()
+    assert scratch.normalized._backing.count_nonzero() == conv_state._backing.count_nonzero() == 0
+
     plan.version, plan.nbytes = 3, 32
     grown = arena.reserve(512)
     session.finalize()
     arena.freeze()
-    refreshed = getattr(operator, attribute)
-    assert refreshed is not bound and refreshed.version == 3
-    assert refreshed.out is output
-    assert refreshed.scratch.shape == (32,)
-    assert refreshed.scratch.data_ptr() == grown.data_ptr()
+    refreshed = operator.convolution_binding
+    assert refreshed is not None and refreshed.version == 3
+    assert refreshed.out is scratch.convolved._backing
+    assert refreshed.scratch.shape == (32,) and refreshed.scratch.data_ptr() == grown.data_ptr()
 
 
 def test_plain_preparation_session_keeps_workspace_without_finalizer_protocol():

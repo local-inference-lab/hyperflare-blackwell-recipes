@@ -175,16 +175,23 @@ class PreparedDSAIndexer:
             raise ValueError("Kimi sparse index cache requires planar 64-record uint8 pages")
         storage = SharedBuffers(buffers, source.device)
         self.query = storage.buffer("query", (rows, 4096), torch.bfloat16)
-        self.key = storage.buffer("key", (rows, 128), torch.bfloat16)
+        self.key_and_weights = storage.buffer("key_and_weights", (rows, 160), torch.bfloat16)
+        self.key = self.key_and_weights[:, :128]
         self.normalized_key = storage.buffer("normalized_key", (rows, 128), torch.bfloat16)
-        self.head_weights = storage.buffer("weights", (rows, 32), torch.bfloat16)
+        self.head_weights = self.key_and_weights[:, 128:]
         self.weights, self.metadata, self.shards = weights, metadata, shards
         self.eps = eps
         self.slots = storage.buffer("slots", (rows,), torch.int64)
-        self.projections = tuple(UnquantizedProjection(x, weights[field], output,
-            session=session, name=name + "." + field) for field, x, output in (
-                ("indexer.wq_b", query_latent, self.query), ("indexer.wk", source, self.key),
-                ("indexer.weights_proj", source, self.head_weights)))
+        wk_weights = weights.get("indexer.wk_weights")
+        if wk_weights is None:
+            from ignition.preparation.persistent import persistent_cat
+            wk_weights = persistent_cat((weights["indexer.wk"], weights["indexer.weights_proj"]))
+        self.projections = (
+            UnquantizedProjection(query_latent, weights["indexer.wq_b"], self.query,
+                session=session, name=name + ".indexer.wq_b"),
+            UnquantizedProjection(source, wk_weights, self.key_and_weights,
+                session=session, name=name + ".indexer.wk_weights"),
+        )
         self.query_latent = query_latent
         prefill_rows = PREFILL_ROWS if context is None else getattr(context, "prefill_rows", PREFILL_ROWS)
         step = prefill_rows if mode == "prefill" else rows
@@ -212,7 +219,7 @@ class PreparedDSAIndexer:
         register_finalizer(session, self._release_examples)
 
     def _release_examples(self):
-        self.query = self.key = self.normalized_key = self.head_weights = None
+        self.query = self.key_and_weights = self.key = self.normalized_key = self.head_weights = None
         self.query_latent = self.metadata = self.slots = None
 
     @property
@@ -225,8 +232,9 @@ class PreparedDSAIndexer:
 
     def project(self, source, query_latent, metadata, *, slots=None, scale_weights=True):
         query = self.projections[0](query_latent)
-        raw_key = self.projections[1](source)
-        head_weights = self.projections[2](source)
+        combined = self.projections[1](source)
+        raw_key = combined[:, :128]
+        head_weights = combined[:, 128:]
         if scale_weights:
             head_weights = head_weights * (32 ** -.5)
         if slots is None:
@@ -245,8 +253,9 @@ class PreparedDSAIndexer:
 
     def project_result(self, source, query_latent, metadata, *, slots=None):
         query = self.projections[0](query_latent)
-        raw_key = self.projections[1](source)
-        head_weights = self.projections[2](source) * (32 ** -.5)
+        combined = self.projections[1](source)
+        raw_key = combined[:, :128]
+        head_weights = combined[:, 128:] * (32 ** -.5)
         if slots is None:
             slots = self.shards.token_slots(metadata.positions, metadata.token_page_table)
         normalized_key = torch.empty_like(raw_key)

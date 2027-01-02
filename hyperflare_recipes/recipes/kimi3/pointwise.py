@@ -13,6 +13,8 @@ import triton
 import triton.language as tl
 from triton.language.extra.cuda import libdevice
 
+from hyperflare_recipes.components._cuda_device import cuda_device_context, same_operand_device
+
 
 @triton.jit
 def _situ(Source, Output, source_stride, output_stride, WIDTH: tl.constexpr, BLOCK: tl.constexpr):
@@ -31,9 +33,11 @@ def situ(gate_up, out):
     rows, width = out.shape
     if gate_up.shape != (rows, 2 * width) or gate_up.stride(-1) != 1 or out.stride(-1) != 1:
         raise ValueError("SiTU takes [rows, 2 * width] gate/up rows and writes [rows, width]")
+    target_device, first_tensor = same_operand_device(gate_up, out, op_name="situ")
     block = min(1024, triton.next_power_of_2(width))
-    torch.library.wrap_triton(_situ)[(rows, triton.cdiv(width, block))](
-        gate_up, out, gate_up.stride(0), out.stride(0), width, block, num_warps=4)
+    with cuda_device_context(target_device, tensor=first_tensor):
+        torch.library.wrap_triton(_situ)[(rows, triton.cdiv(width, block))](
+            gate_up, out, gate_up.stride(0), out.stride(0), width, block, num_warps=4)
     return out
 
 
@@ -68,10 +72,12 @@ def rms_norm_columns(source, weight, out, eps, begin=None):
         raise ValueError("RMSNorm rows must be contiguous")
     if begin is not None and (begin.shape != (1,) or begin.dtype not in (torch.int32, torch.int64)):
         raise ValueError("RMSNorm column offsets are one-element integer tensors")
+    target_device, first_tensor = same_operand_device(source, weight, out, begin, op_name="rms_norm_columns")
     block = triton.next_power_of_2(width)
-    torch.library.wrap_triton(_rms_norm)[(rows,)](
-        source, weight, out, source if begin is None else begin, source.stride(0), out.stride(0), float(eps),
-        width, out.shape[1], begin is not None, block, num_warps=4 if block <= 2048 else 8)
+    with cuda_device_context(target_device, tensor=first_tensor):
+        torch.library.wrap_triton(_rms_norm)[(rows,)](
+            source, weight, out, source if begin is None else begin, source.stride(0), out.stride(0), float(eps),
+            width, out.shape[1], begin is not None, block, False, num_warps=4 if block <= 2048 else 8)
     return out
 
 
@@ -90,10 +96,12 @@ def rms_norm_rows(source, out, eps):
     rows, width = source.shape
     if out.shape != (rows, width) or source.stride(-1) != 1 or out.stride(-1) != 1:
         raise ValueError("RMSNorm rows require matching contiguous 2D tensors")
+    target_device, first_tensor = same_operand_device(source, out, op_name="rms_norm_rows")
     block = triton.next_power_of_2(width)
-    torch.library.wrap_triton(_rms_norm_rows)[(rows,)](
-        source, out, source.stride(0), out.stride(0), float(eps), width, block,
-        num_warps=4 if block <= 2048 else 8)
+    with cuda_device_context(target_device, tensor=first_tensor):
+        torch.library.wrap_triton(_rms_norm_rows)[(rows,)](
+            source, out, source.stride(0), out.stride(0), float(eps), width, block,
+            num_warps=4 if block <= 2048 else 8)
     return out
 
 
@@ -112,9 +120,11 @@ def scale_columns(source, weight, out):
     rows, width = source.shape
     if out.shape != (rows, width) or weight.shape != (width,) or source.stride(-1) != 1 or out.stride(-1) != 1:
         raise ValueError("column scaling requires matching contiguous 2D tensors and weight vector")
+    target_device, first_tensor = same_operand_device(source, weight, out, op_name="scale_columns")
     block = min(1024, triton.next_power_of_2(width))
-    torch.library.wrap_triton(_scale_columns)[(rows, triton.cdiv(width, block))](
-        source, weight, out, source.stride(0), out.stride(0), width, block, num_warps=4)
+    with cuda_device_context(target_device, tensor=first_tensor):
+        torch.library.wrap_triton(_scale_columns)[(rows, triton.cdiv(width, block))](
+            source, weight, out, source.stride(0), out.stride(0), width, block, num_warps=4)
     return out
 
 
@@ -134,9 +144,11 @@ def sigmoid_gate(value, gate):
     rows, width = value.shape
     if gate.shape != value.shape or value.stride(-1) != 1 or gate.stride(-1) != 1:
         raise ValueError("sigmoid gating takes matching contiguous rows")
+    target_device, first_tensor = same_operand_device(value, gate, op_name="sigmoid_gate")
     block = min(1024, triton.next_power_of_2(width))
-    torch.library.wrap_triton(_sigmoid_gate)[(rows, triton.cdiv(width, block))](
-        value, gate, value.stride(0), gate.stride(0), width, block, num_warps=4)
+    with cuda_device_context(target_device, tensor=first_tensor):
+        torch.library.wrap_triton(_sigmoid_gate)[(rows, triton.cdiv(width, block))](
+            value, gate, value.stride(0), gate.stride(0), width, block, num_warps=4)
     return value
 
 
@@ -262,12 +274,16 @@ def unpack_and_rms_norm_qkv(gathered, local_q: int, local_kv: int, q_weight, kv_
             or q_norm_out.shape[0] != rows or latent_out.shape[0] != rows
             or gathered.stride(2) != 1 or q_norm_out.stride(1) != 1 or latent_out.stride(1) != 1):
         raise ValueError("fused latent unpacking requires complete rank shards, contiguous rows and at most 64 tail columns")
+    target_device, first_tensor = same_operand_device(
+        gathered, q_weight, kv_weight, q_norm_out, latent_out, op_name="unpack_and_rms_norm_qkv"
+    )
     q_block = triton.next_power_of_2(q_width)
     kv_block = triton.next_power_of_2(kv_norm_width)
     warps = 4 if max(q_block, kv_block) <= 2048 else 8
-    torch.library.wrap_triton(_unpack_norm_qkv)[(rows, 2)](
-        gathered, q_weight, kv_weight, q_norm_out, latent_out,
-        gathered.stride(0), gathered.stride(1), q_norm_out.stride(0), latent_out.stride(0),
-        float(eps), local_q, local_kv, q_width, kv_norm_width, tail_width, q_block, kv_block,
-        num_warps=warps,
-    )
+    with cuda_device_context(target_device, tensor=first_tensor):
+        torch.library.wrap_triton(_unpack_norm_qkv)[(rows, 2)](
+            gathered, q_weight, kv_weight, q_norm_out, latent_out,
+            gathered.stride(0), gathered.stride(1), q_norm_out.stride(0), latent_out.stride(0),
+            float(eps), local_q, local_kv, q_width, kv_norm_width, tail_width, q_block, kv_block,
+            num_warps=warps,
+        )

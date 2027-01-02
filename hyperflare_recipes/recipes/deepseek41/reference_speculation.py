@@ -311,11 +311,16 @@ class ReferenceSpeculation:
             draft_tile_masses = (torch.empty((self.rows, 0, self.vocab_blocks), dtype=torch.float32,
                                              device=pending.device)
                                  if self.use_tile_masses else None)
+        steering_scales = b.steering_scales[:self.rows] if b.steering_scales is not None else None
         packed = Metadata.pack(first.starts, limits, first.state_rows, first.page_table,
             candidates, b.live_rows, token_capacity=self.target_tokens,
-            sample_count=self.rows * width, max_query_tokens=width)
+            sample_count=self.rows * width, max_query_tokens=width,
+            steering_scales=steering_scales)
         prepared = self.history(packed)
-        target_hidden = self.model(self.caches, self.metadata(packed, ngram_token_ids=prepared.ngrams)).hidden_states
+        target_hidden = self.model(
+            self.caches,
+            self.metadata(packed, ngram_token_ids=prepared.ngrams, steering_scale=packed.steering_scale),
+        ).hidden_states
         sampled_hidden = target_hidden[packed.sample_indices].view(self.rows, width, -1)
         if self.target_tokens < self.rows * width:
             if self.target_head_proj is not None:

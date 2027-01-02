@@ -183,7 +183,7 @@ def _tp2_sharded_qsa_worker(rank: int, world: int, port: int, mode: str, cache_d
         )
         assert retained_bytes <= 64 * 1024, f"unexpected persistent tensor retention: {retained_bytes} bytes"
 
-        # Unsharded SM120 prefill keeps b12x's default 128 MiB score workspace.
+        # Unsharded SM120 prefill below 1024 tokens (512 here) or <28 GiB keeps b12x's default 128 MiB score workspace.
         assert ref_attn.plan.query.score_workspace_bytes is None
 
         # Exercise page rebinding from 1-page preparation pool to final multi-page pool.

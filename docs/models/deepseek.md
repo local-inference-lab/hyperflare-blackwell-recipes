@@ -85,9 +85,10 @@ defaulting to thinking enabled with `high` effort (`low`, `high`, `xhigh`,
     and live `flare run` qualification on SM121 and SM120 remains open in
     [docs/TODO.txt](../TODO.txt).
   - `--packed-prefill`: prepares up to four text-only `TerminalPrefill` shapes
-    (`W_req <= 128`, `P <= 2,048`, executing all 40 layers without bounded
+    by default (up to five on SM121 resident RoCE, adding `(8, 128, 256)`)
+    with `W_req <= 128`, `P <= 2,048`, executing all 40 layers without bounded
     decoder-suffix truncation; see
-    [`packed-prefill-design.md`](https://github.com/NVIDIA/hyperflare-inference/blob/main/docs/packed-prefill-design.md)).
+    [`packed-prefill-design.md`](https://github.com/NVIDIA/hyperflare-inference/blob/main/docs/packed-prefill-design.md).
   - `--vocabulary-parallel-sampling`: keeps proposal/verification probabilities
     on vocabulary-owning ranks (admits TP2, TP4, and TP6, plus TP3 on
     cross-host RoCE ranks, SM121, or when PCIe `DcpAllToAll` supports TP3; also admits
@@ -164,9 +165,13 @@ defaulting to thinking enabled with `high` effort (`low`, `high`, `xhigh`,
     deployment (for example `--max-concurrency 16 --resident-max-concurrency 32`
     on unified TrellisMX 3.00 bpw TP1/2/3 exports; cannot accompany
     `--offload-max-concurrency`).
-  - `--steering-sidecar PATH`: removes a layer direction from attention and
-    shared-expert outputs scaled by `core_parameters.steering_scale` in `[0, 1]`
-    (unsupported on reference SM103 preparation).
+  - `--steering-sidecar PATH`: removes a rank-1 direction or schema-v2 subspace
+    (`basis`, optional oblique `read_basis`, and per-direction `strength`)
+    scaled per request by `core_parameters.steering_scale` in `[0, 1]`. SM120
+    and SM121 deployments steer attention and shared-expert outputs
+    (`steer_shared_expert`); SM103 reference deployments steer attention and
+    combined routed-and-shared FFN outputs (`steer_ffn`) and fuse eligible
+    schema-v2 decode sites into the SM103 PDL shifted-mHC seam.
   - `--glp PATH`: applies a GLP v3 `hc_fold_pre_engram` vector at each
     materialized hyper-connection fold and its paired attention writer, including
     the post-loop fold. Rank 1–3 bases, per-direction/layer strengths, staged
@@ -215,12 +220,17 @@ defaulting to thinking enabled with `high` effort (`low`, `high`, `xhigh`,
     in-place prefill Engram residual mixing.
   - *SM120 persistent post-attention decode (`DecodeFusionPolicy.persistent_decode`):*
     fuses WO projection, lagged mHC residual updates, router, shared expert,
-    routed experts (single-launch W4A8 MXFP4 dense or inline CSF, or 3-stage
-    PDL TrellisMX P8), PCIe Lamport tile AllReduce, and next-layer pre-attention
+    routed experts (single-launch W4A8 MXFP4 dense or inline CSF, single-launch
+    BVT33 `hyb_n32k64` for standalone `quant_method == "bvt"` / `bvt_pair_e4m3_v1`
+    checkpoints, or 3-stage PDL TrellisMX P8 including `bvt32_h128` fallback),
+    PCIe Lamport tile AllReduce, and next-layer pre-attention
     normalization/MXFP8 handoff through `b12x.decode` (`persistent_decode_max_tokens=128`,
     `persistent_decode_wire_mode="bf16"`). Enabled by default on SM120 PCIe
-    resident TP3/TP4 MXFP4 and SM120 resident TrellisMX (`TP=1..4`) profiles,
-    and disabled on SM103, SM121, RoCE, and tiered offload profiles.
+    resident TP3/TP4 MXFP4 and SM120 resident TrellisMX / standalone BVT
+    (`TP=1..4`) profiles, and disabled on SM103, SM121, RoCE, and tiered offload
+    profiles. Standalone BVT checkpoints auto-detect from `config.json` +
+    `bvt_manifest.json`, pin TP world size to `tp_degree`, and currently reject
+    SM103, `--enable-offload`, and `--offload-extents-dir` fail-closed.
   - *Unified TrellisMX (implemented; locked-environment qualification open in [docs/TODO.txt](../TODO.txt)):*
     2.35 bpw (`--tp 1,2`) and 3.00 bpw (`--tp 1,2,3`) exports share canonical
     atoms across offloaded and resident deployments, apply the same host-staging
@@ -233,6 +243,14 @@ defaulting to thinking enabled with `high` effort (`low`, `high`, `xhigh`,
     DMA (`rs_only_dma=True`, `non_ar_packed_prefill_max_tokens=1024`) on TP2
     and TP3 resident profiles, and apply per-half resident Engram projection
     (`engram.projection_half`) and in-place prefill Engram residual mixing.
+- **SM103 GB300 reference preparation:** `SM103Config` (built programmatically
+  by `plan_deepseek41_sm103_config` with per-layer `min_slots_by_layer` floors
+  or loaded from JSON) supports lossless inline 1-bit CSF scale packing across
+  `legacy_csf`, `csf_32x2_v1`, and native UE8M0 checkpoints (`inline_csf=True`),
+  contiguous 8 KiB (`128x128`) TMA weight tiling (`tiled_weights=True`), and
+  zero-trimmed host-backed dynamic HBM expert cache slabs
+  (`zero_trim_hbm_cache=True`) that warm-fill from `host_tier` at boot while
+  retaining persistent HBM `csf_scales`.
 - **Integrated GPU preparation memory (`SM121` / unified memory):** On
   integrated CUDA GPUs, `deepseek41` releases clean file-backed OS page cache
   (`ignition.preparation.host_memory.release_page_cache`) for base and DFly2

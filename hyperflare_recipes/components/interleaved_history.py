@@ -3,6 +3,8 @@
 """Copy interleaved paged records through fixed caller-owned peer buffers."""
 
 from contextlib import nullcontext
+import itertools
+import weakref
 
 import torch
 import triton
@@ -12,7 +14,106 @@ from torch._subclasses.fake_tensor import FakeTensor, is_fake
 from torch._subclasses.functional_tensor import FunctionalTensor
 from torch.fx.experimental.proxy_tensor import get_proxy_mode
 
-from hyperflare_recipes.components.collectives import PreparedAllReduce
+from hyperflare_recipes.components.collectives import (
+    PreparedAllReduce,
+    _collective_reserve_sms,
+    _roce,
+    order_barrier,
+)
+
+_HISTORY_OWNERS = weakref.WeakValueDictionary()
+_HISTORY_HANDLES = itertools.count(1)
+
+
+def _exec_interleaved_history(owner, table, end, output):
+    words = owner.cache.shape[2] // 4
+    block = triton.next_power_of_2(words)
+    stage_rows = owner.stage.shape[0]
+    if owner.world in (8, 16) and stage_rows % owner.world == 0:
+        islands = owner.world // 4
+        slot_rows = stage_rows // owner.world
+        blocks = min(16, max(1, triton.cdiv(slot_rows, 4)))
+        _twohop_hop1_or_pack[(blocks, islands + 2)](
+            owner.cache, table, end, owner.rank, owner.completed,
+            owner.stage, owner.addresses, output, owner.packed,
+            COLUMNS=table.numel(), CACHE_PAGES=owner.cache.shape[0], PAGE=owner.cache.shape[1],
+            WORLD=owner.world, ISLANDS=islands, MAXIMUM=owner.maximum, FAST_LIMIT=stage_rows,
+            SLOT_ROWS=slot_rows, WORDS=words, BLOCK=block, num_warps=4)
+        owner.publish.runtime.all_reduce(owner.packed, out=owner.ready, plan=owner.publish.plan)
+        _twohop_hop2_or_unpack[(blocks, 3)](
+            owner.stage, owner.addresses, end, owner.rank, owner.ready,
+            output, owner.packed, WORLD=owner.world, ISLANDS=islands,
+            MAXIMUM=owner.maximum, FAST_LIMIT=stage_rows, SLOT_ROWS=slot_rows,
+            WORDS=words, BLOCK=block, num_warps=4)
+        owner.publish.runtime.all_reduce(owner.packed, out=owner.ready, plan=owner.publish.plan)
+        _twohop_unpack_tail[(blocks, 3)](
+            owner.stage, end, owner.rank, owner.ready,
+            output, owner.copied, WORLD=owner.world, ISLANDS=islands,
+            MAXIMUM=owner.maximum, FAST_LIMIT=stage_rows, SLOT_ROWS=slot_rows,
+            WORDS=words, BLOCK=block, num_warps=4)
+        owner.consume.runtime.all_reduce(owner.copied, out=owner.completed, plan=owner.consume.plan)
+        return
+    if owner.world == 4 and stage_rows % owner.world == 0:
+        slot_rows = stage_rows // owner.world
+        blocks = min(16, max(1, triton.cdiv(slot_rows, 4)))
+        _push_direct_or_pack[(blocks, 3)](
+            owner.cache, table, end, owner.rank, owner.completed,
+            owner.stage, owner.addresses, output, owner.packed,
+            COLUMNS=table.numel(), CACHE_PAGES=owner.cache.shape[0], PAGE=owner.cache.shape[1],
+            WORLD=owner.world, MAXIMUM=owner.maximum, FAST_LIMIT=stage_rows,
+            SLOT_ROWS=slot_rows, WORDS=words, BLOCK=block, num_warps=4)
+        owner.publish.runtime.all_reduce(owner.packed, out=owner.ready, plan=owner.publish.plan)
+        _unpack_direct_or_mrd[(blocks, 3)](
+            owner.stage, owner.addresses, end, owner.rank, owner.ready,
+            output, owner.copied, WORLD=owner.world, MAXIMUM=owner.maximum,
+            FAST_LIMIT=stage_rows, SLOT_ROWS=slot_rows, WORDS=words, BLOCK=block, num_warps=4)
+        owner.consume.runtime.all_reduce(owner.copied, out=owner.completed, plan=owner.consume.plan)
+        return
+    _pack[(min(1024, triton.cdiv(stage_rows, 4)),)](
+        owner.cache, table, end, owner.rank, owner.completed,
+        owner.stage, owner.packed, COLUMNS=table.numel(),
+        CACHE_PAGES=owner.cache.shape[0], PAGE=owner.cache.shape[1], WORLD=owner.world,
+        MAXIMUM=owner.maximum, WORDS=words, BLOCK=block, num_warps=4)
+    owner.publish.runtime.all_reduce(owner.packed, out=owner.ready, plan=owner.publish.plan)
+    _unpack[(min(1024, triton.cdiv(owner.maximum, 8)),)](
+        owner.addresses, end, owner.ready, output, owner.copied,
+        WORLD=owner.world, MAXIMUM=owner.maximum, WORDS=words, BLOCK=block, num_warps=4)
+    owner.consume.runtime.all_reduce(owner.copied, out=owner.completed, plan=owner.consume.plan)
+
+
+@torch.library.custom_op("flare::start_interleaved_history", mutates_args=("output", "completed"))
+def _start_interleaved_history(
+    table: torch.Tensor, end: torch.Tensor, output: torch.Tensor, completed: torch.Tensor,
+    dependencies: list[torch.Tensor], handle: int, stream: int,
+) -> None:
+    owner = _HISTORY_OWNERS[handle]
+    main = torch.cuda.current_stream(table.device)
+    auxiliary = torch.cuda.ExternalStream(stream, device=table.device)
+    auxiliary.wait_stream(main)
+    for live in (table, end, output, completed):
+        live.record_stream(auxiliary)
+    with torch.cuda.stream(auxiliary):
+        _exec_interleaved_history(owner, table, end, output)
+
+
+@_start_interleaved_history.register_fake
+def _fake_start_interleaved_history(table, end, output, completed, dependencies, handle, stream):
+    pass
+
+
+@torch.library.custom_op("flare::join_interleaved_history", mutates_args=("output", "completed"))
+def _join_interleaved_history(
+    table: torch.Tensor, end: torch.Tensor, output: torch.Tensor, completed: torch.Tensor,
+    dependency: torch.Tensor, stream: int,
+) -> None:
+    torch.cuda.current_stream(table.device).wait_stream(
+        torch.cuda.ExternalStream(stream, device=table.device)
+    )
+
+
+@_join_interleaved_history.register_fake
+def _fake_join_interleaved_history(table, end, output, completed, dependency, stream):
+    pass
 
 
 # Cast byte buffers to word pointers inside Triton. A dtype view at the launch
@@ -370,6 +471,46 @@ class PreparedInterleavedHistory:
             coordinator=coordinator, name=name + ".ready")
         self.consume = PreparedAllReduce(self.copied, self.completed, runtime=runtime, session=session,
             coordinator=coordinator, name=name + ".consumed")
+        self.handle = next(_HISTORY_HANDLES)
+        _HISTORY_OWNERS[self.handle] = self
+        self._aux_stream_handle = 0
+
+    def enable_concurrent(self, *, workspace, parallel_plans):
+        if workspace is None or not workspace.overlap:
+            return self
+        plans = tuple(parallel_plans)
+        if (
+            self.publish.single
+            or self.consume.single
+            or _roce(self.publish.runtime)
+            or _roce(self.consume.runtime)
+        ):
+            raise ValueError("concurrent interleaved history requires a prepared PCIe channel")
+        if not plans:
+            raise ValueError("concurrent interleaved history requires local parallel plans")
+        self._aux_stream_handle = workspace.auxiliary_stream.cuda_stream
+        publish_sms = _collective_reserve_sms(self.publish.runtime)
+        consume_sms = _collective_reserve_sms(self.consume.runtime)
+        for local_plan in plans:
+            workspace.register_parallel(self.publish.plan, local_plan, reserve_sms=publish_sms)
+            workspace.register_parallel(self.consume.plan, local_plan, reserve_sms=consume_sms)
+        return self
+
+    def start(self, table, end, *, dependencies=(), anchors=()):
+        shape, dtype = self.output_layout
+        output = torch.empty(shape, dtype=dtype, device=self.cache.device)
+        deps = [self.cache, *dependencies]
+        _start_interleaved_history(
+            table, end, output, self.completed, deps, self.handle, self._aux_stream_handle,
+        )
+        for anchor in anchors:
+            order_barrier(anchor, [output, self.completed])
+        return table, end, output
+
+    def finish(self, pending, dependency):
+        table, end, output = pending
+        _join_interleaved_history(table, end, output, self.completed, dependency, self._aux_stream_handle)
+        return output
 
     def functional(self):
         if self.output is not None:

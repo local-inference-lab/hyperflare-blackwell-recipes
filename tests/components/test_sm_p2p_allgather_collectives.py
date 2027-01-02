@@ -134,9 +134,16 @@ def test_prepared_all_gather_routes_sm_p2p_through_b12x_preparation(monkeypatch)
     source = torch.zeros((4, 16), dtype=torch.bfloat16)
     output = torch.zeros((4, 4, 16), dtype=torch.bfloat16)
 
+    # Non-gated SM-P2P runtimes (without a `gate` keyword on all_gather_to_dst) fail closed.
+    legacy_rt = _cpu_sm_allgather(rank=0, world_size=4, max_bytes=4096)
+    monkeypatch.setattr(
+        legacy_rt,
+        "all_gather_to_dst",
+        lambda inp, *, plan=None, out=None, launcher=None: out,
+    )
     with pytest.raises(ValueError, match="does not support gated gathers"):
         PreparedAllGather(
-            source, output, runtime=rt, session=object(), coordinator=None, name="gated", has_gate=True
+            source, output, runtime=legacy_rt, session=object(), coordinator=None, name="gated", has_gate=True
         )
     with pytest.raises(ValueError, match="matching \\[world, \\*source\\] output"):
         PreparedAllGather(
@@ -154,6 +161,7 @@ def test_prepared_all_gather_routes_sm_p2p_through_b12x_preparation(monkeypatch)
     assert op.sm_p2p is True
     assert op.dma is False
     assert op.roce is False
+    assert op.gated is False
     assert op.plan.query.surface == "SmP2PAllGather.all_gather_to_dst"
     assert len(declared) == 1
     assert declared[0].name == "ag.sm"
@@ -163,12 +171,43 @@ def test_prepared_all_gather_routes_sm_p2p_through_b12x_preparation(monkeypatch)
     monkeypatch.setattr(
         rt,
         "all_gather_to_dst",
-        lambda inp, *, plan=None, out=None, launcher=None: calls.append((inp, out, plan)) or out,
+        lambda inp, *, plan=None, out=None, gate=None, launcher=None: calls.append((inp, out, plan, gate)) or out,
     )
     res = op.run_eager(source, output)
     assert res is output
     assert len(calls) == 1
-    assert calls[0][0] is source and calls[0][1] is output and calls[0][2] is op.plan
+    assert calls[0] == (source, output, op.plan, None)
+
+    # Gated-capable SM-P2P runtimes (accepting `gate=`) prepare and forward device gates,
+    # explicitly retain the priming gate, and fail closed when invoked with gate=None.
+    gated_op = PreparedAllGather(
+        source, output, runtime=rt, session=object(), coordinator=None, name="ag.sm.gated", has_gate=True
+    )
+    assert gated_op.sm_p2p is True
+    assert gated_op.gated is True
+    assert gated_op.plan.query.call.get("has_gate") is True
+    assert gated_op._one_gate is not None
+    # Verify prepare_call retains _one_gate inside PreparedCall.owners.
+    from b12x.comm import pcie as _pcie
+
+    monkeypatch.setattr(
+        _pcie,
+        "owner_prepared_call",
+        lambda state, **kw: col_mod.PreparedCall(run=lambda: None, output=kw["out"], owners=(rt,)),
+    )
+    primed = declared[-1].prepare_call(object())
+    assert gated_op._one_gate in primed.owners
+
+    with pytest.raises(ValueError, match="gated SM-P2P all-gather requires a gate tensor"):
+        gated_op(source, output)
+    with pytest.raises(ValueError, match="gated SM-P2P all-gather requires a gate tensor"):
+        gated_op.run_eager(source, output)
+
+    gate = torch.ones((1,), dtype=torch.int32)
+    res_gated = gated_op.run_eager(source, output, gate=gate)
+    assert res_gated is output
+    assert len(calls) == 2
+    assert calls[1] == (source, output, gated_op.plan, gate)
 
 
 def test_prepared_gather_shards_accepts_sm_p2p_without_enabling_reduce_scatter(monkeypatch):

@@ -3,6 +3,7 @@
 
 """Sparse KV residency through the recipe allocators and Ignition's dynamic regions."""
 
+from contextlib import nullcontext
 from types import SimpleNamespace
 
 import pytest
@@ -32,6 +33,10 @@ def storage(request, monkeypatch):
     def tensor_from_pointer(address, *, shape, dtype, device, nbytes):
         return arena.narrow(0, address - arena.data_ptr(), nbytes).view(dtype).view(shape)
 
+    def device_scope(ordinal):
+        assert ordinal == store.device
+        return nullcontext()
+
     monkeypatch.setattr(core_storage, "DeviceRegion", region)
     monkeypatch.setattr(virtual_storage, "DeviceRegion", region)
     monkeypatch.setattr(persistent, "tensor_from_pointer", tensor_from_pointer)
@@ -44,6 +49,8 @@ def storage(request, monkeypatch):
     if isinstance(store, core_storage.CoreStorage):
         store.DEVICE_BASE = store._device_cursor = cursor
         store.RESERVATION_BYTES = arena.nbytes
+    else:
+        monkeypatch.setattr(torch.cuda, "device", device_scope)
     return store
 
 

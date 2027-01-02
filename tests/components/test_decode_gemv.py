@@ -256,6 +256,7 @@ def test_decode_gemv_supported_alignment_and_route_enabled_matrix(monkeypatch):
 
 
 def test_decode_gemv_plan_compile_jobs_materialize_ordinal_and_distinct_cache_keys(monkeypatch):
+    from b12x._lib.compile_pool import CompileJob
     from hyperflare_recipes.components import decode_gemv as dg_mod
 
     query = DecodeGemvQuery(rows=1, in_features=512, out_features=201024, has_bias=True)
@@ -276,7 +277,7 @@ def test_decode_gemv_plan_compile_jobs_materialize_ordinal_and_distinct_cache_ke
             assert len(jobs) == 1
             job = jobs[0]
             assert job.factory == "hyperflare_recipes.components.decode_gemv:compile_decode_gemv"
-            assert job.args[-1] == 3
+            assert job.args[-1] is CompileJob.DEVICE_ORDINAL
             assert job not in seen_jobs
             seen_jobs.add(job)
     assert len(seen_jobs) == len(DECODE_GEMV_TACTICS) - 1

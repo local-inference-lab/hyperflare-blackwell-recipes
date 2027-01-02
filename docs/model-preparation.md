@@ -222,7 +222,7 @@ alongside universal `ignition` flags (`--max-concurrency`,
 
 ## Official recipe catalog
 
-All 29 recipes registered in
+All 30 recipes registered in
 [`hyperflare_recipes/recipes/__init__.py`](../hyperflare_recipes/recipes/__init__.py)
 (context limits, default capacities, and links to family notes with
 architecture, quirks, and qualification status):
@@ -255,8 +255,9 @@ architecture, quirks, and qualification status):
 | [Gemma 4 & Muse](models/gemma4-and-muse.md) | `gemma4` (`gemma-4-{e2b,e4b,12b,26b-a4b,31b}[-nvfp4]`) | 1, 2, 4 | 262,144 (128) | 4 / 4096 / 5 rect (derived) | Y (E2B/E4B/26B/31B) / Y / N | `--packed-prefill`, `--mixed-prefill`, `--language-model-only`, `--native-dense-activations` |
 | [Gemma 4 & Muse](models/gemma4-and-muse.md) | `muse_glimmer` (`muse-glimmer-1.5-30b-nvfp4`) | 1, 2 | 1,048,576 (128) | 4 / 2048 / 7 packed (64, b=16, `dflash2`) | Y / Y / N | `--draft-body-quantization`, `--draft-head-quantization`, `--kv-cache-dtype`, `--language-model-only`, `--native-dense-activations`, `--online-mxfp8`, `--steering-sidecar` |
 | [Gemma 4 & Muse](models/gemma4-and-muse.md) | `muse_spark` (`muse-spark-open-nvfp4`) | 8 | 262,144 (128) | 4 / 4096 / 7 packed (32, b=64) | N / Y / N | `--native-dense-activations` |
-| [Mistral 5](models/mistral.md) | `mistral5` (`nemochonk-nano`, `mistral5`, `nemochonk-flash`, `mistral5-flash`, `nemochonk-flash-pruned-mxfp4`, `mistral5-flash-pruned-mxfp4`) | 1, 2, 4 (Nano); 1*, 2*, 4, 8 (Flash); 4 (Pruned Flash; 1, 2, 4 SM103) | 1,048,576 (64; 128/256/512 with DCP) | 8 / 4096 / 3 rect (64) | Y / N / N | `--packed-prefill`, `--mixed-prefill`, `--enable-offload`, `--expert-scale-compression`, `--gdp-quantization`, `--draft-head-quantization`, `--mtp-overlay`, `--mtp-local-window`, `--native-dense-activations`, `--no-stream-overlap`, `--no-context-parallel`, `--steering-sidecar` |
+| [Mistral 5](models/mistral.md) | `mistral5` (`nemochonk-nano`, `mistral5`, `nemochonk-flash`, `mistral5-flash`, `nemochonk-flash-pruned-mxfp4`, `mistral5-flash-pruned-mxfp4`) | 1, 2, 4 (Nano); 1*, 2*, 4, 8 (Flash); 4 (Pruned Flash; 1, 2, 4 SM103) | 1,048,576 (64; 128/256 with DCP) | 8 / 4096 / 3 rect (64) | Y / N / N | `--packed-prefill`, `--mixed-prefill`, `--enable-offload`, `--expert-scale-compression`, `--moe-w2-compact`, `--dcp-size`, `--gdp-quantization`, `--dense-quantization`, `--lm-head-quantization`, `--draft-head-quantization`, `--mtp-overlay`, `--mtp-local-window`, `--native-dense-activations`, `--no-stream-overlap`, `--no-context-parallel`, `--steering-sidecar` |
 | [Dots.OCR](models/dots_ocr.md) | `dots_ocr` (`dots-ocr`) | 1 | 16,384 (128) | 32 / 4096 / none | Y / N / N | `--online-mxfp8`, `--online-mxfp8-scope`, `--language-model-only`, `--image-concurrency`, `--native-dense-activations` |
 | [OvisOCR3](models/ovis_ocr3.md) | `ovis_ocr3` (`ovis-ocr3`) | 1 | 32,768 (128) | 64 / 4096 / none | Y / N / N | `--online-mxfp8`, `--online-mxfp8-scope`, `--native-dense-activations` |
+| [Voxtral](models/voxtral.md) | `voxtral` (`voxtral-mini-3b-2507`, `voxtral-small-24b-2507`) | 1, 2, 4 | 32,768 (128) | 8 / 4096 / none | N (audio) / N / N | `--max-audio-chunks`, `--online-mxfp8`, `--kv-cache-dtype`, `--native-dense-activations` |
 
 `*` `deepseek41` native TP1/TP2 require `--enable-offload` (except resident TP2 with TrellisMX sidecars or explicit SM103 TP1), and `mistral5` (`nemochonk-flash`) TP1/TP2 require `--enable-offload`; EXL3 `mul1` checkpoints support resident TP1, TP2, TP3, and TP6 on SM120/SM121 (TP4 excluded by 128-channel Hadamard alignment; presently qualified on SM121 TP2). `LP` = `--prompt-logprobs`; `Bench` = `ignition bench` support.

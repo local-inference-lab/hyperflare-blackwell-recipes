@@ -3110,7 +3110,7 @@ class PreparedDecoderBoundary:
             token_scale = getattr(metadata, "steering_scale", None)
             if token_scale is None:
                 raise ValueError("GLP boundary fold projection requires per-token steering scales")
-            if getattr(self, "row_shard_dma", False):
+            if getattr(self, "half_batch_row_shard", False) or getattr(self, "row_shard_dma", False):
                 if len(incoming) != 2:
                     raise ValueError("GLP row-shard boundary folds require materialized A/B streams")
                 rows_a, rows_b = self.glp_fold_rows[:2]
@@ -3967,7 +3967,9 @@ class PreparedLayer:
                     has_attn_fn=not _pd_side_attn_fn,
                     run_ffn_fn=True,
                 )
-                self.persistent_incoming = bool(prev_persistent_fused and self.engram is None)
+                self.persistent_incoming = bool(
+                    prev_persistent_fused and self.engram is None and self.glp_fold is None
+                )
                 if not defer_persistent_link:
                     self.persistent_decode.declare_plans(
                         session,
@@ -7004,6 +7006,13 @@ class PreparedLayer:
             token_scale = getattr(metadata, "steering_scale", None)
         if steering is not None and token_scale is None:
             raise ValueError("steering-enabled decoder layer requires per-token scale")
+        glp_fold = getattr(self, "glp_fold", None)
+        if glp_fold is not None:
+            if token_scale is None:
+                raise ValueError("GLP row-shard fold projection requires per-token steering scales")
+            if len(incoming) != 2:
+                raise ValueError("GLP row-shard folds require materialized A/B streams")
+            incoming = _steer_dma_fold(incoming, glp_fold, token_scale, self.shard_rows_a, self.shard_rows_b)
         if self.engram is not None:
             combined_in = torch.cat((incoming[0], incoming[1]), dim=0)
             if engram_gathered is not None:
@@ -12176,10 +12185,10 @@ class PreparedDecoder:
 
         self.glue_pass2 = bool(decode_pol.glue_pass2 and mode in ("decode", "verify"))
         self.weights, self.scratch, self.metadata, self.pool = weights, scratch, metadata, pool
-        glp = getattr(weights, "glp", None)
-        self.glp_post_loop = None if glp is None else glp.for_post_loop()
         self.mode = mode
         self.encoder_only = bool(encoder_only)
+        glp = getattr(weights, "glp", None)
+        self.glp_post_loop = None if (glp is None or self.encoder_only) else glp.for_post_loop()
         self._compact_logits_requested = bool(compact_logits)
         self.compact_logits = False
         self._offload_runtime = None
@@ -12918,7 +12927,6 @@ class PreparedDecoder:
                     next_engram_defer = needed_chunks <= 2 * target_count
             if materialize_glp_fold:
                 next_engram_defer = False
-            layer_steering = None if getattr(weights, "steering", None) is None else weights.steering.layers.get(index)
             boundary_defer_mlp_b = bool(
                 layer_row_shard_dma
                 and defer
@@ -13064,6 +13072,7 @@ class PreparedDecoder:
             prev_pd = None if index == 0 else getattr(self.layers[index - 1], "persistent_decode", None)
             prev_persistent_fused = bool(
                 prev_pd is not None
+                and glp_fold is None
                 and layer.engram is None
                 and boundary is None
                 and isinstance(layer.residual, dict)
@@ -13633,7 +13642,12 @@ class PreparedDecoder:
         # matches `_collapse_and_normalize` bit-for-bit with zero extra kernel launches.
         _final_epilogue = (
             EPILOGUE_FUSED_NEXT_PRE_ATTN
-            if (scoring is None and not self.encoder_only and self.packing is None)
+            if (
+                scoring is None
+                and not self.encoder_only
+                and self.packing is None
+                and self.glp_post_loop is None
+            )
             else None
         )
         self.has_persistent_decode = link_persistent_decode_layers(
@@ -13767,7 +13781,8 @@ class PreparedDecoder:
         table_layers = getattr(self.table_requests, "layer_ids", ())
         self._first_engram_layer = table_layers[0] if table_layers else None
         defer_l15_after_first = bool(
-            mode in ("decode", "verify")
+            getattr(self.table_requests, "supports_split_publish", False)
+            and mode in ("decode", "verify")
             and not self.encoder_only
             and lookahead_inputs is None
             and len(getattr(self.table_requests, "operations", ())) > 1
@@ -14438,6 +14453,7 @@ class PreparedDecoder:
             if token_scale is None:
                 raise ValueError("post-loop GLP projection requires per-token steering scales")
             residual = steer_fold(residual, self.glp_post_loop, token_scale)
+            precomputed_final_hidden = None
         if self.concatenated_feedback:
             values = tuple(feedbacks[column] for column in range(len(self.aux_layers)))
             auxiliary = (

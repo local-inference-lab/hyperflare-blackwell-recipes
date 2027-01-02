@@ -169,6 +169,8 @@ jobs:
             tests/components/test_megamoe_csf_packing.py \
             tests/recipes/test_minimax_m3_nvfp4.py \
             tests/components/test_sm103_decode_components_contracts.py \
+            tests/components/test_sm103_expert_mover_contracts.py \
+            tests/components/test_sm103_nvfp4_csf_moe.py \
             tests/components/test_active_sm_awareness.py \
             tests/components/test_gdn_functional.py \
             tests/components/test_cooperative_sm_contract.py \
@@ -188,6 +190,7 @@ jobs:
             tests/components/test_shortlist_topk.py \
             tests/components/test_vocabulary_sampling_contracts.py \
             tests/components/test_vocabulary_topk.py \
+            tests/components/test_row_shard_megamoe_topk_device_scope.py \
             tests/components/test_linear.py \
             tests/components/test_grammar_delivery_wiring.py \
             tests/components/test_moe_functional.py \
@@ -204,6 +207,7 @@ jobs:
             tests/components/test_external_stream_anchoring.py \
             tests/components/test_column_pair_gather.py \
             tests/components/test_side_streams.py \
+            tests/components/test_functional_tensor_unwrap.py \
             tests/components/test_window_attention_ptx.py \
             tests/components/test_window_staging.py \
             tests/components/test_ring_commit.py \
@@ -212,6 +216,7 @@ jobs:
             tests/components/test_swa_and_gated_compression_host_contracts.py \
             tests/components/test_ds41_canonical_presplit.py \
             tests/components/test_w4a8_canonical_presplit_fleet.py \
+            tests/components/test_compile_job_device_ordinal.py \
             tests/components/test_decode_gemv.py \
             tests/components/test_dense_epilogues_wiring.py \
             tests/components/test_deepseek_vision_state.py \
@@ -232,6 +237,8 @@ jobs:
             tests/components/test_hyperconnection_decode_pdl.py \
             tests/components/test_ergo_qk_norm_rope_ptx.py \
             tests/components/test_ergo_residual_norm_evict_first.py \
+            tests/components/test_multi_ordinal_triton_scope.py \
+            tests/components/test_ergo_window_stage.py \
             tests/components/test_inkling2_router_vec_residual_sm121.py \
             tests/components/test_qsa_output_gate.py \
             tests/components/test_hyperconnection_tuning_contracts.py \
@@ -251,11 +258,13 @@ jobs:
             tests/recipes/test_deepseek41_dspark.py \
             tests/recipes/test_kimi3_pointwise_ptx.py \
             tests/recipes/test_kimi3_dspark_stage_ptx.py \
+            tests/recipes/test_kimi_triton_device_scope.py \
             tests/recipes/test_minimax_m3_packed_speculation.py \
             tests/recipes/test_minimax_m3_shared_expert_schedule.py \
             tests/recipes/test_qwen38_bootstrap.py \
             tests/recipes/test_speculative_preparation_serialization.py \
             tests/recipes/test_qwen38_native_mxfp8_lmhead.py \
+            tests/components/test_bvt_moe.py \
             tests/components/test_candidate_rows.py \
             tests/components/test_published_candidates.py \
             tests/components/test_bf16_nvfp4_batch_staging.py \
@@ -317,12 +326,16 @@ jobs:
             tests/recipes/test_deepseek4_hosts.py \
             tests/recipes/test_deepseek4_shared_expert_schedule.py \
             tests/recipes/test_deepseek41_hosts.py \
+            tests/recipes/test_deepseek41_sm103.py \
+            tests/recipes/test_deepseek41_reference_checkpoint.py \
+            tests/recipes/test_deepseek41_steering_v2.py \
             tests/recipes/test_steering_sidecar.py \
             tests/recipes/test_glp_steering.py \
             tests/recipes/test_published_sidecar_compat.py \
             tests/recipes/test_ergo_steering_sidecar.py \
             tests/recipes/test_ergo_shared_expert_schedule.py \
             tests/recipes/test_glm53_steering_sidecar.py \
+            tests/recipes/test_kimi31_duo_steering.py \
             tests/recipes/test_muse_glimmer_steering.py \
             tests/recipes/test_muse_glimmer_mixed_precision.py \
             tests/recipes/test_muse_glimmer_fusions.py \
@@ -341,6 +354,7 @@ jobs:
             tests/recipes/test_glm54_swa_ring_cuda.py \
             tests/recipes/test_deepseek41_canonical_resident_csf.py \
             tests/recipes/test_deepseek41_rebuild.py \
+            tests/recipes/test_deepseek41_indexer_query_overlap.py \
             tests/recipes/test_deepseek41_expert_overlap.py \
             tests/recipes/test_deepseek41_moe_sm_reservation.py \
             tests/recipes/test_deepseek41_scratch.py \
@@ -376,6 +390,8 @@ jobs:
             tests/recipes/test_qwen38_shared_expert_schedule.py \
             tests/recipes/test_qwen38_exact_checkpoints.py \
             tests/recipes/test_qwen38_weights.py \
+            tests/recipes/test_qwen38_qsa_tuning.py \
+            tests/recipes/test_qwen38_staged.py \
             tests/recipes/test_qwen38_state.py \
             tests/recipes/test_qwen38_vision_state.py \
             tests/recipes/test_ovis_ocr3.py \
@@ -394,6 +410,7 @@ jobs:
         run: |
           .venv/bin/python -m pytest -q -ra \
             tests/recipes/test_kimi31_draft_kv_dtype.py \
+            tests/recipes/test_kimi31_dflash_stage_window.py \
             tests/recipes/test_kimi31_dspark_dcp.py \
             tests/recipes/test_draft_and_mimo_weights_batch.py \
             tests/recipes/test_kimi_dspark_weights_batch.py
@@ -405,6 +422,7 @@ jobs:
           .venv/bin/python -m pytest -q -ra \
             tests/recipes/test_gemma4.py \
             tests/recipes/test_gemma4_audio.py \
+            tests/recipes/test_voxtral.py \
             tests/recipes/test_gemma4_functional.py \
             tests/recipes/test_gemma4_vision.py \
             tests/frontend/test_gemma4_images.py \

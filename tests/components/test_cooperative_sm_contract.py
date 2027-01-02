@@ -296,6 +296,7 @@ def test_kimi3_pipelined_latent_moe_reserves_sms_without_split_moe(
     monkeypatch.setattr(kimi_decoder, "PreparedMLP", _StubMLP)
     monkeypatch.setattr(kimi_decoder, "PreparedRoutedExperts", _StubExperts)
     monkeypatch.setattr(kimi_decoder, "ConcurrentReduceScatter", _StubOp)
+    monkeypatch.setattr(kimi_decoder, "ConcurrentRowToColAllToAll", _StubOp)
     monkeypatch.setattr(kimi_decoder, "ConcurrentAllReduce", _StubOp)
     monkeypatch.setattr(kimi_decoder, "ConcurrentChunkedAllReduce", _StubOp)
     monkeypatch.setattr(kimi_decoder, "PreparedReduceScatter", _StubOp)
@@ -586,6 +587,7 @@ def test_kimi3_cross_layer_register_parallel_enforces_reserve_sms(monkeypatch):
             self.output = torch.empty((16, 8), dtype=torch.bfloat16)
             self.prefill_route_gather = None
             self.concurrent_expert_rs = None
+            self.concurrent_expert_a2a = None
             self.concurrent_expert_reduce = None
             self.pipelined = True
             self.fused_reduce = None

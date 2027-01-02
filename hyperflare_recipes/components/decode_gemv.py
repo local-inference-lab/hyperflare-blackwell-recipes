@@ -590,7 +590,7 @@ def decode_gemv_plan(query: DecodeGemvQuery, device) -> Plan:
                 "hyperflare_recipes.components.decode_gemv:compile_decode_gemv",
                 payload,
                 resolved,
-                detected.ordinal,
+                CompileJob.DEVICE_ORDINAL,
             ),
         )
 

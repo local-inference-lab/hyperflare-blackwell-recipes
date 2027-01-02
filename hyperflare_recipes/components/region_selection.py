@@ -163,7 +163,8 @@ class PreparedRegionSelection:
         self.plan = native_plan(contract=CONTRACT, query=q, device=query.device,
             scratch_bytes=lambda t: q.scratch_bytes, materialize=materialize,
             compile_jobs=lambda t, d: (CompileJob.create(
-                "hyperflare_recipes.components.region_selection:compile_selection", payload, d.ordinal),))
+                "hyperflare_recipes.components.region_selection:compile_selection",
+                payload, CompileJob.DEVICE_ORDINAL),))
 
         def call(state, benchmark=False):
             args = self.arguments

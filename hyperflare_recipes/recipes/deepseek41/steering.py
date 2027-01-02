@@ -1,12 +1,13 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 Flare community contributors
 # SPDX-License-Identifier: Apache-2.0
 
-"""Prepared rank-1 directional steering constants for DeepSeek V4.1 decoder layers."""
+"""Prepared directional and schema-v2 subspace steering constants for DeepSeek V4.1 decoder layers."""
 
 from __future__ import annotations
 
 from collections.abc import Mapping
 from dataclasses import dataclass
+import json
 import math
 from pathlib import Path
 import re
@@ -16,7 +17,10 @@ from typing import NamedTuple
 import torch
 
 from hyperflare_recipes.components.steering import (
+    MAX_HEADER_BYTES,
     MAX_SUBSPACE_RANK,
+    LayerSteeringV2,
+    SteeringSidecarV2,
     load_sidecar_layers,
     project_subspace_steering,
 )
@@ -25,6 +29,66 @@ from ignition.preparation.rebuild_manifest import weight_container
 from ignition.preparation.tensor_metadata import record_numeric_tensor
 
 _KEY_RE = re.compile(r"^layers\.([0-9]+)\.(alpha|attn_row_gain|direction)$")
+_V2_KEY_RE = re.compile(r"^layers\.([0-9]+)\.(basis|read_basis|strength)$")
+
+
+def _uses_schema_v2(path: str | Path) -> bool:
+    """Detect schema-v2 subspace sidecars from bounded safetensors header metadata or tensor keys."""
+    resolved = Path(path).expanduser().resolve()
+    if not resolved.is_file():
+        raise ValueError(f"steering sidecar is not a file: {resolved}")
+    file_size = resolved.stat().st_size
+    if file_size < 8:
+        raise ValueError(f"invalid or truncated steering sidecar file: {resolved}")
+    with resolved.open("rb") as handle:
+        header_len = int.from_bytes(handle.read(8), "little")
+        if not 0 < header_len <= min(MAX_HEADER_BYTES, file_size - 8):
+            raise ValueError(f"invalid or truncated steering sidecar header size: {resolved}")
+        raw_header = handle.read(header_len)
+    if len(raw_header) != header_len:
+        raise ValueError(f"truncated steering sidecar header: {resolved}")
+    try:
+        header = json.loads(raw_header.decode("utf-8"))
+    except (UnicodeDecodeError, json.JSONDecodeError) as exc:
+        raise ValueError(f"steering sidecar header must be UTF-8 JSON: {resolved}") from exc
+    if not isinstance(header, dict):
+        raise ValueError(f"steering sidecar header must be a JSON object: {resolved}")
+    raw_metadata = header.get("__metadata__")
+    if raw_metadata is not None and not isinstance(raw_metadata, dict):
+        raise ValueError(f"steering sidecar __metadata__ must be a JSON object: {resolved}")
+    metadata = raw_metadata or {}
+    if metadata.get("schema_version") == "2" or metadata.get("format") == "flare-runtime-steering-v2":
+        return True
+    return any(key != "__metadata__" and _V2_KEY_RE.match(key) is not None for key in header)
+
+
+def _normalize_v2_scalar_strengths(
+    sidecar: SteeringSidecarV2, device: torch.device
+) -> SteeringSidecarV2:
+    """Persist scalar strengths as FP32[1] tensors to share compiled layer templates and rebuild views."""
+    from types import MappingProxyType
+
+    normalized: dict[int, LayerSteeringV2] = {}
+    changed = False
+    for idx, branch in sidecar.layers.items():
+        if isinstance(branch.strength, torch.Tensor):
+            normalized[idx] = branch
+        else:
+            strength_dev = persistent_copy(torch.full((1,), float(branch.strength), dtype=torch.float32, device=device))
+            record_numeric_tensor(strength_dev)
+            normalized[idx] = LayerSteeringV2(
+                basis=branch.basis,
+                strength=strength_dev,
+                read_basis=branch.read_basis,
+            )
+            changed = True
+    if not changed:
+        return sidecar
+    return SteeringSidecarV2(
+        layers=MappingProxyType(normalized),
+        sha256=sidecar.sha256,
+        read_site=sidecar.read_site,
+    )
 
 
 @weight_container(("alpha_tensor", "direction", "attention_gain_delta"))
@@ -49,7 +113,17 @@ class SteeringSidecar:
         *,
         hidden_size: int,
         layer_count: int | None = None,
-    ) -> SteeringSidecar:
+    ) -> SteeringSidecar | SteeringSidecarV2:
+        if _uses_schema_v2(path):
+            sidecar = SteeringSidecarV2.load(
+                path,
+                device,
+                hidden_size=hidden_size,
+                layer_count=layer_count,
+                label="DeepSeek V4.1",
+            )
+            return _normalize_v2_scalar_strengths(sidecar, device)
+
         def _validate_layer(layer: int, tensors: dict[str, torch.Tensor]) -> LayerSteering:
             prefix = f"layers.{layer}"
             alpha_tensor = tensors[f"{prefix}.alpha"]
@@ -215,14 +289,30 @@ class GlpSidecar:
 
 def steer_attention(
     output: torch.Tensor,
-    steering: LayerSteering | GlpLayer,
+    steering: LayerSteering | LayerSteeringV2 | GlpLayer,
     token_scale: torch.Tensor,
     *,
     inplace: bool = False,
 ) -> torch.Tensor:
-    """Apply the configured sidecar or GLP projection to attention outputs or zero-bias TP partials."""
+    """Apply scaled directional, schema-v2 subspace, or GLP projection to attention outputs or zero-bias TP partials."""
     if isinstance(steering, GlpLayer):
-        return project_subspace_steering(output, steering.basis, steering.strength, token_scale)
+        return project_subspace_steering(
+            output,
+            steering.basis,
+            steering.strength,
+            token_scale,
+            inplace=inplace,
+        )
+    if isinstance(steering, LayerSteeringV2):
+        return project_subspace_steering(
+            output,
+            steering.basis,
+            steering.strength,
+            token_scale,
+            read_input=output if steering.read_basis is not None else None,
+            read_basis=steering.read_basis,
+            inplace=inplace,
+        )
     return project_subspace_steering(
         output,
         steering.direction,
@@ -235,7 +325,7 @@ def steer_attention(
 
 def steer_shared_expert(
     output: torch.Tensor,
-    steering: LayerSteering | GlpLayer,
+    steering: LayerSteering | LayerSteeringV2 | GlpLayer,
     token_scale: torch.Tensor,
     *,
     addend: torch.Tensor | None = None,
@@ -243,7 +333,20 @@ def steer_shared_expert(
 ) -> torch.Tensor:
     """Apply sidecar steering to shared-expert partials; GLP's site has no shared-expert writer."""
     if isinstance(steering, GlpLayer):
-        return output if addend is None else output + addend
+        if addend is None:
+            return output
+        return output.add_(addend) if inplace else output + addend
+    if isinstance(steering, LayerSteeringV2):
+        return project_subspace_steering(
+            output,
+            steering.basis,
+            steering.strength,
+            token_scale,
+            read_input=output if steering.read_basis is not None else None,
+            read_basis=steering.read_basis,
+            addend=addend,
+            inplace=inplace,
+        )
     return project_subspace_steering(
         output,
         steering.direction,
@@ -254,13 +357,24 @@ def steer_shared_expert(
     )
 
 
+def steer_ffn(
+    output: torch.Tensor,
+    steering: LayerSteering | LayerSteeringV2,
+    token_scale: torch.Tensor,
+    *,
+    inplace: bool = False,
+) -> torch.Tensor:
+    """Apply scaled directional or subspace removal to a combined routed-and-shared FFN output."""
+    return steer_shared_expert(output, steering, token_scale, inplace=inplace)
+
+
 def steer_fold(
     stream: torch.Tensor, steering: GlpLayer, token_scale: torch.Tensor
 ) -> torch.Tensor:
     """Project the mean over hyperconnection copies and broadcast the edit to every copy."""
     if stream.ndim not in (2, 3) or token_scale.shape != (stream.shape[0], 1):
         raise ValueError("GLP fold expects stream [M,H] or [M,C,H] with matching token scales")
-    folded = stream if stream.ndim == 2 else stream.float().mean(1)
+    folded = stream if stream.ndim == 2 else stream.mean(1, dtype=torch.float32)
     projected = project_subspace_steering(folded, steering.basis, steering.strength, token_scale)
     if stream.ndim == 2:
         adjusted = projected.to(stream.dtype)
@@ -275,7 +389,7 @@ def steer_fold(
 
 def steer_shared_expert_(
     output: torch.Tensor,
-    steering: LayerSteering,
+    steering: LayerSteering | LayerSteeringV2 | GlpLayer,
     token_scale: torch.Tensor,
     *,
     addend: torch.Tensor | None = None,

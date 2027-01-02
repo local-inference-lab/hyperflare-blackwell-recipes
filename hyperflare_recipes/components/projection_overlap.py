@@ -676,7 +676,7 @@ def _run_attn_aux_indexed(
     iq_w, iq_s, iq_gain, iq_act_scale, iq_scale_kind, iq_plan, iw_w, iw_plan,
     q_out, iq_out, iw_out, packed_list, scales_list,
     selector_handles, selector_starts, selector_ends,
-    workspace, q_head_dim, iq_head_dim, rope_dim, iw_scale, stream, handle,
+    workspace, q_head_dim, iq_head_dim, rope_dim, stream, handle,
     flags=(), flag_indices=None,
 ) -> None:
     from b12x.attention import dsa_indexer as dsa
@@ -696,8 +696,9 @@ def _run_attn_aux_indexed(
                              iq_out, workspace, iq_plan, index_angles, iq_head_dim, rope_dim, auxiliary,
                              flags=iq_flags)
         bf16_extra = {} if iw_flags is None else {"flags": iw_flags, "workspace": workspace}
+        # `bf16_out` already applies `iw_plan`'s prepared `alpha` (e.g. `128**-0.5 * 32**-0.5`
+        # from `UnquantizedProjection`), so do not post-scale `iw_out` a second time.
         bf16_out(source, iw_w, iw_out, iw_plan, **bf16_extra)
-        iw_out.mul_(iw_scale)
         iq_view = iq_out.view(query_low.shape[0], 32, iq_head_dim)
         for sel_handle, first, last, packed, scales in zip(
                 selector_handles, selector_starts, selector_ends, packed_list, scales_list, strict=True):
@@ -741,7 +742,7 @@ def _start_attn_aux_indexed(
     packed_list: list[torch.Tensor], scales_list: list[torch.Tensor],
     selector_handles: list[int], selector_starts: list[int], selector_ends: list[int],
     workspace: torch.Tensor, q_head_dim: int, iq_head_dim: int, rope_dim: int,
-    iw_scale: float, stream: int, handle: int,
+    stream: int, handle: int,
 ) -> None:
     _run_attn_aux_indexed(
         query_low, source, layer_angles, index_angles,
@@ -749,7 +750,7 @@ def _start_attn_aux_indexed(
         iq_w, iq_s, iq_gain, iq_act_scale, iq_scale_kind, iq_plan, iw_w, iw_plan,
         q_out, iq_out, iw_out, packed_list, scales_list,
         selector_handles, selector_starts, selector_ends,
-        workspace, q_head_dim, iq_head_dim, rope_dim, iw_scale, stream, handle,
+        workspace, q_head_dim, iq_head_dim, rope_dim, stream, handle,
     )
 
 
@@ -760,7 +761,7 @@ def _fake_start_attn_aux_indexed(
     iq_w, iq_s, iq_gain, iq_act_scale, iq_scale_kind, iq_plan, iw_w, iw_plan,
     q_out, iq_out, iw_out, packed_list, scales_list,
     selector_handles, selector_starts, selector_ends, workspace,
-    q_head_dim, iq_head_dim, rope_dim, iw_scale, stream, handle,
+    q_head_dim, iq_head_dim, rope_dim, stream, handle,
 ):
     pass
 
@@ -783,7 +784,7 @@ def _start_attn_aux_indexed_flags(
     selector_handles: list[int], selector_starts: list[int], selector_ends: list[int],
     workspace: torch.Tensor, flags: list[torch.Tensor], flag_indices: list[int],
     q_head_dim: int, iq_head_dim: int, rope_dim: int,
-    iw_scale: float, stream: int, handle: int,
+    stream: int, handle: int,
 ) -> None:
     _run_attn_aux_indexed(
         query_low, source, layer_angles, index_angles,
@@ -791,7 +792,7 @@ def _start_attn_aux_indexed_flags(
         iq_w, iq_s, iq_gain, iq_act_scale, iq_scale_kind, iq_plan, iw_w, iw_plan,
         q_out, iq_out, iw_out, packed_list, scales_list,
         selector_handles, selector_starts, selector_ends,
-        workspace, q_head_dim, iq_head_dim, rope_dim, iw_scale, stream, handle,
+        workspace, q_head_dim, iq_head_dim, rope_dim, stream, handle,
         flags=flags, flag_indices=flag_indices,
     )
 
@@ -803,7 +804,7 @@ def _fake_start_attn_aux_indexed_flags(
     iq_w, iq_s, iq_gain, iq_act_scale, iq_scale_kind, iq_plan, iw_w, iw_plan,
     q_out, iq_out, iw_out, packed_list, scales_list,
     selector_handles, selector_starts, selector_ends, workspace, flags, flag_indices,
-    q_head_dim, iq_head_dim, rope_dim, iw_scale, stream, handle,
+    q_head_dim, iq_head_dim, rope_dim, stream, handle,
 ):
     pass
 
@@ -1058,7 +1059,7 @@ class ConcurrentAttentionAux:
                     self.selector_handles, self.selector_starts, self.selector_ends,
                     workspace, flag_tensors, self.flag_indices,
                     self.q_head_dim, self.iq_head_dim, self.rope_dim,
-                    float(128 ** -.5 * 32 ** -.5), self.stream_handle, self.handle)
+                    self.stream_handle, self.handle)
             else:
                 _start_attn_aux_indexed(
                     query_low, source, layer_angles, index_angles,
@@ -1070,7 +1071,7 @@ class ConcurrentAttentionAux:
                     q_out, iq_out, iw_out, packed_list, scales_list,
                     self.selector_handles, self.selector_starts, self.selector_ends,
                     workspace, self.q_head_dim, self.iq_head_dim, self.rope_dim,
-                    float(128 ** -.5 * 32 ** -.5), self.stream_handle, self.handle)
+                    self.stream_handle, self.handle)
             order_barrier(query_low, [q_out])
             if source is not None:
                 order_barrier(source, [q_out])

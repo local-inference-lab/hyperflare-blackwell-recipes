@@ -8,7 +8,7 @@ from typing import NamedTuple
 import torch
 from b12x.attention import dense_mla
 
-from hyperflare_recipes.components.collectives import ConcurrentAllGather, PreparedAllGather
+from hyperflare_recipes.components.collectives import ConcurrentAllGather, PreparedAllGather, _roce
 from hyperflare_recipes.components.head_exchange import PreparedLseReduceScatter
 from hyperflare_recipes.components.dense_mla import PreparedDenseMLA
 from hyperflare_recipes.components.peer_record_gather import PreparedPeerRecordGather
@@ -24,6 +24,7 @@ from hyperflare_recipes.recipes.kimi3.dcp import ContextShards
 
 from .dcp import RECORD_BYTES, TOPK, selection_slots, write_records
 from .indexer import PreparedDSAIndexer, SharedBuffers
+from ignition.preparation.persistent import persistent_copy
 from ignition.preparation.tuning import register_finalizer
 
 
@@ -55,6 +56,8 @@ class PreparedDSA(PreparedMLAProjection):
     logical records whenever its visible history fits in the attention workspace.
     """
 
+    _overlap_history = False
+
     def __init__(self, weights, source, metadata, cache, *, index_cache, eps, mode, session, name, workspace,
                  buffers, latents=None, coordinator=None, context=None, peers=None, chunk_rows=None):
         if mode not in ("decode", "verify", "prefill"):
@@ -85,7 +88,18 @@ class PreparedDSA(PreparedMLAProjection):
                 session=session, coordinator=coordinator, name=name + ".history")
         self.reuse_records = (mode == "prefill" and self.history is None and
                               metadata.starts.numel() == 1 and len(self.indexer.bounds) > 1)
-        self.slab_rows = max(end - start for start, end in self.indexer.bounds) * TOPK
+        if (
+            self.history is not None
+            and source.shape[0] >= 2048
+            and source.shape[0] % 2048 == 0
+            and self.indexer.bounds
+            and self.indexer.bounds[0][0] == 0
+            and self.indexer.bounds[-1][1] == source.shape[0]
+        ):
+            self.attn_bounds = tuple((s, s + 2048) for s in range(0, source.shape[0], 2048))
+        else:
+            self.attn_bounds = self.indexer.bounds
+        self.slab_rows = max(end - start for start, end in self.attn_bounds) * TOPK
         self.parts = {}
         storage = SharedBuffers(buffers.setdefault("selected_attention", {}), source.device)
         heads = self.absorbed.shape[1]
@@ -93,7 +107,7 @@ class PreparedDSA(PreparedMLAProjection):
                       partial_dtype=torch.float32)
         constants = context.attention_constants
         cache_records = cache.view(-1, 1, RECORD_BYTES)
-        for start, end in self.indexer.bounds:
+        for start, end in self.attn_bounds:
             rows = end - start
             if rows in self.parts:
                 continue
@@ -101,7 +115,12 @@ class PreparedDSA(PreparedMLAProjection):
             owners = storage.buffer("owners", (rows, TOPK), torch.int32)
             slots = storage.buffer("slots", (rows, TOPK), torch.int32)
             counts = storage.buffer("counts", (rows,), torch.int32)
-            starts, pages = constants.starts[:rows + 1], constants.pages[:rows]
+            starts = (
+                constants.starts[:rows + 1]
+                if rows + 1 <= constants.starts.numel()
+                else persistent_copy(torch.arange(rows + 1, dtype=torch.int32, device=source.device))
+            )
+            pages = constants.pages[:rows] if self.history is None else None
             part = dict(selector=selector, owners=owners, slots=slots, counts=counts, starts=starts, pages=pages)
             tuning = getattr(context, "selection_tuning", None)
             if (mode in ("decode", "verify") and 1 <= rows <= 64 and self.shards.world in (4, 8, 16)
@@ -177,7 +196,17 @@ class PreparedDSA(PreparedMLAProjection):
                                                      parallel_plans=self.indexer.local_plans, send_buffer=send)
 
         self.functional(session=session)
+        self._overlap_history = bool(
+            self.history is not None
+            and self.indexer.sharded is not None
+            and workspace is not None
+            and workspace.overlap
+            and not self.history.publish.single
+            and not _roce(self.history.publish.runtime)
+        )
         if self.history is not None:
+            if self._overlap_history:
+                self.history.enable_concurrent(workspace=workspace, parallel_plans=self.indexer.local_plans)
             self.history.functional()
         for part in self.parts.values():
             if "gather" in part:
@@ -199,6 +228,73 @@ class PreparedDSA(PreparedMLAProjection):
 
     def __call__(self, source, metadata=None, *, shared_index=None):
         return self._run(source, metadata, shared_index=shared_index, observe_selection=False).output
+
+    def all_plans(self):
+        plans = [
+            *self.input_plans(),
+            *self.output_plans(),
+            self.projections["q_b"].plan,
+            *(part["attention"].plan for part in self.parts.values()),
+            *self.indexer.local_plans,
+        ]
+        for proj in (self.absorb, self.expand):
+            plan = getattr(proj, "plan", None)
+            if plan is not None:
+                plans.append(plan)
+        return tuple(plans)
+
+    def supports_split_core(self, half_rows: int) -> bool:
+        attn_bounds = getattr(self, "attn_bounds", self.indexer.bounds)
+        return bool(
+            self.mode == "prefill"
+            and self.history is not None
+            and self.indexer.sharded is not None
+            and attn_bounds == ((0, half_rows), (half_rows, 2 * half_rows))
+        )
+
+    def prepare_core(self, source, local, metadata):
+        projected = self.project_from_local(local, metadata, skip_tail_copy=False)
+        slots = self.shards.token_slots(metadata.positions, metadata.token_page_table)
+        write_records(projected.latent, slots, self.cache.view(-1, RECORD_BYTES))
+        query, weights = self.indexer.project(source, projected.query_norm, metadata, scale_weights=True)
+        visible_end = (metadata.starts + metadata.lengths) * (metadata.lengths > 0)
+        if self._overlap_history:
+            idx_hist = self.indexer.sharded.stage_history(metadata)
+            pending_hist = self.history.start(
+                metadata.page_table[0],
+                visible_end,
+                dependencies=(idx_hist, self.indexer.sharded.history.completed),
+                anchors=(query,),
+            )
+            local_selected = self.indexer.sharded.run_local(query, weights, metadata, idx_hist)
+            history = self.history.finish(pending_hist, local_selected)
+            selected_all = self.indexer.sharded.gather_selected(
+                local_selected, idx_hist, dependencies=(history, self.history.completed),
+            )
+        else:
+            selected_all = self.indexer.sharded(query, weights, metadata)
+            history = self.history(metadata.page_table[0], visible_end)
+        return projected, selected_all, history
+
+    def attend_chunk(self, start: int, end: int, dsa_state, metadata):
+        projected, selected_all, history = dsa_state
+        rows = end - start
+        part = self.parts[rows]
+        positions, tables = metadata.positions[start:end], metadata.token_page_table[start:end]
+        selected = selected_all[start:end]
+        owners = torch.empty((rows, TOPK), dtype=torch.int32, device=projected.absorbed.device)
+        slots = torch.empty_like(owners)
+        counts = torch.empty((rows,), dtype=torch.int32, device=projected.absorbed.device)
+        selection_slots(selected, positions, tables, owners, slots, counts, self.shards,
+            self.cache.shape[0], local=False, global_records=True, logical_ids=False)
+        return part["attention"](
+            projected.absorbed[start:end],
+            cache=history.view(-1, 1, RECORD_BYTES),
+            page_table=slots.clamp_min(0),
+            lengths=counts,
+            starts=part["starts"],
+            dependencies=(self.history.completed,),
+        )
 
     def run_core(self, source, local, metadata, *, shared_index=None):
         """Run latent gather, sparse selection, and MLA core without the output projection."""
@@ -232,18 +328,34 @@ class PreparedDSA(PreparedMLAProjection):
                           if shared_index is None else
                           self.indexer.project(source, projected.query_norm, metadata, slots=slots,
                                                scale_weights=not fuse_raw_weights))
-        selected_all = None if self.indexer.sharded is None else self.indexer.sharded(query, weights, metadata)
+        selected_all = None
         history = None
         if self.history is not None or self.reuse_records:
             visible_end = (metadata.starts + metadata.lengths) * (metadata.lengths > 0)
-        if self.history is not None:
-            history = self.history(metadata.page_table[0], visible_end)
+        if self._overlap_history and self.indexer.sharded is not None and self.history is not None:
+            idx_hist = self.indexer.sharded.stage_history(metadata)
+            pending_hist = self.history.start(
+                metadata.page_table[0],
+                visible_end,
+                dependencies=(idx_hist, self.indexer.sharded.history.completed),
+                anchors=(query,),
+            )
+            local_selected = self.indexer.sharded.run_local(query, weights, metadata, idx_hist)
+            history = self.history.finish(pending_hist, local_selected)
+            selected_all = self.indexer.sharded.gather_selected(
+                local_selected, idx_hist, dependencies=(history, self.history.completed),
+            )
+        else:
+            selected_all = None if self.indexer.sharded is None else self.indexer.sharded(query, weights, metadata)
+            if self.history is not None:
+                history = self.history(metadata.page_table[0], visible_end)
         if self.reuse_records:
             record_slab = torch.empty((self.slab_rows, RECORD_BYTES), dtype=FP8, device=source.device)
-        single_bound = len(self.indexer.bounds) == 1
+        attn_bounds = getattr(self, "attn_bounds", self.indexer.bounds)
+        single_bound = len(attn_bounds) == 1
         attended = None if single_bound else torch.empty(
             (source.shape[0], self.heads, 512), dtype=source.dtype, device=source.device)
-        for start, end in self.indexer.bounds:
+        for start, end in attn_bounds:
             rows = end - start
             part = self.parts[rows]
             positions, tables = metadata.positions[start:end], metadata.token_page_table[start:end]

@@ -13,20 +13,20 @@ from dataclasses import dataclass, fields
 import torch
 import triton
 import triton.language as tl
-from b12x.preparation import PreparationSession, PreparedCall
+from b12x.preparation import PreparationSession
 from b12x.sequence import ple_embedding, short_conv
 from b12x.sequence.short_conv import short_conv_out
 from safetensors import safe_open
 
 from hyperflare_recipes.components.linear import UnquantizedProjection
+from hyperflare_recipes.components.recurrent import prepare_sequence_binding
 from hyperflare_recipes.recipes.qwen38.checkpoint import CheckpointManifest
 from ignition.progress import phase
 from .checkpoint_schema import PLE_PREFIX, TEXT_PREFIX
 from .geometry import QWEN38_GEOMETRY
 from ignition.preparation.persistent import persistent_copy
-from ignition.preparation.scratch import planned_scratch, prime_owners
 from ignition.preparation.triton import warmup_triton
-from ignition.preparation.tuning import declare, register_finalizer
+from ignition.preparation.tuning import register_finalizer
 
 PLE_LAYER_PREFIX = f"{TEXT_PREFIX}.layers.1.ple"
 TABLE_ROWS = 320001536
@@ -1064,15 +1064,16 @@ class PreparedPLE:
                 ),
                 invocation=short_conv.invocation_from_tensors(**args),
             )
-            self.convolution_binding = self._prepare_binding(
+            self.convolution_binding = prepare_sequence_binding(
                 self.convolution_plan,
                 args,
-                session,
-                f"{name}.convolution",
-                short_conv.bind,
+                session=session,
+                name=f"{name}.convolution",
+                public_bind=short_conv.bind,
+                mode=mode,
                 bind_plan=True,
-                attribute="convolution_binding",
                 workspace=workspace,
+                set_binding=lambda binding: setattr(self, "convolution_binding", binding),
             )
         else:
             self.convolutions = tuple(PreparedPLEConvolution(module, part.scratch, convolution_state,
@@ -1266,27 +1267,6 @@ class PreparedPLE:
             enable_fp_fusion=False,
         )
 
-    def _prepare_binding(self, plan, args, session, name, public_bind, *,
-                         attribute, bind_plan=False, workspace=None):
-
-        def prepare_call(prepared):
-            specs = plan.scratch_specs() if bind_plan else prepared.layout.scratch_specs()
-            scratch = planned_scratch(specs, workspace)
-            binding = prepared.bind(
-                scratch=scratch, **args, **({"plan": plan} if bind_plan else {})
-            )
-            return PreparedCall(run=lambda: prepared.run(binding), owners=prime_owners(workspace, scratch, binding))
-
-        declare(session, (plan.request(name=name, prepare_call=prepare_call),))
-
-        def refresh():
-            scratch = planned_scratch(plan.scratch_specs(), workspace)
-            setattr(self, attribute, public_bind(plan, scratch=scratch, **args))
-        setattr(self, attribute, None)
-
-        register_finalizer(session, refresh, workspace=workspace)
-        return getattr(self, attribute)
-
     def functional(self, *, session):
         self.embedding_lookup.functional(session=session)
         self.key_projection.functional(session=session)
@@ -1446,8 +1426,6 @@ class PreparedPLEConvolution:
     """Phase-specific history update after the shared PLE projections and gates."""
 
     def __init__(self, module, scratch, state, metadata, *, mode, session, name, workspace):
-        from hyperflare_recipes.components.recurrent import prepare_sequence_binding
-
         caps = short_conv.Caps(device=scratch.normalized.device, mode=mode,
             channels=scratch.normalized.shape[1],
             kernel_size=4, dilation=3, max_tokens=scratch.normalized.shape[0],

@@ -1149,6 +1149,35 @@ def _layer_structural_signature(
         _engram_obj_sig(getattr(layer, "engram_side_stage1", None)),
         _engram_obj_sig(getattr(layer, "engram_side_stage2", None)),
     )
+    steering = getattr(layer, "steering", None)
+    if steering is None:
+        steering_sig = None
+    elif hasattr(steering, "basis"):
+        strength = getattr(steering, "strength", None)
+        strength_sig = (
+            ("tensor", tuple(strength.shape))
+            if isinstance(strength, torch.Tensor)
+            else ("float", float(strength))
+        )
+        steering_sig = (
+            type(steering).__name__,
+            tuple(steering.basis.shape),
+            getattr(steering, "read_basis", None) is not None,
+            strength_sig,
+        )
+    else:
+        steering_sig = (type(steering).__name__,)
+    glp_fold = getattr(layer, "glp_fold", None)
+    if glp_fold is None:
+        glp_fold_sig = None
+    elif hasattr(glp_fold, "basis"):
+        glp_fold_sig = (
+            type(glp_fold).__name__,
+            tuple(glp_fold.basis.shape),
+            tuple(glp_fold.strength.shape),
+        )
+    else:
+        glp_fold_sig = (type(glp_fold).__name__,)
     return (
         int(getattr(layer, "tokens", 0) or 0),
         int(getattr(layer, "full_pad_tokens", 0) or 0),
@@ -1184,8 +1213,8 @@ def _layer_structural_signature(
         bool(getattr(layer, "defer_mlp_reduce", False)),
         bool(getattr(layer, "defer_ffn_sinkhorn", False)),
         getattr(layer, "prev_ffn_hc", None) is not None,
-        getattr(layer, "steering", None) is not None,
-        getattr(layer, "glp_fold", None) is not None,
+        steering_sig,
+        glp_fold_sig,
         _engram_obj_sig(getattr(layer, "engram", None)),
         bool(getattr(layer, "no_engram", False)),
         engram_side_sig,
@@ -1668,7 +1697,9 @@ def _assemble_decoder_tail_outputs(
     else:
         (residual,) = incoming
         precomputed_hidden = None
-    residual = _apply_glp_post_loop(decoder, residual, metadata.steering_scale)
+    if getattr(decoder, "glp_post_loop", None) is not None:
+        residual = _apply_glp_post_loop(decoder, residual, metadata.steering_scale)
+        precomputed_hidden = None
     auxiliary = None
     if aux_buf is not None:
         num_aux = len(decoder.aux_layers)
@@ -4343,7 +4374,9 @@ class _GenerationTailStage:
         else:
             (residual,) = incoming
             precomputed_hidden = None
-        residual = _apply_glp_post_loop(self, residual, metadata.steering_scale)
+        if getattr(self, "glp_post_loop", None) is not None:
+            residual = _apply_glp_post_loop(self, residual, metadata.steering_scale)
+            precomputed_hidden = None
         auxiliary = None
         if aux_buf is not None:
             num_aux = len(self.aux_layers)
@@ -6571,7 +6604,10 @@ class _RowShardMonolithicEncoderBoundaryStage:
         dev = source_metadata.token_ids.device
 
         token_scale = getattr(source_metadata, "steering_scale", None)
-        if getattr(decoder.weights, "steering", None) is not None and token_scale is None:
+        if (
+            getattr(decoder.weights, "steering", None) is not None
+            or getattr(decoder.weights, "glp", None) is not None
+        ) and token_scale is None:
             raise ValueError("steering-enabled decoder requires per-token scale metadata")
         steer_views = (
             decoder._steering_scale_views(token_scale)

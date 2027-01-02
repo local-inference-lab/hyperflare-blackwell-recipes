@@ -33,6 +33,7 @@ from hyperflare_recipes.recipes.mistral5.attention import (
 )
 from hyperflare_recipes.recipes.mistral5.config import Mistral5Config
 from hyperflare_recipes.recipes.mistral5.dcp import (
+    GROUP_TOKENS,
     ContextParallel,
     ContextShards,
     compute_merge_gate,
@@ -162,7 +163,7 @@ def test_context_shards_mapping(world: int):
     device = torch.device("cuda:0")
     tables = torch.tensor([[10, 20, 30, 40, 50, 60, 70, 80, 90]], dtype=torch.int32, device=device)
     positions = torch.tensor(
-        [-1, 0, 1, 2, 3, 63, 64, 127, 128, 129, 255, 256, 257, 511, 512, 513],
+        [-1, 0, 1, 2, 3, 15, 16, 17, 31, 32, 63, 64, 127, 128, 129, 255, 256, 257, 511, 512, 513],
         dtype=torch.int64,
         device=device,
     )
@@ -176,7 +177,7 @@ def test_context_shards_mapping(world: int):
         lengths = torch.where(positions >= 0, positions + 1, 0).to(torch.int32)
         local_lens = shards.local_tokens(lengths).cpu().tolist()
         for pos, ll in zip(positions.cpu().tolist(), local_lens):
-            expected_ll = 0 if pos < 0 else sum(1 for t in range(pos + 1) if t % world == r)
+            expected_ll = 0 if pos < 0 else sum(1 for t in range(pos + 1) if (t // GROUP_TOKENS) % world == r)
             assert ll == expected_ll
 
     # Every non-negative global position is owned by exactly one rank at its expected physical slot.
@@ -185,10 +186,12 @@ def test_context_shards_mapping(world: int):
         if pos < 0:
             assert owners == []
         else:
-            assert owners == [pos % world]
-            local = pos // world
+            grp = pos // GROUP_TOKENS
+            owner = grp % world
+            assert owners == [owner]
+            local = (grp // world) * GROUP_TOKENS + (pos % GROUP_TOKENS)
             expected_slot = int(tables[0, local // PAGE_TOKENS].item()) * PAGE_TOKENS + (local % PAGE_TOKENS)
-            assert all_slots[pos % world][i] == expected_slot
+            assert all_slots[owner][i] == expected_slot
 
 
 @pytest.mark.skipif(
@@ -318,7 +321,8 @@ def test_pack_and_merge_owned_topk_exact(world: int) -> None:
             got = [x for x in out_cpu[row].tolist() if x >= 0]
             pad = out_cpu[row].tolist()[len(got):]
             assert all(x == -1 for x in pad), f"rank={r} row={row} non--1 padding"
-            assert got == ref_owned[r][row], (
+            # WORLD in (2, 4) uses 1-read radix compaction preserving slot order; WORLD == 8 sorts descending.
+            assert sorted(got) == sorted(ref_owned[r][row]), (
                 f"rank={r} row={row} mismatch: got {len(got)} vs ref {len(ref_owned[r][row])}"
             )
             total_owned_per_row[row] += len(got)

@@ -10,7 +10,11 @@ import json
 from math import isqrt, lcm
 from pathlib import Path
 
-from hyperflare_recipes.components.expert_placement import ExpertPlacement, PrefillExpertStaging
+from hyperflare_recipes.components.expert_placement import (
+    ExpertPlacement,
+    PrefillExpertStaging,
+    plan_knapsack_layer_placements,
+)
 
 
 def packed_speculative_depth_shapes(concurrency, widths, token_capacity=None, graph_budget=64):
@@ -93,6 +97,9 @@ class DynamicExpertMoverConfig:
     max_enqueues: int = 1
     max_predict_rows: int = 128
     max_score_multiplier: int = 16
+    shadow_lookahead_distance: int = 0
+    shadow_lookahead_max_prefetch: int = 2
+    shadow_lookahead_max_rows: int = 64
 
     def __post_init__(self):
         if any(type(v) is not int for v in vars(self).values()):
@@ -103,6 +110,12 @@ class DynamicExpertMoverConfig:
             raise ValueError("dynamic_mover requires at least one spare HBM slot")
         if self.queue_capacity < 16 or (self.queue_capacity & (self.queue_capacity - 1)) != 0:
             raise ValueError("dynamic_mover queue_capacity must be a power of two >= 16")
+        if not 0 <= self.shadow_lookahead_distance <= 8:
+            raise ValueError("dynamic_mover shadow_lookahead_distance must be in [0, 8]")
+        if not 1 <= self.shadow_lookahead_max_prefetch <= 4:
+            raise ValueError("dynamic_mover shadow_lookahead_max_prefetch must be in [1, 4]")
+        if not 1 <= self.shadow_lookahead_max_rows <= 64:
+            raise ValueError("dynamic_mover shadow_lookahead_max_rows must be in [1, 64]")
         # Delegate predictor parameter validation to PredictorConfig to avoid duplicating range checks.
         self.predictor_config()
 
@@ -121,7 +134,7 @@ class DynamicExpertMoverConfig:
         )
 
     def to_dict(self):
-        return {
+        result = {
             "worker_sm_count": self.worker_sm_count,
             "spare_slots": self.spare_slots,
             "queue_capacity": self.queue_capacity,
@@ -134,6 +147,11 @@ class DynamicExpertMoverConfig:
             "max_predict_rows": self.max_predict_rows,
             "max_score_multiplier": self.max_score_multiplier,
         }
+        if self.shadow_lookahead_distance > 0:
+            result["shadow_lookahead_distance"] = self.shadow_lookahead_distance
+            result["shadow_lookahead_max_prefetch"] = self.shadow_lookahead_max_prefetch
+            result["shadow_lookahead_max_rows"] = self.shadow_lookahead_max_rows
+        return result
 
 
 @dataclass(frozen=True)
@@ -146,6 +164,8 @@ class SM103Config:
     dynamic_mover: DynamicExpertMoverConfig | None = None
     inline_csf: bool = False
     host_embed_tokens: bool = False
+    zero_trim_hbm_cache: bool = False
+    tiled_weights: bool = False
 
     @classmethod
     def load(cls, path):
@@ -164,7 +184,11 @@ class SM103Config:
         if execution != "reference":
             raise ValueError("SM103 execution must be 'reference'")
         required = {"version", "placements", "host_lane_clusters"}
-        optional = {"execution", "context", "prefill_staging", "dynamic_mover", "inline_csf", "host_embed_tokens"}
+        optional = {
+            "execution", "context", "prefill_staging", "dynamic_mover",
+            "inline_csf", "host_embed_tokens", "zero_trim_hbm_cache",
+            "tiled_weights",
+        }
         if not required <= set(value) or set(value) - required - optional or not isinstance(value["placements"], dict):
             raise ValueError("SM103 preparation fields do not match reference execution")
         placements = []
@@ -186,11 +210,14 @@ class SM103Config:
             mover = DynamicExpertMoverConfig(**mover)
         inline_csf = value.get("inline_csf", False)
         host_embed_tokens = value.get("host_embed_tokens", False)
-        if type(inline_csf) is not bool or type(host_embed_tokens) is not bool:
-            raise ValueError("inline_csf and host_embed_tokens must be booleans")
+        zero_trim_hbm_cache = value.get("zero_trim_hbm_cache", False)
+        tiled_weights = value.get("tiled_weights", False)
+        if any(type(flag) is not bool for flag in (inline_csf, host_embed_tokens, zero_trim_hbm_cache, tiled_weights)):
+            raise ValueError("inline_csf, host_embed_tokens, zero_trim_hbm_cache, and tiled_weights must be booleans")
         return cls(tuple(placements), value["host_lane_clusters"], staging,
                    execution=execution, context=value.get("context"), dynamic_mover=mover,
-                   inline_csf=inline_csf, host_embed_tokens=host_embed_tokens)
+                   inline_csf=inline_csf, host_embed_tokens=host_embed_tokens,
+                   zero_trim_hbm_cache=zero_trim_hbm_cache, tiled_weights=tiled_weights)
 
     def __post_init__(self):
         if (not isinstance(self.placements, tuple) or not self.placements
@@ -208,6 +235,10 @@ class SM103Config:
             raise ValueError("SM103 host lane clusters must be in [0, 75]")
         if self.prefill_staging is not None and not isinstance(self.prefill_staging, PrefillExpertStaging):
             raise ValueError("SM103 prefill staging requires explicit row and cold-demand thresholds")
+        if any(type(flag) is not bool for flag in (self.inline_csf, self.host_embed_tokens, self.zero_trim_hbm_cache, self.tiled_weights)):
+            raise ValueError("inline_csf, host_embed_tokens, zero_trim_hbm_cache, and tiled_weights must be booleans")
+        if self.zero_trim_hbm_cache and self.dynamic_mover is None:
+            raise ValueError("SM103 zero_trim_hbm_cache requires dynamic_mover")
         if self.dynamic_mover is not None:
             if not isinstance(self.dynamic_mover, DynamicExpertMoverConfig):
                 raise ValueError("SM103 dynamic_mover must be a DynamicExpertMoverConfig")
@@ -237,12 +268,20 @@ class SM103Config:
             result["prefill_staging"] = self.prefill_staging.to_dict()
         if self.context is not None:
             result["context"] = self.context
+        if any(type(flag) is not bool for flag in (self.inline_csf, self.host_embed_tokens, self.zero_trim_hbm_cache, self.tiled_weights)):
+            raise ValueError("inline_csf, host_embed_tokens, zero_trim_hbm_cache, and tiled_weights must be booleans")
+        if self.zero_trim_hbm_cache and self.dynamic_mover is None:
+            raise ValueError("SM103 zero_trim_hbm_cache requires dynamic_mover")
         if self.dynamic_mover is not None:
             result["dynamic_mover"] = self.dynamic_mover.to_dict()
         if self.inline_csf:
             result["inline_csf"] = True
         if self.host_embed_tokens:
             result["host_embed_tokens"] = True
+        if self.zero_trim_hbm_cache:
+            result["zero_trim_hbm_cache"] = True
+        if self.tiled_weights:
+            result["tiled_weights"] = True
         return result
 
     def staging_bytes(self, model):
@@ -372,3 +411,71 @@ class SM103Config:
                 replace(checkpoint, device_bytes=tier["hbm"] + other, draft_bytes=draft,
                     mapped_host_bytes=tier["host"], expansion_bytes=0,
                     scale_compressed_device_bytes={}, ranks=ranks, plain_ranks=plain))
+
+
+def plan_deepseek41_sm103_config(
+    layer_route_counts,
+    *,
+    total_hbm_slots: int,
+    min_slots_per_layer: int = 96,
+    min_slots_by_layer=None,
+    host_lane_clusters: int = 8,
+    context: int | None = 262144,
+    dspark: bool = True,
+    draft_layers: int = 3,
+    draft_experts: int = 128,
+    prefill_staging: PrefillExpertStaging | None = None,
+    dynamic_mover: DynamicExpertMoverConfig | None = None,
+    inline_csf: bool = True,
+    host_embed_tokens: bool = True,
+    zero_trim_hbm_cache: bool = True,
+    pinned_full_layers: tuple[str, ...] = (),
+    tiled_weights: bool = False,
+) -> SM103Config:
+    """Build a knapsack-allocated DeepSeek V4.1 SM103Config from per-layer routing counts."""
+    if type(dspark) is not bool:
+        raise ValueError("dspark must be a boolean")
+    if dspark and (type(draft_layers) is not int or draft_layers < 1 or type(draft_experts) is not int or draft_experts < 1):
+        raise ValueError("enabled dspark requires positive draft_layers and draft_experts")
+    mover = (
+        dynamic_mover
+        if dynamic_mover is not None
+        else DynamicExpertMoverConfig(
+            worker_sm_count=8,
+            spare_slots=2,
+            promote_threshold=512,
+            interval_steps=4,
+            max_enqueues=1,
+            max_score_multiplier=16,
+            shadow_lookahead_distance=2,
+            shadow_lookahead_max_prefetch=2,
+        )
+    )
+    all_full = total_hbm_slots >= sum(len(v) for v in layer_route_counts.values())
+    use_mover = None if all_full else mover
+    target_placements = plan_knapsack_layer_placements(
+        layer_route_counts,
+        total_hbm_slots=total_hbm_slots,
+        min_slots_per_layer=min_slots_per_layer,
+        min_slots_by_layer=min_slots_by_layer,
+        spare_slots=0 if use_mover is None else use_mover.spare_slots,
+        all_movable=use_mover is not None,
+        pinned_full_layers=pinned_full_layers,
+        require_dynamic_layer=use_mover is not None,
+    )
+    placements = list(target_placements)
+    if dspark:
+        draft_placement = ExpertPlacement(draft_experts, (), tuple(range(draft_experts)))
+        placements.extend((f"mtp.{i}.ffn", draft_placement) for i in range(draft_layers))
+    return SM103Config(
+        tuple(placements),
+        host_lane_clusters=host_lane_clusters,
+        prefill_staging=prefill_staging,
+        execution="reference",
+        context=context,
+        dynamic_mover=use_mover,
+        inline_csf=inline_csf,
+        host_embed_tokens=host_embed_tokens,
+        zero_trim_hbm_cache=bool(zero_trim_hbm_cache and use_mover is not None),
+        tiled_weights=tiled_weights,
+    )

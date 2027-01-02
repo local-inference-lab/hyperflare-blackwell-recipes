@@ -731,7 +731,7 @@ class PreparedWidePagedDecode:
                     "hyperflare_recipes.components.wide_paged_decode:compile_attention",
                     payload,
                     t,
-                    d.ordinal,
+                    CompileJob.DEVICE_ORDINAL,
                 ),
             ),
         )

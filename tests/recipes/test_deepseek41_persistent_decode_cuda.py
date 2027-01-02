@@ -871,20 +871,25 @@ def test_prepared_persistent_decode_layer_image_mask_bias_parity_tp1():
         num_experts=num_experts,
         with_vision_correction=True,
     )
-    # Give base correction a clear preference for high expert IDs and vision_correction a strong
-    # preference for low expert IDs so toggling image_mask[0] deterministically flips row 0's routing.
-    base_corr = torch.linspace(-4.0, 4.0, num_experts, dtype=torch.float32, device=device)
-    vis_corr = torch.linspace(12.0, -12.0, num_experts, dtype=torch.float32, device=device)
+    # Use non-monotonic biases that distinguish replacement (`torch.where(image_mask, vis_corr, base_corr)`)
+    # from additive (`base_corr + vis_corr`):
+    # - unmasked (`base_corr`): selects experts 24..29 (+24.0 vs -2.0)
+    # - replacement (`vis_corr`): selects experts 10..15 (+12.0 vs -2.0)
+    # - additive (`base_corr + vis_corr`): would still select experts 24..29 (+22.0 vs +10.0)
+    base_corr = torch.full((num_experts,), -2.0, dtype=torch.float32, device=device)
+    base_corr[24:30] = 24.0
+    vis_corr = torch.full((num_experts,), -2.0, dtype=torch.float32, device=device)
+    vis_corr[10:16] = 12.0
     layer_w.experts.correction.copy_(base_corr)
     layer_w.experts.vision_correction.copy_(vis_corr)
 
-    # Second weight view with vision_correction folded directly into correction (oracle for masked row 0).
-    folded_experts = replace(
+    # Second weight view with vision_correction replacing correction (oracle for masked row 0).
+    replaced_experts = replace(
         layer_w.experts,
-        correction=(base_corr + vis_corr).contiguous(),
+        correction=vis_corr.contiguous(),
         vision_correction=None,
     )
-    folded_w = replace(layer_w, experts=folded_experts)
+    replaced_w = replace(layer_w, experts=replaced_experts)
 
     gen = torch.Generator(device=device).manual_seed(4902)
     attn_out = (torch.randn((tokens, 64, 512), generator=gen, device=device) * 0.1).bfloat16().contiguous()
@@ -927,8 +932,8 @@ def test_prepared_persistent_decode_layer_image_mask_bias_parity_tp1():
         assert pd_masked.image_bias is not None
         pd_masked.declare_plans(session, workspace=arena, name="pd_masked")
 
-        info_folded = inspect_persistent_decode_layer(
-            folded_w,
+        info_replaced = inspect_persistent_decode_layer(
+            replaced_w,
             text_config=cfg.text,
             shard=shard,
             tokens=tokens,
@@ -939,18 +944,18 @@ def test_prepared_persistent_decode_layer_image_mask_bias_parity_tp1():
             fuse_inv_rope=False,
             top_k=top_k,
         )
-        assert info_folded is not None
-        spec_f, tensors_f, _ = info_folded
-        assert spec_f.has_image_bias is False
-        pd_folded = PreparedPersistentDecodeLayer(
-            spec_f,
-            tensors_f,
+        assert info_replaced is not None
+        spec_r, tensors_r, _ = info_replaced
+        assert spec_r.has_image_bias is False
+        pd_replaced = PreparedPersistentDecodeLayer(
+            spec_r,
+            tensors_r,
             runtime=None,
             epilogue_mode=EPILOGUE_POST_ONLY,
             has_attn_fn=True,
             run_ffn_fn=True,
         )
-        pd_folded.declare_plans(session, workspace=arena, name="pd_folded")
+        pd_replaced.declare_plans(session, workspace=arena, name="pd_replaced")
 
         session.tune(show_progress=False)
         arena.release_preparation()
@@ -960,7 +965,7 @@ def test_prepared_persistent_decode_layer_image_mask_bias_parity_tp1():
 
         out_row0, mix_row0, *_ = pd_masked(attn_out, resid_in, image_mask=mask_row0)
         out_none, mix_none, *_ = pd_masked(attn_out, resid_in, image_mask=mask_none)
-        out_oracle, mix_oracle, *_ = pd_folded(attn_out, resid_in)
+        out_oracle, mix_oracle, *_ = pd_replaced(attn_out, resid_in)
         torch.cuda.synchronize(device)
 
         # Row 0 must actively respond to image_mask[0]=True (routing shift via vision_correction),
@@ -970,9 +975,9 @@ def test_prepared_persistent_decode_layer_image_mask_bias_parity_tp1():
         assert torch.equal(out_row0[1:], out_none[1:])
         assert torch.equal(mix_row0[1:], mix_none[1:])
 
-        # Row 0 with image_mask[0]=True must match the folded-bias oracle (correction + vision_correction).
-        _assert_close_cos(out_row0[0], out_oracle[0], label="image_mask row 0 vs folded oracle", min_cos=0.9999, max_rel_l2=1e-2)
-        _assert_close_cos(mix_row0[0], mix_oracle[0], label="image_mask mix row 0 vs folded oracle", min_cos=0.9999, max_rel_l2=1e-2)
+        # Row 0 with image_mask[0]=True must match the replacement-bias oracle (vision_correction).
+        _assert_close_cos(out_row0[0], out_oracle[0], label="image_mask row 0 vs replacement oracle", min_cos=0.9999, max_rel_l2=1e-2)
+        _assert_close_cos(mix_row0[0], mix_oracle[0], label="image_mask mix row 0 vs replacement oracle", min_cos=0.9999, max_rel_l2=1e-2)
 
 
 # ---------------------------------------------------------------------------

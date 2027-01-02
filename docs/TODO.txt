@@ -1,3 +1,28 @@
+[ ] Qualify standalone DeepSeek V4.1 BVT (`quant_method == "bvt"`,
+    `bvt_pair_e4m3_v1`, `hyb_n32k64`) checkpoints on TP=4 (`I_local=576`,
+    tail-64) and in locked-environment `ignition export` + `flare run` runs
+    (TP=2 `I_local=1152` single-launch `bvt33` persistent decode and live
+    2-GPU SM120 `flare run` qualification pass against
+    `local-inference-lab/flashinfer#1006`).
+
+[ ] Qualify fused `stage_latent_window` in `hyperflare_recipes/recipes/kimi31/dflash.py`
+    (`_stage_latent_window_kernel`) on discrete SM120 and SM103 GPUs and
+    through Layer-3 Kimi K3.1 + DFlash-2 exported-core `ignition export` and
+    `flare run` serving. Single-GPU GB10 (SM121) CUDA bit-exact parity,
+    `torch.compile(fullgraph=True)` + `CUDAGraph` replay, and cold-L2 ABBA
+    microbenchmarks (`B=1, 4, 16`: `11.2x`, `20.3x`, `27.5x` speedup over
+    eager PyTorch staging) are verified; Layer-3 checkpoint-backed export and
+    serving and SM120/SM103 hardware runs were not executed due to absence of
+    local Kimi K3.1 + DFlash-2 checkpoints and SM120/SM103 hardware. Close once
+    SM120/SM103 parity and Layer-3 Kimi K3.1 DFlash-2 exported-core serving
+    pass.
+
+[ ] Qualify `voxtral` (`voxtral-mini-3b-2507` and `voxtral-small-24b-2507`) on
+    multi-GPU TP2/TP4 topologies, `--kv-cache-dtype bf16` exported-core serving,
+    `--native-dense-activations` exported-core serving, and SM121/SM103 GPUs
+    (single-GPU SM120 TP1 BF16 and `--online-mxfp8` exports and live `flare run`
+    serving pass for both checkpoints with FP8 KV).
+
 [ ] Qualify `nemotron_parse` (`nvidia/Nemotron-3.5-Parse`) with Layer-3
     `ignition export` and live `flare run` on SM103 (non-FP8-TMA ViT fallback)
     and SM121 (including `--online-mxfp8` FP8-TMA ViT scopes; Layer-2 SM121
@@ -122,6 +147,16 @@
     QuantizedProjection does not pass activation_mode to sm103_projection.query_for;
     PackedProjectionQuery.mode chooses quantized activations from output width.
     Trace affected recipes and validate on SM103 before changing the shared path.
+
+[ ] Complete remaining multi-ordinal CUDA device scoping across Kimi K3/K3.1
+    and shared steering call sites not covered by `recipes#929`:
+    `recipes/kimi3/decoder.py` (`wrap_triton(_commit_convolution)`),
+    `recipes/kimi3/row_reductions.py` (`graph_pool_handle()`, `empty_cache()`,
+    and raw `_reduced_mix`/`_reduced_norm`/`_reduced_residual_norm` grid
+    launches), and `components/steering.py` (`project_subspace_steering`
+    launches). Close once those paths validate single-ordinal operand parity,
+    scope launches under `_cuda_device.cuda_device_context`, and pass CPU
+    dual-ordinal and live CUDA tests.
 
 [ ] Complete remaining multi-ordinal CUDA device scoping across SM103 callers,
     sibling extension loaders, and C++ launches: forward target devices from
@@ -330,10 +365,14 @@
     context 0.010005 exceeds 0.01, and Step sparse attention layer 91 error
     0.008425 exceeds 0.008. Each failure also reproduces with bound temporary storage.
 
-[ ] Check DeepSeek V4/V4.1 continuation-row requirements during speculation.
-    parallel_draft.py consumes request_state_rows[:, 0], while their graph
-    contracts reserve one row per verification token. Validate native proposal,
-    verification, and rollback before reducing the declared execution rows.
+[ ] Check DeepSeek V4 continuation-row requirements during speculation.
+    parallel_draft.py consumes request_state_rows[:, 0], while DeepSeek V4's
+    recipe and graph contract (`deepseek4/recipe.py`, `deepseek4/bootstrap.py`
+    with `rows=None`) reserve one row per verification token (DeepSeek V4.1
+    already declares `state_rows_per_request=1`, `verification_rows=0`, and
+    `execution_rows=slots`). Validate DeepSeek V4 native proposal, verification,
+    and rollback on checkpoint-backed hardware before reducing its declared
+    execution rows.
 
 [ ] Add Nemotron Bolt video preprocessing, timestamps, and frame-feature pruning.
 
@@ -992,12 +1031,7 @@
     identity, allocation stability, and exported `flare run` serving. Close when
     numerical parity and native serving checks pass and `docs/models/deepseek.md`
     records the qualified configurations.
-[ ] Complete DeepSeek-V4.1 grouped-superpage DCP runtime integration and
-    exported-core qualification (`#498 -> #501 -> #505 -> #506 -> #507 -> #508`
-    and `#563`, with `#502` merged on `main` and companion
-    `local-inference-lab/flashinfer` `#578/#579/#580/#581/#586/#622` merged on
-    `flashinfer@main`); close once wired DCP export and native serving pass
-    parity checks on supported SM120 topologies.
+
 [ ] Complete exported-core `ignition export` and `flare run` qualification for
     DeepSeek V4.1 grouped-superpage DCP (`--dcp` / `--dcp-degree`) across
     single-host PCIe SM120 topologies (TP2 DCP2 with `--enable-offload`, TP3
@@ -1667,3 +1701,39 @@ PreparedIsoIndexSelector component (`hyperflare_recipes/components/isoindex_inde
     2x SM121 RoCE are verified. Close once matched isolated unfused-vs-fused
     exported-core `flare run` parity and latency measurements pass on target
     topologies and are recorded in `docs/models/mistral.md`.
+
+[ ] Qualify Mistral 5 SM120 persistent decode/MTP megakernels
+    (`PreparedMistral5GdpWoAr`, `PreparedMistral5RoutedLocal`,
+    `PreparedMistral5Finish`), Fast PCIe `--dcp-size {2,4}` + prefill KV
+    reconstruction (`PreparedMistral5DCPRecon`), single-sequence
+    `_DualMicrobatchPrefill`, and Compact-Sparse C2 (`--moe-w2-compact
+    {auto,e4m1,e3m1}`) through isolated single-variable `ignition export` and
+    live `flare run CORE` serving A/B benchmarks with tested commit SHAs and
+    reproducible commands on SM120 and SM121 (`nemochonk-nano` TP1/TP2 and
+    `nemochonk-flash` TP4/TP8). Measure and record `nemochonk-flash`
+    KL-divergence parity for lossy 5-bit `e3m1` and `auto` (and lossless
+    6-bit `e4m1`) against unmodified native MXFP4 weights, and add GPU
+    numerical-parity + clamped-SM capture tests for `persistent_{gdp,routed,finish}.py`.
+    Close once isolated A/B serving benchmarks, Flash-422B C2 KLD parity, and
+    CUDA parity tests pass and are recorded in `docs/models/mistral.md`.
+
+[ ] Complete Layer-3 live `flare run` serving qualification, compiled replay
+    (`qualify/gpu_replay.py`), and SM103 GPU verification for ModelOpt
+    `W4A16_NVFP4` `qwen38` / `qwen4-35b-a3b` checkpoints whose target routed
+    experts carry calibrated `.input_scale` tensors (default W4A16 decode and
+    prefill, plus opt-in SM120/SM121 calibrated A4 prefill via
+    `--force-moe-decode-a16`). Close once compiled replay, live `flare run`
+    serving parity for both default W4A16 and `--force-moe-decode-a16`, and
+    SM103 default W4A16 verification pass.
+
+[ ] Qualify `hyperflare_recipes/components/ergo_window_stage.py`
+    (`stage_local_kv_verify`, `stage_paged_tail_kv`, and
+    `commit_local_kv_batched`) on target SM103 (GB300) hardware across all
+    three `ergo_parallax` call sites (`attention.py:343`, `dspark.py:296`,
+    `decoder.py:383`), Layer-3 `ignition export` + live `flare run CORE`,
+    multi-GPU physical `cuda:1` dispatch, and paired end-to-end cold-L2
+    `evict_first` A/B/B/A timings, and record the cross-model inspection
+    outcome for equivalent PyTorch `stage_paged_tail` helpers
+    (`recipes/ergo/dspark.py`, `recipes/inkling2/dspark_state.py`,
+    `components/dflash.py`). Close once SM103 exported-core serving parity
+    and paired timing measurements pass and are recorded.

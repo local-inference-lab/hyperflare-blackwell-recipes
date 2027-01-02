@@ -519,3 +519,78 @@ _interpreted = pytest.mark.skipif(os.getenv("TRITON_INTERPRET") != "1", reason="
 @pytest.mark.parametrize("dtype", [torch.uint8, torch.float8_e4m3fn])
 def test_interpreted_interleaves_paged_bytes(world, count, dtype):
     _simulate_transfer(world, dtype, "cpu", count, width=48)
+
+
+@pytest.mark.parametrize(
+    "blocks,expected_sms",
+    [
+        (None, 2),
+        (24, 24),
+        (64, 32),
+    ],
+)
+def test_enable_concurrent_reserves_collective_sms_and_rejects_unsupported_runtimes(
+    monkeypatch, blocks, expected_sms
+):
+    """enable_concurrent queries _collective_reserve_sms and guards single/RoCE runtimes."""
+    from types import SimpleNamespace
+    from hyperflare_recipes.components import collectives
+
+    class _FakeWorkspace:
+        def __init__(self, overlap=True):
+            self.overlap = overlap
+            self.auxiliary_stream = SimpleNamespace(cuda_stream=12345)
+            self.registrations = []
+
+        def register_parallel(self, collective_plan, local_plan, *, reserve_sms=None):
+            self.registrations.append((collective_plan, local_plan, reserve_sms))
+
+    op = object.__new__(ih.PreparedInterleavedHistory)
+    op._aux_stream_handle = 0
+    runtime = (
+        SimpleNamespace()
+        if blocks is None
+        else SimpleNamespace(island_rs=SimpleNamespace(blocks=blocks))
+    )
+    pub_plan = object()
+    con_plan = object()
+    op.publish = SimpleNamespace(single=False, runtime=runtime, plan=pub_plan)
+    op.consume = SimpleNamespace(single=False, runtime=runtime, plan=con_plan)
+    local_plans = (object(), object())
+
+    monkeypatch.setattr(collectives, "_island_row_shard", lambda rt: getattr(rt, "island_rs", None) is not None)
+    monkeypatch.setattr(ih, "_roce", lambda rt: bool(getattr(rt, "is_roce", False)))
+
+    # No-op when workspace is None or overlap is disabled.
+    ws_disabled = _FakeWorkspace(overlap=False)
+    assert op.enable_concurrent(workspace=None, parallel_plans=local_plans) is op
+    assert op.enable_concurrent(workspace=ws_disabled, parallel_plans=local_plans) is op
+    assert ws_disabled.registrations == []
+    assert op._aux_stream_handle == 0
+
+    # Registers both publish and consume plans with _collective_reserve_sms(runtime).
+    ws = _FakeWorkspace(overlap=True)
+    assert op.enable_concurrent(workspace=ws, parallel_plans=local_plans) is op
+    assert op._aux_stream_handle == 12345
+    assert expected_sms == collectives._collective_reserve_sms(runtime)
+    assert ws.registrations == [
+        (pub_plan, local_plans[0], expected_sms),
+        (con_plan, local_plans[0], expected_sms),
+        (pub_plan, local_plans[1], expected_sms),
+        (con_plan, local_plans[1], expected_sms),
+    ]
+
+    # Empty local plans rejected.
+    with pytest.raises(ValueError, match="local parallel plans"):
+        op.enable_concurrent(workspace=_FakeWorkspace(overlap=True), parallel_plans=())
+
+    # Single-rank and RoCE runtimes rejected consistently with ConcurrentAllReduce.
+    op.publish = SimpleNamespace(single=True, runtime=runtime, plan=pub_plan)
+    with pytest.raises(ValueError, match="PCIe channel"):
+        op.enable_concurrent(workspace=_FakeWorkspace(overlap=True), parallel_plans=local_plans)
+
+    roce_runtime = SimpleNamespace(is_roce=True)
+    op.publish = SimpleNamespace(single=False, runtime=roce_runtime, plan=pub_plan)
+    op.consume = SimpleNamespace(single=False, runtime=roce_runtime, plan=con_plan)
+    with pytest.raises(ValueError, match="PCIe channel"):
+        op.enable_concurrent(workspace=_FakeWorkspace(overlap=True), parallel_plans=local_plans)

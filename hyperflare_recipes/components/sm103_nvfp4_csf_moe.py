@@ -335,7 +335,7 @@ class Nvfp4CsfLayerWeights:
 
     @property
     def is_full_hbm(self) -> bool:
-        return self.hbm_slots >= self.num_experts
+        return self.host_tier is None and self.hbm_slots >= self.num_experts
 
     @property
     def effective_mover_layer_idx(self) -> int:
@@ -1400,6 +1400,7 @@ class PreparedSm103Nvfp4CsfMoE:
         cold_stream: torch.cuda.Stream | None = None,
         shared_stream: torch.cuda.Stream | None = None,
         activation: str = "swiglu",
+        full_hbm_only: bool | None = None,
     ):
         if num_tokens < 1 or hidden_size <= 0 or hidden_size % 256 != 0:
             raise ValueError("NVFP4 MoE requires M >= 1 and a positive hidden_size divisible by 256 for aligned scale rows")
@@ -1443,7 +1444,18 @@ class PreparedSm103Nvfp4CsfMoE:
             if (sample_layer is not None and hbm_s13_tpl is not None and hbm_s2_tpl is not None)
             else None
         )
-        self.full_hbm_only = (hbm_slots >= num_experts)
+        if full_hbm_only is None:
+            self.full_hbm_only = (
+                bool(sample_layer.is_full_hbm)
+                if sample_layer is not None
+                else (hbm_slots >= num_experts)
+            )
+        else:
+            if sample_layer is not None and not sample_layer.is_full_hbm and full_hbm_only:
+                raise ValueError(
+                    "full_hbm_only=True is incompatible with a dynamic sample_layer (host_tier is not None)"
+                )
+            self.full_hbm_only = bool(full_hbm_only)
         if not self.full_hbm_only and sample_layer is not None and sample_layer.host_tier is not None:
             host_s13 = getattr(sample_layer.host_tier, "w13_scale_device", None)
             host_s2 = getattr(sample_layer.host_tier, "w2_scale_device", None)
@@ -1861,7 +1873,10 @@ class PreparedSm103Nvfp4CsfMoE:
                 out.add_(shared_out)
             return out
 
-        assert tier is not None and self.cold_runner is not None
+        if tier is None or self.cold_runner is None:
+            raise ValueError(
+                "dynamic forward_layer requires a non-full-HBM layer with host_tier and a runner prepared with cold_runner"
+            )
         mover_lidx = layer.effective_mover_layer_idx
 
         # 0. Wait for async HBM prefill staging in ping-pong mode unless selective_stage overlaps staging on cold_stream.
@@ -2111,6 +2126,7 @@ class PreparedSm103Nvfp4CsfMoE:
                         self.num_host_experts,
                         self.max_active_cold,
                         None,
+                        self.cold_local_experts,
                     )
                 # Expand pre-staged predicted CSF rows immediately (slots 0..pred_count-1)
                 # so CSF expansion overlaps both delta TMA transfer and 144-SM HBM MoE.
@@ -2146,6 +2162,7 @@ class PreparedSm103Nvfp4CsfMoE:
                         self.num_host_experts,
                         self.max_active_cold,
                         self.pred_count,
+                        self.cold_local_experts,
                     )
                 self.ext.launch_expand_nvfp4_csf_rows(
                     cold_csf,
@@ -2180,6 +2197,8 @@ class PreparedSm103Nvfp4CsfMoE:
                             layer.csf_row_bytes,
                             self.num_host_experts,
                             self.max_active_cold,
+                            None,
+                            self.cold_local_experts,
                         )
                 if not use_pre_expanded_cold:
                     self.ext.launch_expand_nvfp4_csf_rows(

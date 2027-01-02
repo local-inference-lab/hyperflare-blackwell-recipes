@@ -413,7 +413,7 @@ __global__ void tiered_moe_demand_and_remap_kernel(
     const int64_t rbase = s_rbase;
     const bool is_varrate_pool = (vram_slot_byte_off != nullptr);
     const VarrateDisjointFlags vr_flags = query_varrate_disjoint_flags(
-        hdr, dir_meta, vram_slot_byte_off, vcap, rcap, E);
+        dir_meta, is_varrate_pool, vcap, rcap, E);
     const bool varrate_disjoint = vr_flags.varrate_disjoint;
     const bool varrate_full_fit = vr_flags.varrate_full_fit;
     const bool exclusive_ram = vr_flags.exclusive_ram;

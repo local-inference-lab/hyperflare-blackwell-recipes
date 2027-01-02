@@ -7,6 +7,8 @@ import torch
 import triton
 import triton.language as tl
 
+from hyperflare_recipes.components._cuda_device import cuda_device_context, same_operand_device
+
 
 def precompute_residual_coefficients(scale: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
     """Compute FP32 ``(branch_coef, residual_coef)`` for ``sigmoid(s) * branch + sqrt(1 - sigmoid(s)^2) * residual``.
@@ -214,6 +216,23 @@ def ergo_residual_norm(
     if (x_fp8 is None) != (x_sf is None):
         raise ValueError("Ergo residual norm fused MXFP8 quantization requires both x_fp8 and x_sf")
 
+    target_device, first_tensor = same_operand_device(
+        branch,
+        residual,
+        post_weight,
+        branch_coef,
+        residual_coef,
+        next_weight,
+        shared,
+        shared_scale,
+        residual_out,
+        next_input,
+        x_fp8,
+        x_sf,
+        shared_sf,
+        op_name="ergo_residual_norm",
+    )
+
     if residual_out is None:
         residual_out = torch.empty_like(residual)
     if next_input is None:
@@ -234,7 +253,44 @@ def ergo_residual_norm(
         shared_sf_arg = (
             shared_sf if write_shared_sf else torch.empty((1,), dtype=x_sf.dtype, device=x_sf.device)
         )
-        torch.library.wrap_triton(_ergo_residual_norm_mxfp8_kernel)[(rows,)](
+        with cuda_device_context(target_device, tensor=first_tensor):
+            torch.library.wrap_triton(_ergo_residual_norm_mxfp8_kernel)[(rows,)](
+                branch,
+                shared if has_shared else branch,
+                shared_scale if has_shared else post_weight,
+                post_weight,
+                branch_coef,
+                residual_coef,
+                residual,
+                next_weight,
+                residual_out,
+                next_input,
+                x_fp8,
+                x_sf,
+                shared_sf_arg,
+                branch.stride(0),
+                shared.stride(0) if has_shared else branch.stride(0),
+                residual.stride(0),
+                residual_out.stride(0),
+                next_input.stride(0),
+                x_fp8.stride(0),
+                x_sf.stride(0),
+                x_sf.stride(1),
+                shared_sf.stride(0) if write_shared_sf else 0,
+                shared_sf.stride(1) if write_shared_sf else 0,
+                hidden_size=hidden,
+                eps=float(eps),
+                HAS_SHARED=has_shared,
+                WRITE_SHARED_SF=write_shared_sf,
+                SHARED_BLOCK_M=int(shared_block_m),
+                BLOCK=block,
+                num_warps=num_warps,
+                enable_fp_fusion=False,
+            )
+        return residual_out, next_input
+
+    with cuda_device_context(target_device, tensor=first_tensor):
+        torch.library.wrap_triton(_ergo_residual_norm_kernel)[(rows,)](
             branch,
             shared if has_shared else branch,
             shared_scale if has_shared else post_weight,
@@ -245,53 +301,18 @@ def ergo_residual_norm(
             next_weight,
             residual_out,
             next_input,
-            x_fp8,
-            x_sf,
-            shared_sf_arg,
             branch.stride(0),
             shared.stride(0) if has_shared else branch.stride(0),
             residual.stride(0),
             residual_out.stride(0),
             next_input.stride(0),
-            x_fp8.stride(0),
-            x_sf.stride(0),
-            x_sf.stride(1),
-            shared_sf.stride(0) if write_shared_sf else 0,
-            shared_sf.stride(1) if write_shared_sf else 0,
             hidden_size=hidden,
             eps=float(eps),
             HAS_SHARED=has_shared,
-            WRITE_SHARED_SF=write_shared_sf,
-            SHARED_BLOCK_M=int(shared_block_m),
             BLOCK=block,
             num_warps=num_warps,
             enable_fp_fusion=False,
         )
-        return residual_out, next_input
-
-    torch.library.wrap_triton(_ergo_residual_norm_kernel)[(rows,)](
-        branch,
-        shared if has_shared else branch,
-        shared_scale if has_shared else post_weight,
-        post_weight,
-        branch_coef,
-        residual_coef,
-        residual,
-        next_weight,
-        residual_out,
-        next_input,
-        branch.stride(0),
-        shared.stride(0) if has_shared else branch.stride(0),
-        residual.stride(0),
-        residual_out.stride(0),
-        next_input.stride(0),
-        hidden_size=hidden,
-        eps=float(eps),
-        HAS_SHARED=has_shared,
-        BLOCK=block,
-        num_warps=num_warps,
-        enable_fp_fusion=False,
-    )
     return residual_out, next_input
 
 

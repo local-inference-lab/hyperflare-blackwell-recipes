@@ -186,7 +186,7 @@ def test_glp_staged_tail_applies_post_loop_before_normalization() -> None:
         head=lambda hidden, row_indices=None: hidden,
         mode="verify",
         packing=None,
-        layers=(),
+        layers=(SimpleNamespace(persistent_decode=None),),
         glp_post_loop=layer,
     )
     hidden, logits, _, _ = _assemble_decoder_tail_outputs(
@@ -583,3 +583,437 @@ def test_glp_builder_materializes_the_next_layers_start_fold(monkeypatch) -> Non
     assert built[4]["defer_mlp_b"] is False
     assert built[4]["pace_mlp_b"] is False
     assert built[0]["defer_post"] is True
+    assert built[0]["steering"] is direction
+    assert built[1]["steering"] is None
+    assert built[5]["glp_fold"] is direction
+
+
+def test_glp_inplace_attention_and_shared_expert_addend() -> None:
+    layer = GlpLayer(basis=torch.tensor([[1.0, 0.0, 0.0]]), strength=torch.tensor([0.5]))
+    scale = torch.tensor([[1.0], [0.0]], dtype=torch.float32)
+
+    att = torch.tensor([[2.0, 3.0, 4.0], [5.0, 6.0, 7.0]], dtype=torch.bfloat16)
+    att_ref = steer_attention(att.clone(), layer, scale, inplace=False)
+    att_in = att.clone()
+    att_out = steer_attention(att_in, layer, scale, inplace=True)
+    torch.testing.assert_close(att_out, att_ref)
+
+    shared = torch.tensor([[1.0, 2.0, 3.0], [4.0, 5.0, 6.0]], dtype=torch.bfloat16)
+    routed = torch.tensor([[0.5, -1.0, 2.0], [1.5, 0.25, -0.5]], dtype=torch.bfloat16)
+    shared_in = shared.clone()
+    fused = steer_shared_expert(shared_in, layer, scale, addend=routed, inplace=True)
+    assert fused is shared_in
+    torch.testing.assert_close(fused, shared + routed)
+
+
+def test_glp_disables_persistent_decode_fused_epilogues(monkeypatch) -> None:
+    from hyperflare_recipes.components.paged_batch import Metadata
+    from hyperflare_recipes.components.persistent_decode import EPILOGUE_FUSED_NEXT_PRE_ATTN
+    from hyperflare_recipes.recipes.deepseek41 import decoder
+
+    def _run_builder(glp_sidecar):
+        built = {}
+        linked = {}
+
+        class FakeLayer:
+            def __init__(self, index, *args, **kwargs):
+                self.index = index
+                self.has_image_mask = False
+                self.pipelined_ffn = False
+                self.pipelined_attn = None
+                self.boundary = None
+                self.engram = None
+                self.persistent_decode = (
+                    None
+                    if kwargs["steering"] is not None
+                    else SimpleNamespace(
+                        norm_dtype=torch.bfloat16,
+                        device=torch.device("cpu"),
+                        hidden_size=4,
+                    )
+                )
+                built[index] = kwargs
+
+        class FakeEmbedding:
+            def __init__(self, *args, **kwargs):
+                pass
+
+            def functional(self, **kwargs):
+                return self
+
+        class FakeIndices:
+            def __init__(self, *args, **kwargs):
+                pass
+
+            def functional(self):
+                return self
+
+        def fake_link(*args, **kwargs):
+            linked.update(kwargs)
+            return True
+
+        monkeypatch.setattr(decoder, "PreparedTableRequests", lambda *args, **kwargs: None)
+        monkeypatch.setattr(decoder, "PreparedEmbedding", FakeEmbedding)
+        monkeypatch.setattr(decoder, "Rotary", lambda *args, **kwargs: None)
+        monkeypatch.setattr(decoder, "AttentionIndices", FakeIndices)
+        monkeypatch.setattr(decoder, "PreparedLayer", FakeLayer)
+        monkeypatch.setattr(decoder, "register_finalizer", lambda *args, **kwargs: None)
+        monkeypatch.setattr(decoder, "link_persistent_decode_layers", fake_link)
+        monkeypatch.setattr(decoder, "_link_fused_mhc_layers", lambda *args, **kwargs: None)
+        monkeypatch.setattr(decoder, "configure_engram_side", lambda *args, **kwargs: None)
+        monkeypatch.setattr(decoder.PreparedDecoder, "_prepare_head", lambda *args, **kwargs: None)
+
+        norm_w = torch.ones(4, dtype=torch.bfloat16)
+        weights = SimpleNamespace(
+            config=SimpleNamespace(
+                decoder_start=20,
+                sources=(SimpleNamespace(layer=2), SimpleNamespace(layer=20)),
+                text={"compress_ratios": [0, 0, *([2] * 18), *([1] * 20)]},
+                draft=SimpleNamespace(target_layers=(35,)),
+            ),
+            draft=None,
+            layers=tuple(
+                SimpleNamespace(engram=None, attention={}, residual={"attn_norm.weight": norm_w})
+                for _ in range(40)
+            ),
+            shard=SimpleNamespace(world_size=1),
+            embedding=torch.zeros((16, 4), dtype=torch.bfloat16),
+            norm=norm_w,
+            steering=None,
+            glp=glp_sidecar,
+        )
+        scratch = SimpleNamespace(
+            embedding=torch.zeros((4, 4), dtype=torch.bfloat16),
+            attention=SimpleNamespace(output=torch.zeros((4, 4), dtype=torch.bfloat16)),
+            hidden=torch.zeros((4, 4), dtype=torch.bfloat16),
+            local_logits=torch.zeros((4, 1), dtype=torch.float32),
+            logits=torch.zeros((4, 1), dtype=torch.float32),
+        )
+        dec = decoder.PreparedDecoder(
+            weights,
+            None,
+            scratch,
+            Metadata.allocate(4, 1, 2, "cpu"),
+            None,
+            mode="decode",
+            runtime=None,
+            vocabulary_runtime=None,
+            coordinator=None,
+            session=None,
+            name="decode4",
+            workspace=None,
+            encoder_only=False,
+        )
+        return dec, built, linked
+
+    direction = GlpLayer(basis=torch.ones((1, 4)), strength=torch.ones(1))
+    glp = GlpSidecar({1: direction, 39: direction}, {1: 5, 39: None}, b"digest")
+    dec_glp, built_glp, linked_glp = _run_builder(glp)
+    assert dec_glp.glp_post_loop is direction
+    assert built_glp[0]["steering"] is direction
+    assert built_glp[38]["steering"] is direction
+    assert built_glp[4]["steering"] is None
+    assert built_glp[5]["glp_fold"] is direction
+    assert built_glp[5]["prev_persistent_fused"] is False
+    assert built_glp[3]["prev_persistent_fused"] is True
+    assert linked_glp["final_epilogue_mode"] is None
+
+    dec_plain, _, linked_plain = _run_builder(None)
+    assert dec_plain.glp_post_loop is None
+    assert linked_plain["final_epilogue_mode"] == EPILOGUE_FUSED_NEXT_PRE_ATTN
+
+
+def test_glp_staged_tail_ignores_precomputed_hidden_when_post_loop_active() -> None:
+    from hyperflare_recipes.components.persistent_decode import EPILOGUE_FUSED_NEXT_PRE_ATTN
+    from hyperflare_recipes.recipes.deepseek41.decoder import _collapse_and_normalize
+    from hyperflare_recipes.recipes.deepseek41.staged import _assemble_decoder_tail_outputs
+
+    layer = GlpLayer(basis=torch.tensor([[1.0, 0.0, 0.0]]), strength=torch.tensor([1.0]))
+    residual = torch.tensor(
+        [
+            [[2.0, 1.0, 0.0], [4.0, 1.0, 0.0], [6.0, 1.0, 0.0], [8.0, 1.0, 0.0]],
+            [[1.0, 2.0, 0.0], [3.0, 2.0, 0.0], [5.0, 2.0, 0.0], [7.0, 2.0, 0.0]],
+        ],
+        dtype=torch.bfloat16,
+    )
+    pre_mix = torch.full((2, 4), 0.25, dtype=torch.bfloat16)
+    norm_weight = torch.ones(3, dtype=torch.bfloat16)
+    token_scale = torch.tensor([[1.0], [0.0]], dtype=torch.float32)
+    poisoned_precomputed = torch.full((2, 3), 999.0, dtype=torch.bfloat16)
+
+    metadata = SimpleNamespace(
+        steering_scale=token_scale,
+        sample_indices=torch.tensor([0, 1], dtype=torch.int64),
+    )
+    decoder = SimpleNamespace(
+        aux_layers=(),
+        concatenated_feedback=False,
+        fused_feedback=False,
+        scoring=None,
+        compact_head=False,
+        compact_logits=False,
+        weights=SimpleNamespace(norm=norm_weight, config=SimpleNamespace(text={"rms_norm_eps": 1e-6})),
+        head=lambda hidden, row_indices=None: hidden,
+        mode="verify",
+        packing=None,
+        layers=(SimpleNamespace(persistent_decode=SimpleNamespace(epilogue_mode=EPILOGUE_FUSED_NEXT_PRE_ATTN)),),
+        glp_post_loop=layer,
+    )
+    hidden, logits, _, _ = _assemble_decoder_tail_outputs(
+        decoder,
+        metadata,
+        metadata,
+        SimpleNamespace(angles={}),
+        (residual, poisoned_precomputed),
+        pre_mix,
+        None,
+        None,
+        None,
+        (),
+        None,
+        commit_table_requests=False,
+    )
+    expected = _collapse_and_normalize(
+        steer_fold(residual, layer, token_scale),
+        pre_mix,
+        norm_weight,
+        1e-6,
+        samples=metadata.sample_indices,
+    )
+    torch.testing.assert_close(hidden, expected)
+    torch.testing.assert_close(logits, expected)
+
+
+def test_glp_row_shard_roce_asym_applies_start_and_boundary_folds() -> None:
+    from hyperflare_recipes.recipes.deepseek41.decoder import PreparedDecoderBoundary, PreparedLayer
+
+    layer = GlpLayer(basis=torch.tensor([[1.0, 0.0, 0.0]]), strength=torch.tensor([1.0]))
+    stream_a = torch.tensor(
+        [[[2.0, 1.0, 0.0], [4.0, 1.0, 0.0]], [[3.0, 1.0, 0.0], [5.0, 1.0, 0.0]]],
+        dtype=torch.bfloat16,
+    )
+    stream_b = torch.tensor(
+        [[[6.0, 2.0, 0.0], [8.0, 2.0, 0.0]], [[1.0, 2.0, 0.0], [3.0, 2.0, 0.0]]],
+        dtype=torch.bfloat16,
+    )
+    rows_a = torch.tensor([0, 2], dtype=torch.int64)
+    rows_b = torch.tensor([1, 3], dtype=torch.int64)
+    token_scale = torch.tensor([[1.0], [0.5], [0.0], [1.0]], dtype=torch.float32)
+    expected_a = steer_fold(stream_a, layer, torch.index_select(token_scale, 0, rows_a))
+    expected_b = steer_fold(stream_b, layer, torch.index_select(token_scale, 0, rows_b))
+
+    class _StopAfterCapture(RuntimeError):
+        pass
+
+    captured_asym: list[torch.Tensor] = []
+    asym_layer = object.__new__(PreparedLayer)
+    asym_layer.shard_tokens = 2
+    asym_layer.half_tokens = 2
+    asym_layer.steering = None
+    asym_layer.glp_fold = layer
+    asym_layer.shard_rows_a = rows_a
+    asym_layer.shard_rows_b = rows_b
+
+    def _capture_engram(combined_in, _metadata):
+        captured_asym.append(combined_in)
+        raise _StopAfterCapture()
+
+    asym_layer.engram = _capture_engram
+    with pytest.raises(_StopAfterCapture):
+        asym_layer._run_row_shard_roce_asym(
+            (stream_a, stream_b),
+            (None, None),
+            SimpleNamespace(steering_scale=token_scale),
+            SimpleNamespace(),
+            None,
+        )
+    assert len(captured_asym) == 1
+    torch.testing.assert_close(captured_asym[0][:2], expected_a)
+    torch.testing.assert_close(captured_asym[0][2:], expected_b)
+
+    captured_boundary: list[tuple[torch.Tensor, ...]] = []
+    boundary = object.__new__(PreparedDecoderBoundary)
+    boundary.glp_fold = layer
+    boundary.half_batch_row_shard = True
+    boundary.row_shard_dma = False
+    boundary.glp_fold_rows = (rows_a, rows_b, None, None)
+    boundary.packing = None
+    boundary.indexer = None
+    boundary.global_kv = SimpleNamespace(ratio=1)
+    boundary.deferred_mlp_reduce = None
+
+    def _capture_mhc(*inc_a, **_kwargs):
+        captured_boundary.append(inc_a)
+        raise _StopAfterCapture()
+
+    boundary.mhc = _capture_mhc
+    with pytest.raises(_StopAfterCapture):
+        boundary(
+            (stream_a, stream_b),
+            (torch.zeros((2, 2)), torch.zeros((2, 2))),
+            SimpleNamespace(steering_scale=token_scale),
+            SimpleNamespace(angles=None),
+        )
+    assert len(captured_boundary) == 1
+    torch.testing.assert_close(captured_boundary[0][0], expected_a)
+
+
+def test_glp_monolithic_encoder_boundary_requires_scale_metadata() -> None:
+    from hyperflare_recipes.recipes.deepseek41.staged import _RowShardMonolithicEncoderBoundaryStage
+
+    metadata = SimpleNamespace(
+        steering_scale=None,
+        token_ids=torch.zeros(1, dtype=torch.int64),
+    )
+
+    class _Batch:
+        def validate(self):
+            return None, True
+
+        def begin(self, _validation, *, present):
+            assert present
+            return metadata
+
+    stage = object.__new__(_RowShardMonolithicEncoderBoundaryStage)
+    stage._publish_grammar = False
+    stage.gen = SimpleNamespace(
+        batch=_Batch(),
+        validation=lambda value: value,
+        decoder=SimpleNamespace(
+            weights=SimpleNamespace(
+                config=SimpleNamespace(decoder_start=20),
+                steering=None,
+                glp=object(),
+            ),
+        ),
+    )
+    with pytest.raises(ValueError, match="requires per-token scale metadata"):
+        stage()
+
+
+def test_glp_prepared_weight_rebuild_loading_and_guards(tmp_path, monkeypatch) -> None:
+    from hyperflare_recipes.recipes.deepseek41 import prepared_weights
+
+    class _FakeImporter:
+        def __init__(self, view_names: dict[str, torch.Tensor]):
+            self._views = view_names
+
+        def rank_catalog(self, _rank: int):
+            return SimpleNamespace(
+                external_extents=(),
+                tuning_graphs=(),
+                views={name: SimpleNamespace(memory="device") for name in self._views},
+            )
+
+        def load_views(self, **_kwargs):
+            return dict(self._views)
+
+    cfg = SimpleNamespace(
+        layers=40,
+        text={"hidden_size": 3, "num_hidden_layers": 40},
+        require_planned_attention_schedule=lambda: None,
+    )
+    shard = SimpleNamespace(rank=0, world_size=1)
+
+    with pytest.raises(ValueError, match="mutually exclusive"):
+        prepared_weights.load_prepared_model_weights(
+            _FakeImporter({}),
+            cfg,
+            torch.device("cpu"),
+            shard=shard,
+            steering_sidecar="sidecar.safetensors",
+            glp="vector.gguf",
+        )
+
+    glp_catalog = _FakeImporter({"weights.glp.layers[1].basis": torch.zeros((1, 3))})
+    with pytest.raises(ValueError, match="pass --glp PATH explicitly"):
+        prepared_weights.load_prepared_model_weights(
+            glp_catalog,
+            cfg,
+            torch.device("cpu"),
+            shard=shard,
+        )
+    with pytest.raises(ValueError, match="cannot be combined with --steering-sidecar"):
+        prepared_weights.load_prepared_model_weights(
+            glp_catalog,
+            cfg,
+            torch.device("cpu"),
+            shard=shard,
+            steering_sidecar="sidecar.safetensors",
+        )
+
+    steering_catalog = _FakeImporter({"weights.steering.layers[1].direction": torch.zeros(3)})
+    with pytest.raises(ValueError, match="cannot be combined with --glp"):
+        prepared_weights.load_prepared_model_weights(
+            steering_catalog,
+            cfg,
+            torch.device("cpu"),
+            shard=shard,
+            glp="vector.gguf",
+        )
+
+    _install_reader(monkeypatch, _parsed_glp())
+    monkeypatch.setattr(prepared_weights, "_load_layer_from_views", lambda *args, **kwargs: SimpleNamespace())
+    monkeypatch.setattr(prepared_weights, "annotate_deepseek41_weights", lambda *args, **kwargs: None)
+    base_views = {
+        "weights.embedding": torch.zeros((4, 3)),
+        "weights.norm": torch.ones(3),
+        "weights.head": torch.zeros((4, 3)),
+    }
+    rebuilt = prepared_weights.load_prepared_model_weights(
+        _FakeImporter(base_views),
+        cfg,
+        torch.device("cpu"),
+        shard=shard,
+        glp=str(tmp_path / "vector.gguf"),
+    )
+    assert rebuilt.steering is None
+    assert rebuilt.glp is not None
+    assert set(rebuilt.glp.layers) == {1, 39}
+
+
+def test_glp_rejected_on_reference_sm103_preparation(tmp_path) -> None:
+    from hyperflare_recipes.recipes.deepseek41.bootstrap import PreparationConfig, SM103Config
+    from hyperflare_recipes.recipes.deepseek41.recipe import DeepSeek41Parameters, RECIPE
+    from ignition.errors import UsageError
+
+    glp_file = tmp_path / "vector.gguf"
+    glp_file.write_bytes(b"glp")
+    sidecar_file = tmp_path / "sidecar.safetensors"
+    sidecar_file.write_bytes(b"sidecar")
+
+    def _context(params):
+        return ParameterContext(
+            recipe=RECIPE,
+            checkpoint=RECIPE.checkpoints[0],
+            world_size=1,
+            gpus=(SimpleNamespace(capability=(10, 3)),),
+            root=params,
+            defaults=RECIPE.parameters,
+        )
+
+    params_glp = DeepSeek41Parameters(glp=str(glp_file))
+    with pytest.raises(UsageError, match="reference SM103 preparation does not support --glp"):
+        params_glp.validate(_context(params_glp))
+
+    params_sidecar = DeepSeek41Parameters(steering_sidecar=str(sidecar_file))
+    params_sidecar.validate(_context(params_sidecar))
+
+    from dataclasses import replace as dc_replace
+
+    from hyperflare_recipes.recipes.deepseek41.sm103 import ExpertPlacement
+
+    placement = SM103Config(
+        placements=(("shard0", object.__new__(ExpertPlacement)),)
+    )
+    params_sm103 = dc_replace(
+        params_glp,
+        expert_scale_compression=SimpleNamespace(encoding=None),
+    )
+    with pytest.raises(ValueError, match="reference SM103 preparation does not support --glp"):
+        PreparationConfig(
+            parameters=params_sm103,
+            devices=(0,),
+            kernel_cache=tmp_path / "cache",
+            sm103=placement,
+        )

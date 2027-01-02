@@ -13,6 +13,8 @@ import torch
 import triton
 import triton.language as tl
 
+from hyperflare_recipes.components._cuda_device import cuda_device_context, same_operand_device
+
 KEEP, ADD, REPLACE = 0, 1, 2
 # Source tile and warps by committed block count, measured for decode and prefill.
 TILES = ((2, 4), (2, 4), (4, 8), (4, 8), (4, 8), (4, 8), (4, 8), (4, 8), (4, 8))
@@ -93,7 +95,9 @@ class ResidualStream:
             raise ValueError("residual stream tensors must be BF16 with contiguous rows")
         self.prefix, self.blocks, self.output = prefix, blocks, output
 
-    def mix(self, delta, mode, *, sources, write, score, norm, eps, output_eps, mixture=None, output=None, reduction_choice=None, addend=None):
+    def mix(self, delta, mode, *, sources, write, score, norm, eps, output_eps, mixture=None, output=None,
+            reduction_choice=None, addend=None, steering=None, token_scale=None, gate_state=None,
+            gate_latch=True, gate_mode="soft", read_site="post_attn_res_mix", return_gate_state=False):
         """Apply ``mode`` with ``delta``, commit block ``write`` (or none for -1), and normalize the mixture
         of the first ``sources`` committed blocks and the running sum into ``output`` (by default the stream's);
         ``mixture`` also receives it unnormalized."""
@@ -108,35 +112,100 @@ class ResidualStream:
         output = self.output if output is None else output
         if output.shape != self.prefix.shape or output.stride(-1) != 1 or output.dtype != torch.bfloat16:
             raise ValueError("residual output must be BF16 rows matching the running sum")
-        if reduction_choice is not None:
-            if reduction_choice.fused:
-                return reduction_choice.fused_mix(self, delta, addend=addend, score=score, norm=norm, eps=eps, output_eps=output_eps,
-                                                  mixture=mixture, output=output)
-            if addend is not None:
+        steering_operands = ()
+        if steering is not None:
+            strength = getattr(steering, "strength", None)
+            steering_operands = (
+                token_scale,
+                gate_state,
+                getattr(steering, "basis", None),
+                strength if hasattr(strength, "device") else None,
+                getattr(steering, "read_basis", None),
+                getattr(steering, "gate_probe", None),
+            )
+        target_device, first_tensor = same_operand_device(
+            self.prefix,
+            delta,
+            addend,
+            self.blocks,
+            score,
+            norm,
+            output,
+            mixture,
+            *steering_operands,
+            op_name="ResidualStream.mix",
+        )
+        raw_mixed = mixture
+        steer_sum = steering is not None and read_site == "post_mlp_residual"
+        if steering is not None:
+            from hyperflare_recipes.recipes.kimi31.steering import steer_attnres_mixture, steer_residual
+
+            if token_scale is None:
+                raise ValueError("steering a residual requires token_scale")
+            if gate_mode not in ("hard", "soft"):
+                raise ValueError("steering gate_mode must be 'soft' or 'hard'")
+            if not steer_sum:
+                if read_site != "post_attn_res_mix":
+                    raise ValueError(f"unsupported Kimi steering read_site: {read_site!r}")
+                if mixture is None:
+                    raw_mixed = torch.empty_like(output)
+                elif mixture.dtype != torch.bfloat16:
+                    raise ValueError("AttnRes steering requires a BF16 mixture")
+
+        if not steer_sum and reduction_choice is not None and reduction_choice.fused:
+            output = reduction_choice.fused_mix(self, delta, addend=addend, score=score, norm=norm, eps=eps,
+                                                output_eps=output_eps, mixture=raw_mixed, output=output)
+        else:
+            if reduction_choice is not None:
+                if addend is not None:
+                    delta = delta + addend
+                delta = reduction_choice.sum(delta)
+            elif addend is not None:
                 delta = delta + addend
-            delta = reduction_choice.sum(delta)
-        elif addend is not None:
-            delta = delta + addend
-        rows, hidden = self.prefix.shape
-        if delta is None and mode != KEEP:
-            raise ValueError("residual ADD/REPLACE requires a delta tensor")
-        delta_arg = (
-            torch.empty((1,), dtype=self.prefix.dtype, device=self.prefix.device)
-            if delta is None
-            else delta
-        )
-        delta_stride = 0 if delta is None else delta.stride(0)
-        mixture_arg = (
-            torch.empty((1,), dtype=output.dtype, device=output.device)
-            if mixture is None
-            else mixture
-        )
-        mixture_stride = 0 if mixture is None else mixture.stride(0)
-        tile, warps = TILES[min(sources, len(TILES) - 1)]
-        torch.library.wrap_triton(_mix)[(rows,)](
-            self.prefix, delta_arg, self.blocks, score, norm, output, mixture_arg,
-            self.prefix.stride(0), delta_stride, self.blocks.stride(0), self.blocks.stride(1),
-            output.stride(0), mixture_stride, float(eps),
-            float(output_eps), hidden, sources, write, mode, mixture is not None, triton.next_power_of_2(hidden),
-            tile, False, num_warps=warps)
-        return output
+            if delta is None and mode != KEEP:
+                raise ValueError("residual ADD/REPLACE requires a delta tensor")
+            if steer_sum:
+                # KEEP publishes the projected BF16 sum without adding the update twice.
+                if mode == REPLACE:
+                    current = delta
+                elif mode == ADD:
+                    current = (self.prefix.float() + delta.float()).to(self.prefix.dtype)
+                elif mode == KEEP:
+                    current = self.prefix
+                else:
+                    raise ValueError("invalid residual update mode")
+                steered, gate_state = steer_residual(current, steering, token_scale, gate_state,
+                                                    latch=gate_latch, gate_mode=gate_mode)
+                self.prefix.copy_(steered)
+                mode = KEEP
+                delta = None
+            rows, hidden = self.prefix.shape
+            delta_arg = (
+                torch.empty((1,), dtype=self.prefix.dtype, device=self.prefix.device)
+                if delta is None
+                else delta
+            )
+            delta_stride = 0 if delta is None else delta.stride(0)
+            mixture_arg = (
+                torch.empty((1,), dtype=output.dtype, device=output.device)
+                if raw_mixed is None
+                else raw_mixed
+            )
+            mixture_stride = 0 if raw_mixed is None else raw_mixed.stride(0)
+            tile, warps = TILES[min(sources, len(TILES) - 1)]
+            with cuda_device_context(target_device, tensor=first_tensor):
+                torch.library.wrap_triton(_mix)[(rows,)](
+                    self.prefix, delta_arg, self.blocks, score, norm, output, mixture_arg,
+                    self.prefix.stride(0), delta_stride, self.blocks.stride(0), self.blocks.stride(1),
+                    output.stride(0), mixture_stride, float(eps),
+                    float(output_eps), hidden, sources, write, mode, raw_mixed is not None, triton.next_power_of_2(hidden),
+                    tile, False, num_warps=warps)
+
+        if steering is not None and not steer_sum:
+            _, final_mixed, gate_state = steer_attnres_mixture(
+                raw_mixed, output, norm, eps=eps, output_eps=output_eps, steering=steering,
+                token_scale=token_scale, gate_state=gate_state, latch=gate_latch, gate_mode=gate_mode,
+                inplace_output=True, return_mixed=(mixture is not None))
+            if mixture is not None:
+                mixture.copy_(final_mixed)
+        return (output, gate_state) if return_gate_state else output

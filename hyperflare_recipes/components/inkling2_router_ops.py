@@ -474,7 +474,7 @@ class PreparedInkling2SplitKRouter:
                     "hyperflare_recipes.components.inkling2_router_ops:compile_splitk_router",
                     payload,
                     tactic,
-                    device.ordinal,
+                    CompileJob.DEVICE_ORDINAL,
                 ),
             ),
         )

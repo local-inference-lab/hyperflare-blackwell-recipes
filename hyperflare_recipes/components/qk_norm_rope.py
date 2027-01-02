@@ -147,7 +147,8 @@ class PreparedQKNormRoPE:
         self.plan = native_plan(contract=CONTRACT, query=q, device=projected.device,
             scratch_bytes=lambda t: 0, materialize=materialize,
             compile_jobs=lambda t, d: (CompileJob.create(
-                "hyperflare_recipes.components.qk_norm_rope:compile_norm", payload, t, d.ordinal),))
+                "hyperflare_recipes.components.qk_norm_rope:compile_norm",
+                payload, t, CompileJob.DEVICE_ORDINAL),))
 
         def benchmark(state):
             def inputs():

@@ -61,8 +61,14 @@ model-card defaults (`presence_penalty=1.5`, `temperature` in `[0.6, 1.0]`,
     incompatible with `--force-moe-decode-a16`, `--enable-offload`, and
     `dflash2`).
   - `--force-moe-decode-a16`: packs NVFP4 target routed experts as W4A16 for
-    decode/verification while keeping calibrated A4 prefill by default; requires
-    SM120/SM121 and rank-local intermediate width divisible by 64 (TP1/2).
+    decode/verification while enabling calibrated A4 prefill (`a4_prefill`) by
+    default; requires SM120/SM121 and rank-local intermediate width divisible by
+    64 (TP1/2). ModelOpt checkpoints declaring `W4A16_NVFP4` on target routed
+    experts remain W4A16 (`a16`) on both decode and prefill by default even when
+    calibrated `.input_scale` tensors are present, and MTP experts remain `a16`.
+    Passing `--force-moe-decode-a16` (optionally with `--moe-prefill-activation
+    a4` or `a4-2term`) on those calibrated `W4A16_NVFP4` checkpoints keeps W4A16
+    decode while opting target routed-expert prefill into calibrated A4.
   - `--moe-prefill-activation {a4,a4-2term,a16}`: selects the routed-expert
     prefill activation precision when `--force-moe-decode-a16` is enabled
     (`a4` = single-term NVFP4, `a4-2term` = two-term residual NVFP4,

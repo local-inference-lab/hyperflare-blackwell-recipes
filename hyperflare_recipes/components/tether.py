@@ -1390,7 +1390,7 @@ class PreparedTetherCrossAttention:
                     "hyperflare_recipes.components.tether:compile_cross_attention",
                     compile_payload,
                     splits,
-                    detected.ordinal,
+                    CompileJob.DEVICE_ORDINAL,
                 ),
             ),
         )

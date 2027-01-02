@@ -497,6 +497,7 @@ def _fused_speculative_commit_kernel(
         RHistogram + safe[:, None] * VOCAB_SIZE + tok_clamped,
         1,
         mask=leader[:, None] & in_emit & wm[None, :],
+        sem="relaxed",
     )
 
     REC_FIELDS: tl.constexpr = 16 + TOKEN_CAPACITY

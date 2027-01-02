@@ -41,7 +41,7 @@ def test_default_mode_uses_manually_declared_model_card_sampling(recipe):
         .99 if recipe.name in ("ergo", "ergo_parallax") else .95
     )
     expected = dict(
-        seed=0, temperature=.01 if (ovis_ocr3 or nemotron_parse) else .1 if recipe.name == "dots_ocr" else 1., top_p=top_p,
+        seed=0, temperature=.01 if (ovis_ocr3 or nemotron_parse) else .1 if recipe.name == "dots_ocr" else .2 if recipe.name == "voxtral" else 1., top_p=top_p,
         top_k=1 if (ovis_ocr3 or nemotron_parse) else 20 if (qwen or qwen35 or qwen35_08b or recipe.name == "ling33") else 64 if recipe.name in ("gemma4", "muse_glimmer") else -1,
         min_p=.005 if recipe.name == "mistral5" else 0.,
         repetition_penalty=1.1 if nemotron_parse else 1.,
@@ -67,6 +67,8 @@ def test_default_mode_uses_manually_declared_model_card_sampling(recipe):
     elif recipe.name in ("inkling2", "inkling2_mini", "inkling2_parallax"):
         expected["ranges"] = {"top_p": {"min": 1., "max": 1.}, "top_k": {"min": -1, "max": -1},
                               "min_p": {"min": 0., "max": 0.}}
+    elif recipe.name == "voxtral":
+        expected["ranges"] = {"temperature": {"min": .01, "max": .2}}
     assert recipe.sampling_defaults.as_dict() == expected
 
 

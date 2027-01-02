@@ -72,7 +72,11 @@ class ReferenceGeneration:
         images = ((packed.token_ids >= self.vision.token_base) & (packed.positions >= 0)
                   if self.vision is not None else None)
         prepared = self.history(packed, images_seq_mask=images)
-        metadata = self.metadata(packed, ngram_token_ids=prepared.ngrams, images_seq_mask=images)
+        steering_scale = getattr(packed, "steering_scale", None)
+        meta_kwargs = {"steering_scale": steering_scale} if steering_scale is not None else {}
+        metadata = self.metadata(
+            packed, ngram_token_ids=prepared.ngrams, images_seq_mask=images, **meta_kwargs,
+        )
         embedding = None
         if self.vision is not None:
             embedding = self.model.model.embed_tokens(metadata.input_ids)
@@ -151,7 +155,11 @@ class ReferencePrefill:
         images = ((packed.token_ids >= self.vision.token_base) & (packed.positions >= 0)
                   if self.vision is not None else None)
         prepared = self.history(packed, images_seq_mask=images)
-        metadata = self.metadata(packed, ngram_token_ids=prepared.ngrams, images_seq_mask=images)
+        steering_scale = getattr(packed, "steering_scale", None)
+        meta_kwargs = {"steering_scale": steering_scale} if steering_scale is not None else {}
+        metadata = self.metadata(
+            packed, ngram_token_ids=prepared.ngrams, images_seq_mask=images, **meta_kwargs,
+        )
         embedding = None
         if self.vision is not None:
             embedding = self.model.model.embed_tokens(metadata.input_ids)

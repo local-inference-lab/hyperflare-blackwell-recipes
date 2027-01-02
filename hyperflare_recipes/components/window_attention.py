@@ -371,7 +371,8 @@ class PreparedWindowAttention:
         self.plan = native_plan(contract=CONTRACT, query=q, device=query.device,
             scratch_bytes=q.scratch_bytes, materialize=materialize,
             compile_jobs=lambda t, d: (CompileJob.create(
-                "hyperflare_recipes.components.window_attention:compile_attention", payload, t, d.ordinal),))
+                "hyperflare_recipes.components.window_attention:compile_attention",
+                payload, t, CompileJob.DEVICE_ORDINAL),))
 
         declaration, declaration_gate = self.arguments, self.output_gate
 

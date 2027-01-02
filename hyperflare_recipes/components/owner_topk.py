@@ -4,9 +4,14 @@
 from __future__ import annotations
 
 import torch
-from torch._subclasses.fake_tensor import FakeTensor
 import triton
 import triton.language as tl
+
+from hyperflare_recipes.components._cuda_device import (
+    concrete_data_ptr,
+    is_fake_or_meta_tensor,
+    unwrap_functional_tensor,
+)
 
 from hyperflare_recipes.components.candidate_rows import PreparedCandidateRows
 from hyperflare_recipes.components.ordered_row_topk import PreparedOrderedRowTopK, _ordered_key
@@ -628,7 +633,8 @@ def owner_topk_fused(
                 *((("counts", counts),) if counts is not None else ()),
             )
             for label, tensor in check_tensors:
-                if _is_concrete_tensor(tensor) and (int(tensor.data_ptr()) % 16) != 0:
+                ptr = concrete_data_ptr(tensor)
+                if ptr is not None and (ptr % 16) != 0:
                     raise ValueError(
                         f"CUDA owner_topk_fused requires 16-byte-aligned {label} pointer"
                     )
@@ -637,7 +643,7 @@ def owner_topk_fused(
         block_size, num_warps = _fused_launch_config(width)
         grid = (rows_i,) if encode_bf16 else (owner_rows_i,)
         args = (indices, scores.view(torch.int32), counts_arg, active, rank, out)
-        if concrete and compiled is not None:
+        if concrete and unwrap_functional_tensor(indices) is indices and compiled is not None:
             compiled[(grid[0], 1, 1)](*args)
         else:
             torch.library.wrap_triton(_fused_owner_topk_kernel)[grid](
@@ -656,7 +662,7 @@ def owner_topk_fused(
                 CUTOFF_LAST=bool(cutoff_last),
                 num_warps=num_warps,
             )
-    elif isinstance(indices, FakeTensor) or getattr(indices, "is_meta", False):
+    elif is_fake_or_meta_tensor(indices):
         return
     else:
         _owner_topk_fused_cpu(
@@ -733,11 +739,13 @@ class PreparedOwnerTopK:
         if (local_counts is not None and (local_counts.shape != (rows,) or local_counts.dtype != torch.int32
                 or local_counts.device != local_indices.device or not local_counts.is_contiguous())):
             raise ValueError("owner selection requires contiguous int32 candidate counts per row")
-        if local_counts is not None and _is_concrete_tensor(local_counts):
-            start, end = local_counts.data_ptr(), local_counts.data_ptr() + local_counts.nbytes
-            if any(_is_concrete_tensor(tensor) and start < tensor.data_ptr() + tensor.nbytes and tensor.data_ptr() < end
-                   for tensor in (local_indices, local_scores, active, rank, output)):
-                raise ValueError("candidate count scratch must not overlap inputs or output")
+        local_counts_ptr = concrete_data_ptr(local_counts) if local_counts is not None else None
+        if local_counts_ptr is not None:
+            start, end = local_counts_ptr, local_counts_ptr + local_counts.nbytes
+            for tensor in (local_indices, local_scores, active, rank, output):
+                ptr = concrete_data_ptr(tensor)
+                if ptr is not None and start < ptr + tensor.nbytes and ptr < end:
+                    raise ValueError("candidate count scratch must not overlap inputs or output")
         owner_rows, width, topk = -(-rows // world), local_topk * world, output.shape[1]
         use_allgather = allgather_runtime is not None
         if use_allgather:
@@ -776,7 +784,8 @@ class PreparedOwnerTopK:
                         f"CUDA fused PreparedOwnerTopK requires 16-byte-aligned row strides "
                         f"(width={width}, topk={topk} must be multiples of 4)"
                     )
-                if _is_concrete_tensor(output) and (int(output.data_ptr()) % 16) != 0:
+                output_ptr = concrete_data_ptr(output)
+                if output_ptr is not None and (output_ptr % 16) != 0:
                     raise ValueError("CUDA fused PreparedOwnerTopK requires 16-byte-aligned output pointer")
         self._cutoff_last = bool(cutoff_last)
         if self._cutoff_last and not self.use_fused:
@@ -945,7 +954,11 @@ class PreparedOwnerTopK:
             l2g_recs = self.group_records if self.converts_l2g else 0
             # Never read self._compiled_fused during Dynamo/AOT tracing: a process-local
             # Triton CompiledKernel cannot be pickled or serialized into AOT guards.
-            compiled_fused = self._compiled_fused if _is_concrete_tensor(indices) else None
+            compiled_fused = (
+                self._compiled_fused
+                if (_is_concrete_tensor(indices) and unwrap_functional_tensor(indices) is indices)
+                else None
+            )
             if self.allgather is not None:
                 owner_out = (
                     self.selected_ids

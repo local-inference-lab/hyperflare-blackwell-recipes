@@ -12,6 +12,7 @@ import triton.language as tl
 from triton.language.extra.cuda import libdevice
 from b12x.attention import dense_mla
 
+from hyperflare_recipes.components._cuda_device import cuda_device_context, same_operand_device
 from hyperflare_recipes.components.collectives import PreparedAllReduce, PreparedChunkedAllGather
 from hyperflare_recipes.components.dense_mla import PreparedDenseMLA
 from hyperflare_recipes.components.dflash2 import PreparedDraft as BlockDraft
@@ -61,15 +62,179 @@ class YarnRotary:
     def apply(self, tensor, positions):
         if tensor.ndim not in (2, 3) or tensor.shape[-1] < 64 or tensor.stride(-1) != 1:
             raise ValueError("YaRN rotary inputs require contiguous 64-channel tails")
-        torch.library.wrap_triton(_rotate_yarn)[(tensor.shape[0], tensor.shape[1] if tensor.ndim == 3 else 1)](
-            tensor, positions, self.inverse, tensor.stride(0), tensor.stride(1) if tensor.ndim == 3 else 0,
-            tensor.shape[-1] - 64, self.scale, num_warps=1, enable_fp_fusion=False)
+        target_device, first_tensor = same_operand_device(tensor, positions, self.inverse, op_name="YarnRotary.apply")
+        with cuda_device_context(target_device, tensor=first_tensor):
+            torch.library.wrap_triton(_rotate_yarn)[(tensor.shape[0], tensor.shape[1] if tensor.ndim == 3 else 1)](
+                tensor, positions, self.inverse, tensor.stride(0), tensor.stride(1) if tensor.ndim == 3 else 0,
+                tensor.shape[-1] - 64, self.scale, num_warps=1, enable_fp_fusion=False)
+
+
+_STAGE_LATENT_POS_BLOCK = 8
+
+
+@triton.jit
+def _stage_latent_window_kernel(
+    HistoryI32,
+    Latent,
+    Starts,
+    Lengths,
+    StateRows,
+    QStartLoc,
+    OutputI32,
+    h_row_stride_i32,
+    h_pos_stride_i32,
+    l_row_stride,
+    TOKENS: tl.constexpr,
+    WINDOW: tl.constexpr,
+    CAPACITY: tl.constexpr,
+    POS_BLOCK: tl.constexpr,
+):
+    """Linearize FP8 circular latent history and BF16 current-block rows into FP8 staged pages.
+
+    History entries written by ``write_records`` are finite FP8 E4M3 values, for which
+    direct 32-bit word copies are bit-exact with FP8 -> BF16 -> FP32 clamp(-448, 448) -> FP8
+    while streaming dead reads and dead zero-pad tail writes with ``evict_first``.
+    """
+    r = tl.program_id(0).to(tl.int64)
+    pblock = tl.program_id(1).to(tl.int64)
+    start = tl.load(Starts + r).to(tl.int64)
+    length = tl.load(Lengths + r).to(tl.int64)
+    prefix = tl.minimum(start, WINDOW)
+    state_row = tl.load(StateRows + r).to(tl.int64)
+    q_start = tl.load(QStartLoc + r).to(tl.int64)
+    out_fp8 = OutputI32.to(tl.pointer_type(tl.float8e4nv))
+    w0 = tl.arange(0, 128)
+    w1 = 128 + tl.arange(0, 16)
+    zero_w0 = tl.zeros((128,), dtype=tl.int32)
+    zero_w1 = tl.zeros((16,), dtype=tl.int32)
+    d0 = tl.arange(0, 512)
+    d1 = 512 + tl.arange(0, 64)
+    base_off = pblock * POS_BLOCK
+    for i in tl.static_range(POS_BLOCK):
+        off = base_off + i
+        if off < CAPACITY:
+            valid = (length > 0) & (off < prefix + length)
+            dst_i32 = (r * CAPACITY + off) * 144
+            if valid:
+                if off < prefix:
+                    raw_pos = start - prefix + off
+                    hist_pos = ((raw_pos % WINDOW) + WINDOW) % WINDOW
+                    src_i32 = state_row * h_row_stride_i32 + hist_pos * h_pos_stride_i32
+                    h0 = tl.load(HistoryI32 + src_i32 + w0, eviction_policy="evict_first")
+                    h1 = tl.load(HistoryI32 + src_i32 + w1, eviction_policy="evict_first")
+                    tl.store(OutputI32 + dst_i32 + w0, h0)
+                    tl.store(OutputI32 + dst_i32 + w1, h1)
+                else:
+                    cur_idx = tl.minimum(tl.maximum(q_start + off - prefix, 0), TOKENS - 1)
+                    src_bf16 = cur_idx * l_row_stride
+                    dst_fp8 = (r * CAPACITY + off) * 576
+                    l0 = tl.load(Latent + src_bf16 + d0, eviction_policy="evict_first").to(tl.float32)
+                    l1 = tl.load(Latent + src_bf16 + d1, eviction_policy="evict_first").to(tl.float32)
+                    tl.store(out_fp8 + dst_fp8 + d0, tl.minimum(tl.maximum(l0, -448.0), 448.0).to(tl.float8e4nv))
+                    tl.store(out_fp8 + dst_fp8 + d1, tl.minimum(tl.maximum(l1, -448.0), 448.0).to(tl.float8e4nv))
+            else:
+                tl.store(OutputI32 + dst_i32 + w0, zero_w0, eviction_policy="evict_first")
+                tl.store(OutputI32 + dst_i32 + w1, zero_w1, eviction_policy="evict_first")
 
 
 def stage_latent_window(history, latent, output, metadata):
     """Materialize a private chronological window; rejected candidates never mutate accepted history."""
     m, window, rows = metadata, history.shape[1], metadata.lengths.numel()
-    capacity = output.shape[0] * output.shape[1] // rows
+    total_positions = output.shape[0] * output.shape[1]
+    capacity = total_positions // rows if rows > 0 else 0
+    if (
+        history.is_cuda
+        and history.dtype == torch.float8_e4m3fn
+        and latent.dtype == torch.bfloat16
+        and output.dtype == torch.float8_e4m3fn
+        and history.ndim == 3
+        and history.shape[2] == 576
+        and history.stride(2) == 1
+        and history.stride(0) % 4 == 0
+        and history.stride(1) % 4 == 0
+        and latent.ndim == 2
+        and latent.shape[0] > 0
+        and latent.shape[1] == 576
+        and latent.stride(1) == 1
+        and output.ndim == 3
+        and output.shape[2] == 576
+        and output.is_contiguous()
+        and rows > 0
+        and window > 0
+        and capacity > 0
+        and total_positions % rows == 0
+        and m.starts.ndim == 1
+        and m.lengths.ndim == 1
+        and m.state_rows.ndim == 1
+        and m.query_start_loc.ndim == 1
+        and m.starts.stride(0) == 1
+        and m.lengths.stride(0) == 1
+        and m.state_rows.stride(0) == 1
+        and m.query_start_loc.stride(0) == 1
+        and m.starts.numel() == rows
+        and m.state_rows.numel() == rows
+        and m.query_start_loc.numel() == rows + 1
+    ):
+        from contextlib import nullcontext
+        from torch.fx.experimental.proxy_tensor import get_proxy_mode
+
+        from hyperflare_recipes.components._cuda_device import (
+            concrete_data_ptr,
+            cuda_device_context,
+            same_operand_device,
+        )
+
+        tracing = torch.compiler.is_compiling() or get_proxy_mode() is not None
+        if tracing:
+            aligned = True
+        else:
+            hist_ptr = concrete_data_ptr(history)
+            out_ptr = concrete_data_ptr(output)
+            aligned = (
+                history.storage_offset() % 4 == 0
+                and output.storage_offset() % 4 == 0
+                and (hist_ptr is None or hist_ptr % 4 == 0)
+                and (out_ptr is None or out_ptr % 4 == 0)
+            )
+        if aligned:
+            target_device, first_tensor = same_operand_device(
+                history,
+                latent,
+                output,
+                m.starts,
+                m.lengths,
+                m.state_rows,
+                m.query_start_loc,
+                op_name="stage_latent_window",
+            )
+            hist_i32 = history.view(torch.int32)
+            out_i32 = output.view(torch.int32)
+            grid = (rows, triton.cdiv(capacity, _STAGE_LATENT_POS_BLOCK))
+            launch_ctx = (
+                nullcontext()
+                if tracing
+                else cuda_device_context(target_device, tensor=first_tensor)
+            )
+            with launch_ctx:
+                torch.library.wrap_triton(_stage_latent_window_kernel)[grid](
+                    hist_i32,
+                    latent,
+                    m.starts,
+                    m.lengths,
+                    m.state_rows,
+                    m.query_start_loc,
+                    out_i32,
+                    hist_i32.stride(0),
+                    hist_i32.stride(1),
+                    latent.stride(0),
+                    TOKENS=latent.shape[0],
+                    WINDOW=window,
+                    CAPACITY=capacity,
+                    POS_BLOCK=_STAGE_LATENT_POS_BLOCK,
+                    num_warps=2,
+                )
+            return
+
     offsets = torch.arange(capacity, device=latent.device)[None]
     prefix = m.starts[:, None].clamp(max=window)
     positions = m.starts[:, None] - prefix + offsets

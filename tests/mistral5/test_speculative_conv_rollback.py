@@ -532,6 +532,7 @@ def test_speculative_context_conv_state_covers_width_one_batches_above_max_decod
     weights = SimpleNamespace(
         config=cfg,
         shard=TensorParallelShard(0, 1),
+        blocks=tuple(SimpleNamespace(spec=spec, mixer=None) for spec in cfg.blocks),
         mtp=SimpleNamespace(draft_head=None, global_kv_tap=None),
         embedding=None,
         lm_head=None,

@@ -9,6 +9,7 @@ import torch
 import triton
 import triton.language as tl
 
+from hyperflare_recipes.components._cuda_device import cuda_device_context, same_operand_device
 from hyperflare_recipes.recipes.kimi3.config import PAGE_TOKENS
 from hyperflare_recipes.recipes.kimi3.dcp import RECORD_BYTES as RECORD_BYTES, ContextShards, write_records as write_records
 
@@ -113,7 +114,22 @@ def selection_slots(selected, positions, tables, owners, slots, counts, shards, 
     page pools; the original page-validity and causal masks still apply. With
     `logical_ids`, the owner output carries the full token ID for each physical slot.
     """
-    torch.library.wrap_triton(_selection_slots)[(selected.shape[0],)](
-        selected, positions, tables, owners, slots, counts, shards.index,
-        tables.shape[1], tables.stride(0), cache_pages, WORLD=shards.world, LOCAL=local,
-        TOP_K=TOPK, PAGE=PAGE_TOKENS, GLOBAL_RECORDS=global_records, LOGICAL_IDS=logical_ids, num_warps=8)
+    if local and shards.index is None:
+        raise ValueError("local selection_slots requires shards.index")
+    # _selection_slots only dereferences Rank when LOCAL=True; pass positions as a safe non-null placeholder otherwise.
+    rank_arg = positions if shards.index is None else shards.index
+    target_device, first_tensor = same_operand_device(
+        selected,
+        positions,
+        tables,
+        owners,
+        slots,
+        counts,
+        shards.index,
+        op_name="selection_slots",
+    )
+    with cuda_device_context(target_device, tensor=first_tensor):
+        torch.library.wrap_triton(_selection_slots)[(selected.shape[0],)](
+            selected, positions, tables, owners, slots, counts, rank_arg,
+            tables.shape[1], tables.stride(0), cache_pages, WORLD=shards.world, LOCAL=local,
+            TOP_K=TOPK, PAGE=PAGE_TOKENS, GLOBAL_RECORDS=global_records, LOGICAL_IDS=logical_ids, num_warps=8)

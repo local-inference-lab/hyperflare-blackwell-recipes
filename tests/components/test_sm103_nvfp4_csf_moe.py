@@ -249,15 +249,141 @@ def test_cuda_struct_parity_pdl_and_rcu_guards():
     assert "cudaLaunchAttributeProgrammaticStreamSerialization" in accum_match.group(0)
     assert "if (*cold_active_count <= 0)" in csf_src
 
-    # Verify wrap-safe non-zero stage sequence progression and 1-to-1 selective slot alignment.
+    # Verify wrap-safe non-zero stage sequence progression, backpressure-safe FIFO reservation,
+    # urgent seqlock writer CAS serialization, and 1-to-1 selective slot alignment.
     assert "advance_stage_seq(" in mover_src
-    assert "alloc_stage_seq(&hdr->stage_req_seq)" in mover_src
+    assert "try_reserve_stage_slot(hdr)" in mover_src
+    assert "hdr->stage_head_seq = req_now;" in mover_src
     assert "hdr->stage_cold_rows[i] =" in mover_src
     assert "cold_count = copy_limit;" in mover_src
     assert "dst_slots[i] = valid_e ? static_cast<int32_t>(i) : -1;" in csf_src
     assert "const uint32_t e = ~static_cast<uint32_t>(raw_id);" in csf_src
-    assert len(re.findall(r"const uint32_t rec_key = 0x7FFFFFFFu - idle;", mover_src)) == 4
+    assert "if (done_final != seq)" in csf_src and "*req_seq_ptr = 0u;" in csf_src
+    assert "atom.acq_rel.gpu.global.cas.b32" in mover_src and "&queue_hdr->urgent_seq" in mover_src
+    assert "atom.acq_rel.gpu.global.cas.b32" in csf_src and "&queue_hdr->urgent_seq" in csf_src
     assert "offsetof(PredictorLayerState, max_score_multiplier) == 76" in mover_src
+
+    # Verify every victim-key site across both per-layer and global-pool helpers uses the
+    # wrap-safe recency key rather than raw timestamps, and validate victim ordering directly.
+    fb_shift_sites = re.findall(r"static_cast<uint64_t>\(fb\)\s*<<\s*48", mover_src)
+    rec_key_sites = re.findall(r"const uint32_t rec_key = 0x7FFFFFFFu - idle;", mover_src)
+    assert len(fb_shift_sites) >= 6
+    assert len(rec_key_sites) == len(fb_shift_sites)
+    for helper_name in ("refresh_layer_best_victims", "find_global_victim_predictor"):
+        helper_match = re.search(rf"{helper_name}\([^)]*\)\s*\{{.*?\n\}}", mover_src, re.S)
+        assert helper_match is not None
+        assert "const uint32_t rec_key = 0x7FFFFFFFu - idle;" in helper_match.group(0)
+
+    def _victim_key(sc: int, last_seen: int, step_now: int, expert: int, *, promote_threshold: int, max_score_mult: int) -> int:
+        if max_score_mult == 0:
+            fb = min(sc >> 9, 0xFFFF)
+        else:
+            fb = 0 if sc < promote_threshold else min(sc >> 6, 0xFFFF)
+        idle = (step_now - last_seen) & 0x7FFFFFFF
+        rec_key = 0x7FFFFFFF - idle
+        return (fb << 48) | (rec_key << 16) | expert
+
+    # Across a 31-bit clock wraparound, more-idle residents sort strictly ahead (smaller key) of
+    # more-recently-seen residents in both uncapped TinyLFU and bounded decayed-LRU pool modes.
+    wrapped_step = 5
+    old_seen = (1 << 31) - 100  # idle = 105
+    recent_seen = (1 << 31) - 2  # idle = 7
+    for mult in (0, 16):
+        k_idle = _victim_key(128, old_seen, wrapped_step, 1, promote_threshold=256, max_score_mult=mult)
+        k_recent = _victim_key(128, recent_seen, wrapped_step, 2, promote_threshold=256, max_score_mult=mult)
+        k_hot = _victim_key(4096, old_seen, wrapped_step, 3, promote_threshold=256, max_score_mult=mult)
+        assert k_idle < k_recent < k_hot
+
+
+def test_buddy_pool_runner_prepares_cold_runner_and_executes_forward(monkeypatch):
+    """Buddy pools with hbm_slots > num_experts and a host_tier must prepare cold_runner and run dynamic forward."""
+    num_tokens, num_experts, hbm_slots, hidden_size, intermediate_size, top_k = 4, 16, 20, 256, 128, 4
+    trace, _, _, _, _, _, _, _ = _setup_fake_moe(
+        monkeypatch, num_tokens=num_tokens, num_experts=num_experts, hbm_slots=hbm_slots,
+        cold_local_experts=num_experts, hidden_size=hidden_size, intermediate_size=intermediate_size,
+        top_k=top_k, max_staged_rows=num_experts,
+    )
+    trace.clear()
+
+    device = torch.device("cpu")
+    scale_scratch = csf_moe.Nvfp4CsfSharedScaleScratch.allocate(
+        num_experts, hbm_slots, hidden_size, intermediate_size, device, num_host_experts=num_experts
+    )
+    host_tier = SimpleNamespace(
+        live_slot_map=torch.zeros((num_experts,), dtype=torch.int32),
+        layer_epoch=torch.zeros((1,), dtype=torch.int32),
+        w13_device=torch.empty((num_experts, 2 * intermediate_size, hidden_size // 2), dtype=torch.uint8),
+        w2_device=torch.empty((num_experts, hidden_size, intermediate_size // 2), dtype=torch.uint8),
+        csf_device=torch.empty((num_experts, 256), dtype=torch.uint8),
+    )
+    buddy_layer = csf_moe.Nvfp4CsfLayerWeights(
+        layer_idx=0,
+        num_experts=num_experts,
+        hbm_slots=hbm_slots,
+        hidden_size=hidden_size,
+        intermediate_size=intermediate_size,
+        w13_hbm=torch.empty((hbm_slots, 2 * intermediate_size, hidden_size // 2), dtype=torch.uint8),
+        w2_hbm=torch.empty((hbm_slots, hidden_size, intermediate_size // 2), dtype=torch.uint8),
+        scalars_hbm=torch.empty((hbm_slots, 4), dtype=torch.float32),
+        cold_o1=torch.ones((num_experts,), dtype=torch.float32),
+        cold_o1g=torch.ones((num_experts,), dtype=torch.float32),
+        cold_o2=torch.ones((num_experts,), dtype=torch.float32),
+        gate_alpha_hbm=torch.ones((hbm_slots,), dtype=torch.float32),
+        gate_alpha_cold=torch.ones((num_experts,), dtype=torch.float32),
+        gate_beta_hbm=torch.ones((hbm_slots,), dtype=torch.float32),
+        gate_beta_cold=torch.ones((num_experts,), dtype=torch.float32),
+        input_global_scale=torch.ones((1,), dtype=torch.float32),
+        csf_hbm=torch.empty((hbm_slots, 256), dtype=torch.uint8),
+        csf_row_bytes=256,
+        host_tier=host_tier,
+    )
+    assert buddy_layer.is_full_hbm is False
+
+    # Re-create fake streams for the new runner instance.
+    extra_streams = [_FakeStream("cold2", trace), _FakeStream("shared2", trace)]
+    monkeypatch.setattr(torch.cuda, "Stream", lambda *, device=None, priority=0: extra_streams.pop(0))
+
+    runner = csf_moe.PreparedSm103Nvfp4CsfMoE(
+        num_tokens=num_tokens,
+        num_experts=num_experts,
+        hbm_slots=hbm_slots,
+        hidden_size=hidden_size,
+        intermediate_size=intermediate_size,
+        top_k=top_k,
+        scaling_factor=1.0,
+        scale_scratch=scale_scratch,
+        kernel_cache=Path("/tmp"),
+        device=device,
+        sample_layer=buddy_layer,
+    )
+    assert runner.full_hbm_only is False
+    assert runner.cold_runner is not None
+    runner.x_fp4 = _aligned_tensor((num_tokens, hidden_size // 2), torch.uint8)
+    runner.x_sf_raw = _aligned_tensor((16, hidden_size // 16), torch.uint8)
+
+    x_bf16 = _aligned_tensor((num_tokens, hidden_size), torch.bfloat16)
+    out = _aligned_tensor((num_tokens, hidden_size), torch.bfloat16)
+    logits = torch.zeros((num_tokens, num_experts), dtype=torch.float32)
+    bias = torch.zeros((num_experts,), dtype=torch.float32)
+    runner.forward_layer(x_bf16, logits, bias, buddy_layer, None, out)
+    names = [entry[0] for entry in trace]
+    assert "hbm_runner" in names and "cold_runner" in names
+
+    with pytest.raises(ValueError, match="full_hbm_only=True is incompatible"):
+        csf_moe.PreparedSm103Nvfp4CsfMoE(
+            num_tokens=num_tokens,
+            num_experts=num_experts,
+            hbm_slots=hbm_slots,
+            hidden_size=hidden_size,
+            intermediate_size=intermediate_size,
+            top_k=top_k,
+            scaling_factor=1.0,
+            scale_scratch=scale_scratch,
+            kernel_cache=Path("/tmp"),
+            device=device,
+            sample_layer=buddy_layer,
+            full_hbm_only=True,
+        )
 
 
 def test_forward_layer_zero_cold_miss_direct_out_and_shared_path(monkeypatch):

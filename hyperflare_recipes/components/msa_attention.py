@@ -434,7 +434,7 @@ class PreparedPackedAttention:
                     "hyperflare_recipes.components.msa_attention:compile_packed",
                     payload,
                     t,
-                    d.ordinal,
+                    CompileJob.DEVICE_ORDINAL,
                 ),
             ),
         )

@@ -1408,3 +1408,530 @@ def test_restore_reference_process_globals_ignores_non_int_compute_sm_count(monk
     model_valid = ReferenceModel.__new__(ReferenceModel)
     model_valid.__setstate__({"_compute_sm_count": 132})
     assert sms_calls == [132]
+
+def test_reference_shadow_lookahead_binding_and_forward_cpu(monkeypatch, tmp_path):
+    from types import SimpleNamespace
+    import torch
+    import hyperflare_recipes.components.sm103_shadow_lookahead as sla
+    from hyperflare_recipes.recipes.deepseek41.reference_experts import ReferenceExperts
+    from hyperflare_recipes.recipes.deepseek41.reference_model import ReferenceModel
+
+    class _FakeWorkspace:
+        def __init__(self, *, max_rows, max_experts, device, workspace_bytes=4096):
+            self.out_logits = torch.zeros((max_rows, max_experts), dtype=torch.bfloat16)
+            self.workspace_buffer = torch.zeros((workspace_bytes,), dtype=torch.uint8)
+
+    monkeypatch.setattr(sla, "ShadowLookaheadWorkspace", _FakeWorkspace)
+    monkeypatch.setattr(torch.cuda, "is_current_stream_capturing", lambda: True)
+
+    def _make_mlp(experts, hidden, top_k, *, host_tier=None):
+        ws = SimpleNamespace(
+            buffer=torch.zeros((1,), dtype=torch.uint8),
+            geometry=SimpleNamespace(experts=experts, hidden=hidden, top_k=top_k, shared_experts=0),
+        )
+        ops = {}
+        for rows in (1, 4, 16):
+            ids = torch.zeros((rows, top_k), dtype=torch.int32)
+            probs = torch.zeros((rows, top_k), dtype=torch.float32)
+
+            class _Op:
+                def __init__(self, r, ids_t, probs_t):
+                    self.workspace = ws
+                    self.matrices = ()
+                    self.host_tier = host_tier
+                    self.plan = SimpleNamespace(query=SimpleNamespace(rows=r, indirection=False), handle=r)
+                    self._ids = ids_t
+                    self._probs = probs_t
+
+                def encoded_inputs(self):
+                    return (None, None, self._ids, self._probs, None, 0)
+
+                def encoded(self, x_bf16, x_out, *, staged=None, layer_entered=False):
+                    events.append(("megamoe", int(x_bf16.shape[0]), staged is not None))
+                    return x_out
+
+            ops[rows] = _Op(rows, ids, probs)
+        w = torch.arange(experts * hidden, dtype=torch.bfloat16).view(experts, hidden).contiguous()
+        b = torch.arange(experts, dtype=torch.float32).contiguous()
+        p = torch.arange(experts, dtype=torch.int32).view(experts, 1).contiguous()
+        mlp = ReferenceExperts(ops, weight=w, bias=b, image_bias=None, placement=p, scaling=1.0, scoring_func="sqrtsoftplus")
+        mlp._run_gate = lambda *a, **kw: events.append(("gate", int(a[0].shape[0])))
+        return mlp
+
+    events = []
+    # L0: full-HBM; L1: dynamic (identity internal_order); L2: dynamic (non-identity internal_order: host=(2,3), pinned=(0,1)).
+    tier1 = SimpleNamespace(rows=4, live_slot_map=torch.tensor([0, 1, -1, -1], dtype=torch.int32))
+    tier2 = SimpleNamespace(rows=2, live_slot_map=torch.tensor([-1, -1, 0, 1], dtype=torch.int32))
+    mlps = [
+        _make_mlp(4, 8, 2, host_tier=None),
+        _make_mlp(4, 8, 2, host_tier=tier1),
+        _make_mlp(4, 8, 2, host_tier=tier2),
+    ]
+    queue_header = torch.zeros((64,), dtype=torch.uint8)
+    fake_model = SimpleNamespace(
+        model=SimpleNamespace(
+            embed_tokens=SimpleNamespace(weight=torch.zeros((1,), dtype=torch.bfloat16)),
+            layers=[SimpleNamespace(mlp=m) for m in mlps],
+        ),
+        experts=SimpleNamespace(
+            weights={
+                "layers.0.ffn": SimpleNamespace(host_tier=None, host_experts=(), hbm_experts=(0, 1, 2, 3)),
+                "layers.1.ffn": SimpleNamespace(host_tier=tier1, host_experts=(0, 1, 2, 3), hbm_experts=(0, 1)),
+                "layers.2.ffn": SimpleNamespace(host_tier=tier2, host_experts=(2, 3), hbm_experts=(0, 1)),
+            },
+            # mover.layers contains ONLY dynamic layers [tier1 (idx 0), tier2 (idx 1)], skipping full-HBM L0.
+            mover=SimpleNamespace(layers=[(tier1, None), (tier2, None)], queue_header=queue_header),
+        ),
+    )
+
+    # Distance 1: L0 -> L1 (mover_idx=0, identity -> zero-copy alias), L1 -> L2 (mover_idx=1, permuted [2,3,0,1]).
+    res = ReferenceModel.bind_sm103_shadow_lookahead(
+        fake_model, distance=1, max_prefetch=2, max_rows=4, kernel_cache=tmp_path,
+    )
+    assert len(res) == 1
+    b0 = mlps[0]._sm103_shadow_lookahead
+    b1 = mlps[1]._sm103_shadow_lookahead
+    assert b0 is not None and b1 is not None and mlps[2]._sm103_shadow_lookahead is None
+
+    # L0 targets L1 -> mover index 0, sqrtsoftplus, zero-copy weight & bias aliasing.
+    assert b0[0].target_layer_idx == 0
+    assert b0[0].router_kind == "sqrtsoftplus"
+    assert b0[0].num_host_experts == 4
+    assert b0[1] is mlps[1].weight
+    assert b0[3] is mlps[1].bias
+
+    # L1 targets L2 -> mover index 1, internal_order = (2, 3, 0, 1), num_host_experts = 2.
+    assert b1[0].target_layer_idx == 1
+    assert b1[0].num_host_experts == 2
+    assert torch.equal(b1[1], mlps[2].weight[torch.tensor([2, 3, 0, 1])])
+    assert torch.equal(b1[3], mlps[2].bias[torch.tensor([2, 3, 0, 1])])
+
+    # Forward runs shadow before MegaMoE and joins aux_stream after MegaMoE for rows <= max_rows (4), skipping rows=16 and staged.
+    monkeypatch.setattr(
+        sla,
+        "run_sm103_shadow_lookahead",
+        lambda h, **kw: events.append(("shadow", int(h.shape[0]), kw["config"].target_layer_idx, kw["aux_stream"])),
+    )
+    monkeypatch.setattr(
+        sla,
+        "join_sm103_shadow_lookahead",
+        lambda anchor, h, vm, aux: events.append(("join", int(h.shape[0]), aux)),
+    )
+    mlps[0].bind_sm103_aux_stream(0xABCD)
+    meta4 = SimpleNamespace(valid_token_mask=torch.tensor([True, True, False, False]), images_seq_mask=None)
+    mlps[0](torch.zeros((4, 8), dtype=torch.bfloat16), torch.zeros((4, 8), dtype=torch.bfloat16), meta4)
+    assert events == [("gate", 4), ("shadow", 4, 0, 0xABCD), ("megamoe", 4, False), ("join", 4, 0xABCD)]
+
+    events.clear()
+    meta16 = SimpleNamespace(valid_token_mask=torch.ones((16,), dtype=torch.bool), images_seq_mask=None)
+    mlps[0](torch.zeros((16, 8), dtype=torch.bfloat16), torch.zeros((16, 8), dtype=torch.bfloat16), meta16)
+    assert events == [("gate", 16), ("megamoe", 16, False)]
+
+    events.clear()
+    mlps[0](torch.zeros((4, 8), dtype=torch.bfloat16), torch.zeros((4, 8), dtype=torch.bfloat16), meta4, expert_stage=object())
+    assert events == [("gate", 4), ("megamoe", 4, True)]
+
+
+def test_sm103_inline_csf_supports_csf32_and_native_ue8m0_bit_exact():
+    import numpy as np
+    from b12x.loader._csf_blocks import export_csf_blocks
+    from hyperflare_recipes.components.megamoe_weights import (
+        pack_mxfp4_csf_layer_from_csf32_numpy,
+        pack_mxfp4_csf_layer_from_native_numpy,
+    )
+
+    rng = np.random.default_rng(1214)
+    hidden, inter, experts = 256, 128, 2
+    l1_cols, l2_cols = hidden // 32, inter // 32
+    l1_bb, l2_bb = (l1_cols + 7) // 8, (l2_cols + 7) // 8
+
+    def synth_pair(rows, cols, bb):
+        bases = rng.integers(100, 140, size=(rows // 16, 16), dtype=np.uint8)
+        bits_v = rng.integers(0, 256, size=(rows // 16, 16, bb), dtype=np.uint8)
+        if cols % 8:
+            bits_v[:, :, -1] &= np.uint8((1 << (cols % 8)) - 1)
+        bits = bits_v.reshape(rows // 16, 16 * bb)
+        fixed = np.concatenate([bases, bits], axis=1)
+        exc_pos = np.array([r * cols + (r % cols) for r in range(min(72, rows))], dtype=np.uint32)
+        # Include edge value 255 to prove optimal base search never overflows base+1.
+        exc_val = np.array([255 if i == 0 else (180 + (i % 50)) for i in range(len(exc_pos))], dtype=np.uint32)
+        exc = (exc_val << 24) | exc_pos
+        plane = export_csf_blocks(fixed, exc, rows=rows, columns=cols, quantization="mxfp4")
+        expanded = np.empty((rows, cols), dtype=np.uint8)
+        bview = bits.reshape(rows // 16, 16, bb)
+        for s in range(rows // 16):
+            for r in range(16):
+                for c in range(cols):
+                    expanded[s * 16 + r, c] = bases[s, r] + ((int(bview[s, r, c // 8]) >> (c & 7)) & 1)
+        for p, v in zip(exc_pos, exc_val):
+            expanded[int(p) // cols, int(p) % cols] = int(v)
+        return plane, expanded
+
+    w1_p, w3_p, w2_p = [], [], []
+    w1_n, w3_n, w2_n = [], [], []
+    for _ in range(experts):
+        p1, n1 = synth_pair(inter, l1_cols, l1_bb)
+        p3, n3 = synth_pair(inter, l1_cols, l1_bb)
+        p2, n2 = synth_pair(hidden, l2_cols, l2_bb)
+        w1_p.append(p1); w3_p.append(p3); w2_p.append(p2)
+        w1_n.append(n1); w3_n.append(n3); w2_n.append(n2)
+
+    def decode_all(pkts, ovf, shape_n, shape_k):
+        n_tiles, k_tiles = shape_n // 128, shape_k // 128
+        hdr_off = 128 + k_tiles * 64
+        out = np.zeros((experts, shape_n, k_tiles), dtype=np.uint32)
+        for e in range(experts):
+            for nb in range(n_tiles):
+                nt = e * n_tiles + nb
+                pkt = pkts[nt]
+                bases_u32 = pkt[:128].view(np.uint32)
+                bits_u16 = pkt[128:hdr_off].view(np.uint16).reshape(k_tiles, 32)
+                hdr = pkt[hdr_off:hdr_off + 16].view(np.uint32)
+                mask64 = int(hdr[0]) | (int(hdr[1]) << 32)
+                exc_cnt = int(hdr[2])
+                ovf_off = int(hdr[3])
+                inline_exc = pkt[hdr_off + 16:hdr_off + 16 + 64 * 4].view(np.uint32)
+                exc_pos = 0
+                for kb in range(k_tiles):
+                    tile_u32 = np.zeros(128, dtype=np.uint32)
+                    for lane in range(32):
+                        base4 = int(bases_u32[lane])
+                        b16 = int(bits_u16[kb, lane])
+                        for i in range(4):
+                            base = (base4 >> (i * 8)) & 0xFF
+                            nib = (b16 >> (i * 4)) & 0xF
+                            val = (base * 0x01010101 + ((nib * 0x00204081) & 0x01010101)) & 0xFFFFFFFF
+                            tile_u32[lane * 4 + i] = np.uint32(val)
+                    if (mask64 >> kb) & 1:
+                        tile_u8 = tile_u32.view(np.uint8)
+                        while exc_pos < exc_cnt:
+                            rec = int(inline_exc[exc_pos]) if exc_pos < 64 else int(ovf[ovf_off + exc_pos - 64])
+                            if (rec >> 24) != kb:
+                                break
+                            tile_u8[rec & 0x1FF] = np.uint8((rec >> 16) & 0xFF)
+                            exc_pos += 1
+                    out[e, nb * 128:(nb + 1) * 128, kb] = tile_u32
+                assert exc_pos == exc_cnt
+        return out
+
+    def utccp(u8):
+        n, cols = u8.shape
+        u32 = u8.reshape(n, cols // 4, 4).view(np.uint32).squeeze(-1)
+        return u32.reshape(n // 128, 4, 32, cols // 4).transpose(0, 2, 1, 3).reshape(n, cols // 4)
+
+    for label, packed in (
+        ("csf32", pack_mxfp4_csf_layer_from_csf32_numpy(w1_p, w3_p, w2_p, hidden_size=hidden, intermediate_size=inter)),
+        ("native", pack_mxfp4_csf_layer_from_native_numpy(w1_n, w3_n, w2_n, hidden_size=hidden, intermediate_size=inter)),
+    ):
+        l1_pkt, l1_ovf, l2_pkt, l2_ovf = packed
+        got_l1 = decode_all(l1_pkt, l1_ovf, 2 * inter, hidden)
+        got_l2 = decode_all(l2_pkt, l2_ovf, hidden, inter)
+        for e in range(experts):
+            interleaved = np.stack(
+                [w1_n[e].reshape(inter // 8, 8, l1_cols), w3_n[e].reshape(inter // 8, 8, l1_cols)], axis=1
+            ).reshape(2 * inter, l1_cols)
+            assert np.array_equal(got_l1[e], utccp(interleaved)), f"{label} L1 mismatch on expert {e}"
+            assert np.array_equal(got_l2[e], utccp(w2_n[e])), f"{label} L2 mismatch on expert {e}"
+
+
+def test_declare_reference_weights_omits_routed_for_zero_trimmed_layers():
+    from types import SimpleNamespace
+    import torch
+    from ignition.preparation.rebuild_manifest import declared_views
+    from hyperflare_recipes.components import weights as _registered_containers
+    from hyperflare_recipes.components.megamoe_tiers import MegaMoeDynamicHostTier, MegaMoeLayerWeights
+    from hyperflare_recipes.components.megamoe_weights import MegaMoeCsfScales, MegaMoeWeights
+    from hyperflare_recipes.recipes.deepseek41.reference_model import declare_reference_weights
+
+    del _registered_containers
+
+    def _make_layer_w(val: int):
+        routed = MegaMoeWeights(
+            (torch.full((2, 4), val, dtype=torch.int8), torch.empty((0,), dtype=torch.int32)),
+            (torch.full((2, 4), val + 1, dtype=torch.int8), torch.empty((0,), dtype=torch.int32)),
+        )
+        shared = MegaMoeWeights(
+            (torch.full((4, 4), val + 2, dtype=torch.int8), torch.ones((4, 1), dtype=torch.int32)),
+            (torch.full((4, 4), val + 3, dtype=torch.int8), torch.ones((4, 1), dtype=torch.int32)),
+        )
+        host_tier = object.__new__(MegaMoeDynamicHostTier)
+        host_tier.weights = MegaMoeWeights(
+            (torch.full((4, 4), val + 4, dtype=torch.int8), torch.empty((0,), dtype=torch.int32)),
+            (torch.full((4, 4), val + 5, dtype=torch.int8), torch.empty((0,), dtype=torch.int32)),
+        )
+        csf_scales = MegaMoeCsfScales(
+            l1_packets=torch.full((4, 8), val + 6, dtype=torch.uint8),
+            l1_overflow=torch.full((4, 2), val + 7, dtype=torch.uint8),
+            l2_packets=torch.full((4, 8), val + 8, dtype=torch.uint8),
+            l2_overflow=torch.full((4, 2), val + 9, dtype=torch.uint8),
+        )
+        return MegaMoeLayerWeights(
+            routed, shared, None, host_tier, torch.arange(4, dtype=torch.int32), csf_scales=csf_scales,
+        )
+
+    w0 = _make_layer_w(1)
+    w1 = _make_layer_w(10)
+    fake_model = SimpleNamespace(
+        model=SimpleNamespace(layers=[object(), object()]),
+        draft=None,
+        parameters=lambda: (),
+        named_parameters=lambda **kw: (),
+        named_buffers=lambda **kw: (),
+        named_modules=lambda: (),
+        experts=SimpleNamespace(weights={"layers.0.ffn": w0, "layers.1.ffn": w1}),
+    )
+
+    decl = declare_reference_weights(fake_model, zero_trim_layers=("layers.1.ffn",))
+    view_names = {name for name, *_ in declared_views(decl)}
+    # Layer 0 declares routed + shared + host_tier + csf_scales; Layer 1 omits routed HBM cache
+    # while preserving permanently resident HBM csf_scales.
+    assert any(n.startswith("weights.layers[0].routed.") for n in view_names)
+    assert any(n.startswith("weights.layers[0].shared.") for n in view_names)
+    assert any(n.startswith("weights.layers[0].host_tier.") for n in view_names)
+    assert any(n.startswith("weights.layers[0].csf_scales.") for n in view_names)
+    assert not any(n.startswith("weights.layers[1].routed.") for n in view_names)
+    assert any(n.startswith("weights.layers[1].shared.") for n in view_names)
+    assert any(n.startswith("weights.layers[1].host_tier.") for n in view_names)
+    for field in ("l1_packets", "l1_overflow", "l2_packets", "l2_overflow"):
+        assert f"weights.layers[1].csf_scales.{field}" in view_names
+
+
+def test_sm103_config_tiled_weights_roundtrip_and_validation(options, tmp_path):
+    tiled = replace(options, tiled_weights=True)
+    data = tiled.to_dict()
+    assert data["tiled_weights"] is True
+    path = tmp_path / "sm103-tiled.json"
+    path.write_text(json.dumps(data))
+    assert SM103Config.load(path) == tiled
+
+    with pytest.raises(ValueError, match="must be booleans"):
+        SM103Config(options.placements, tiled_weights=1)
+    bad_path = tmp_path / "sm103-bad-tiled.json"
+    bad_path.write_text(json.dumps({**data, "tiled_weights": "yes"}))
+    with pytest.raises(ValueError, match="must be booleans"):
+        SM103Config.load(bad_path)
+
+
+def test_sm103_prefill_optimizations_binding_and_capability_gate(monkeypatch):
+    import sys
+    import types
+    from hyperflare_recipes.components.sm103_mhc_overlap import (
+        _CachedKvIndexPrefillAttn,
+        _CachedMqaPrefillPSum,
+        _PrefillSwaOverlapForward,
+        bind_sm103_prefill_optimizations,
+    )
+
+    def _make_attn():
+        idx = types.SimpleNamespace(_compute_prefill_p_sum=lambda *a, **kw: None)
+        return types.SimpleNamespace(
+            use_swa=True,
+            has_packed_kv=True,
+            is_sparse=True,
+            kv_swa_norm=object(),
+            _prepare_prefill_kv=lambda *a, **kw: None,
+            _prefill_attention=lambda *a, **kw: None,
+            forward=lambda *a, **kw: None,
+            index_attn=idx,
+        )
+
+    # Older deep_gemm lacking get_mqa_logits_metadata/schedule_meta skips _CachedMqaPrefillPSum cleanly.
+    old_dg = types.ModuleType("deep_gemm")
+    old_dg.fp8_fp4_mqa_logits = lambda q, kv, weights, starts, ends, max_seqlen_k=0: None
+    monkeypatch.setitem(sys.modules, "deep_gemm", old_dg)
+    attn_old = _make_attn()
+    bind_sm103_prefill_optimizations(attn_old)
+    assert isinstance(attn_old.forward, _PrefillSwaOverlapForward)
+    assert isinstance(attn_old._prefill_attention, _CachedKvIndexPrefillAttn)
+    assert not isinstance(attn_old.index_attn._compute_prefill_p_sum, _CachedMqaPrefillPSum)
+
+    # deep_gemm exposing both get_mqa_logits_metadata and schedule_meta binds _CachedMqaPrefillPSum.
+    capable_dg = types.ModuleType("deep_gemm")
+    capable_dg.get_mqa_logits_metadata = lambda starts, ends, num_kv, num_heads: None
+    capable_dg.fp8_fp4_mqa_logits = lambda q, kv, weights, starts, ends, max_seqlen_k=0, schedule_meta=None: None
+    monkeypatch.setitem(sys.modules, "deep_gemm", capable_dg)
+    attn_new = _make_attn()
+    bind_sm103_prefill_optimizations(attn_new)
+    assert isinstance(attn_new.forward, _PrefillSwaOverlapForward)
+    assert isinstance(attn_new._prefill_attention, _CachedKvIndexPrefillAttn)
+    assert isinstance(attn_new.index_attn._compute_prefill_p_sum, _CachedMqaPrefillPSum)
+
+
+def test_sm103_prefill_custom_op_fake_contracts(monkeypatch):
+    import sys
+    import types
+    import torch
+    from torch._subclasses.fake_tensor import FakeTensorMode
+    from hyperflare_recipes.components import sm103_mhc_overlap as mhc
+
+    fake_dg = types.ModuleType("deep_gemm")
+    fake_dg.get_num_sms = lambda: 148
+    monkeypatch.setitem(sys.modules, "deep_gemm", fake_dg)
+
+    with FakeTensorMode():
+        m, h = 16, 128
+        x = torch.empty((m, h), dtype=torch.bfloat16)
+        res = torch.empty((m, 4, h), dtype=torch.bfloat16)
+        pre = torch.empty((m, 4, 1), dtype=torch.float32)
+        post = torch.empty((m, 4, 1), dtype=torch.float32)
+        comb = torch.empty((m, 4, 4), dtype=torch.float32)
+        fn = torch.empty((4 * h, 24), dtype=torch.bfloat16)
+        scales = torch.empty((3,), dtype=torch.float32)
+        bases = torch.empty((24,), dtype=torch.float32)
+        nw = torch.empty((h,), dtype=torch.bfloat16)
+        y_fp8 = torch.empty((m, h), dtype=torch.float8_e4m3fn)
+        y_sf = torch.empty((m, h // 128), dtype=torch.int32)
+        torch.ops.flare.sm103_mega_mhc_no_bf16(
+            x, res, pre, post, comb, fn, scales, bases,
+            4, 1e-20, 1e-6, 2.0, 1e-6, 20, nw, 1e-20, 1.0,
+            res.clone(), pre.clone(), post.clone(), comb.clone(), y_fp8, y_sf,
+        )
+
+        kv_swa = torch.empty((m, 1, h), dtype=torch.bfloat16)
+        positions = torch.empty((m,), dtype=torch.int32)
+        cos_sin = torch.empty((64, 64), dtype=torch.float32)
+        swa_cache = torch.empty((4, 128, h), dtype=torch.uint8)
+        load_seg = torch.empty((3, 4), dtype=torch.int32)
+        slot_map = torch.empty((m,), dtype=torch.int32)
+        kv = torch.empty((128 + m, 1, h), dtype=torch.bfloat16)
+        q_b = torch.empty((m, 4, h), dtype=torch.bfloat16)
+        torch.ops.flare.sm103_swa_kv_prefill_aux(
+            kv_swa, nw, positions, cos_sin, swa_cache, load_seg, slot_map, kv,
+            128, 1e-6, 64, True, 64, 128, 0,
+        )
+        # Join retains all transient metadata inputs read by aux_swa_stream.
+        torch.ops.flare.sm103_swa_kv_prefill_join(
+            q_b, kv_swa, positions, load_seg, slot_map, swa_cache, kv, 0,
+        )
+
+        starts = torch.empty((1024,), dtype=torch.int32)
+        ends = torch.empty((1024,), dtype=torch.int32)
+        meta = torch.ops.flare.sm103_mqa_logits_metadata(starts, ends, 2048, 32)
+        expected_words = ((3 * 148 + 1) // 2) * 2 + 2 * (1024 // (128 // 32))
+        assert tuple(meta.shape) == (expected_words,)
+        assert meta.dtype == torch.int32
+
+        q = torch.empty((1024, 32, 128), dtype=torch.float8_e4m3fn)
+        qs = torch.empty((1024, 32, 1), dtype=torch.float32)
+        k = torch.empty((2048, 128), dtype=torch.float8_e4m3fn)
+        ks_sf = torch.empty((2048, 1), dtype=torch.float32)
+        weights = torch.empty((1024, 32), dtype=torch.bfloat16)
+        logits = torch.ops.flare.sm103_index_dense_scheduled(
+            q, qs, k, ks_sf, weights, starts, ends, 2048, meta,
+        )
+        assert tuple(logits.shape) == (1024, 2048)
+        assert logits.dtype == torch.bfloat16
+    assert mhc._swa_kv_prefill_join is not None
+
+
+def test_sm103_prefill_caches_isolate_metadata_and_key_on_ks_ke_identity(monkeypatch):
+    import sys
+    import types
+    import torch
+    from hyperflare_recipes.components import sm103_mhc_overlap as mhc
+
+    # _CachedKvIndexPrefillAttn must not mutate input_metadata.mlp_relu_schedule_metadata.
+    cat_calls = []
+    attn_backend = types.ModuleType("deepinfer.model_executor.layers.attention_backend")
+    attn_backend.prefill_attn_varlen_sparse = lambda q_b, kv, kv_index, scale, **kw: (kv_index, None)
+    kv_index_mod = types.ModuleType("deepinfer.model_executor.layers.tilelang_ops.kv_index_cat")
+
+    def _fake_kv_index_cat(swa_idx, ca_idx, cached, cur):
+        cat_calls.append((swa_idx, ca_idx, cached, cur))
+        return torch.full((4,), len(cat_calls), dtype=torch.int32)
+
+    kv_index_mod.kv_index_cat = _fake_kv_index_cat
+    for name, mod in (
+        ("deepinfer", types.ModuleType("deepinfer")),
+        ("deepinfer.model_executor", types.ModuleType("deepinfer.model_executor")),
+        ("deepinfer.model_executor.layers", types.ModuleType("deepinfer.model_executor.layers")),
+        ("deepinfer.model_executor.layers.attention_backend", attn_backend),
+        ("deepinfer.model_executor.layers.tilelang_ops", types.ModuleType("deepinfer.model_executor.layers.tilelang_ops")),
+        ("deepinfer.model_executor.layers.tilelang_ops.kv_index_cat", kv_index_mod),
+    ):
+        monkeypatch.setitem(sys.modules, name, mod)
+
+    attn_stub = types.SimpleNamespace(
+        use_swa=True,
+        has_packed_kv=True,
+        is_sparse=True,
+        softmax_scale=1.0,
+        attn_sink_params=None,
+        _fused_norm_rope_cast_kwargs=lambda pos: {},
+    )
+    wrapper = mhc._CachedKvIndexPrefillAttn(attn_stub)
+    meta_sentinel = {"existing": 1}
+    im = types.SimpleNamespace(positions=torch.arange(4, dtype=torch.int32), mlp_relu_schedule_metadata=meta_sentinel)
+    ca_idx = torch.zeros((4, 2), dtype=torch.int32)
+    swa_idx = torch.zeros((4, 2), dtype=torch.int32)
+    out1 = wrapper(torch.zeros((4, 1)), torch.zeros((8, 1)), ca_idx, swa_idx, 128, 4, im)
+    out2 = wrapper(torch.zeros((4, 1)), torch.zeros((8, 1)), ca_idx, swa_idx, 128, 4, im)
+    assert len(cat_calls) == 1
+    assert torch.equal(out1, out2)
+    assert im.mlp_relu_schedule_metadata == {"existing": 1}
+
+    # _CachedMqaPrefillPSum must distinguish distinct ks/ke tensors and tolerate None cache.
+    meta_calls = []
+    monkeypatch.setattr(
+        mhc,
+        "_mqa_logits_metadata",
+        lambda ks, ke, num_kv, num_heads: (meta_calls.append((id(ks), id(ke))), torch.tensor([len(meta_calls)]))[1],
+    )
+    monkeypatch.setattr(
+        mhc,
+        "_index_dense_scheduled",
+        lambda q, qs, k, ksf, w, ks, ke, width, sched: sched,
+    )
+    idx_stub = types.SimpleNamespace(ratio_key="2", max_kv_len=2048)
+    psum = mhc._CachedMqaPrefillPSum(idx_stub)
+    q = (torch.zeros((1024, 32, 8)), torch.zeros((1024, 32, 1)))
+    kv = (torch.zeros((2048, 8)), torch.zeros((2048, 1)))
+    weights = torch.zeros((1024, 32))
+    chunk = slice(0, 1024)
+    clr = types.SimpleNamespace(candidate_mqa_schedule_metadata={})
+    im_enc = types.SimpleNamespace(ks={"2": torch.zeros(1024, dtype=torch.int32)}, ke={"2": torch.ones(1024, dtype=torch.int32)})
+    im_cons = types.SimpleNamespace(ks={"2": torch.zeros(1024, dtype=torch.int32)}, ke={"2": torch.ones(1024, dtype=torch.int32)})
+    r1 = psum(q, kv, weights, im_enc, chunk, None, 0, clr)
+    r2 = psum(q, kv, weights, im_enc, chunk, None, 0, clr)
+    r3 = psum(q, kv, weights, im_cons, chunk, None, 0, clr)
+    assert int(r1.item()) == int(r2.item()) == 1
+    assert int(r3.item()) == 2
+    assert len(meta_calls) == 2
+
+    # candidate_mqa_schedule_metadata=None computes metadata directly without raising.
+    clr_none = types.SimpleNamespace(candidate_mqa_schedule_metadata=None)
+    r4 = psum(q, kv, weights, im_enc, chunk, None, 0, clr_none)
+    assert int(r4.item()) == 3
+
+
+def test_sm103_prefill_8192_ladder_and_small_rows(options, tmp_path):
+    from ignition.parameters import SpeculationParameters
+    from hyperflare_recipes.components.sm103_projection import LOW_LATENCY_FP8_MAX_ROWS
+    from hyperflare_recipes.recipes.deepseek41.bootstrap import PreparationConfig
+
+    default_params = PreparationConfig().parameters
+    cfg = PreparationConfig(
+        devices=(0,),
+        sm103=options,
+        kernel_cache=tmp_path,
+        parameters=replace(
+            default_params,
+            max_concurrency=16,
+            prefill_chunk=8192,
+            speculation=SpeculationParameters(
+                draft_tokens=7,
+                max_draft_tokens=7,
+                token_capacity=192,
+                packed_verification=True,
+                draft_prefix_selection="gpu",
+                graph_budget=64,
+            ),
+        ),
+    )
+    assert cfg.prefill_capacities == (128, 256, 512, 1024, 2048, 3072, 4096, 5120, 6144, 7168, 8192)
+    assert 128 <= LOW_LATENCY_FP8_MAX_ROWS
+    target_small_rows = sorted({
+        *(r for r in cfg.batch_capacities if r <= LOW_LATENCY_FP8_MAX_ROWS),
+        *(r for r in cfg.prefill_capacities if r <= LOW_LATENCY_FP8_MAX_ROWS),
+    })
+    assert 128 in target_small_rows

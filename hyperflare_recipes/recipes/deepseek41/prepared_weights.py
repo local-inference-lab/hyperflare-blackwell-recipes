@@ -9,10 +9,12 @@ from __future__ import annotations
 from dataclasses import replace
 import hashlib
 import re
+from types import MappingProxyType
 
 import torch
 
 from hyperflare_recipes.components.markov_sampling import RowScaledFP8MarkovWeight
+from hyperflare_recipes.components.steering import LayerSteeringV2, SteeringSidecarV2
 from hyperflare_recipes.components.weights import (
     MLPWeights,
     W4A8_WEIGHT_PACK_CANONICAL_PRESPLIT,
@@ -26,7 +28,7 @@ from ignition.preparation.persistent import allocated_tensor_bytes
 from ignition.progress import phase
 
 from .config import ModelConfig, QUALIFIED_ENCODER_SCHEDULE, TEXT_GEOMETRY
-from .steering import LayerSteering, SteeringSidecar
+from .steering import GlpSidecar, LayerSteering, SteeringSidecar
 from .weights import (
     DSparkWeights,
     ExpertWeights,
@@ -761,20 +763,53 @@ def _load_layer_from_views(
     return LayerWeights(attention, routed, residual, engram)
 
 
-def _load_steering_from_views(views: dict[str, torch.Tensor]) -> SteeringSidecar | None:
-    pattern = re.compile(
+def _load_steering_from_views(views: dict[str, torch.Tensor]) -> SteeringSidecar | SteeringSidecarV2 | None:
+    v1_pattern = re.compile(
         r"^weights\.steering\.layers\[(\d+)\]\.(alpha_tensor|direction|attention_gain_delta)$"
     )
-    grouped: dict[int, dict[str, torch.Tensor]] = {}
+    v2_pattern = re.compile(
+        r"^weights\.steering\.layers\[(\d+)\]\.(basis|read_basis|strength)$"
+    )
+    v1_grouped: dict[int, dict[str, torch.Tensor]] = {}
+    v2_grouped: dict[int, dict[str, torch.Tensor]] = {}
     for name, tensor in views.items():
-        match = pattern.match(name)
+        match = v1_pattern.match(name)
         if match:
-            grouped.setdefault(int(match.group(1)), {})[match.group(2)] = tensor
-    if not grouped:
+            v1_grouped.setdefault(int(match.group(1)), {})[match.group(2)] = tensor
+            continue
+        match = v2_pattern.match(name)
+        if match:
+            v2_grouped.setdefault(int(match.group(1)), {})[match.group(2)] = tensor
+    if v1_grouped and v2_grouped:
+        raise ValueError("prepared weight catalog mixes schema-v1 and schema-v2 steering views")
+    if v2_grouped:
+        v2_layers: dict[int, LayerSteeringV2] = {}
+        for idx, parts in sorted(v2_grouped.items()):
+            missing = [field for field in ("basis", "strength") if field not in parts]
+            if missing:
+                raise ValueError(
+                    f"prepared weight catalog schema-v2 steering layer {idx} is missing required view(s): "
+                    f"{', '.join(missing)} (pass --steering-sidecar explicitly to rebuild)"
+                )
+            v2_layers[idx] = LayerSteeringV2(
+                basis=parts["basis"],
+                strength=parts["strength"],
+                read_basis=parts.get("read_basis"),
+            )
+        digest = hashlib.sha256()
+        for idx, entry in v2_layers.items():
+            digest.update(b"v2:" + str(idx).encode())
+            for t in (entry.basis, entry.strength, entry.read_basis):
+                if t is None:
+                    digest.update(b"none")
+                else:
+                    digest.update(t.detach().cpu().contiguous().view(torch.uint8).numpy().tobytes())
+        return SteeringSidecarV2(layers=MappingProxyType(v2_layers), sha256=digest.digest())
+    if not v1_grouped:
         return None
     required = ("alpha_tensor", "direction", "attention_gain_delta")
     layers: dict[int, LayerSteering] = {}
-    for idx, parts in sorted(grouped.items()):
+    for idx, parts in sorted(v1_grouped.items()):
         missing = [field for field in required if field not in parts]
         if missing:
             raise ValueError(
@@ -809,6 +844,7 @@ def load_prepared_model_weights(
     zero_rep_attention: bool = False,
     engram_full_projection: bool | None = None,
     steering_sidecar: str | None = None,
+    glp: str | None = None,
     lcm_shards: int | None = None,
     kernel_cache=None,
     host_allocator=None,
@@ -816,6 +852,8 @@ def load_prepared_model_weights(
     progress=None,
 ) -> ModelWeights:
     """Materialize `ModelWeights` directly from a verified `PreparedWeightCatalog`."""
+    if steering_sidecar is not None and glp is not None:
+        raise ValueError("steering_sidecar and glp are mutually exclusive")
     if row_shard_attention and shard.world_size > 1:
         config.require_planned_attention_schedule()
     mem = None if policy is None else policy.memory
@@ -826,6 +864,20 @@ def load_prepared_model_weights(
     with phase(progress, "Load prepared weights from signed core") as stage:
         catalog = importer.rank_catalog(shard.rank)
         _validate_supported_source_catalog(catalog)
+        catalog_has_glp = any(name.startswith("weights.glp.") for name in catalog.views)
+        catalog_has_steering = any(name.startswith("weights.steering.") for name in catalog.views)
+        if glp is not None and catalog_has_steering:
+            raise ValueError(
+                "prepared weight catalog contains steering sidecar views and cannot be combined with --glp"
+            )
+        if glp is None and catalog_has_glp:
+            if steering_sidecar is not None:
+                raise ValueError(
+                    "prepared weight catalog contains GLP views and cannot be combined with --steering-sidecar"
+                )
+            raise ValueError(
+                "prepared weight catalog contains GLP views; pass --glp PATH explicitly to rebuild"
+            )
         if dspark and "weights.draft.main_projection.weight.values" not in catalog.views:
             raise ValueError(
                 "DeepSeek V4.1 rebuild requested DSpark speculation, but source core has no DSpark draft views "
@@ -1038,15 +1090,39 @@ def load_prepared_model_weights(
         if rep_layers:
             replicated_attention = rep_layers
 
-    if steering_sidecar is not None:
-        steering = SteeringSidecar.load(
-            steering_sidecar,
+    has_glp_views = any(name.startswith("weights.glp.") for name in views)
+    has_steering_views = any(name.startswith("weights.steering.") for name in views)
+    glp_sidecar: GlpSidecar | None = None
+    if glp is not None:
+        if has_steering_views:
+            raise ValueError(
+                "prepared weight catalog contains steering sidecar views and cannot be combined with --glp"
+            )
+        steering = None
+        glp_sidecar = GlpSidecar.load(
+            glp,
             device,
             hidden_size=int(config.text["hidden_size"]),
             layer_count=len(layers),
         )
     else:
-        steering = _load_steering_from_views(views)
+        if has_glp_views and steering_sidecar is None:
+            raise ValueError(
+                "prepared weight catalog contains GLP views; pass --glp PATH explicitly to rebuild"
+            )
+        if has_glp_views and steering_sidecar is not None:
+            raise ValueError(
+                "prepared weight catalog contains GLP views and cannot be combined with --steering-sidecar"
+            )
+        if steering_sidecar is not None:
+            steering = SteeringSidecar.load(
+                steering_sidecar,
+                device,
+                hidden_size=int(config.text["hidden_size"]),
+                layer_count=len(layers),
+            )
+        else:
+            steering = _load_steering_from_views(views)
 
     result = ModelWeights(
         config=config,
@@ -1060,6 +1136,7 @@ def load_prepared_model_weights(
         vision=vision,
         replicated_attention=replicated_attention,
         steering=steering,
+        glp=glp_sidecar,
     )
     annotate_deepseek41_weights(
         result, lcm_shards=lcm_shards, vocabulary_parallel_sampling=vocabulary_parallel_sampling,

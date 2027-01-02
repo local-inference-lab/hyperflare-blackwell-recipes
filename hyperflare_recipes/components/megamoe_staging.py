@@ -468,7 +468,7 @@ class PreparedExpertStage:
             scratch_bytes=lambda tactic: sum((s[0] + 255) // 256 * 256 for s in self.dest_shapes),
             compile_jobs=lambda tactic, device: (CompileJob.create(
                 "hyperflare_recipes.components.megamoe_staging:compile_copies",
-                dict(query=CONTRACT.encode_query(q), ctas=tactic), device.ordinal),),
+                dict(query=CONTRACT.encode_query(q), ctas=tactic), CompileJob.DEVICE_ORDINAL),),
             materialize=lambda tactic: _State(q, tactic, mapping.device))
 
         def prepare(state):

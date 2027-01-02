@@ -48,7 +48,22 @@ def _pack_scales(value, rows, columns, count):
     return deep_gemm.transform_sf_into_required_layout(fp32, rows, columns, (1, 32), count)
 
 
-def pack_mxfp4_planes(planes, *, temporary=False, gated=True):
+def tile_mxfp4_weights(tensor: torch.Tensor) -> torch.Tensor:
+    """Reorder packed ``[E, N, K//2]`` MXFP4 weights into contiguous 8 KiB (128x128) TMA tiles."""
+    if tensor.ndim != 3:
+        raise ValueError("tiled MXFP4 weights require a 3D [experts, rows, packed_cols] tensor")
+    count, rows, half_cols = tensor.shape
+    if rows % 128 or half_cols % 64:
+        raise ValueError("tiled MXFP4 weights require 128-aligned rows and columns")
+    return (
+        tensor.view(count, rows // 128, 128, half_cols // 64, 64)
+        .permute(0, 1, 3, 2, 4)
+        .contiguous()
+        .view(count, rows, half_cols)
+    )
+
+
+def pack_mxfp4_planes(planes, *, temporary=False, gated=True, tiled_weights=False):
     """Apply DeepGEMM's reference MXFP4 transform without requantizing weights.
 
     Matches vLLM's SM100 MegaMoE preparation: reinterpret native exponent bytes
@@ -83,6 +98,9 @@ def pack_mxfp4_planes(planes, *, temporary=False, gated=True):
         (planes.w2.view(torch.int8), _pack_scales(planes.s2, hidden, intermediate, count)),
         **transform_kwargs,
     )
+    if tiled_weights:
+        gate_up = (tile_mxfp4_weights(gate_up[0]), gate_up[1])
+        down = (tile_mxfp4_weights(down[0]), down[1])
     if temporary:
         return MegaMoeWeights(gate_up, down)
     return MegaMoeWeights(tuple(persistent_copy(t) for t in gate_up),
@@ -266,7 +284,8 @@ def allocate_mxfp4_weights(count, hidden, intermediate, *, device, gated=True):
 
 def load_mxfp4_weights_into(loader, prefixes, destination, *, hidden_size, intermediate_size,
                             batch_experts=8, intermediate_range=None,
-                            projection_names=("w1", "w3", "w2"), scale_name="scale"):
+                            projection_names=("w1", "w3", "w2"), scale_name="scale",
+                            tiled_weights=False):
     """Load and transform bounded batches directly into final physical tier rows.
 
     Destination tensors may be HBM tensors or registered CPU host views. Scale
@@ -295,7 +314,7 @@ def load_mxfp4_weights_into(loader, prefixes, destination, *, hidden_size, inter
         planes = load_mxfp4_planes(loader, prefixes[start:stop], hidden_size=hidden_size,
             intermediate_size=intermediate_size, intermediate_range=(first, last),
             projection_names=projection_names, scale_name=scale_name)
-        packed = pack_mxfp4_planes(planes, temporary=True)
+        packed = pack_mxfp4_planes(planes, temporary=True, tiled_weights=tiled_weights)
         for target, source in zip(targets, (*packed.gate_up, *packed.down), strict=True):
             target[start:stop].copy_(source)
         # Release this batch before allocating the next source/transform planes.
@@ -331,18 +350,39 @@ def build_csf_descriptor(csf: MegaMoeCsfScales, *, device) -> torch.Tensor:
     return persistent_copy(ptrs)
 
 
-def has_mxfp4_csf_scales(loader, prefixes, *, projection_names=("w1", "w3", "w2"), scale_name="scale") -> bool:
-    """Return True iff every expert projection in ``prefixes`` uses legacy 1-bit mxfp4_csf_fixed/exceptions."""
+def _detect_mxfp4_scale_encoding(loader, prefixes, *, projection_names=("w1", "w3", "w2"), scale_name="scale") -> str | None:
+    """Identify the uniform MXFP4 scale representation across all prefixes ('legacy_csf', 'csf_32x2_v1', 'native', or None)."""
     loader._require_open()
     prefixes = tuple(prefixes)
     if not prefixes:
-        return False
+        return None
+    csf32_suffixes = ("csf32_bases", "csf32_codes", "csf32_page_bases", "csf32_offsets", "csf32_exceptions")
+    legacy_suffixes = ("mxfp4_csf_fixed", "mxfp4_csf_exceptions")
+    detected = None
     for prefix in prefixes:
         for projection in projection_names:
             base = f"{prefix}.{projection}.{scale_name}"
-            if f"{base}.mxfp4_csf_fixed" not in loader._sources or f"{base}.mxfp4_csf_exceptions" not in loader._sources:
-                return False
-    return True
+            has_legacy = all(f"{base}.{s}" in loader._sources for s in legacy_suffixes)
+            has_csf32 = all(f"{base}.{s}" in loader._sources for s in csf32_suffixes)
+            has_native = base in loader._sources
+            matches = [
+                kind for kind, present in (("legacy_csf", has_legacy), ("csf_32x2_v1", has_csf32), ("native", has_native))
+                if present
+            ]
+            if len(matches) != 1:
+                return None
+            if detected is None:
+                detected = matches[0]
+            elif detected != matches[0]:
+                return None
+    return detected
+
+
+def has_mxfp4_csf_scales(loader, prefixes, *, projection_names=("w1", "w3", "w2"), scale_name="scale") -> bool:
+    """Return True iff every expert projection in ``prefixes`` has a uniform inline-CSF-packable MXFP4 scale source."""
+    return _detect_mxfp4_scale_encoding(
+        loader, prefixes, projection_names=projection_names, scale_name=scale_name,
+    ) is not None
 
 
 def mxfp4_weight_layouts_csf(count, hidden, intermediate, *, gated=True):
@@ -435,7 +475,8 @@ def allocate_mxfp4_weights_csf(count, hidden, intermediate, *, device, gated=Tru
 
 
 def load_mxfp4_weights_only_into(loader, prefixes, destination, *, hidden_size, intermediate_size,
-                                 batch_experts=16, projection_names=("w1", "w3", "w2")):
+                                 batch_experts=16, projection_names=("w1", "w3", "w2"),
+                                 tiled_weights=False):
     """Load and 8-row-interleave packed MXFP4 weight payloads directly without expanding scales."""
     loader._require_open()
     prefixes = tuple(prefixes)
@@ -477,182 +518,184 @@ def load_mxfp4_weights_only_into(loader, prefixes, destination, *, hidden_size, 
              w3_buf.view(chunk, half_groups, 8, hidden_size // 2)),
             dim=2,
         ).reshape(chunk, 2 * intermediate_size, hidden_size // 2).view(torch.int8)
+        down_vals = w2_buf.view(torch.int8)
+        if tiled_weights:
+            interleaved = tile_mxfp4_weights(interleaved)
+            down_vals = tile_mxfp4_weights(down_vals)
         w13_dst[start:stop].copy_(interleaved)
-        w2_dst[start:stop].copy_(w2_buf.view(torch.int8))
-        del interleaved, w1_buf, w3_buf, w2_buf
+        w2_dst[start:stop].copy_(down_vals)
+        del interleaved, down_vals, w1_buf, w3_buf, w2_buf
     return destination
 
 
-def pack_mxfp4_csf_layer_numpy(w1_fixed_list, w1_exc_list, w3_fixed_list, w3_exc_list,
-                               w2_fixed_list, w2_exc_list, *, hidden_size: int, intermediate_size: int):
-    """Build 16B-aligned per-N-tile 1-bit CSF packets + overflow arrays for 1D-TMA inline decode on CPU."""
+def _build_mxfp4_csf_packets(bases_u8, sel_u8, ntile_chunks, kb_chunks, rec_chunks,
+                             *, experts: int, shape_n: int, shape_k: int):
+    """Assemble 16B-aligned per-N-tile 1-bit CSF packets and overflow exception arrays."""
     import numpy as np
 
-    experts = len(w1_fixed_list)
-    if (experts == 0 or hidden_size % 128 or intermediate_size % 128
-            or any(len(lst) != experts for lst in (w1_exc_list, w3_fixed_list, w3_exc_list, w2_fixed_list, w2_exc_list))):
-        raise ValueError("CSF layer packing requires matched expert lists and 128-aligned dimensions")
+    n_tiles = shape_n // 128
+    k_tiles = shape_k // 128
+    if k_tiles > 64:
+        raise ValueError(f"Inline 1-bit CSF requires K/128 <= 64, got {k_tiles}")
+    total_ntiles = experts * n_tiles
+    hdr_off = 128 + k_tiles * 64
+    inline_cap = 64
+    pkt_bytes = hdr_off + 16 + inline_cap * 4  # 16B header + 64 * 4B inline exceptions (always 16B-aligned)
+    pkts = np.zeros((total_ntiles, pkt_bytes), dtype=np.uint8)
 
-    def build_packets(bases_u8: np.ndarray, sel_u8: np.ndarray,
-                      ntile_chunks: list, kb_chunks: list, rec_chunks: list,
-                      shape_n: int, shape_k: int):
-        n_tiles = shape_n // 128
-        k_tiles = shape_k // 128
-        if k_tiles > 64:
-            raise ValueError(f"Inline 1-bit CSF requires K/128 <= 64, got {k_tiles}")
-        total_ntiles = experts * n_tiles
-        hdr_off = 128 + k_tiles * 64
-        inline_cap = 64
-        pkt_bytes = hdr_off + 16 + inline_cap * 4  # 16B header + 64 * 4B inline exceptions (always 16B-aligned)
-        pkts = np.zeros((total_ntiles, pkt_bytes), dtype=np.uint8)
+    # 1. Bases: [total_ntiles, 32] uint32 packing rows lane+{0,32,64,96}
+    pkts[:, :128] = (
+        bases_u8.reshape(total_ntiles, 4, 32).transpose(0, 2, 1).reshape(total_ntiles, 128)
+    )
 
-        # 1. Bases: [total_ntiles, 32] uint32 packing rows lane+{0,32,64,96}
-        pkts[:, :128] = (
-            bases_u8.reshape(total_ntiles, 4, 32).transpose(0, 2, 1).reshape(total_ntiles, 128)
-        )
+    # 2. Bits: [total_ntiles, k_tiles, 32] uint16 (lane l gets 4 nibbles for rows l+{0,32,64,96})
+    lo = sel_u8 & np.uint8(0x0F)
+    hi = (sel_u8 >> np.uint8(4)) & np.uint8(0x0F)
+    nibs = np.stack((lo, hi), axis=-1).reshape(total_ntiles, 4, 32, -1)[:, :, :, :k_tiles].astype(np.uint16)
+    bits16 = (
+        nibs[:, 0]
+        | (nibs[:, 1] << np.uint16(4))
+        | (nibs[:, 2] << np.uint16(8))
+        | (nibs[:, 3] << np.uint16(12))
+    )  # [total_ntiles, 32, k_tiles] uint16
+    bits_u8 = np.ascontiguousarray(bits16.transpose(0, 2, 1)).view(np.uint8).reshape(total_ntiles, k_tiles * 64)
+    pkts[:, 128:hdr_off] = bits_u8
 
-        # 2. Bits: [total_ntiles, k_tiles, 32] uint16 (lane l gets 4 nibbles for rows l+{0,32,64,96})
-        lo = sel_u8 & np.uint8(0x0F)
-        hi = (sel_u8 >> np.uint8(4)) & np.uint8(0x0F)
-        nibs = np.stack((lo, hi), axis=-1).reshape(total_ntiles, 4, 32, -1)[:, :, :, :k_tiles].astype(np.uint16)
-        bits16 = (
-            nibs[:, 0]
-            | (nibs[:, 1] << np.uint16(4))
-            | (nibs[:, 2] << np.uint16(8))
-            | (nibs[:, 3] << np.uint16(12))
-        )  # [total_ntiles, 32, k_tiles] uint16
-        bits_u8 = np.ascontiguousarray(bits16.transpose(0, 2, 1)).view(np.uint8).reshape(total_ntiles, k_tiles * 64)
-        pkts[:, 128:hdr_off] = bits_u8
+    # 3. Exceptions: sorted by (ntile, k_block); first 64 inline per N-tile, remainder 16B-aligned in overflow.
+    if not rec_chunks:
+        return pkts, np.zeros(4, dtype=np.uint32)
 
-        # 3. Exceptions: sorted by (ntile, k_block); first 32 inline per N-tile, remainder 16B-aligned in overflow.
-        if not rec_chunks:
-            return pkts, np.zeros(4, dtype=np.uint32)
+    all_nt = np.concatenate(ntile_chunks).astype(np.int64)
+    all_kb = np.concatenate(kb_chunks).astype(np.int64)
+    all_rec = np.concatenate(rec_chunks).astype(np.uint32)
+    sort_key = all_nt * k_tiles + all_kb
+    order = np.argsort(sort_key, kind="stable")
+    all_nt = all_nt[order]
+    all_kb = all_kb[order]
+    all_rec = all_rec[order]
 
-        all_nt = np.concatenate(ntile_chunks).astype(np.int64)
-        all_kb = np.concatenate(kb_chunks).astype(np.int64)
-        all_rec = np.concatenate(rec_chunks).astype(np.uint32)
-        sort_key = all_nt * k_tiles + all_kb
-        order = np.argsort(sort_key, kind="stable")
-        all_nt = all_nt[order]
-        all_kb = all_kb[order]
-        all_rec = all_rec[order]
+    nt_counts = np.bincount(all_nt, minlength=total_ntiles)
+    nt_starts = np.empty(total_ntiles + 1, dtype=np.int64)
+    nt_starts[0] = 0
+    np.cumsum(nt_counts, out=nt_starts[1:])
 
-        nt_counts = np.bincount(all_nt, minlength=total_ntiles)
-        nt_starts = np.empty(total_ntiles + 1, dtype=np.int64)
-        nt_starts[0] = 0
-        np.cumsum(nt_counts, out=nt_starts[1:])
+    # Build 64-bit exc_mask per N-tile cleanly via bincount over (ntile * k_tiles + kb).
+    tile_kb_counts = np.bincount(sort_key[order], minlength=total_ntiles * k_tiles)
+    nz = (tile_kb_counts.reshape(total_ntiles, k_tiles) > 0).astype(np.uint64)
+    exc_mask = (nz << np.arange(k_tiles, dtype=np.uint64)).sum(axis=-1, dtype=np.uint64)
 
-        # Build 64-bit exc_mask per N-tile cleanly via bincount over (ntile * k_tiles + kb).
-        tile_kb_counts = np.bincount(sort_key[order], minlength=total_ntiles * k_tiles)
-        nz = (tile_kb_counts.reshape(total_ntiles, k_tiles) > 0).astype(np.uint64)
-        exc_mask = (nz << np.arange(k_tiles, dtype=np.uint64)).sum(axis=-1, dtype=np.uint64)
+    ovf_chunks = []
+    ovf_cursor = 0
+    ovf_offs = np.zeros(total_ntiles, dtype=np.uint32)
+    inline_view = pkts[:, hdr_off + 16:pkt_bytes].view(np.uint32)  # [total_ntiles, 64]
+    nonzero_ntiles = np.flatnonzero(nt_counts)
+    for nt in nonzero_ntiles:
+        s = int(nt_starts[nt])
+        c = int(nt_counts[nt])
+        n_in = min(c, inline_cap)
+        inline_view[nt, :n_in] = all_rec[s:s + n_in]
+        if c > inline_cap:
+            ovf_offs[nt] = ovf_cursor
+            rem = all_rec[s + inline_cap:s + c]
+            pad = (-rem.size) & 3  # pad to multiple of 4 uint32s = 16 bytes
+            if pad:
+                rem = np.pad(rem, (0, pad), mode="constant")
+            ovf_chunks.append(rem)
+            ovf_cursor += int(rem.size)
 
-        ovf_chunks = []
-        ovf_cursor = 0
-        ovf_offs = np.zeros(total_ntiles, dtype=np.uint32)
-        inline_view = pkts[:, hdr_off + 16:pkt_bytes].view(np.uint32)  # [total_ntiles, 64]
-        nonzero_ntiles = np.flatnonzero(nt_counts)
-        for nt in nonzero_ntiles:
-            s = int(nt_starts[nt])
-            c = int(nt_counts[nt])
-            n_in = min(c, inline_cap)
-            inline_view[nt, :n_in] = all_rec[s:s + n_in]
-            if c > inline_cap:
-                ovf_offs[nt] = ovf_cursor
-                rem = all_rec[s + inline_cap:s + c]
-                pad = (-rem.size) & 3  # pad to multiple of 4 uint32s = 16 bytes
-                if pad:
-                    rem = np.pad(rem, (0, pad), mode="constant")
-                ovf_chunks.append(rem)
-                ovf_cursor += int(rem.size)
+    hdr_view = pkts[:, hdr_off:hdr_off + 16].view(np.uint32)  # [total_ntiles, 4]
+    hdr_view[:, 0] = (exc_mask & np.uint64(0xFFFFFFFF)).astype(np.uint32)
+    hdr_view[:, 1] = (exc_mask >> np.uint64(32)).astype(np.uint32)
+    hdr_view[:, 2] = nt_counts.astype(np.uint32)
+    hdr_view[:, 3] = ovf_offs
 
-        hdr_view = pkts[:, hdr_off:hdr_off + 16].view(np.uint32)  # [total_ntiles, 4]
-        hdr_view[:, 0] = (exc_mask & np.uint64(0xFFFFFFFF)).astype(np.uint32)
-        hdr_view[:, 1] = (exc_mask >> np.uint64(32)).astype(np.uint32)
-        hdr_view[:, 2] = nt_counts.astype(np.uint32)
-        hdr_view[:, 3] = ovf_offs
+    overflow = np.ascontiguousarray(np.concatenate(ovf_chunks), dtype=np.uint32) if ovf_chunks else np.zeros(4, dtype=np.uint32)
+    return pkts, overflow
 
-        overflow = np.ascontiguousarray(np.concatenate(ovf_chunks), dtype=np.uint32) if ovf_chunks else np.zeros(4, dtype=np.uint32)
-        return pkts, overflow
 
-    # --- L1 (gate_up, 8-row interleaved) ---
+def _pack_mxfp4_csf_components_numpy(
+    w1_bases_list, w1_sel_list, w1_exc_pos_list, w1_exc_val_list,
+    w3_bases_list, w3_sel_list, w3_exc_pos_list, w3_exc_val_list,
+    w2_bases_list, w2_sel_list, w2_exc_pos_list, w2_exc_val_list,
+    *, hidden_size: int, intermediate_size: int,
+):
+    """Pack per-expert 1-bit bases, bit-packed selectors, and sparse exceptions into MegaMoE CSF packets."""
+    import numpy as np
+
+    experts = len(w1_bases_list)
+    if experts == 0 or hidden_size % 128 or intermediate_size % 128:
+        raise ValueError("CSF layer packing requires nonempty experts and 128-aligned dimensions")
+
     l1_n = 2 * intermediate_size
     l1_k = hidden_size
     l1_cols = l1_k // 32
     l1_bit_bytes = (l1_cols + 7) // 8
-    l1_slab_w = 16 + 16 * l1_bit_bytes
     l1_n_tiles = l1_n // 128
-    half_slabs = intermediate_size // 16
+    half_groups = intermediate_size // 8
     l1_bases_u8 = np.empty((experts, l1_n), dtype=np.uint8)
     l1_sel_u8 = np.empty((experts, l1_n, l1_bit_bytes), dtype=np.uint8)
     l1_nt_chunks, l1_kb_chunks, l1_rec_chunks = [], [], []
 
     for e in range(experts):
-        f1 = np.asarray(w1_fixed_list[e], dtype=np.uint8).reshape(half_slabs, l1_slab_w)
-        f3 = np.asarray(w3_fixed_list[e], dtype=np.uint8).reshape(half_slabs, l1_slab_w)
-        b1 = f1[:, :16].reshape(half_slabs, 2, 8)
-        b3 = f3[:, :16].reshape(half_slabs, 2, 8)
-        l1_bases_u8[e] = np.concatenate([b1, b3], axis=2).reshape(l1_n)
-        s1 = f1[:, 16:].reshape(half_slabs, 2, 8, l1_bit_bytes)
-        s3 = f3[:, 16:].reshape(half_slabs, 2, 8, l1_bit_bytes)
-        l1_sel_u8[e] = np.concatenate([s1, s3], axis=2).reshape(l1_n, l1_bit_bytes)
+        b1 = np.asarray(w1_bases_list[e], dtype=np.uint8).reshape(half_groups, 8)
+        b3 = np.asarray(w3_bases_list[e], dtype=np.uint8).reshape(half_groups, 8)
+        l1_bases_u8[e] = np.concatenate([b1, b3], axis=1).reshape(l1_n)
+        s1 = np.asarray(w1_sel_list[e], dtype=np.uint8).reshape(half_groups, 8, l1_bit_bytes)
+        s3 = np.asarray(w3_sel_list[e], dtype=np.uint8).reshape(half_groups, 8, l1_bit_bytes)
+        l1_sel_u8[e] = np.concatenate([s1, s3], axis=1).reshape(l1_n, l1_bit_bytes)
 
-        for is_up, exc_arr in ((0, w1_exc_list[e]), (1, w3_exc_list[e])):
-            words = np.asarray(exc_arr, dtype=np.uint32).reshape(-1)
-            if words.size == 0:
+        for is_up, pos_arr, val_arr in ((0, w1_exc_pos_list[e], w1_exc_val_list[e]),
+                                        (1, w3_exc_pos_list[e], w3_exc_val_list[e])):
+            pos = np.asarray(pos_arr, dtype=np.int64).reshape(-1)
+            if pos.size == 0:
                 continue
-            pos = (words & np.uint32(0xFFFFFF)).astype(np.int64)
+            val = np.asarray(val_arr, dtype=np.uint32).reshape(-1) & np.uint32(0xFF)
             src_row = pos // l1_cols
             col = pos % l1_cols
             dst_row = (src_row // 8) * 16 + is_up * 8 + (src_row % 8)
             ntile = e * l1_n_tiles + (dst_row // 128)
             kb = col // 4
             local = ((dst_row & 31) << 4) | (((dst_row & 127) >> 5) << 2) | (col & 3)
-            val = (words >> np.uint32(24)) & np.uint32(0xFF)
             rec = (kb.astype(np.uint32) << np.uint32(24)) | (val << np.uint32(16)) | local.astype(np.uint32)
             l1_nt_chunks.append(ntile)
             l1_kb_chunks.append(kb)
             l1_rec_chunks.append(rec)
 
-    l1_packets, l1_overflow = build_packets(
-        l1_bases_u8, l1_sel_u8, l1_nt_chunks, l1_kb_chunks, l1_rec_chunks, l1_n, l1_k,
+    l1_packets, l1_overflow = _build_mxfp4_csf_packets(
+        l1_bases_u8, l1_sel_u8, l1_nt_chunks, l1_kb_chunks, l1_rec_chunks,
+        experts=experts, shape_n=l1_n, shape_k=l1_k,
     )
 
-    # --- L2 (down, native row order) ---
     l2_n = hidden_size
     l2_k = intermediate_size
     l2_cols = l2_k // 32
     l2_bit_bytes = (l2_cols + 7) // 8
-    l2_slab_w = 16 + 16 * l2_bit_bytes
-    l2_slabs = l2_n // 16
     l2_n_tiles = l2_n // 128
     l2_bases_u8 = np.empty((experts, l2_n), dtype=np.uint8)
     l2_sel_u8 = np.empty((experts, l2_n, l2_bit_bytes), dtype=np.uint8)
     l2_nt_chunks, l2_kb_chunks, l2_rec_chunks = [], [], []
 
     for e in range(experts):
-        f2 = np.asarray(w2_fixed_list[e], dtype=np.uint8).reshape(l2_slabs, l2_slab_w)
-        l2_bases_u8[e] = f2[:, :16].reshape(l2_n)
-        l2_sel_u8[e] = f2[:, 16:].reshape(l2_n, l2_bit_bytes)
-        words = np.asarray(w2_exc_list[e], dtype=np.uint32).reshape(-1)
-        if words.size == 0:
+        l2_bases_u8[e] = np.asarray(w2_bases_list[e], dtype=np.uint8).reshape(l2_n)
+        l2_sel_u8[e] = np.asarray(w2_sel_list[e], dtype=np.uint8).reshape(l2_n, l2_bit_bytes)
+        pos = np.asarray(w2_exc_pos_list[e], dtype=np.int64).reshape(-1)
+        if pos.size == 0:
             continue
-        pos = (words & np.uint32(0xFFFFFF)).astype(np.int64)
+        val = np.asarray(w2_exc_val_list[e], dtype=np.uint32).reshape(-1) & np.uint32(0xFF)
         row = pos // l2_cols
         col = pos % l2_cols
         ntile = e * l2_n_tiles + (row // 128)
         kb = col // 4
         local = ((row & 31) << 4) | (((row & 127) >> 5) << 2) | (col & 3)
-        val = (words >> np.uint32(24)) & np.uint32(0xFF)
         rec = (kb.astype(np.uint32) << np.uint32(24)) | (val << np.uint32(16)) | local.astype(np.uint32)
         l2_nt_chunks.append(ntile)
         l2_kb_chunks.append(kb)
         l2_rec_chunks.append(rec)
 
-    l2_packets, l2_overflow = build_packets(
-        l2_bases_u8, l2_sel_u8, l2_nt_chunks, l2_kb_chunks, l2_rec_chunks, l2_n, l2_k,
+    l2_packets, l2_overflow = _build_mxfp4_csf_packets(
+        l2_bases_u8, l2_sel_u8, l2_nt_chunks, l2_kb_chunks, l2_rec_chunks,
+        experts=experts, shape_n=l2_n, shape_k=l2_k,
     )
-
     return l1_packets, l1_overflow, l2_packets, l2_overflow
 
 
@@ -845,10 +888,114 @@ def build_mxfp4_csf_from_native(l1_scales_u8, l2_scales_u8, *, hidden_size: int,
     desc = build_csf_descriptor(csf, device=device)
     return csf, desc
 
+def encode_native_mxfp4_scales_to_csf_components_numpy(scales_u8):
+    """Losslessly compress one ``[rows, cols]`` uint8 UE8M0 matrix into optimal 1-bit base + bits + exceptions."""
+    import numpy as np
+
+    arr = np.asarray(scales_u8, dtype=np.uint8)
+    if arr.ndim != 2 or arr.shape[0] <= 0 or arr.shape[1] <= 0:
+        raise ValueError("native MXFP4 scale compression requires a nonempty 2D uint8 matrix")
+    rows, cols = arr.shape
+    hist = np.zeros((rows, 256), dtype=np.int32)
+    np.add.at(hist, (np.arange(rows)[:, None], arr), 1)
+    bases = np.argmax(hist[:, :-1] + hist[:, 1:], axis=1).astype(np.uint8)
+    b16 = bases[:, None].astype(np.uint16)
+    a16 = arr.astype(np.uint16)
+    sel_bits = (a16 == (b16 + 1)).astype(np.uint8)
+    exc_mask = (a16 != b16) & (sel_bits == 0)
+    exc_pos = np.flatnonzero(exc_mask.reshape(-1)).astype(np.int64)
+    exc_val = arr.reshape(-1)[exc_pos]
+    sel_packed = np.packbits(sel_bits, axis=1, bitorder="little")
+    return bases, sel_packed, exc_pos, exc_val
+
+
+def pack_mxfp4_csf_layer_from_native_numpy(w1_scales_list, w3_scales_list, w2_scales_list,
+                                           *, hidden_size: int, intermediate_size: int):
+    """Compress native ``[rows, cols]`` uint8 UE8M0 scale matrices into MegaMoE 1-bit inline CSF packets."""
+    experts = len(w1_scales_list)
+    if experts == 0 or len(w3_scales_list) != experts or len(w2_scales_list) != experts:
+        raise ValueError("native CSF packing requires matched nonempty expert scale lists")
+    lists = ([], [], [], [], [], [], [], [], [], [], [], [])
+    for w1, w3, w2 in zip(w1_scales_list, w3_scales_list, w2_scales_list, strict=True):
+        for offset, mat in ((0, w1), (4, w3), (8, w2)):
+            b, s, p, v = encode_native_mxfp4_scales_to_csf_components_numpy(mat)
+            lists[offset].append(b)
+            lists[offset + 1].append(s)
+            lists[offset + 2].append(p)
+            lists[offset + 3].append(v)
+    return _pack_mxfp4_csf_components_numpy(
+        *lists, hidden_size=hidden_size, intermediate_size=intermediate_size,
+    )
+
+
+def pack_mxfp4_csf_layer_from_csf32_numpy(w1_planes, w3_planes, w2_planes,
+                                          *, hidden_size: int, intermediate_size: int):
+    """Repack validated ``csf_32x2_v1`` MXFP4 ``CsfBlockPlane`` objects directly into MegaMoE inline CSF packets."""
+    import numpy as np
+    from b12x.loader._csf_blocks import logical_csf_components
+
+    experts = len(w1_planes)
+    if experts == 0 or len(w3_planes) != experts or len(w2_planes) != experts:
+        raise ValueError("csf32 packing requires matched nonempty expert plane lists")
+    lists = ([], [], [], [], [], [], [], [], [], [], [], [])
+    for p1, p3, p2 in zip(w1_planes, w3_planes, w2_planes, strict=True):
+        for offset, plane in ((0, p1), (4, p3), (8, p2)):
+            plane.validate()
+            b, sel_bits, pos, val = logical_csf_components(plane)
+            lists[offset].append(b)
+            lists[offset + 1].append(np.packbits(sel_bits, axis=1, bitorder="little"))
+            lists[offset + 2].append(pos)
+            lists[offset + 3].append(val)
+    return _pack_mxfp4_csf_components_numpy(
+        *lists, hidden_size=hidden_size, intermediate_size=intermediate_size,
+    )
+
+
+def pack_mxfp4_csf_layer_numpy(w1_fixed_list, w1_exc_list, w3_fixed_list, w3_exc_list,
+                               w2_fixed_list, w2_exc_list, *, hidden_size: int, intermediate_size: int):
+    """Build 16B-aligned per-N-tile 1-bit CSF packets + overflow arrays for 1D-TMA inline decode on CPU."""
+    import numpy as np
+
+    experts = len(w1_fixed_list)
+    if (experts == 0 or hidden_size % 128 or intermediate_size % 128
+            or any(len(lst) != experts for lst in (w1_exc_list, w3_fixed_list, w3_exc_list, w2_fixed_list, w2_exc_list))):
+        raise ValueError("CSF layer packing requires matched expert lists and 128-aligned dimensions")
+
+    l1_cols = hidden_size // 32
+    l1_bit_bytes = (l1_cols + 7) // 8
+    l1_slab_w = 16 + 16 * l1_bit_bytes
+    l1_slabs = intermediate_size // 16
+
+    l2_cols = intermediate_size // 32
+    l2_bit_bytes = (l2_cols + 7) // 8
+    l2_slab_w = 16 + 16 * l2_bit_bytes
+    l2_slabs = hidden_size // 16
+
+    lists = ([], [], [], [], [], [], [], [], [], [], [], [])
+    for e in range(experts):
+        for offset, fixed_arr, exc_arr, slabs, slab_w, rows, bit_bytes in (
+            (0, w1_fixed_list[e], w1_exc_list[e], l1_slabs, l1_slab_w, intermediate_size, l1_bit_bytes),
+            (4, w3_fixed_list[e], w3_exc_list[e], l1_slabs, l1_slab_w, intermediate_size, l1_bit_bytes),
+            (8, w2_fixed_list[e], w2_exc_list[e], l2_slabs, l2_slab_w, hidden_size, l2_bit_bytes),
+        ):
+            f = np.asarray(fixed_arr, dtype=np.uint8).reshape(slabs, slab_w)
+            words = np.asarray(exc_arr, dtype=np.uint32).reshape(-1)
+            lists[offset].append(f[:, :16].reshape(rows))
+            lists[offset + 1].append(f[:, 16:].reshape(rows, bit_bytes))
+            lists[offset + 2].append((words & np.uint32(0xFFFFFF)).astype(np.int64))
+            lists[offset + 3].append(((words >> np.uint32(24)) & np.uint32(0xFF)).astype(np.uint8))
+
+    return _pack_mxfp4_csf_components_numpy(
+        *lists, hidden_size=hidden_size, intermediate_size=intermediate_size,
+    )
+
 
 def load_mxfp4_csf_scales(loader, prefixes, *, hidden_size: int, intermediate_size: int, device,
                           projection_names=("w1", "w3", "w2"), scale_name="scale"):
-    """Load one layer's 1-bit MXFP4-CSF scale packets directly into persistent HBM storage without 8-bit expansion."""
+    """Load one layer's 1-bit MXFP4-CSF scale packets directly into persistent HBM storage without 8-bit expansion.
+
+    Supports legacy 1-bit ``mxfp4_csf``, ``csf_32x2_v1``, and native UE8M0 scale checkpoints losslessly.
+    """
     from contextlib import ExitStack
     import numpy as np
     from safetensors import safe_open
@@ -857,10 +1004,14 @@ def load_mxfp4_csf_scales(loader, prefixes, *, hidden_size: int, intermediate_si
 
     loader._require_open()
     prefixes = tuple(prefixes)
+    encoding = _detect_mxfp4_scale_encoding(
+        loader, prefixes, projection_names=projection_names, scale_name=scale_name,
+    )
+    if encoding is None:
+        raise ValueError("inline MXFP4 CSF requires a complete uniform scale encoding across every expert")
     gate, up, down = projection_names
     root = loader.manifest.metadata_path
     tensors_meta = loader.manifest.tensors
-    w1_f, w1_e, w3_f, w3_e, w2_f, w2_e = [], [], [], [], [], []
     with ExitStack() as stack:
         opened = {}
 
@@ -872,18 +1023,52 @@ def load_mxfp4_csf_scales(loader, prefixes, *, hidden_size: int, intermediate_si
                 opened[shard] = handle
             return handle.get_tensor(key)
 
-        for p in prefixes:
-            w1_f.append(read_cpu(f"{p}.{gate}.{scale_name}.mxfp4_csf_fixed").view(torch.uint8).numpy())
-            w1_e.append(read_cpu(f"{p}.{gate}.{scale_name}.mxfp4_csf_exceptions").view(torch.int32).numpy().view(np.uint32))
-            w3_f.append(read_cpu(f"{p}.{up}.{scale_name}.mxfp4_csf_fixed").view(torch.uint8).numpy())
-            w3_e.append(read_cpu(f"{p}.{up}.{scale_name}.mxfp4_csf_exceptions").view(torch.int32).numpy().view(np.uint32))
-            w2_f.append(read_cpu(f"{p}.{down}.{scale_name}.mxfp4_csf_fixed").view(torch.uint8).numpy())
-            w2_e.append(read_cpu(f"{p}.{down}.{scale_name}.mxfp4_csf_exceptions").view(torch.int32).numpy().view(np.uint32))
+        if encoding == "legacy_csf":
+            w1_f, w1_e, w3_f, w3_e, w2_f, w2_e = [], [], [], [], [], []
+            for p in prefixes:
+                w1_f.append(read_cpu(f"{p}.{gate}.{scale_name}.mxfp4_csf_fixed").view(torch.uint8).numpy())
+                w1_e.append(read_cpu(f"{p}.{gate}.{scale_name}.mxfp4_csf_exceptions").view(torch.int32).numpy().view(np.uint32))
+                w3_f.append(read_cpu(f"{p}.{up}.{scale_name}.mxfp4_csf_fixed").view(torch.uint8).numpy())
+                w3_e.append(read_cpu(f"{p}.{up}.{scale_name}.mxfp4_csf_exceptions").view(torch.int32).numpy().view(np.uint32))
+                w2_f.append(read_cpu(f"{p}.{down}.{scale_name}.mxfp4_csf_fixed").view(torch.uint8).numpy())
+                w2_e.append(read_cpu(f"{p}.{down}.{scale_name}.mxfp4_csf_exceptions").view(torch.int32).numpy().view(np.uint32))
+            l1_pkt, l1_ovf, l2_pkt, l2_ovf = pack_mxfp4_csf_layer_numpy(
+                w1_f, w1_e, w3_f, w3_e, w2_f, w2_e,
+                hidden_size=hidden_size, intermediate_size=intermediate_size,
+            )
+        elif encoding == "csf_32x2_v1":
+            from b12x.loader._csf_blocks import CsfBlockPlane
 
-    l1_pkt, l1_ovf, l2_pkt, l2_ovf = pack_mxfp4_csf_layer_numpy(
-        w1_f, w1_e, w3_f, w3_e, w2_f, w2_e,
-        hidden_size=hidden_size, intermediate_size=intermediate_size,
-    )
+            def read_plane(base: str, rows: int, cols: int) -> CsfBlockPlane:
+                return CsfBlockPlane(
+                    rows=rows,
+                    columns=cols,
+                    quantization="mxfp4",
+                    bases=read_cpu(f"{base}.csf32_bases").view(torch.uint8).numpy(),
+                    codes=read_cpu(f"{base}.csf32_codes").view(torch.uint8).numpy(),
+                    page_bases=read_cpu(f"{base}.csf32_page_bases").view(torch.int32).numpy().view("<u4"),
+                    offsets=read_cpu(f"{base}.csf32_offsets").view(torch.int16).numpy().view("<u2"),
+                    exceptions=read_cpu(f"{base}.csf32_exceptions").view(torch.int16).numpy().view("<u2"),
+                )
+
+            w1_p, w3_p, w2_p = [], [], []
+            for p in prefixes:
+                w1_p.append(read_plane(f"{p}.{gate}.{scale_name}", intermediate_size, hidden_size // 32))
+                w3_p.append(read_plane(f"{p}.{up}.{scale_name}", intermediate_size, hidden_size // 32))
+                w2_p.append(read_plane(f"{p}.{down}.{scale_name}", hidden_size, intermediate_size // 32))
+            l1_pkt, l1_ovf, l2_pkt, l2_ovf = pack_mxfp4_csf_layer_from_csf32_numpy(
+                w1_p, w3_p, w2_p, hidden_size=hidden_size, intermediate_size=intermediate_size,
+            )
+        else:
+            w1_s, w3_s, w2_s = [], [], []
+            for p in prefixes:
+                w1_s.append(read_cpu(f"{p}.{gate}.{scale_name}").view(torch.uint8).numpy())
+                w3_s.append(read_cpu(f"{p}.{up}.{scale_name}").view(torch.uint8).numpy())
+                w2_s.append(read_cpu(f"{p}.{down}.{scale_name}").view(torch.uint8).numpy())
+            l1_pkt, l1_ovf, l2_pkt, l2_ovf = pack_mxfp4_csf_layer_from_native_numpy(
+                w1_s, w3_s, w2_s, hidden_size=hidden_size, intermediate_size=intermediate_size,
+            )
+
     csf = MegaMoeCsfScales(
         l1_packets=persistent_copy(torch.from_numpy(l1_pkt).to(device)),
         l1_overflow=persistent_copy(torch.from_numpy(l1_ovf.view(np.int32)).to(device).view(torch.uint32)),

@@ -513,7 +513,7 @@ class PreparedImageSlidingAttention:
                     "hyperflare_recipes.components.image_sliding_attention:compile_attention",
                     payload,
                     t,
-                    d.ordinal,
+                    CompileJob.DEVICE_ORDINAL,
                 ),
             ),
         )

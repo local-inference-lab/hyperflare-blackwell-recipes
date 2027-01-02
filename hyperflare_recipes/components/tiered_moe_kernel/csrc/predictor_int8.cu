@@ -1352,13 +1352,12 @@ __global__ void shadow_film_swiglu_gate_up_kernel(
     const WType* __restrict__ wu,                // [D, D]
     const __nv_bfloat16* __restrict__ bu,        // [D]
     float* __restrict__ mid_out,                 // [T, D]
-    int T_cap, int E, int D, int tl_nvme_guard   // >= 0 means skip when rcap <= 0 || rcap >= E
+    int T_cap, int E, int D, int tl_nvme_guard,
+    const int64_t* vram_slot_byte_off = nullptr
 ) {
     if (dir_meta[0] == 0 || dir_meta[12] != 0) return;
     if (tl_nvme_guard >= 0) {
-        const int64_t vcap_nvme = m_vram_cap(const_cast<int64_t*>(dir_meta), tl_nvme_guard);
-        const int64_t rcap_nvme = m_ram_cap(const_cast<int64_t*>(dir_meta), tl_nvme_guard);
-        if (layer_no_second_horizon_needed(vcap_nvme, rcap_nvme, E)) return;
+        if (layer_no_second_horizon_needed(dir_meta, vram_slot_byte_off, tl_nvme_guard, E)) return;
     }
     const int n_tok = (num_valid_ptr != nullptr) ? min(T_cap, max(0, *num_valid_ptr)) : T_cap;
     if (n_tok <= 0) return;
@@ -1471,13 +1470,12 @@ __global__ void shadow_swiglu_down_res_kernel(
     const WType* __restrict__ wd,                // [D, D]
     float* __restrict__ out_fp32,                // optional FP32 output (in-place cur_in allowed!)
     __nv_bfloat16* __restrict__ out_bf16,        // optional BF16 output
-    int T_cap, int E, int D, int tl_nvme_guard
+    int T_cap, int E, int D, int tl_nvme_guard,
+    const int64_t* vram_slot_byte_off = nullptr
 ) {
     if (dir_meta[0] == 0 || dir_meta[12] != 0) return;
     if (tl_nvme_guard >= 0) {
-        const int64_t vcap_nvme = m_vram_cap(const_cast<int64_t*>(dir_meta), tl_nvme_guard);
-        const int64_t rcap_nvme = m_ram_cap(const_cast<int64_t*>(dir_meta), tl_nvme_guard);
-        if (layer_no_second_horizon_needed(vcap_nvme, rcap_nvme, E)) return;
+        if (layer_no_second_horizon_needed(dir_meta, vram_slot_byte_off, tl_nvme_guard, E)) return;
     }
     const int n_tok = (num_valid_ptr != nullptr) ? min(T_cap, max(0, *num_valid_ptr)) : T_cap;
     if (n_tok <= 0) return;
@@ -1578,6 +1576,7 @@ __global__ void score_horizons_dual_kernel(
     float* __restrict__ logits_dma_out,              // [T, E]
     float* __restrict__ logits_nvme_out,             // [T, E] or nullptr
     int T_cap, int H, int E, int D_b, int is_sigmoid, int tl_nvme,
+    const int64_t* vram_slot_byte_off,
     float gamma_dma, float gamma_nvme,
     const __nv_bfloat16* __restrict__ ctx_in = nullptr,
     float gamma_ctx = 0.0f
@@ -1587,9 +1586,7 @@ __global__ void score_horizons_dual_kernel(
     const bool is_nvme = (blockIdx.y == 1);
     if (is_nvme) {
         if (w_router_nvme == nullptr || logits_nvme_out == nullptr) return;
-        const int64_t vcap_nvme = m_vram_cap(const_cast<int64_t*>(dir_meta), tl_nvme);
-        const int64_t rcap_nvme = m_ram_cap(const_cast<int64_t*>(dir_meta), tl_nvme);
-        if (layer_no_second_horizon_needed(vcap_nvme, rcap_nvme, E)) return;
+        if (layer_no_second_horizon_needed(dir_meta, vram_slot_byte_off, tl_nvme, E)) return;
     }
 
     const int n_tok = (num_valid_ptr != nullptr) ? min(T_cap, max(0, *num_valid_ptr)) : T_cap;
@@ -2319,13 +2316,12 @@ __global__ void shadow_film_swiglu_gate_up_mma_i8_kernel(
     const int8_t* __restrict__ wu,
     const __nv_bfloat16* __restrict__ bu,
     float* __restrict__ mid_out,
-    int T_cap, int E, int D, int tl_nvme_guard
+    int T_cap, int E, int D, int tl_nvme_guard,
+    const int64_t* vram_slot_byte_off = nullptr
 ) {
     if (dir_meta[0] == 0 || dir_meta[12] != 0) return;
     if (tl_nvme_guard >= 0) {
-        const int64_t vcap_nvme = m_vram_cap(const_cast<int64_t*>(dir_meta), tl_nvme_guard);
-        const int64_t rcap_nvme = m_ram_cap(const_cast<int64_t*>(dir_meta), tl_nvme_guard);
-        if (layer_no_second_horizon_needed(vcap_nvme, rcap_nvme, E)) return;
+        if (layer_no_second_horizon_needed(dir_meta, vram_slot_byte_off, tl_nvme_guard, E)) return;
     }
     const int n_tok = (num_valid_ptr != nullptr) ? min(T_cap, max(0, *num_valid_ptr)) : T_cap;
     if (n_tok <= 0) return;
@@ -2429,13 +2425,12 @@ __global__ void shadow_swiglu_down_res_mma_i8_kernel(
     const int8_t* __restrict__ wd,
     float* __restrict__ out_fp32,
     __nv_bfloat16* __restrict__ out_bf16,
-    int T_cap, int E, int D, int tl_nvme_guard
+    int T_cap, int E, int D, int tl_nvme_guard,
+    const int64_t* vram_slot_byte_off = nullptr
 ) {
     if (dir_meta[0] == 0 || dir_meta[12] != 0) return;
     if (tl_nvme_guard >= 0) {
-        const int64_t vcap_nvme = m_vram_cap(const_cast<int64_t*>(dir_meta), tl_nvme_guard);
-        const int64_t rcap_nvme = m_ram_cap(const_cast<int64_t*>(dir_meta), tl_nvme_guard);
-        if (layer_no_second_horizon_needed(vcap_nvme, rcap_nvme, E)) return;
+        if (layer_no_second_horizon_needed(dir_meta, vram_slot_byte_off, tl_nvme_guard, E)) return;
     }
     const int n_tok = (num_valid_ptr != nullptr) ? min(T_cap, max(0, *num_valid_ptr)) : T_cap;
     if (n_tok <= 0) return;
@@ -2522,15 +2517,14 @@ __global__ void score_horizons_dual_mma_i8_kernel(
     float* __restrict__ logits_dma_out,
     float* __restrict__ logits_nvme_out,
     int T_cap, int H, int E, int D_b, int is_sigmoid, int tl_nvme,
+    const int64_t* vram_slot_byte_off,
     float gamma_dma, float gamma_nvme
 ) {
     if (dir_meta[0] == 0 || dir_meta[12] != 0) return;
     const bool is_nvme = (blockIdx.y == 1);
     if (is_nvme) {
         if (w_router_nvme == nullptr || logits_nvme_out == nullptr) return;
-        const int64_t vcap_nvme = m_vram_cap(const_cast<int64_t*>(dir_meta), tl_nvme);
-        const int64_t rcap_nvme = m_ram_cap(const_cast<int64_t*>(dir_meta), tl_nvme);
-        if (layer_no_second_horizon_needed(vcap_nvme, rcap_nvme, E)) return;
+        if (layer_no_second_horizon_needed(dir_meta, vram_slot_byte_off, tl_nvme, E)) return;
     }
     const int n_tok = (num_valid_ptr != nullptr) ? min(T_cap, max(0, *num_valid_ptr)) : T_cap;
     if (n_tok <= 0) return;
@@ -2731,7 +2725,7 @@ __global__ void issue_prefetch_kernel(
     const bool ram_far_dma = (is_nvme_warm != 0) && has_ram_tier && (s_rcap >= E) && (use_calibrated != 0);
     const bool do_nvme_to_ram = (is_nvme_warm != 0) && !ram_far_dma;
     const VarrateDisjointFlags vr_flags = query_varrate_disjoint_flags(
-        hdr, dir_meta, vram_slot_byte_off, s_vcap, s_rcap, E);
+        dir_meta, is_varrate_pool, s_vcap, s_rcap, E);
     const bool varrate_disjoint = vr_flags.varrate_disjoint;
     const bool varrate_full_fit = vr_flags.varrate_full_fit;
     const bool exclusive_ram = vr_flags.exclusive_ram;
@@ -2756,12 +2750,7 @@ __global__ void issue_prefetch_kernel(
     // and, on the H2D/2-tier branch, fresh ring-queued demand misses so speculative prefetch backs
     // off before saturating NVMe or PCIe behind demand reads without H2D bursts starving NVMe warm.
     if (do_nvme_to_ram) {
-        const bool no_nvme = is_varrate_pool
-            ? (varrate_disjoint
-                ? varrate_full_fit
-                : (s_vcap >= static_cast<int64_t>(E) || s_rcap >= static_cast<int64_t>(E)))
-            : layer_no_nvme_needed(s_vcap, s_rcap, E);
-        if (no_nvme) return;
+        if (layer_no_nvme_needed(s_vcap, s_rcap, E, is_varrate_pool, varrate_full_fit)) return;
         if (total_pending >= static_cast<uint64_t>(nvme_cap)) return;
     } else {
         if (s_vcap >= static_cast<int64_t>(E) && !exclusive_ram) return;
@@ -3168,12 +3157,10 @@ __global__ void issue_prefetch_kernel(
     __shared__ uint64_t s_tail;
     __shared__ uint64_t s_cached_head;
     __shared__ uint64_t s_start_tail;
-    __shared__ int32_t s_stop;
     if (tid == 0) {
         s_start_tail = hdr->cmd_tail;
         s_tail = s_start_tail;
         s_cached_head = ld_acquire_sys_u64(&hdr->cmd_head);
-        s_stop = 0;
     }
     __syncthreads();
 
@@ -3256,8 +3243,11 @@ __global__ void issue_prefetch_kernel(
             __syncthreads();
         }
 
+        // With no victim reduction, warp zero can exhaust the bypass ring
+        // before other warps enter the iteration. Vote at the closing barrier
+        // so every warp finishes the same set of candidates.
         for (int p = 0; p < top_cnt; ++p) {
-            if (s_stop) break;
+            bool stop = false;
             const int best_e = s_top_ids[p];
             const int idx = target_layer * E + best_e;
             const int32_t rslot_p = ram_slot[idx];
@@ -3315,7 +3305,7 @@ __global__ void issue_prefetch_kernel(
                             vram_slot_byte_off, ram_slot_byte_off, expert_rate_all, rate_bytes);
                     }
                     if (!staged) {
-                        s_stop = 1;
+                        stop = true;
                     } else {
                         s_slot_scores[vr_off + free_vi] = UINT64_MAX;
                         if (rslot_p >= 0) {
@@ -3389,7 +3379,7 @@ __global__ void issue_prefetch_kernel(
                                     ram_inflight_cookie[old_idx] = d2h_cookie;
                                     if (ram_inflight_n_cmds != nullptr) ram_inflight_n_cmds[old_idx] = d2h_n_cmds;
                                 } else {
-                                    s_stop = 1;
+                                    stop = true;
                                 }
                             }
                         }
@@ -3413,7 +3403,7 @@ __global__ void issue_prefetch_kernel(
                         break;
                     }
                     if (dst < 0) {
-                        s_stop = 1;
+                        stop = true;
                     } else {
                         uint32_t cslot = 0;
                         uint64_t cookie = 0;
@@ -3439,7 +3429,7 @@ __global__ void issue_prefetch_kernel(
                                 vram_slot_byte_off, ram_slot_byte_off, expert_rate_all, rate_bytes);
                         }
                         if (!staged) {
-                            s_stop = 1;
+                            stop = true;
                         } else {
                             int32_t old_idx = vram_owner[dst];
                             if (old_idx >= 0) {
@@ -3490,7 +3480,7 @@ __global__ void issue_prefetch_kernel(
                     }
                 }
             }
-            __syncthreads();
+            if (__syncthreads_or(stop)) break;
         }
         if (tid == 0 && s_tail > s_start_tail) {
             commit_ring_tail(hdr, ring_cap, s_tail);
@@ -3532,7 +3522,7 @@ __global__ void issue_prefetch_kernel(
         __syncthreads();
 
         for (int p = 0; p < top_cnt; ++p) {
-            if (s_stop) break;
+            bool stop = false;
             const int best_e = s_top_ids[p];
             const int idx = target_layer * E + best_e;
             const RateBucketSlice rbs = load_rate_bucket_slice(
@@ -3561,7 +3551,7 @@ __global__ void issue_prefetch_kernel(
                         idx, dst_ram, slab_bytes, PRIO_WARM, epoch, false,
                         ram_slot_format, cslot, cookie, n_cmds,
                         ram_slot_byte_off, expert_rate_all, rate_bytes)) {
-                    s_stop = 1;
+                    stop = true;
                 } else {
                     s_rslot_scores[rr_off + cold_ri] = UINT64_MAX;
                     int32_t old_re = ram_owner[dst_ram];
@@ -3584,7 +3574,7 @@ __global__ void issue_prefetch_kernel(
                     if (ram_inflight_n_cmds != nullptr) ram_inflight_n_cmds[idx] = n_cmds;
                 }
             }
-            __syncthreads();
+            if (__syncthreads_or(stop)) break;
         }
         if (tid == 0 && s_tail > s_start_tail) {
             commit_ring_tail(hdr, ring_cap, s_tail);
@@ -3665,7 +3655,7 @@ __global__ void issue_prefetch_kernel(
                            && (do_nvme_to_ram ? (ram_slot_byte_off != nullptr) : (vram_slot_byte_off != nullptr)));
     // Parallel SMEM argmin + horizon-pinned staging + single batched ring commit (~3 us total!)
     for (int p = 0; p < top_cnt; ++p) {
-        if (s_stop) break;
+        bool stop = false;
         const int best_e = s_top_ids[p];
         const int idx = target_layer * E + best_e;
         int sub_off = 0;
@@ -3718,7 +3708,7 @@ __global__ void issue_prefetch_kernel(
                         vram_slot_byte_off, ram_slot_byte_off, expert_rate_all, rate_bytes);
                 }
                 if (!staged) {
-                    s_stop = 1;
+                    stop = true;
                 } else {
                     int32_t old_e = vram_owner[dst];
                     if (old_e >= 0) {
@@ -3759,7 +3749,7 @@ __global__ void issue_prefetch_kernel(
                         idx, dst, slab_bytes, PRIO_WARM, epoch, false,
                         ram_slot_format, cslot, cookie, n_cmds,
                         ram_slot_byte_off, expert_rate_all, rate_bytes)) {
-                    s_stop = 1;
+                    stop = true;
                 } else {
                     int32_t old_e = ram_owner[dst];
                     if (old_e >= 0) {
@@ -3782,7 +3772,7 @@ __global__ void issue_prefetch_kernel(
                 }
             }
         }
-        __syncthreads();
+        if (__syncthreads_or(stop)) break;
     }
 
     if (tid == 0 && s_tail > s_start_tail) {
@@ -3914,7 +3904,7 @@ void tiered_moe_direct_prefetch(
                 bias_nvme.has_value() ? bias_nvme->data_ptr<float>() : nullptr,
                 nullptr, nullptr,
                 lg_dma_ptr, do_nvme ? lg_nvme_ptr : nullptr,
-                tok_grid, H, E, 0, is_sigmoid, do_nvme ? tl_nvme : 0,
+                tok_grid, H, E, 0, is_sigmoid, do_nvme ? tl_nvme : 0, vbo_ptr,
                 1.0f, 1.0f);
         } else {
             score_horizons_dual_kernel<__nv_bfloat16, __nv_bfloat16, 8><<<grid_s, 256, 0, stream>>>(
@@ -3929,7 +3919,7 @@ void tiered_moe_direct_prefetch(
                 bias_nvme.has_value() ? bias_nvme->data_ptr<float>() : nullptr,
                 nullptr, nullptr,
                 lg_dma_ptr, do_nvme ? lg_nvme_ptr : nullptr,
-                tok_grid, H, E, 0, is_sigmoid, do_nvme ? tl_nvme : 0,
+                tok_grid, H, E, 0, is_sigmoid, do_nvme ? tl_nvme : 0, vbo_ptr,
                 1.0f, 1.0f);
         }
     }
@@ -4328,7 +4318,7 @@ void tiered_moe_predict_shadow_recur_and_issue(
                 do_nvme ? pptr(*q_nvme_w) : nullptr,
                 (do_nvme && q_nvme_b.has_value()) ? bf16(*q_nvme_b) : nullptr,
                 lg_dma_ptr, do_nvme ? lg_nvme_ptr : nullptr,
-                tok_grid, H, E, D, is_sigmoid, do_nvme ? tl_nvme : 0,
+                tok_grid, H, E, D, is_sigmoid, do_nvme ? tl_nvme : 0, vbo_ptr,
                 static_cast<float>(gamma_dma), static_cast<float>(gamma_nvme));
         };
         if (router_i8 && pred_i8) {
@@ -4436,12 +4426,12 @@ void tiered_moe_predict_shadow_recur_and_issue(
                     bf16(shared_w[38]), bf16(*nv_film_g), bf16(*nv_film_b),
                     wptr(shared_w[39]), bf16(shared_w[40]),
                     wptr(shared_w[41]), bf16(shared_w[42]),
-                    z_buf, tok_grid, E, D, tl_nvme);
+                    z_buf, tok_grid, E, D, tl_nvme, vbo_ptr);
 
                 shadow_swiglu_down_res_kernel<WType, MAX_T><<<d_blocks, 128, 0, stream>>>(
                     control.data_ptr<uint8_t>(), dir_meta.data_ptr<int64_t>(),
                     u_buf, z_buf, nv_ptr, wptr(shared_w[43]),
-                    nullptr, feat_nvme, tok_grid, E, D, tl_nvme);
+                    nullptr, feat_nvme, tok_grid, E, D, tl_nvme, vbo_ptr);
             }
         };
 
@@ -4545,12 +4535,12 @@ void tiered_moe_predict_shadow_recur_and_issue(
                 bf16(shared_w[38]), bf16(*nv_film_g), bf16(*nv_film_b),
                 i8(shared_w[39]), bf16(shared_w[40]),
                 i8(shared_w[41]), bf16(shared_w[42]),
-                z_buf, tok_grid, E, D, tl_nvme);
+                z_buf, tok_grid, E, D, tl_nvme, vbo_ptr);
 
             shadow_swiglu_down_res_mma_i8_kernel<<<d16, 128, 0, stream>>>(
                 control.data_ptr<uint8_t>(), dir_meta.data_ptr<int64_t>(),
                 u_buf, z_buf, nv_ptr, i8(shared_w[43]),
-                nullptr, feat_nvme, tok_grid, E, D, tl_nvme);
+                nullptr, feat_nvme, tok_grid, E, D, tl_nvme, vbo_ptr);
         }
 
         if (do_dma || do_nvme) {
@@ -4585,7 +4575,7 @@ void tiered_moe_predict_shadow_recur_and_issue(
                     do_nvme ? i8(*q_nvme_w) : nullptr,
                     (do_nvme && q_nvme_b.has_value()) ? bf16(*q_nvme_b) : nullptr,
                     lg_dma_ptr, do_nvme ? lg_nvme_ptr : nullptr,
-                    tok_grid, H, E, D, is_sigmoid, do_nvme ? tl_nvme : 0,
+                    tok_grid, H, E, D, is_sigmoid, do_nvme ? tl_nvme : 0, vbo_ptr,
                     static_cast<float>(gamma_dma), static_cast<float>(gamma_nvme));
             } else if (tok_grid <= 2) {
                 run_step6_scalar.template operator()<2>();
@@ -4752,7 +4742,7 @@ void tiered_moe_embed_prefetch(
             reinterpret_cast<const __nv_bfloat16*>(fc2_b.data_ptr<at::BFloat16>()),
             nullptr, nullptr, nullptr, nullptr,
             logits_scratch.data_ptr<float>(), nullptr,
-            T_cap, H, E, R, is_sigmoid, 0,
+            T_cap, H, E, R, is_sigmoid, 0, vbo_ptr,
             static_cast<float>(gamma_e), 1.0f,
             ctx_ptr, static_cast<float>(gamma_ctx));
     } else {
@@ -4769,7 +4759,7 @@ void tiered_moe_embed_prefetch(
             reinterpret_cast<const __nv_bfloat16*>(fc2_b.data_ptr<at::BFloat16>()),
             nullptr, nullptr, nullptr, nullptr,
             logits_scratch.data_ptr<float>(), nullptr,
-            T_cap, H, E, R, is_sigmoid, 0,
+            T_cap, H, E, R, is_sigmoid, 0, vbo_ptr,
             static_cast<float>(gamma_e), 1.0f,
             ctx_ptr, static_cast<float>(gamma_ctx));
     }

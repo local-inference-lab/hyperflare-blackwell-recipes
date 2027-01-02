@@ -7,6 +7,7 @@ from functools import cached_property, partial
 import torch
 from b12x.preparation import PreparedCall
 
+from hyperflare_recipes.components._cuda_device import cuda_device_context
 from hyperflare_recipes.components.candidate_selection import PreparedCandidateSelection, CandidateSelectionForward
 from hyperflare_recipes.components.pdl_compile import pdl_compile_options
 from ignition.preparation.capture import capture_forwards, reset_captured_graphs
@@ -147,8 +148,10 @@ class CandidateSelectionTuning:
             for fixture in fixtures.values():
                 fixture.produce(0)
             try:
+                with cuda_device_context(device):
+                    pool = torch.cuda.graph_pool_handle()
                 graphs, compiled = capture_forwards(forwards, signatures, session=trials, device=device,
-                    stream=torch.cuda.Stream(device=device), pool=torch.cuda.graph_pool_handle(),
+                    stream=torch.cuda.Stream(device=device), pool=pool,
                     coordinator=coordinator, report_catalog=False, cache_root=self.cache_root, retain_forwards=True,
                     compile_options=pdl_compile_options(device))
                 with (
@@ -208,18 +211,23 @@ class CandidateSelectionTuning:
         from contextlib import nullcontext
         import gc
         scope = nullcontext if transient is None else transient
+        index = getattr(self.context.shards, "index", None)
+        device = None if index is None else index.device
         report = []
         if self.selections:
             with scope():
                 report.extend(self._tune_selections(session))
                 gc.collect()
-                torch.cuda.empty_cache()
+                with cuda_device_context(device):
+                    torch.cuda.empty_cache()
             gc.collect()
-            torch.cuda.empty_cache()
+            with cuda_device_context(device):
+                torch.cuda.empty_cache()
         if self.slot_groups:
             from .slot_tuning import tune_local_slots
 
             report.extend(tune_local_slots(self, session, transient=scope))
             gc.collect()
-            torch.cuda.empty_cache()
+            with cuda_device_context(device):
+                torch.cuda.empty_cache()
         return report

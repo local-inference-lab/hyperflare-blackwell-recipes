@@ -273,7 +273,7 @@ class PreparedSelectedAttention:
             scratch_bytes=lambda t: 0 if t[0] == 1 else q.rows * t[0] * heads * (dim + 1) * 4,
             materialize=materialize, compile_jobs=lambda t, d: (CompileJob.create(
                 "hyperflare_recipes.components.selected_attention:compile_attention",
-                q.operands, q.output_gate, t[1], d.ordinal, t[2], *extra_args),))
+                q.operands, q.output_gate, t[1], CompileJob.DEVICE_ORDINAL, t[2], *extra_args),))
 
         declaration, declaration_gate = self.arguments, self.output_gate
         declaration_scales = (self.key_scales, self.value_scales)
