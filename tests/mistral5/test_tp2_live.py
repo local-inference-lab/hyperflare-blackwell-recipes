@@ -511,7 +511,7 @@ def _tp2_live_worker(
                 columns=2 * cfg.vocab_size,
                 ipc=storage.peer_storage,
             )
-            dec_pre = dec_dec = dec_ver = None
+            dec_pre = dec_dec = dec_ver = emb_rt = None
             try:
                 from hyperflare_recipes.recipes.mistral5.gdp import GDPMultiLayerRecords
                 from tests.mistral5._helpers import Mistral5SpeculativeState
@@ -556,6 +556,16 @@ def _tp2_live_worker(
                         k_cache=spec_state.gdp_records.k_cache,
                         decay_cache=spec_state.gdp_records.decay_cache,
                     )
+                    dec_pre = None
+                    dec_dec = None
+                    dec_ver = None
+                    emb_rt = create_all_gather_runtime(
+                        dist.group.WORLD,
+                        device,
+                        max_rows=prefill_cap,
+                        columns=cfg.dim,
+                        ipc=storage.peer_storage,
+                    )
                     dec_pre = PreparedMistral5Decoder(
                         weights,
                         pool,
@@ -568,6 +578,7 @@ def _tp2_live_worker(
                         compute_logits=True,
                         runtime=ar_rt,
                         vocabulary_runtime=ag_rt,
+                        embedding_runtime=emb_rt,
                         coordinator=coord,
                         name="tp2.prefill",
                     )
@@ -583,6 +594,7 @@ def _tp2_live_worker(
                         compute_logits=True,
                         runtime=ar_rt,
                         vocabulary_runtime=ag_rt,
+                        embedding_runtime=emb_rt,
                         coordinator=coord,
                         name="tp2.decode",
                     )
@@ -600,6 +612,7 @@ def _tp2_live_worker(
                         compute_logits=True,
                         runtime=ar_rt,
                         vocabulary_runtime=ag_rt,
+                        embedding_runtime=emb_rt,
                         coordinator=coord,
                         name="tp2.verify",
                     )
@@ -633,6 +646,8 @@ def _tp2_live_worker(
                         workspace=ws_mtp,
                         all_reduce=mtp_comm.all_reduce,
                         vocab_all_gather=mtp_comm.vocab_all_gather,
+                        embedding_runtime=emb_rt,
+                        coordinator=coord,
                         name="tp2.mtp",
                     )
 
@@ -969,6 +984,8 @@ def _tp2_live_worker(
                 for dec in (dec_pre, dec_dec, dec_ver):
                     if dec is not None:
                         dec.close()
+                if emb_rt is not None:
+                    emb_rt.close()
                 ag_rt.close()
                 ar_rt.close()
     finally:
