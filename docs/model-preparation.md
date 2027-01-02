@@ -222,13 +222,14 @@ alongside universal `ignition` flags (`--max-concurrency`,
 
 ## Official recipe catalog
 
-All 30 recipes registered in
+All 31 recipes registered in
 [`hyperflare_recipes/recipes/__init__.py`](../hyperflare_recipes/recipes/__init__.py)
 (context limits, default capacities, and links to family notes with
 architecture, quirks, and qualification status):
 
 | Family doc | Recipe (`aliases`) | TP | Context (page) | Defaults (`conc / chunk / spec`) | Vision / LP / Bench | Key recipe-specific flags |
 | --- | --- | --- | --- | --- | --- | --- |
+| [Qwen3 Embedding](models/qwen3_embedding_8b.md) | `qwen3_embedding_8b` (`qwen3-embedding-8b`) | 1 | 32,768 (stateless) | 32 / none / none | N / N / N | `--max-concurrency` (1–32) |
 | [Qwen3.5 / Qwen3.8 / Qwen4](models/qwen38.md) | `qwen38` (`qwen3.8-flash`) | 1, 2, 4 | 262,144 (64; YaRN to 1M) | 32 / 4096 / 5 packed (128, `dflash2`) | Y / Y / N | `--mixed-prefill`, `--enable-offload`, `--force-moe-decode-a16`, `--shard-hyperconnections`, `--mtp-expert-quantization`, `--steering-sidecar`, `--expert-scale-compression`, `--online-mxfp8`, `--online-mxfp8-scope` |
 | [Qwen3.5 / Qwen3.8 / Qwen4](models/qwen38.md) | `qwen4_35b` (`qwen4-35b-a3b`) | 1, 2, 4 | 1,048,576 (64) | 32 / 4096 / 5 packed (128, `dflash2`) | Y / Y / N | Same `Qwen38Parameters` as `qwen38` |
 | [Qwen3.5 / Qwen3.8 / Qwen4](models/qwen38.md) | `qwen38_dense` (`qwen3.8-27b`, `qwen3.8-27b-qad`) | 1 | 262,144 (128) | 32 / 4096 / 7 packed (128, b=64) | Y / Y / Y | `--packed-prefill`, `--mixed-prefill` (with `--no-mtp`), `--online-mxfp8`, `--draft-head-quantization`, `--draft-checkpoint` |

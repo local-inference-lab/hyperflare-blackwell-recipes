@@ -31,6 +31,9 @@ from ignition.declaration import SamplingDefaults, SamplingRange
 
 @pytest.mark.parametrize("recipe", recipes(), ids=lambda recipe: recipe.name)
 def test_default_mode_uses_manually_declared_model_card_sampling(recipe):
+    if recipe.page_tokens == 0:
+        assert recipe.sampling_defaults is None
+        return
     qwen = recipe.name in ("qwen38", "qwen38_dense", "qwen4_35b")
     qwen35 = recipe.name in ("qwen35_dense", "qwen35_9b")
     qwen35_08b = recipe.name == "qwen35_08b"
@@ -420,6 +423,20 @@ def test_cached_checkpoint_structural_metadata_extracts_without_model_weights(re
                 / "snapshots" / checkpoint.revision)
     if not (snapshot / "tokenizer_config.json").exists():
         pytest.skip("checkpoint structural metadata is not cached")
+    if recipe.name == "qwen3_embedding_8b":
+        from hyperflare_recipes.recipes.qwen3_embedding_8b.bootstrap import metadata, signatures
+        from ignition.preparation.runtime_core_pb2 import PROMPT_RAW_TEXT
+
+        index = ModelIndex()
+        serving(index, metadata(snapshot, signatures(recipe.concurrency), recipe.concurrency))
+        restored = ModelIndex.FromString(index.SerializeToString())
+        assert restored.frontend.prompt_encoder == PROMPT_RAW_TEXT
+        assert not restored.HasField("sampling_defaults")
+        model = restored.contract.model_contract
+        assert model.cache.page_tokens == 0
+        assert model.frontend.encode.allow_pretokenized
+        assert list(model.frontend.encode.single_suffix_tokens) == [151643]
+        return
     specs = {"qwen38": QWEN38_IMAGE_SPEC, "mimo_v2": MIMO_V2_IMAGE_SPEC,
              "deepseek4": DEEPSEEK4_IMAGE_SPEC, "deepseek41": DEEPSEEK41_IMAGE_SPEC}
     preprocessor = Path("hyperflare_recipes/recipes/deepseek4/assets/preprocessor_config.json") if recipe.name == "deepseek4" else None

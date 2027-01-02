@@ -1230,8 +1230,9 @@ def test_every_recipe_inherits_base_config_and_forwards_shared_plan_fields(monke
         autotune_effort="audit",
         compile_workers=3,
         lock_gpu_clocks=True,
-        native_dense_activations=NativeDenseActivationsParameters(enabled=True),
     )
+    if hasattr(params, "native_dense_activations"):
+        params = replace(params, native_dense_activations=NativeDenseActivationsParameters(enabled=True))
     plan = derive(model=recipe, gpus=devices, selected=tuple(range(world)), parameters=params)
     captured = {}
 
@@ -1251,7 +1252,8 @@ def test_every_recipe_inherits_base_config_and_forwards_shared_plan_fields(monke
     forwarded = captured["parameters"]
     assert forwarded.autotune_effort == "audit"
     assert forwarded.compile_workers == 3
-    assert forwarded.native_dense_activations.enabled is True
+    if hasattr(params, "native_dense_activations"):
+        assert forwarded.native_dense_activations.enabled is True
     assert forwarded.lock_gpu_clocks is True
     assert forwarded.max_concurrency == plan.concurrency
     assert forwarded.prefill_chunk == 8192
