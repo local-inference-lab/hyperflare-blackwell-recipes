@@ -12,6 +12,7 @@ import torch
 from hyperflare_recipes.components.collectives import PreparedAllReduce
 from hyperflare_recipes.components.linear import prepare_projection, projection_activation_mode
 from hyperflare_recipes.components.paged_attention import PreparedPagedAttention, PreparedPagedKVWriter
+from hyperflare_recipes.components.sigmoid_output_gate import sigmoid_output_gate
 from hyperflare_recipes.components.window_attention import commit_window, stage_windows
 from ignition.preparation.persistent import persistent_copy
 
@@ -503,7 +504,7 @@ class PreparedAttention(torch.nn.Module):
             )
             attended, gate = self._attend_from_qkvg(q, k, v, gate, tokens, flat.device)
         # Muse-Glimmer applies sigmoid gating directly to attended output (no post-attention head_norm).
-        return (attended * torch.sigmoid(gate.view_as(attended))).flatten(1).contiguous()
+        return sigmoid_output_gate(attended, gate)
 
     def forward(self, hidden_states: torch.Tensor, **kwargs):
         del kwargs
