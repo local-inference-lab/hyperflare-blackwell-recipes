@@ -14,8 +14,10 @@ from types import SimpleNamespace
 import dataclasses
 
 import pytest
+import safetensors.torch
 import torch
 
+from hyperflare_recipes.components.expert_placement import count_expert_steps, write_offload_placement
 from hyperflare_recipes.components.moe import PreparedRoutedExperts
 from hyperflare_recipes.components.tiered_moe_offload import (
     ALIGN_4K,
@@ -1107,6 +1109,152 @@ def test_recipes_and_parameters_remain_lazy_without_torch_import():
     )
     proc = subprocess.run([sys.executable, "-c", code], capture_output=True, text=True, check=False)
     assert proc.returncode == 0, proc.stderr
+
+
+def _recorded_steps():
+    # One padded buffer serves two steps, with repeated routes in layer zero.
+    ids = torch.tensor([[[1, 2], [1, 2], [-1, -1]], [[0, 2], [3, 1], [4, 4]]], dtype=torch.int32)
+    yield ids, 2
+    ids[0, :2] = torch.tensor([2, 3])
+    yield ids[:, :2].long(), 2
+    yield ids, 0
+
+
+def test_count_expert_steps_counts_each_expert_once_per_step():
+    assert count_expert_steps(_recorded_steps(), num_experts=4).tolist() == [[0, 1, 2, 1], [2, 2, 2, 2]]
+
+
+def test_documented_recorder_counts_decode_routes_of_a_transformers_model():
+    from transformers import Glm4MoeConfig, Glm4MoeForCausalLM
+
+    guide = (Path(__file__).parents[2] / "docs/model-preparation.md").read_text()
+    code = guide.split("### Offload placement from recorded routes")[1].split("```python\n")[1].split("\n\n\ncounts = ")[0]
+    recorder = {}
+    exec(code, recorder)
+    torch.manual_seed(0)
+    # Layer zero is dense, so the table holds the two layers that route.
+    model = Glm4MoeForCausalLM(Glm4MoeConfig(
+        vocab_size=64, hidden_size=32, intermediate_size=32, moe_intermediate_size=16, num_hidden_layers=3,
+        num_attention_heads=2, num_key_value_heads=2, head_dim=16, n_routed_experts=8, num_experts_per_tok=2,
+        first_k_dense_replace=1, eos_token_id=None, pad_token_id=0)).eval()
+    for layer in model.model.layers[1:]:
+        torch.nn.init.normal_(layer.mlp.gate.weight)
+    expected = torch.zeros((2, 8), dtype=torch.int64)
+
+    def count(layer):
+        def hook(_module, args, out):
+            if args[0].shape[-2] == 1:
+                expected[layer] += torch.bincount(out[-1].flatten(), minlength=8)
+        return hook
+
+    for index, layer in enumerate(model.model.layers[1:]):
+        layer.mlp.gate.register_forward_hook(count(index))
+    prompts = [torch.randint(1, 64, (1, 5)) for _ in range(2)]
+    counts = count_expert_steps(recorder["decode_steps"](model, prompts, max_new_tokens=6), num_experts=8)
+    # The prompt pass yields the first new token, which leaves five decode steps for each prompt.
+    assert counts.sum(dim=1).tolist() == [2 * 5 * 2] * 2
+    assert torch.equal(counts, expected)
+
+
+@pytest.mark.parametrize("steps,experts,reason", [
+    ([], 4, "at least one valid row"),
+    ([(torch.zeros((1, 1, 1), dtype=torch.int32), 0)], 4, "at least one valid row"),
+    ([(torch.zeros((1, 1, 1)), 1)], 4, "CPU int32 or int64"),
+    ([(torch.zeros((1, 1), dtype=torch.int32), 1)], 4, "shaped"),
+    ([(torch.zeros((1, 1, 1), dtype=torch.int32), 2)], 4, "row count"),
+    ([(torch.zeros((1, 1, 1), dtype=torch.int32), True)], 4, "row count"),
+    ([(torch.full((1, 1, 1), -1, dtype=torch.int32), 1)], 4, "out-of-range"),
+    ([(torch.full((1, 1, 1), 4, dtype=torch.int32), 1)], 4, "out-of-range"),
+    ([(torch.zeros((n, 1, 1), dtype=torch.int32), 1) for n in (1, 2)], 4, "different layer count"),
+    ([], 0, "num_experts"),
+])
+def test_count_expert_steps_rejects_malformed_recordings(steps, experts, reason):
+    with pytest.raises(ValueError, match=reason):
+        count_expert_steps(steps, num_experts=experts)
+
+
+@pytest.mark.parametrize("counts", [
+    torch.zeros((2, 0), dtype=torch.int64), torch.tensor([1, 2]), torch.tensor([[1.0]]),
+    torch.tensor([[1, -1]]), torch.tensor([[1, 0], [0, 0]]), [[1]],
+])
+def test_write_offload_placement_rejects_malformed_counts(tmp_path, counts):
+    with pytest.raises(ValueError, match="demand in every layer"):
+        write_offload_placement(tmp_path / "placement.safetensors", counts)
+    assert not list(tmp_path.iterdir())
+
+
+@pytest.mark.parametrize("mode", ["none", "direct"])
+def test_offload_attachment_accepts_a_placement_table_without_a_predictor(tmp_path, mode):
+    path = tmp_path / "placement.safetensors"
+    write_offload_placement(path, count_expert_steps(_recorded_steps(), num_experts=4))
+    params = TieredMoeOffloadParameters(enabled=True, predictor_mode=mode, predictor_weights=str(path))
+    att = TieredMoeAttachment.configure(
+        params, model_tag="fixture", num_layers=2, num_experts=4, top_k=2, hidden_size=256,
+        intermediate_size=256, kernel_cache=tmp_path, external_experts=True,
+    )
+    assert att.config.predictor_weights_path == path
+    assert att.identity_fields()["tiered_moe_weights"] == str(path)
+    raw = safetensors.torch.load_file(path)
+    validate_offload_checkpoint(raw, num_layers=2, num_experts=4, hidden_size=256, require_shadow_recur=False)
+    assert torch.equal(raw["knapsack.layer_weights"], torch.tensor([1 / 3, 2 / 3]))
+    assert raw["knapsack.priority_order"].tolist() == [[2, 1, 3, 0], [0, 1, 2, 3]]
+    before = path.read_bytes()
+    with pytest.raises(FileExistsError):
+        write_offload_placement(path, torch.ones((2, 4), dtype=torch.int64))
+    assert path.read_bytes() == before
+
+
+def test_write_offload_placement_preserves_a_learned_predictor(tmp_path):
+    source, path = tmp_path / "model.safetensors", tmp_path / "placement.safetensors"
+    expected = _build_synthetic_shadow_recur_ckpt()
+    safetensors.torch.save_file(expected, source, metadata={"rate_sha256": "0" * 64, "model": "fixture"})
+    write_offload_placement(path, torch.arange(40).reshape(5, 8), predictor=source)
+    with safetensors.safe_open(path, framework="pt") as fh:
+        assert fh.metadata() == {"model": "fixture"}
+    raw = safetensors.torch.load_file(path)
+    validate_offload_checkpoint(raw, num_layers=5, num_experts=8, hidden_size=32, require_shadow_recur=True)
+    assert raw["knapsack.priority_order"].tolist() == [list(range(7, -1, -1))] * 5
+    placement = ("knapsack.layer_weights", "knapsack.priority_order")
+    assert raw.keys() == expected.keys()
+    assert all(torch.equal(raw[key], expected[key]) for key in expected.keys() - set(placement))
+
+
+@pytest.mark.parametrize("rank", [0, 1])
+def test_offload_runtime_loads_a_usage_placement_for_six_expert_sizes(tmp_path, monkeypatch, rank):
+    import hyperflare_recipes.components.tiered_moe.runtime as runtime
+
+    # The fixture has no packed layers to bind, so the FlashInfer entry points bind nothing.
+    for name, entry in (("trellismx_p8", "prepare_trellismx_p8_external_experts"),
+                        ("trellismx_p8_runtime", "in_tree_p8_backend")):
+        monkeypatch.setitem(sys.modules, f"b12x.moe.fused_moe.{name}", SimpleNamespace(**{entry: lambda: None}))
+    monkeypatch.setattr(runtime, "init_tiered_kernel", lambda _path: SimpleNamespace())
+    monkeypatch.setattr(runtime, "persistent_zeros", lambda shape, **kw: torch.zeros(shape, dtype=kw["dtype"]))
+    monkeypatch.setattr(runtime, "persistent_copy", lambda tensor, **kw: tensor.clone())
+    monkeypatch.setattr(runtime, "persistent_empty", lambda shape, **kw: torch.empty(shape, dtype=kw["dtype"]))
+    sizes = tuple(3 * 4096 * n for n in (2, 3, 4, 5, 6, 8))
+    rates = [torch.arange(6, dtype=torch.int32), torch.arange(5, -1, -1, dtype=torch.int32)]
+    layout = TrellisSlabLayout(rate_bytes=sizes, max_slab_bytes=sizes[-1], total_model_bytes=2 * sum(sizes))
+    directory, segment = tmp_path / "directory.bin", tmp_path / "seg0.bin"
+    directory.write_bytes(bytes(24))
+    segment.write_bytes(bytes(4096))
+    packer = SimpleNamespace(finalize=lambda: (directory, (segment,), layout), segment_names=("seg0.bin",),
+                             trellis_layers=(), layer_scales=(), expert_rates_cpu=rates, _trellis_dummy_pool=None)
+    storage = SimpleNamespace(
+        RESERVATION_BYTES=1 << 40,
+        device_allocate=lambda _name, *, shape, dtype, **kw: torch.zeros(shape, dtype=dtype),
+        host_allocate=lambda _name, *, shape, dtype, **kw: SimpleNamespace(
+            host_view=torch.zeros(shape, dtype=dtype), device_view=torch.zeros(shape, dtype=dtype)))
+    path = tmp_path / "placement.safetensors"
+    write_offload_placement(path, torch.tensor([[0, 5, 1, 1, 0, 2], [9, 0, 0, 0, 18, 0]]))
+    rt = runtime.TieredMoeRuntime(
+        config=TieredMoeConfig(
+            num_layers=2, num_experts=6, hidden_size=64, intermediate_size=32, top_k=2, rank=rank, world_size=2,
+            extents_dir=tmp_path / "ext", predictor_mode="none", predictor_weights_path=path),
+        packer=packer, router_weights=(), device=torch.device("cpu"), kernel_cache=tmp_path / "cache",
+        core_storage=storage)
+    assert torch.equal(rt.layer_weights, torch.tensor([0.25, 0.75])) and rt.layer_weights.dtype == torch.float32
+    assert rt.priority_order.tolist() == [[1, 5, 2, 3, 0, 4], [4, 0, 1, 2, 3, 5]]
+    assert rt.priority_order.dtype == torch.int32
 
 
 def test_recipe_prepare_resolves_default_learned_predictor_before_rank_launch(tmp_path: Path, monkeypatch):

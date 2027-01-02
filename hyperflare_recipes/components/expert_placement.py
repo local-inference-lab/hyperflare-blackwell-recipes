@@ -1,11 +1,18 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 Flare community contributors
 # SPDX-License-Identifier: Apache-2.0
 
-"""Canonical expert coverage for explicit HBM and mapped-host weight rows."""
+"""Expert placement from recorded routes, and coverage of explicit HBM and mapped-host weight rows."""
 
-from collections.abc import Mapping, Sequence
+from __future__ import annotations
+
+from collections.abc import Iterable, Mapping, Sequence
 from dataclasses import dataclass
 import math
+from pathlib import Path
+from typing import TYPE_CHECKING
+
+if TYPE_CHECKING:
+    import torch
 
 
 @dataclass(frozen=True)
@@ -332,3 +339,79 @@ def estimate_placement_hit_rate(
             if e in hbm_set:
                 hits += val
     return 1.0 if total == 0.0 else (hits / total)
+
+
+def count_expert_steps(steps: Iterable[tuple[torch.Tensor, int]], *, num_experts: int) -> torch.Tensor:
+    """Count the steps that request each expert, as an int64 tensor shaped ``[layers, num_experts]``.
+
+    Each step supplies CPU routed expert IDs shaped ``[layers, rows, top_k]`` in packed layer order and
+    the number of leading rows that are valid. Several rows of a step can share one copy of an expert,
+    so a step adds at most one to each count. Exclude shared experts.
+    """
+    import torch
+
+    if type(num_experts) is not int or num_experts <= 0:
+        raise ValueError("num_experts must be a positive integer")
+    counts = None
+    for step, (ids, valid_rows) in enumerate(steps):
+        if not isinstance(ids, torch.Tensor) or ids.device.type != "cpu" or ids.dtype not in (torch.int32, torch.int64):
+            raise ValueError(f"step {step} requires CPU int32 or int64 routed expert IDs")
+        if ids.ndim != 3 or not ids.shape[0] or not ids.shape[2]:
+            raise ValueError(f"step {step} requires IDs shaped [layers, rows, top_k]")
+        layers, rows, _ = ids.shape
+        if type(valid_rows) is not int or not 0 <= valid_rows <= rows:
+            raise ValueError(f"step {step} has an invalid row count")
+        if counts is None:
+            counts = torch.zeros((layers, num_experts), dtype=torch.int64, device="cpu")
+            used = torch.empty_like(counts, dtype=torch.bool)
+        elif layers != counts.shape[0]:
+            raise ValueError(f"step {step} has a different layer count")
+        if not valid_rows:
+            continue
+        active = ids[:, :valid_rows].flatten(1).long()
+        if active.min() < 0 or active.max() >= num_experts:
+            raise ValueError(f"step {step} has an out-of-range routed expert ID")
+        used.zero_().scatter_(1, active, True)
+        counts.add_(used)
+    if counts is None or not counts.any():
+        raise ValueError("expected at least one valid row")
+    return counts
+
+
+def write_offload_placement(
+    path: str | Path, counts: torch.Tensor, *, predictor: str | Path | None = None,
+) -> None:
+    """Write the startup placement that ``--offload-predictor-weights`` reads, ranked by ``counts``.
+
+    Keeping an expert resident avoids its size in transfers for every step that requests it, so the bytes
+    avoided per resident byte are that step count. The ranking therefore holds for experts of any size.
+    Each layer's share of the pool is its share of all counts and does not depend on expert sizes.
+    ``predictor`` names a learned predictor checkpoint whose other tensors are copied unchanged.
+    """
+    from safetensors import safe_open
+    from safetensors.torch import save_file
+    import torch
+
+    if (
+        not isinstance(counts, torch.Tensor) or counts.ndim != 2 or counts.dtype not in (torch.int32, torch.int64)
+        or counts.numel() == 0 or counts.min() < 0 or not counts.any(dim=1).all()
+    ):
+        raise ValueError("expected int32 or int64 counts shaped [layers, experts], nonnegative with demand in every layer")
+    path = Path(path)
+    # Exports record the table by path, so different contents need a different path.
+    if path.exists():
+        raise FileExistsError(f"offload placement already exists: {path}")
+    tensors, metadata = {}, {}
+    if predictor is not None:
+        with safe_open(str(predictor), framework="pt", device="cpu") as checkpoint:
+            metadata = dict(checkpoint.metadata() or {})
+            tensors = {key: checkpoint.get_tensor(key) for key in checkpoint.keys()}
+        # This digest ties the replaced table to one set of expert sizes.
+        metadata.pop("rate_sha256", None)
+    demand = counts.cpu().double().sum(dim=1)
+    tensors["knapsack.layer_weights"] = (demand / demand.sum()).float()
+    # A stable sort ranks the lower expert ID first when counts are equal.
+    tensors["knapsack.priority_order"] = (
+        counts.cpu().sort(dim=1, descending=True, stable=True).indices.to(torch.int32).contiguous()
+    )
+    save_file(tensors, str(path), metadata=metadata)

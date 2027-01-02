@@ -330,7 +330,10 @@ def test_tiered_moe_cuda_non_live_noop_and_undersized_pool_rejection(kernel_mod)
 
 
 @pytest.mark.parametrize("use_device_completions", [True, False])
-def test_tiered_moe_cuda_end_to_end_3tier_decode_eviction_and_tiled_prefill(kernel_mod, use_device_completions):
+@pytest.mark.parametrize("use_profile", [False, True])
+def test_tiered_moe_cuda_end_to_end_3tier_decode_eviction_and_tiled_prefill(
+    kernel_mod, tmp_path, use_device_completions, use_profile,
+):
     device = torch.device("cuda:0")
     mod = kernel_mod
     compute_stream = torch.cuda.Stream(device=device)
@@ -351,6 +354,15 @@ def test_tiered_moe_cuda_end_to_end_3tier_decode_eviction_and_tiled_prefill(kern
     control, device_pool, status_out, layer_weights, priority_order, state, active = _alloc_harness(
         device=device, L=L, E=E, slab_bytes=slab_bytes, vram_slots=vram_slots, s_active=s_active,
     )
+    if use_profile:
+        from safetensors.torch import load_file
+        from hyperflare_recipes.components.expert_placement import write_offload_placement
+
+        path = tmp_path / "placement.safetensors"
+        write_offload_placement(path, torch.tensor([[2, 1, 0, 0, 0, 0, 0, 0], [0, 0, 0, 0, 0, 0, 1, 2]]))
+        table = load_file(path)
+        layer_weights.copy_(table["knapsack.layer_weights"])
+        priority_order.copy_(table["knapsack.priority_order"])
     staging = [
         torch.zeros((s_active, b_w1), dtype=torch.uint8, device=device),
         torch.zeros((s_active, b_w2), dtype=torch.uint8, device=device),
@@ -373,6 +385,7 @@ def test_tiered_moe_cuda_end_to_end_3tier_decode_eviction_and_tiled_prefill(kern
     )
     worker.start()
     try:
+        compute_stream.wait_stream(torch.cuda.current_stream())
         with torch.cuda.stream(compute_stream):
             mod.tiered_moe_init(
                 state[0], state[1], state[2], layer_weights, priority_order,
@@ -399,6 +412,7 @@ def test_tiered_moe_cuda_end_to_end_3tier_decode_eviction_and_tiled_prefill(kern
             nv = None if valid_tokens is None else torch.tensor([valid_tokens], dtype=torch.int32, device=device)
             out_ids = torch.full_like(r_ids, -1)
             out_wts = torch.full_like(r_wts, -1.0)
+            compute_stream.wait_stream(torch.cuda.current_stream())
             with torch.cuda.stream(compute_stream):
                 mod.tiered_moe_demand_and_remap(
                     *state, r_ids, r_wts, nv, out_ids, out_wts, *active,
@@ -468,6 +482,15 @@ def test_tiered_moe_cuda_end_to_end_3tier_decode_eviction_and_tiled_prefill(kern
             assert u == s_active and e_ids == list(range(tile_start, tile_end))
         assert state[3][:E].cpu().tolist() == vram_before
         assert state[4][:E].cpu().tolist() == ram_before
+
+        # Both placements must gather the same slabs and scales. The usage table has
+        # already loaded the second layer's two requested experts in reverse order.
+        cmds_before = len(worker.commands_seen)
+        out_ids, out_wts, u, e_ids = run_step(1, [[6, 7], [0, 1]], valid_tokens=1)
+        assert u == 2 and e_ids == [6, 7]
+        assert out_ids[0].tolist() == [0, 1]
+        assert out_wts.tolist() == [[0.5, 0.5], [0.0, 0.0]]
+        assert len(worker.commands_seen) - cmds_before == (0 if use_profile else 2)
     finally:
         worker.stop()
         control.close()
