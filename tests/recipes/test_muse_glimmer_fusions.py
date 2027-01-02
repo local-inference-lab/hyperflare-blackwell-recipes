@@ -162,13 +162,13 @@ def test_prepared_decoder_layer_sandwich_and_indexed_norm_cuda():
         layer0 = PreparedDecoderLayer(
             w0, scratch, _LinearAttn(), _LinearMLP(),
             rms_norm_eps=eps, post_norm_eps=post_eps,
-            fuse_input_residual=False, defer_post_mlp_add=True,
+            next_input_norm_weight=w1.input_norm, has_pre_normalized_input=False,
             session=session, name="test.l0",
         )
         layer1 = PreparedDecoderLayer(
             w1, scratch, _LinearAttn(), _LinearMLP(),
             rms_norm_eps=eps, post_norm_eps=post_eps,
-            fuse_input_residual=True, defer_post_mlp_add=False,
+            next_input_norm_weight=None, has_pre_normalized_input=True,
             session=session, name="test.l1",
         )
         final_norm = PreparedIndexedRMSNorm(

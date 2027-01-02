@@ -16,6 +16,10 @@ from hyperflare_recipes.components.embedding import PreparedEmbedding, PreparedS
 from hyperflare_recipes.components.mlp import MLPWeights, PreparedMLP
 from hyperflare_recipes.components.paged_resume import PreparedResume as _PreparedResume
 from hyperflare_recipes.components.rms_norm import PreparedIndexedRMSNorm, PreparedRMSNorm
+from hyperflare_recipes.components.sandwich_rms_norm import (
+    post_rms_norm_residual_add,
+    sandwich_rms_norm,
+)
 from hyperflare_recipes.components.steering import project_subspace_steering
 from hyperflare_recipes.components.vocabulary import PreparedVocabularyProjection
 
@@ -189,7 +193,7 @@ class PreparedFeedForward(torch.nn.Module):
 
 
 class PreparedDecoderLayer:
-    """Prepared 4-norm centered sandwich decoder layer with fused residual RMSNorm."""
+    """Prepared 4-norm centered sandwich decoder layer with fused two-stage sandwich RMSNorm."""
 
     def __init__(
         self,
@@ -200,67 +204,69 @@ class PreparedDecoderLayer:
         *,
         rms_norm_eps: float,
         post_norm_eps: float,
-        fuse_input_residual: bool,
-        defer_post_mlp_add: bool,
+        next_input_norm_weight: torch.Tensor | None = None,
+        has_pre_normalized_input: bool = False,
         session,
         name: str,
     ) -> None:
         self.self_attn = attention
         self.mlp = mlp
-        self.fuse_input_residual = bool(fuse_input_residual)
-        self.defer_post_mlp_add = bool(defer_post_mlp_add)
-        self.input_norm = PreparedRMSNorm(
-            scratch.embedding,
-            weights.input_norm,
-            scratch.normalized,
-            eps=rms_norm_eps,
-            session=session,
-            name=name + ".input_norm",
-            zero_centered=True,
-            residual=scratch.mlp_output if self.fuse_input_residual else None,
-        ).functional()
-        self.post_attention_norm = PreparedRMSNorm(
-            scratch.attention.output,
-            weights.post_attention_norm,
-            scratch.normalized,
-            eps=post_norm_eps,
-            session=session,
-            name=name + ".post_attention_norm",
-            zero_centered=True,
-        ).functional()
-        self.pre_feedforward_norm = PreparedRMSNorm(
-            scratch.embedding,
-            weights.pre_feedforward_norm,
-            scratch.normalized,
-            eps=rms_norm_eps,
-            session=session,
-            name=name + ".pre_feedforward_norm",
-            zero_centered=True,
-            residual=scratch.attention.output,
-        ).functional()
-        self.post_feedforward_norm = PreparedRMSNorm(
-            scratch.mlp_output,
-            weights.post_feedforward_norm,
-            scratch.normalized,
-            eps=post_norm_eps,
-            session=session,
-            name=name + ".post_feedforward_norm",
-            zero_centered=True,
-        ).functional()
+        self.rms_norm_eps = float(rms_norm_eps)
+        self.post_norm_eps = float(post_norm_eps)
+        self.post_attention_norm_weight = weights.post_attention_norm
+        self.pre_feedforward_norm_weight = weights.pre_feedforward_norm
+        self.post_feedforward_norm_weight = weights.post_feedforward_norm
+        self.next_input_norm_weight = next_input_norm_weight
+        self.has_pre_normalized_input = bool(has_pre_normalized_input)
+        self.input_norm = (
+            None
+            if self.has_pre_normalized_input
+            else PreparedRMSNorm(
+                scratch.embedding,
+                weights.input_norm,
+                scratch.normalized,
+                eps=self.rms_norm_eps,
+                session=session,
+                name=name + ".input_norm",
+                zero_centered=True,
+            ).functional()
+        )
 
-    def __call__(self, hidden: torch.Tensor, incoming_residual: torch.Tensor | None = None):
-        if self.fuse_input_residual:
-            normed = self.input_norm(hidden, incoming_residual)
+    def __call__(self, hidden: torch.Tensor, incoming_normed: torch.Tensor | None = None):
+        if self.has_pre_normalized_input:
+            if incoming_normed is None:
+                raise ValueError("pre-normalized Muse-Glimmer layer requires incoming normalized activations")
+            normed = incoming_normed
         else:
             normed = self.input_norm(hidden)
         attn_out, _ = self.self_attn(normed)
-        attn_normed = self.post_attention_norm(attn_out)
-        mlp_in = self.pre_feedforward_norm(hidden, attn_normed)
+        hidden, mlp_in = sandwich_rms_norm(
+            attn_out,
+            hidden,
+            self.post_attention_norm_weight,
+            self.pre_feedforward_norm_weight,
+            post_eps=self.post_norm_eps,
+            pre_eps=self.rms_norm_eps,
+            zero_centered=True,
+        )
         mlp_out = self.mlp(mlp_in)
-        post_mlp = self.post_feedforward_norm(mlp_out)
-        if self.defer_post_mlp_add:
-            return hidden, post_mlp
-        hidden.add_(post_mlp)
+        if self.next_input_norm_weight is not None:
+            return sandwich_rms_norm(
+                mlp_out,
+                hidden,
+                self.post_feedforward_norm_weight,
+                self.next_input_norm_weight,
+                post_eps=self.post_norm_eps,
+                pre_eps=self.rms_norm_eps,
+                zero_centered=True,
+            )
+        hidden = post_rms_norm_residual_add(
+            mlp_out,
+            hidden,
+            self.post_feedforward_norm_weight,
+            eps=self.post_norm_eps,
+            zero_centered=True,
+        )
         return hidden, None
 
 
@@ -340,7 +346,6 @@ class PreparedDecoder:
             for index in range(len(weights.layers))
         )
         self.target_layers = () if weights.draft is None else weights.config.draft.target_layers
-        target_layer_set = set(self.target_layers)
         num_layers = len(weights.layers)
         self.layers = []
         for index, w in enumerate(weights.layers):
@@ -371,16 +376,8 @@ class PreparedDecoder:
                 name=prefix + ".mlp",
                 workspace=workspace,
             )
-            prev_deferred = (
-                index > 0
-                and self.layer_steering[index - 1] is None
-                and (index - 1) not in target_layer_set
-            )
-            defer_post_mlp = (
-                index < num_layers - 1
-                and self.layer_steering[index] is None
-                and index not in target_layer_set
-            )
+            prev_fused = index > 0 and self.layer_steering[index - 1] is None
+            fuse_with_next = index < num_layers - 1 and self.layer_steering[index] is None
             self.layers.append(
                 PreparedDecoderLayer(
                     w,
@@ -389,8 +386,10 @@ class PreparedDecoder:
                     feedforward,
                     rms_norm_eps=rms_eps,
                     post_norm_eps=post_eps,
-                    fuse_input_residual=prev_deferred,
-                    defer_post_mlp_add=defer_post_mlp,
+                    next_input_norm_weight=(
+                        weights.layers[index + 1].input_norm if fuse_with_next else None
+                    ),
+                    has_pre_normalized_input=prev_fused,
                     session=session,
                     name=prefix,
                 )
@@ -534,14 +533,14 @@ class PreparedDecoder:
             self.vision.inject(m, hidden)
         capture = None if self.context_capture is None else self.context_capture.begin(m)
         records = [] if self.mode == "verify" else None
-        pending_residual = None
+        pending_input = None
         for index, layer in enumerate(self.layers):
             layer_records = [] if records is not None else None
             layer.self_attn._active_metadata = m
             layer.self_attn._active_records = layer_records
             try:
                 if isinstance(layer, PreparedDecoderLayer):
-                    hidden, pending_residual = layer(hidden, pending_residual)
+                    hidden, pending_input = layer(hidden, pending_input)
                 else:
                     hidden = layer(hidden)
             finally:
@@ -555,8 +554,8 @@ class PreparedDecoder:
             if capture is not None and index in self.target_layers:
                 column = self.target_layers.index(index) * hidden.shape[-1]
                 capture = self.context_capture(capture, hidden, column)
-        if pending_residual is not None:
-            hidden.add_(pending_residual)
+        if pending_input is not None:
+            raise RuntimeError("Muse-Glimmer decoder ended with an unconsumed pre-normalized input")
         auxiliary = None if capture is None else capture[0]
         if self.scoring is not None:
             normalized = self.norm(hidden)

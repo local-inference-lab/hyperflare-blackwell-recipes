@@ -604,6 +604,17 @@
     discrete SM120/SM103 and isolated TP2 / `--kv-cache-dtype bf16` exports
     pass live serving parity.
 
+[ ] Qualify Muse Glimmer fused two-stage zero-centered sandwich RMSNorm
+    (`hyperflare_recipes/components/sandwich_rms_norm.py` and
+    `hyperflare_recipes/recipes/muse_glimmer/decoder.py`) on discrete SM120 and
+    SM103 GPUs and two-host TP2 exported-core serving. CPU contract and
+    `PreparedDecoder` wiring tests, offline SM120 `ptxas-blackwell` zero-spill
+    checks, SM121 CUDA parity/`CUDAGraph`/`compile_forward`/`aot_forward` tests,
+    cold-L2 ABBA microbenchmarks (`M=1..8192`), and isolated single-GPU SM121
+    TP1 `ignition export` + live `flare run` (`--mtp-draft-tokens 0` plain
+    decode and DFlash-2 speculative decode) are verified. Close when discrete
+    SM120/SM103 and two-host TP2 exports pass live serving parity.
+
 [ ] Qualify Muse Glimmer `--draft-head-quantization {nvfp4,mxfp8}` across
     isolated single-PR exported-core serving (`nvfp4` from `TensorFP8Weight`
     and `mxfp8` from `BF16` `lm_head`), `tests/components/test_draft_head_cuda.py`
