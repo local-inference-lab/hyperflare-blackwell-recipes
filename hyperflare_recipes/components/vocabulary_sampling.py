@@ -3472,7 +3472,8 @@ def _complete_block(
             if s_rev < offered - 1:
                 res_next_base = ((row.to(tl.int64) * WIDTH + (s_rev + 1)) * WORLD + ranks) * WORDS
                 weight = tl.sum(tl.load(Residual + res_next_base + 0, mask=in_r, other=0.0), axis=0)
-                denom = weight + 1.0 - pref_s
+                # A unit prefix ratio always survives. Adding one first can round away residual mass.
+                denom = tl.where(pref_s == 1.0, weight, weight + 1.0 - pref_s)
                 h_s = tl.where(denom > 0.0, tl.math.div_rn(weight, denom), 1.0)
             else:
                 h_s = pref_s
@@ -4109,7 +4110,8 @@ def _verify_stage3_complete_kernel(
                 log_rho = tl.where(stay_neg_inf, -float("inf"), tl.where(q_s <= 0.0, 0.0, next_log))
                 rho_next = tl.where(log_rho == -float("inf"), 0.0, tl.exp(log_rho))
                 m_next = tl.sum(tl.load(ResidualGathered + res_rbase + 0 * PLANE + (s_fwd + 1), mask=in_w, other=0.0), axis=0)
-                denom = m_next + 1.0 - rho_next
+                # Preserve the unit-ratio identity without changing rounding for other prefixes.
+                denom = tl.where(rho_next == 1.0, m_next, m_next + 1.0 - rho_next)
                 h_mid = tl.where(denom > 0.0, tl.math.div_rn(m_next, tl.where(denom > 0.0, denom, 1.0)), 1.0)
                 h_s = tl.where((s_fwd + 1) == K, rho_next, h_mid)
                 h_s = tl.minimum(tl.maximum(h_s, 0.0), 1.0)

@@ -23,6 +23,83 @@ def test_block_verification_survival_matches_monte_carlo_acceptance():
     assert result.returncode == 0, result.stdout + result.stderr
 
 
+def test_block_completion_preserves_unit_and_near_threshold_decisions():
+    result = subprocess.run([sys.executable, str(Path(__file__).resolve()), "thresholds"],
+        env=dict(os.environ, TRITON_INTERPRET="1", CUDA_VISIBLE_DEVICES=""),
+        text=True, capture_output=True, timeout=60)
+    assert result.returncode == 0, result.stdout + result.stderr
+
+
+def threshold_cases():
+    from hyperflare_recipes.components.speculation import SpeculativeAcceptance, TARGET_RNG_DOMAIN
+    from hyperflare_recipes.components import vocabulary_sampling as v
+
+    v._TARGET_DOMAIN = TARGET_RNG_DOMAIN
+    # The second draft has zero target probability. The first decision is
+    # therefore observable without conditioning on a longer accepted prefix.
+    # The draws below are the first Philox values for each seed at offset 0.
+    tiny = 3 * 2.0 ** -24
+    low, low_q = 67132840 / 2**28, 4866465 / 2**28
+    high, high_q = 0.5000001788139343, 0.11749780178070068
+    cases = (
+        (9, 0.836560070514679, [1, 0, 0, 0], [1, 0, 0, 0], [1 - tiny, tiny, 0, 0]),
+        (81, 0.05588959902524948, [low, .5, .5 - low, 0], [.25, 0, .75, 0],
+         [low_q, .0625, .875, .0625 - low_q]),
+        (1, 0.20948909223079681, [high, 1 - high, 0, 0], [.5, 0, .5, 0],
+         [high_q, .25, .5, .25 - high_q]),
+    )
+    drafts = torch.tensor([[0, 1]])
+    draft_valid = torch.ones((1, 2), dtype=torch.bool)
+    target_valid = torch.ones((1, 3), dtype=torch.bool)
+    limits = torch.tensor([3], dtype=torch.int32)
+    zero = torch.zeros(1, dtype=torch.int64)
+    one = torch.ones(1, dtype=torch.int32)
+    common = dict(WIDTH=3, WORLD=1, RANK_PAD=1, CAPACITY=1, BATCH=1, VOCAB=4,
+                  WORDS=32, RESERVATION=4, SURVIVAL=2, HAS_LIMITS=True)
+    results = {}
+    expected = {}
+    for seed, draw, p0, p1, q1 in cases:
+        # The first proposal and the bonus target put all their mass on token 0.
+        assert sum(p0) == sum(p1) == sum(q1) == 1.0
+        rho = p0[0]
+        mass = sum(max(0.0, rho * p - q) for p, q in zip(p1, q1, strict=True))
+        threshold = mass / (mass + (1.0 - rho))
+        accepted = int(draw <= threshold)
+        tokens = [[0, 0, -1]] if accepted else [[1, -1, -1]]
+
+        # Supply the same one-rank summaries in the two completion layouts.
+        # The correction token is 1 for an empty prefix, 0 after draft 0.
+        selected = torch.zeros((4, 8))
+        selected[0, :2] = torch.tensor([rho, p1[1]])
+        selected[1, :2] = torch.tensor([1, q1[1]])
+        selected[2, :3] = selected[3, :2] = 1
+        gathered = torch.zeros((4, 8))
+        gathered[0, :3] = torch.tensor([1 - rho, mass, 1])
+        gathered[1, :3] = gathered[0, :3].log()
+        by_position = torch.zeros((3, 32))
+        by_position[:, :2] = gathered[:2, :3].T
+        by_position[0, 2] = 1
+        gathered[2, 0] = torch.tensor(1, dtype=torch.int32).view(torch.float32)
+        state = (zero.int(), zero, one, zero, one, torch.tensor([seed]), zero, zero)
+        for layout in ("gathered", "by_position"):
+            out = SpeculativeAcceptance.allocate(1, 3, "cpu")
+            outputs = (out.token_ids, out.proposed_count, out.accepted_drafts, out.offered_drafts,
+                       out.valid, out.rng_increment, out.survival)
+            if layout == "gathered":
+                v._verify_stage3_complete_kernel[(1,)](
+                    selected, gathered, drafts, draft_valid, target_valid, limits, None, None,
+                    *state, *outputs, POS_PAD=4, PLANE=8, RUNNING_STATE=1, HAS_INDICES=False, **common)
+            else:
+                v._complete_block[(1,)](
+                    selected, by_position, drafts, draft_valid, target_valid, limits,
+                    *state, *outputs, POSITIONS=4, RUNNING=1, **common)
+            results[seed, layout] = (out.valid.item(), out.accepted_drafts.item(), out.token_ids.tolist(),
+                                     out.proposed_count.item(), out.rng_increment.item(), out.survival[0, 0].item())
+            expected[seed, layout] = (True, accepted, tokens, accepted + 1, 4,
+                                      torch.tensor(threshold, dtype=torch.float32).item())
+    assert results == expected, (results, expected)
+
+
 def kernel_cases():
     from hyperflare_recipes.components.speculation import SpeculativeAcceptance, TARGET_RNG_DOMAIN
     from hyperflare_recipes.components import vocabulary_sampling as v
@@ -302,6 +379,8 @@ if __name__ == "__main__":
     mode = sys.argv[1] if len(sys.argv) > 1 else "abi"
     if mode == "abi":
         kernel_cases()
+    elif mode == "thresholds":
+        threshold_cases()
     elif mode == "survival":
         survival_cases()
     else:

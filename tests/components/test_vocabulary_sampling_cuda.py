@@ -270,6 +270,36 @@ def test_target_penalties_temperature_and_grammar_follow_global_token_ids():
 
 
 
+def test_block_replay_with_unit_prefix_and_small_residual():
+    # The only correction is token 0 after accepting the first draft.
+    op = fixture(batch=1, depth=2)
+    op.state.seed.fill_(9)
+    op.tokens[0, 1] = 1
+    op.valid.fill_(True)
+    op.probabilities.zero_()
+    op.probabilities[0, 0, 0] = 1
+    tiny = 3 * 2.0 ** -24
+    op.probabilities[0, 1, 0] = 1 - tiny
+    op.probabilities[0, 1, 1] = tiny
+    p = torch.zeros(1, 3, 8, device="cuda")
+    p[:, :, 0] = 1
+    verify = verifier(op, p)
+    verify.rng.target_offset.zero_()
+    verify()
+    graph = torch.cuda.CUDAGraph()
+    with torch.cuda.graph(graph):
+        verify()
+    verify.output.valid.zero_()
+    verify.output.token_ids.fill_(-1)
+    graph.replay()
+    assert verify.output.valid.item()
+    assert verify.output.accepted_drafts.item() == 1
+    assert verify.output.proposed_count.item() == 2
+    assert verify.output.token_ids.tolist() == [[0, 0, -1]]
+    assert verify.output.survival[0, 0].item() == 1
+    assert verify.output.rng_increment.item() == verify.draw_reservation
+
+
 def test_zero_prefix_and_extreme_later_ratio_keep_finite_residuals():
     op = fixture(batch=1, depth=3)
     op.tokens.fill_(0)
